@@ -608,6 +608,9 @@ impl Shell {
             } => {
                 self.plan_rewind(chat_id.clone(), message_id.clone(), text.clone(), cx);
             }
+            TranscriptEvent::RetryTurnNow { chat_id } => {
+                self.retry_turn_now(chat_id.clone(), cx);
+            }
             TranscriptEvent::StopWorkflow { chat_id, call_id } => {
                 self.stop_workflow(chat_id.clone(), call_id.clone(), cx);
             }
@@ -730,6 +733,47 @@ impl Shell {
                             });
                         this.push_holt_notice(HoltNoticeKind::Error, copy, cx);
                     }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// A retry banner's Retry now action. The engine wakes only the current
+    /// backoff; an accepted click can therefore retire the banner immediately
+    /// instead of waiting for the provider's first resumed frame.
+    pub(super) fn retry_turn_now(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.push_holt_notice(
+                HoltNoticeKind::Error,
+                crate::state::engine_not_connected().into(),
+                cx,
+            );
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(
+                    holt_rpc::methods::RETRY_TURN_NOW,
+                    serde_json::json!({ "chatId": chat_id.clone() }),
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(value)
+                    if value
+                        .get("accepted")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false) =>
+                {
+                    this.state.update(cx, |state, cx| {
+                        state.clear_turn_retry(&chat_id);
+                        cx.notify();
+                    });
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    this.push_holt_notice(HoltNoticeKind::Error, error.to_string().into(), cx)
                 }
             });
         })

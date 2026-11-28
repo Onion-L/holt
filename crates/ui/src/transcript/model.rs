@@ -547,6 +547,9 @@ pub enum RowKind {
         attempt: u32,
         /// The configured retry budget.
         max_retries: u32,
+        /// The configured backoff before this attempt. Together with
+        /// `retry_at_ms`, this drives the countdown ring's remaining fraction.
+        delay_ms: u64,
         /// Engine-stamped epoch ms at which the retry fires; the chip reads
         /// it against the clock on every render, so its label counts down.
         retry_at_ms: i64,
@@ -1734,6 +1737,7 @@ pub fn retry_chip_row(entry_id: SharedString, notice: &TurnRetryNotice) -> Row {
         kind: RowKind::RetryChip {
             attempt: notice.attempt,
             max_retries: notice.max_retries,
+            delay_ms: notice.delay_ms,
             retry_at_ms: notice.retry_at_ms,
             error: notice.error.clone().into(),
         },
@@ -3415,11 +3419,13 @@ mod tests {
             RowKind::RetryChip {
                 attempt,
                 max_retries,
+                delay_ms,
                 retry_at_ms,
                 error,
             } => {
                 assert_eq!(attempt, 2);
                 assert_eq!(max_retries, 5);
+                assert_eq!(delay_ms, 1500);
                 // The chip counts down from this stamp, never from the
                 // attempt's total backoff.
                 assert_eq!(retry_at_ms, 1234);

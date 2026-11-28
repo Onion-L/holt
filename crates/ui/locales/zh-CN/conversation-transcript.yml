@@ -23,8 +23,14 @@ conversation_transcript:
   retry:
     label:
       zh-CN: "重试中 · 第 %{attempt}/%{max} 次尝试"
-    in:
-      zh-CN: "%{secs} 秒后"
+    seconds:
+      zh-CN: "%{secs} 秒"
+    now:
+      zh-CN: 立即重试
+    view_details:
+      zh-CN: 查看详情
+    hide_details:
+      zh-CN: 收起详情
   question:
     label:
       zh-CN: 问题

@@ -623,9 +623,28 @@ impl Transcript {
             RowKind::RetryChip {
                 attempt,
                 max_retries,
+                delay_ms,
                 retry_at_ms,
                 error,
-            } => retry_chip(*attempt, *max_retries, *retry_at_ms, error.clone(), &theme),
+            } => {
+                let details_open = self
+                    .folds
+                    .get(&row.id)
+                    .is_some_and(|fold| fold.open.unwrap_or(false));
+                let chat_id = self.chat_id.clone().or_else(|| self.doc_override.clone());
+                retry_chip(
+                    &row.id,
+                    *attempt,
+                    *max_retries,
+                    *delay_ms,
+                    *retry_at_ms,
+                    error.clone(),
+                    chat_id,
+                    details_open,
+                    &theme,
+                    cx,
+                )
+            }
             RowKind::Notice { message } => notice_row(message.clone(), &theme),
             RowKind::Workflow {
                 call_id,
@@ -1541,90 +1560,254 @@ fn error_chip(message: SharedString, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// The transcript retry chip (WatchTurnRetry): the streaming entry's
-/// provider request hit a transient failure and is backing off. Same shape
-/// as the ErrorChip but in the busy wash — it reports a recoverable pause
-/// in the working stream, not a verdict, so it rides the accent family
-/// like the streaming indicator it interrupts — with a small spinner and a
-/// countdown read off the notice's `retry_at_ms` (so the shell's ticker is
-/// what keeps it moving). The chip only exists while the stream is quiet:
-/// transcript frames resume it away.
+/// The transcript retry banner (WatchTurnRetry): the streaming entry's
+/// provider request hit a transient failure and is backing off. The ring and
+/// seconds both read the notice's deadline; View details keeps the raw
+/// provider payload one click away without letting it dominate the transcript.
+#[expect(clippy::too_many_arguments)]
 fn retry_chip(
+    row_id: &SharedString,
     attempt: u32,
     max_retries: u32,
+    delay_ms: u64,
     retry_at_ms: i64,
     error: SharedString,
+    chat_id: Option<String>,
+    details_open: bool,
     theme: &Theme,
+    cx: &mut Context<Transcript>,
 ) -> AnyElement {
-    let secs = remaining_retry_secs(retry_at_ms, chrono::Utc::now().timestamp_millis());
-    let busy = theme.busy;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let secs = remaining_retry_secs(retry_at_ms, now_ms);
+    let remaining = remaining_retry_fraction(retry_at_ms, delay_ms, now_ms);
+    let accent = theme.accent;
+    let countdown = div()
+        .debug_selector(|| "retry-countdown".into())
+        .relative()
+        .flex_none()
+        .size(px(44.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            crate::loaders::progress_ring(remaining, 44.0, 3.0, theme.border_strong, accent)
+                .absolute()
+                .inset_0(),
+        )
+        .child(
+            div()
+                .text_size(crate::typography::ui_rems(12.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(accent)
+                .child(SharedString::from(
+                    t!("conversation_transcript.retry.seconds", secs = secs).into_owned(),
+                )),
+        );
+
+    let toggle_id = row_id.clone();
+    let details_toggle = div()
+        .id(SharedString::from(format!("retry-details-{row_id}")))
+        .debug_selector(|| "retry-details-toggle".into())
+        .flex_none()
+        .h(px(16.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .cursor_pointer()
+        .child(
+            div()
+                .text_size(crate::typography::ui_rems(12.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(accent)
+                .child(if details_open {
+                    t!("conversation_transcript.retry.hide_details")
+                } else {
+                    t!("conversation_transcript.retry.view_details")
+                }),
+        )
+        .child(
+            crate::icons::icon(if details_open {
+                crate::icons::ALT_ARROW_UP
+            } else {
+                crate::icons::ALT_ARROW_DOWN
+            })
+            .flex_none()
+            .size(px(12.0))
+            .text_color(theme.text_faint),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            let fold = this.folds.entry(toggle_id.clone()).or_default();
+            fold.open = Some(!fold.open.unwrap_or(false));
+            this.remeasure_row(&toggle_id);
+            cx.notify();
+        }));
+
+    let summary = SharedString::from(retry_error_summary(error.as_ref()));
+    let status = div()
+        .min_w_0()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex_none()
+                .text_size(crate::typography::ui_rems(15.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(accent)
+                .whitespace_nowrap()
+                .child(SharedString::from(
+                    t!(
+                        "conversation_transcript.retry.label",
+                        attempt = attempt,
+                        max = max_retries
+                    )
+                    .into_owned(),
+                )),
+        )
+        .child(
+            div()
+                .debug_selector(|| "retry-error-summary".into())
+                .w_full()
+                .min_w_0()
+                .text_size(crate::typography::ui_rems(12.5))
+                .line_height(px(19.0))
+                .text_color(theme.text_faint)
+                .line_clamp(2)
+                .child(summary),
+        )
+        .child(details_toggle);
+
+    let retry_now = chat_id.map(|chat_id| {
+        div()
+            .id(SharedString::from(format!("retry-now-{row_id}")))
+            .debug_selector(|| "retry-now".into())
+            .flex_none()
+            .h(px(36.0))
+            .px(px(16.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.0))
+            .bg(accent)
+            .text_size(crate::typography::ui_rems(13.0))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(theme.on_accent)
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .hover(|el| el.bg(theme.accent_strong))
+            .child(t!("conversation_transcript.retry.now"))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.emit(super::TranscriptEvent::RetryTurnNow {
+                    chat_id: chat_id.clone(),
+                });
+            }))
+    });
+
+    let banner_row = div()
+        .debug_selector(|| "retry-banner-row".into())
+        .flex_none()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(20.0))
+        .child(countdown)
+        .child(status)
+        .children(retry_now);
+    let raw_payload = details_open.then(|| {
+        div()
+            .debug_selector(|| "retry-error-details".into())
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .rounded(px(8.0))
+            .bg(theme.band)
+            .px(px(14.0))
+            .py(px(12.0))
+            .font_family(theme.font_mono.clone())
+            .text_size(crate::typography::ui_rems(11.0))
+            .line_height(px(18.0))
+            .text_color(theme.text_faint)
+            .child(SharedString::from(retry_error_payload(error.as_ref())))
+    });
+
     div()
         .py(px(4.0))
         .w_full()
         .child(
             div()
-                .min_h(px(34.0))
+                .debug_selector(|| "retry-banner".into())
+                .min_h(px(113.0))
                 .w_full()
                 .flex()
-                .items_center()
-                .gap(px(8.0))
+                .flex_col()
+                .when(details_open, |el| el.items_start().gap(px(14.0)))
+                .when(!details_open, |el| el.justify_center())
                 .overflow_hidden()
-                .rounded(px(10.0))
+                .rounded(px(14.0))
                 .border_1()
-                .border_color(busy.opacity(0.16))
-                .bg(busy.opacity(0.05))
-                .px(px(8.0))
-                .py(px(7.0))
-                .text_size(px(12.0))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(20.0))
-                        .rounded(px(6.0))
-                        .bg(busy.opacity(0.12))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            crate::icons::icon(crate::icons::REFRESH)
-                                .size(px(12.0))
-                                .text_color(busy.opacity(0.8)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(busy.opacity(0.9))
-                        .child(SharedString::from(
-                            t!(
-                                "conversation_transcript.retry.label",
-                                attempt = attempt,
-                                max = max_retries
-                            )
-                            .into_owned(),
-                        )),
-                )
-                .child(div().flex_none().text_color(theme.text.opacity(0.6)).child(
-                    SharedString::from(
-                        t!("conversation_transcript.retry.in", secs = secs).into_owned(),
-                    ),
-                ))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .text_color(theme.text.opacity(0.8))
-                        .child(error),
-                ),
+                .border_color(theme.border_strong)
+                .bg(theme.surface_card)
+                .px(px(24.0))
+                .py(px(20.0))
+                .child(banner_row)
+                .children(raw_payload),
         )
         .into_any_element()
 }
 
+/// Compact the common `"429 {\"error\":{\"message\":…}}"` provider shape
+/// for the collapsed banner. The full string stays available in Details.
+fn retry_error_summary(error: &str) -> String {
+    let Some(json_start) = error.find(['{', '[']) else {
+        return error.to_string();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&error[json_start..]) else {
+        return error.to_string();
+    };
+    let message = value
+        .pointer("/error/message")
+        .or_else(|| value.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty());
+    let Some(message) = message else {
+        return error.to_string();
+    };
+    let prefix = error[..json_start].trim().trim_end_matches(':').trim();
+    if prefix.is_empty() {
+        message.to_string()
+    } else {
+        format!("{prefix} · {message}")
+    }
+}
+
+fn retry_error_payload(error: &str) -> String {
+    let Some(json_start) = error.find(['{', '[']) else {
+        return error.to_string();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&error[json_start..]) else {
+        return error.to_string();
+    };
+    serde_json::to_string_pretty(&value).unwrap_or_else(|_| error.to_string())
+}
+
+/// Fraction of the current backoff still remaining, for the countdown ring.
+fn remaining_retry_fraction(retry_at_ms: i64, delay_ms: u64, now_ms: i64) -> f32 {
+    if delay_ms == 0 {
+        return 0.0;
+    }
+    (retry_at_ms.saturating_sub(now_ms).max(0) as f64 / delay_ms as f64).clamp(0.0, 1.0) as f32
+}
+
 /// The seconds a retry chip shows: the engine-stamped `retry_at_ms` against
 /// the wall clock, so the label counts down instead of naming the attempt's
-/// total backoff. Rounds up and floors at 1 — a live chip never reads
-/// "in 0s" while the retry is already firing.
+/// total backoff. Rounds up and floors at 1 — a live banner never reads
+/// "0s" while the retry is already firing.
 fn remaining_retry_secs(retry_at_ms: i64, now_ms: i64) -> u64 {
     let remaining_ms = (retry_at_ms - now_ms).max(0) as u64;
     remaining_ms.div_ceil(1000).max(1)
@@ -2913,6 +3096,36 @@ mod tests {
         assert_eq!(remaining_retry_secs(1_500, 0), 2);
         assert_eq!(remaining_retry_secs(0, 0), 1);
         assert_eq!(remaining_retry_secs(0, 5_000), 1);
+    }
+
+    #[test]
+    fn retry_ring_tracks_the_remaining_backoff_fraction() {
+        assert_eq!(remaining_retry_fraction(30_000, 30_000, 0), 1.0);
+        assert_eq!(remaining_retry_fraction(30_000, 30_000, 15_000), 0.5);
+        assert_eq!(remaining_retry_fraction(30_000, 30_000, 31_000), 0.0);
+        assert_eq!(remaining_retry_fraction(0, 0, 0), 0.0);
+    }
+
+    #[test]
+    fn retry_banner_summarizes_and_formats_provider_json() {
+        let raw = r#"429 {"error":{"type":"exceeded_current_quota_error","message":"You've reached your 5-hour usage limit."},"type":"error"}"#;
+        assert_eq!(
+            retry_error_summary(raw),
+            "429 · You've reached your 5-hour usage limit."
+        );
+        let payload = retry_error_payload(raw);
+        assert!(payload.starts_with("{\n  \"error\": {"));
+        assert!(payload.contains("\n    \"message\": \"You've reached your 5-hour usage limit.\""));
+        assert_eq!(
+            retry_error_payload("connection reset by peer"),
+            "connection reset by peer"
+        );
+        assert_eq!(retry_error_payload("429 {not-json}"), "429 {not-json}");
+        assert_eq!(
+            retry_error_summary("connection reset by peer"),
+            "connection reset by peer"
+        );
+        assert_eq!(retry_error_summary("429 {not-json}"), "429 {not-json}");
     }
 
     #[test]

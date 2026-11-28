@@ -1750,6 +1750,22 @@ impl EngineService {
         Ok(RpcReply::Stream(Box::pin(stream)))
     }
 
+    /// Wake exactly the provider backoff whose notice the UI is showing.
+    /// An unloaded chat or an already-finished sleep is a benign false reply:
+    /// the request is either already starting or no longer exists.
+    pub(super) fn retry_turn_now(&self, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        let chat_id = required_string(&params, "chatId")?;
+        if !crate::store::id_is_path_safe(chat_id) {
+            return Err(RpcError::BadParams("invalid chatId".into()));
+        }
+        let accepted = self
+            .runtime
+            .loaded_chat(chat_id)
+            .filter(|chat| !chat.is_removed())
+            .is_some_and(|chat| chat.retry_now());
+        RpcReply::value(&serde_json::json!({ "accepted": accepted }))
+    }
+
     pub(super) fn continue_message_queue(
         &self,
         params: serde_json::Value,

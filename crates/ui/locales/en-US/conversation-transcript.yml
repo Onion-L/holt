@@ -23,8 +23,14 @@ conversation_transcript:
   retry:
     label:
       en-US: "Retrying · attempt %{attempt}/%{max}"
-    in:
-      en-US: "in %{secs}s"
+    seconds:
+      en-US: "%{secs}s"
+    now:
+      en-US: Retry now
+    view_details:
+      en-US: View details
+    hide_details:
+      en-US: Hide details
   question:
     label:
       en-US: Question

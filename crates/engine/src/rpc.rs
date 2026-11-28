@@ -202,6 +202,7 @@ impl RpcService for EngineService {
             methods::USAGE_STATS => self.usage_stats(params).await,
             methods::WATCH_TURN_TERMINAL_EVENTS => self.watch_turn_terminal_events(),
             methods::WATCH_TURN_RETRY => self.watch_turn_retry(),
+            methods::RETRY_TURN_NOW => self.retry_turn_now(params),
             methods::CONTINUE_MESSAGE_QUEUE => self.continue_message_queue(params),
             methods::EDIT_QUEUED_MESSAGE => self.edit_queued_message(params),
             methods::EDIT_LAST_MESSAGE => self.edit_last_message(params).await,

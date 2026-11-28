@@ -227,6 +227,10 @@ pub mod methods {
     /// subscriber sees only retries scheduled after it subscribed, and a
     /// stale notice is dropped when transcript frames resume.
     pub const WATCH_TURN_RETRY: &str = "WatchTurnRetry";
+    /// Skip the current provider-retry backoff without cancelling the Turn.
+    /// Params `{chatId}`; replies `{accepted}` — false when the sleep already
+    /// ended, so a late click cannot wake a future retry.
+    pub const RETRY_TURN_NOW: &str = "RetryTurnNow";
     /// Resume automatic queue execution after Stop, failure, or restart.
     /// Params `{chatId}`; replies with the accepted `MessageQueue` snapshot.
     pub const CONTINUE_MESSAGE_QUEUE: &str = "ContinueMessageQueue";

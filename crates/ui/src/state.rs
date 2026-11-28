@@ -572,6 +572,15 @@ impl AppState {
         }
     }
 
+    /// RetryTurnNow was accepted: the banner's wait is over even before the
+    /// first resumed transcript frame arrives to perform the ordinary clear.
+    pub fn clear_turn_retry(&mut self, chat_id: &str) {
+        if self.selected_chat.as_deref() == Some(chat_id) {
+            self.turn_retry = None;
+        }
+        self.sub_retries.remove(chat_id);
+    }
+
     /// Is this chat's delivery path degraded — will a send QUEUE rather than
     /// reach its executor promptly? Locally-hosted chats are never degraded
     /// (a queued command executes on this device even fully offline); any
@@ -3051,5 +3060,18 @@ mod tests {
 
         s.unwatch_subagent_doc("c-1-sub");
         assert!(s.sub_retry("c-1-sub").is_none());
+    }
+
+    #[test]
+    fn an_accepted_retry_now_clears_the_live_banner() {
+        let mut s = AppState {
+            selected_chat: Some("c-1".into()),
+            ..AppState::default()
+        };
+        s.apply_turn_retry(retry_notice("c-1"));
+        assert!(s.turn_retry.is_some());
+
+        s.clear_turn_retry("c-1");
+        assert!(s.turn_retry.is_none());
     }
 }

@@ -6,7 +6,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -155,6 +155,10 @@ pub(crate) struct ChatRuntime {
     /// re-serializes the whole Context.
     pub(crate) context_snapshot: Mutex<Option<crate::usage::ContextSlot>>,
     pub(crate) cancel: Mutex<Option<CancellationToken>>,
+    /// The live provider backoff's one-shot wake. The retry loop owns the
+    /// strong token only while sleeping, so `RetryTurnNow` cannot affect a
+    /// later attempt after this backoff has already ended.
+    pub(crate) retry_wake: Mutex<Option<Weak<CancellationToken>>>,
     /// The one-shot Title task's token (ADR-automatic-titles-run-outside-pi-hooks): independent of `cancel`
     /// — a Turn interrupt must not stop title generation; only chat
     /// deletion cancels it (in `AgentRuntime::remove_chat`).
@@ -239,6 +243,31 @@ impl ChatRuntime {
         }
     }
 
+    /// Arm one scheduled backoff and return the token its sleep races. The
+    /// runtime keeps only a weak reference: once the sleep returns, a stale
+    /// UI click finds no live token instead of waking a future retry.
+    fn arm_retry_now(&self) -> Arc<CancellationToken> {
+        let token = Arc::new(CancellationToken::new());
+        *self.retry_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&token));
+        token
+    }
+
+    /// Wake the backoff currently owned by this chat's retry loop. Repeated
+    /// clicks are idempotent while that same sleep is still settling.
+    pub(crate) fn retry_now(&self) -> bool {
+        let token = self
+            .retry_wake
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade);
+        let Some(token) = token else {
+            return false;
+        };
+        token.cancel();
+        true
+    }
+
     #[cfg(test)]
     pub(crate) fn new() -> Self {
         let (transcript_tx, _) = watch::channel(Arc::new(Vec::new()));
@@ -259,6 +288,7 @@ impl ChatRuntime {
             usage_last_report: Mutex::new(None),
             context_snapshot: Mutex::new(None),
             cancel: Mutex::new(None),
+            retry_wake: Mutex::new(None),
             title_cancel: Mutex::new(None),
             goal_check_cancel: Mutex::new(None),
             data_dir: PathBuf::new(),
@@ -562,6 +592,7 @@ impl ChatRuntime {
             usage_last_report: Mutex::new(None),
             context_snapshot: Mutex::new(None),
             cancel: Mutex::new(None),
+            retry_wake: Mutex::new(None),
             title_cancel: Mutex::new(None),
             goal_check_cancel: Mutex::new(None),
             data_dir: data_dir.to_path_buf(),
@@ -1722,9 +1753,13 @@ fn ends_on_rejected_overflow(messages: &[AgentMessage], model: &PiModel) -> bool
 /// with no subscriber is a no-op.
 fn on_retry_callback(
     retry_events: crate::retry_events::RetryEvents,
+    chat: Arc<ChatRuntime>,
     chat_id: String,
 ) -> holt_core::ai::types::OnRetryCallback {
     Arc::new(move |attempt, max_retries, delay_ms, error| {
+        // Arm before publishing: a fast RetryTurnNow click must always find
+        // the exact sleep whose notice it answered.
+        let retry_now = chat.arm_retry_now();
         retry_events.publish(holt_rpc::retries::TurnRetryNotice {
             chat_id: chat_id.clone(),
             attempt,
@@ -1733,6 +1768,7 @@ fn on_retry_callback(
             retry_at_ms: Utc::now().timestamp_millis() + delay_ms as i64,
             error: error.to_string(),
         });
+        Some(retry_now)
     })
 }
 
@@ -2054,7 +2090,8 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
     });
     // Every request the Turn makes (its own, compaction, the gate reviewer)
     // also retries content-free mid-stream failures.
-    let turn_on_retry = on_retry_callback(runtime.retry_events.clone(), chat_id.clone());
+    let turn_on_retry =
+        on_retry_callback(runtime.retry_events.clone(), chat.clone(), chat_id.clone());
     let stream_fn = retry_stream_fn(stream_fn, turn_on_retry.clone());
     let mut history = chat
         .history
@@ -2663,6 +2700,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
     };
     settle_unresolved_tools(&chat);
     *chat.cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *chat.retry_wake.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if cancel.is_cancelled() {
         TurnEnd::Interrupted
     } else if let Some(reason) = failure_reason {

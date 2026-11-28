@@ -453,6 +453,9 @@ pub enum TranscriptEvent {
         message_id: String,
         text: String,
     },
+    /// A provider retry banner's Retry now action: skip only the current
+    /// backoff sleep, leaving the running Turn and its retry budget intact.
+    RetryTurnNow { chat_id: String },
     /// A running workflow row's Stop (ADR-workflows-run-scripts-in-the-background-and-report-by-continuation).
     StopWorkflow { chat_id: String, call_id: String },
 }
@@ -2819,6 +2822,89 @@ mod tests {
                 events.borrow().last(),
                 Some(TranscriptEvent::ReviewTurnChanges { chat_id, message_id, path })
                     if chat_id == "chat-1" && message_id == "m-1" && path.is_none()
+            ),
+            "{:?}",
+            events.borrow()
+        );
+    }
+
+    /// The retry banner keeps the raw provider error behind Details and its
+    /// primary action emits the chat-scoped wake request, not a Turn cancel.
+    #[gpui::test]
+    fn retry_banner_expands_details_and_emits_retry_now(cx: &mut gpui::TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        use gpui::AppContext as _;
+        cx.update(|cx| cx.set_global(crate::theme::Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let (transcript, cx) = cx.add_window_view(|_, cx| Transcript::new(state.clone(), cx));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&transcript, move |_, event: &TranscriptEvent, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+        });
+
+        state.update(cx, |s, cx| {
+            s.selected_chat = Some("chat-1".into());
+            s.transcript = vec![holt_doc::SessionMessageEntry {
+                id: "a-1".into(),
+                role: holt_doc::MessageRole::Assistant,
+                parts: vec![holt_doc::MessagePart::Text {
+                    id: "t0".into(),
+                    text: "working".into(),
+                }],
+                created_at: 0,
+                device_id: "dev".into(),
+                status: Some(holt_doc::MessageStatus::Streaming),
+                continuation_of: None,
+            }];
+            s.transcript_replayed = true;
+            s.apply_turn_retry(holt_rpc::retries::TurnRetryNotice {
+                chat_id: "chat-1".into(),
+                attempt: 8,
+                max_retries: 10,
+                delay_ms: 30_000,
+                retry_at_ms: chrono::Utc::now().timestamp_millis() + 30_000,
+                error: r#"429 {"error":{"message":"usage limit reached"}}"#.into(),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let banner = cx.debug_bounds("retry-banner").expect("banner drawn");
+        assert!(f32::from(banner.size.height) >= 113.0);
+        let countdown = cx
+            .debug_bounds("retry-countdown")
+            .expect("countdown ring drawn");
+        assert_eq!(f32::from(countdown.size.width), 44.0);
+        assert_eq!(f32::from(countdown.size.height), 44.0);
+        assert!(cx.debug_bounds("retry-error-summary").is_some());
+        assert!(cx.debug_bounds("retry-error-details").is_none());
+        let toggle = cx
+            .debug_bounds("retry-details-toggle")
+            .expect("details toggle drawn");
+        cx.simulate_click(toggle.center(), Default::default());
+        cx.run_until_parked();
+        let payload = cx
+            .debug_bounds("retry-error-details")
+            .expect("full-width raw payload drawn");
+        let row = cx
+            .debug_bounds("retry-banner-row")
+            .expect("banner row drawn");
+        assert_eq!(payload.origin.x, row.origin.x);
+        assert_eq!(payload.size.width, row.size.width);
+        assert!(payload.top() >= row.bottom());
+        let expanded = cx.debug_bounds("retry-banner").expect("expanded banner");
+        assert!(expanded.size.height > banner.size.height);
+
+        let retry = cx.debug_bounds("retry-now").expect("Retry now drawn");
+        cx.simulate_click(retry.center(), Default::default());
+        assert!(
+            matches!(
+                events.borrow().last(),
+                Some(TranscriptEvent::RetryTurnNow { chat_id }) if chat_id == "chat-1"
             ),
             "{:?}",
             events.borrow()
