@@ -123,11 +123,39 @@ import ChangelogController from '../components/ChangelogController';
 <div class="wrap">
   <ol class="vers">
 
+    <li class="ver" id="v0.9.1">
+      <div class="vhead">
+        <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.9.1">0.9.1</a>
+        <span class="vdate mono">Nov 28, 2026</span>
+        <span class="stamp mono">current</span>
+      </div>
+      <div class="vgrid">
+        <section class="vcol f">
+          <h3 class="cat mono">Features</h3>
+          <ul>
+            <li>The model catalog is refreshed from models.dev — 1,353 to 1,504 models — and retired models leave it: GPT-4, 4o, o3, and GPT-5 on OpenAI, Claude Opus 4.5 and Sonnet 4.5 on Anthropic, Gemini 2.5 on Google. A chat set on a retired model asks for a model again</li>
+            <li>The families the refresh brings speak their own thinking: Gemini 4 sends a native thinking level on Google Generative AI and Vertex (<code>XHIGH</code> included), and Bedrock runs Claude Haiku 5.5 on adaptive thinking with its native effort levels</li>
+            <li>Catalog prices carry the long-context tiers models.dev publishes — 209 rows, Claude Haiku 5.5 among them, no longer price a long context at the base rate</li>
+            <li>Upgrading brings the refreshed catalog to installs that had already booted: every release through 0.9.0 wrote a copy of the catalog on first boot, and that copy kept standing in front of later updates. The copy a release wrote is now replaced on upgrade; one you edited by hand is left alone, and the file the engine writes holds only your own overrides</li>
+            <li>Models added through <code>Fetch models</code> take the catalog's record when the listing names an id the catalog carries — a gateway's <code>openai/gpt-5.4</code> or <code>claude-opus-4-7</code> opens with its real context window, max output, thinking levels, and price, instead of the shared 200,000 / 8,192 defaults and a blank price. An id the catalog does not carry starts from its nearest sibling on the provider or in the listing, and where the catalog can only estimate, the dialog says so</li>
+            <li>The import dialog is a table — one row per listed model, with its context, max output, thinking levels, price, and where the numbers come from. An id the provider already offers stays in view, dimmed and unselectable, so a provider's own model cannot be added back over the catalog's record; several new rows take one set of numbers at once</li>
+            <li>Settings → Providers lists configured providers first, in <code>Configured</code> and <code>Not configured</code> sections</li>
+          </ul>
+        </section>
+        <section class="vcol x">
+          <h3 class="cat mono">Fixes</h3>
+          <ul>
+            <li>A key card that a newer request superseded can no longer settle that request — <code>Save key</code> and <code>Dismiss</code> carry the provider and destination the card shows, a mismatch is refused, and the newer request stays pending. Before, the stale card could save a key and approve a probe destination you never saw</li>
+            <li>A key request that lands while another card's key is being saved or dismissed is left alone: its card is not stamped saved or dismissed while its request still waits, and a failed save keeps its own card pending, so the click can be retried instead of every later one being refused as replaced</li>
+          </ul>
+        </section>
+      </div>
+    </li>
+
     <li class="ver" id="v0.9.0">
       <div class="vhead">
         <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.9.0">0.9.0</a>
         <span class="vdate mono">Nov 26, 2026</span>
-        <span class="stamp mono">current</span>
       </div>
       <div class="vgrid">
         <section class="vcol f">
