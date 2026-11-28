@@ -10957,7 +10957,7 @@
 				"compat": {
 					"supportsDeveloperRole": false
 				},
-				"contextWindow": 524288,
+				"contextWindow": 1048576,
 				"maxTokens": 512000
 			},
 			"Qwen/Qwen2.5-Coder-32B-Instruct": {
@@ -11294,8 +11294,8 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.1,
-					"output": 0.15,
+					"input": 0.066,
+					"output": 0.097,
 					"cacheRead": 0,
 					"cacheWrite": 0
 				},
@@ -11619,8 +11619,8 @@
 					"text"
 				],
 				"cost": {
-					"input": 0.07,
-					"output": 0.14,
+					"input": 0.09,
+					"output": 0.18,
 					"cacheRead": 0,
 					"cacheWrite": 0
 				},
@@ -11704,8 +11704,8 @@
 					"text"
 				],
 				"cost": {
-					"input": 0.888188,
-					"output": 1.5082,
+					"input": 0.89,
+					"output": 1.5069,
 					"cacheRead": 0,
 					"cacheWrite": 0
 				},
@@ -11767,8 +11767,8 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.07,
-					"output": 0.24,
+					"input": 0.0675,
+					"output": 0.225,
 					"cacheRead": 0,
 					"cacheWrite": 0
 				},
@@ -12425,8 +12425,8 @@
 					"text"
 				],
 				"cost": {
-					"input": 0.643,
-					"output": 1.978,
+					"input": 0.5625,
+					"output": 1.8,
 					"cacheRead": 0,
 					"cacheWrite": 0
 				},
@@ -12782,8 +12782,8 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.05,
-					"output": 0.3,
+					"input": 0.04,
+					"output": 0.1,
 					"cacheRead": 0,
 					"cacheWrite": 0
 				},
@@ -12814,8 +12814,8 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.075,
-					"output": 0.3,
+					"input": 0.06,
+					"output": 0.24,
 					"cacheRead": 0,
 					"cacheWrite": 0
 				},
@@ -13155,8 +13155,8 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.7089,
-					"output": 2.12585,
+					"input": 0.834,
+					"output": 2.501,
 					"cacheRead": 0,
 					"cacheWrite": 0
 				},
@@ -13218,8 +13218,8 @@
 					"text"
 				],
 				"cost": {
-					"input": 0.834,
-					"output": 2.501,
+					"input": 1.0425,
+					"output": 3.12625,
 					"cacheRead": 0,
 					"cacheWrite": 0
 				},
@@ -13228,6 +13228,122 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 65536
+			},
+			"XiaomiMiMo/MiMo-V2.6-Flash-RL": {
+				"id": "XiaomiMiMo/MiMo-V2.6-Flash-RL",
+				"name": "MiMo-V2.6-Flash",
+				"api": "openai-completions",
+				"provider": "huggingface",
+				"baseUrl": "https://router.huggingface.co/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": null
+				},
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0.14,
+					"output": 0.28,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 131072
+			},
+			"XiaomiMiMo/MiMo-V2.6-Flash-MOPD": {
+				"id": "XiaomiMiMo/MiMo-V2.6-Flash-MOPD",
+				"name": "MiMo-V2.6-Flash-MOPD",
+				"api": "openai-completions",
+				"provider": "huggingface",
+				"baseUrl": "https://router.huggingface.co/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": null
+				},
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0.5,
+					"output": 1,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 131072
+			},
+			"XiaomiMiMo/MiMo-V2.6-Pro-RL": {
+				"id": "XiaomiMiMo/MiMo-V2.6-Pro-RL",
+				"name": "MiMo-V2.6-Pro",
+				"api": "openai-completions",
+				"provider": "huggingface",
+				"baseUrl": "https://router.huggingface.co/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": null
+				},
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0.387,
+					"output": 0.783,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 131072
+			},
+			"Qwen/Qwen2.5-VL-72B-Instruct": {
+				"id": "Qwen/Qwen2.5-VL-72B-Instruct",
+				"name": "Qwen2.5-VL 72B Instruct",
+				"api": "openai-completions",
+				"provider": "huggingface",
+				"baseUrl": "https://router.huggingface.co/v1",
+				"reasoning": false,
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.8,
+					"output": 1,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false
+				},
+				"contextWindow": 128000,
+				"maxTokens": 8192
 			}
 		},
 		"kimi-coding": {
@@ -20586,13 +20702,13 @@
 					"text"
 				],
 				"cost": {
-					"input": 0.571,
-					"output": 2.286,
+					"input": 0.5,
+					"output": 2.18,
 					"cacheRead": 0,
 					"cacheWrite": 0
 				},
 				"contextWindow": 163840,
-				"maxTokens": 32000,
+				"maxTokens": 32768,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -20720,8 +20836,8 @@
 					"text"
 				],
 				"cost": {
-					"input": 0.047,
-					"output": 0.3,
+					"input": 0.0456,
+					"output": 0.27,
 					"cacheRead": 0.035,
 					"cacheWrite": 0
 				},
@@ -20787,13 +20903,13 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.44,
-					"output": 1.32,
-					"cacheRead": 0.028,
+					"input": 0.2156,
+					"output": 0.6468,
+					"cacheRead": 0.00686,
 					"cacheWrite": 0
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 393216,
+				"maxTokens": 262144,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter",
@@ -20820,8 +20936,8 @@
 					"text"
 				],
 				"cost": {
-					"input": 0.888188,
-					"output": 1.5082,
+					"input": 0.89,
+					"output": 1.5069,
 					"cacheRead": 0.2,
 					"cacheWrite": 0
 				},
@@ -20853,13 +20969,13 @@
 					"text"
 				],
 				"cost": {
-					"input": 0.111,
-					"output": 4.44,
-					"cacheRead": 0.097,
+					"input": 0.0999,
+					"output": 5,
+					"cacheRead": 0.0999,
 					"cacheWrite": 0
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 384000,
+				"maxTokens": 393216,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter",
@@ -21737,12 +21853,12 @@
 				],
 				"cost": {
 					"input": 0.08,
-					"output": 0.45,
+					"output": 0.16,
 					"cacheRead": 0.04,
 					"cacheWrite": 0
 				},
 				"contextWindow": 131072,
-				"maxTokens": 131072,
+				"maxTokens": 16384,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -21760,9 +21876,9 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.09,
-					"output": 0.3,
-					"cacheRead": 0.05,
+					"input": 0.0675,
+					"output": 0.225,
+					"cacheRead": 0.0375,
 					"cacheWrite": 0
 				},
 				"contextWindow": 262144,
@@ -22208,13 +22324,13 @@
 					"text"
 				],
 				"cost": {
-					"input": 0.71,
-					"output": 0.71,
-					"cacheRead": 0.71,
+					"input": 0.59,
+					"output": 0.79,
+					"cacheRead": 0.295,
 					"cacheWrite": 0
 				},
 				"contextWindow": 131072,
-				"maxTokens": 4096,
+				"maxTokens": 32768,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -22289,13 +22405,13 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.35,
-					"output": 1.5,
+					"input": 0.3,
+					"output": 1.2,
 					"cacheRead": 0.04,
 					"cacheWrite": 0
 				},
 				"contextWindow": 131072,
-				"maxTokens": 131072,
+				"maxTokens": 16384,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -23177,7 +23293,7 @@
 			},
 			"moonshotai/kimi-k2": {
 				"id": "moonshotai/kimi-k2",
-				"name": "MoonshotAI: Kimi K2 0711",
+				"name": "Kimi K2 0711",
 				"api": "openai-completions",
 				"baseUrl": "https://openrouter.ai/api/v1",
 				"provider": "openrouter",
@@ -23192,7 +23308,7 @@
 					"cacheWrite": 0
 				},
 				"contextWindow": 131072,
-				"maxTokens": 100352,
+				"maxTokens": 98304,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -23200,7 +23316,7 @@
 			},
 			"moonshotai/kimi-k2-0905": {
 				"id": "moonshotai/kimi-k2-0905",
-				"name": "MoonshotAI: Kimi K2 0905",
+				"name": "Kimi K2 Instruct 0905",
 				"api": "openai-completions",
 				"baseUrl": "https://openrouter.ai/api/v1",
 				"provider": "openrouter",
@@ -23215,7 +23331,7 @@
 					"cacheWrite": 0
 				},
 				"contextWindow": 262144,
-				"maxTokens": 100352,
+				"maxTokens": 98304,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -23259,13 +23375,13 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.5,
-					"output": 2.5,
+					"input": 0.6,
+					"output": 3,
 					"cacheRead": 0.15,
 					"cacheWrite": 0
 				},
 				"contextWindow": 262144,
-				"maxTokens": 262144,
+				"maxTokens": 131072,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -23623,9 +23739,9 @@
 					"text"
 				],
 				"cost": {
-					"input": 0.07,
+					"input": 0.05,
 					"output": 0.2,
-					"cacheRead": 0.04,
+					"cacheRead": 0.01,
 					"cacheWrite": 0
 				},
 				"contextWindow": 1048576,
@@ -27604,8 +27720,8 @@
 					"cacheRead": 0.25,
 					"cacheWrite": 0
 				},
-				"contextWindow": 1048576,
-				"maxTokens": 65536,
+				"contextWindow": 1000000,
+				"maxTokens": 131072,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -28638,7 +28754,7 @@
 					"cacheRead": 0.1,
 					"cacheWrite": 0
 				},
-				"contextWindow": 204800,
+				"contextWindow": 202752,
 				"maxTokens": 131072,
 				"compat": {
 					"supportsDeveloperRole": false,
@@ -29135,13 +29251,13 @@
 					"text"
 				],
 				"cost": {
-					"input": 0.047,
-					"output": 0.3,
-					"cacheRead": 0.035,
+					"input": 0.04532,
+					"output": 0.13596,
+					"cacheRead": 0.001442,
 					"cacheWrite": 0
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 943718,
+				"maxTokens": 131072,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter",
@@ -29244,9 +29360,9 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.1824,
-					"output": 11.0055,
-					"cacheRead": 0.18,
+					"input": 0.1453,
+					"output": 12.2894,
+					"cacheRead": 0.14,
 					"cacheWrite": 0
 				},
 				"contextWindow": 1048576,
@@ -29717,9 +29833,9 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.14,
-					"output": 0.42,
-					"cacheRead": 0.0042,
+					"input": 0.051,
+					"output": 0.567,
+					"cacheRead": 0.018,
 					"cacheWrite": 0
 				},
 				"compat": {
@@ -29728,7 +29844,7 @@
 					"requiresReasoningContentOnAssistantMessages": true
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 393216
+				"maxTokens": 384000
 			},
 			"deepseek/deepseek-v4.1-flash-1017": {
 				"id": "deepseek/deepseek-v4.1-flash-1017",
@@ -31264,8 +31380,8 @@
 				"thinkingLevelMap": {
 					"off": null,
 					"minimal": null,
-					"low": null,
-					"medium": null,
+					"low": "low",
+					"medium": "medium",
 					"high": "high",
 					"xhigh": null,
 					"max": null
@@ -31592,7 +31708,7 @@
 					"thinkingFormat": "openrouter"
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 131072
+				"maxTokens": 943718
 			},
 			"particle-ai/particle-1": {
 				"id": "particle-ai/particle-1",
@@ -31625,7 +31741,7 @@
 					"thinkingFormat": "openrouter"
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 131072
+				"maxTokens": 943718
 			},
 			"z-ai/glm-5.3-flashx-legal": {
 				"id": "z-ai/glm-5.3-flashx-legal",
@@ -31745,9 +31861,9 @@
 					"text"
 				],
 				"cost": {
-					"input": 0.111,
-					"output": 4.44,
-					"cacheRead": 0.097,
+					"input": 0.0999,
+					"output": 5,
+					"cacheRead": 0.0999,
 					"cacheWrite": 0
 				},
 				"compat": {
@@ -31756,7 +31872,7 @@
 					"requiresReasoningContentOnAssistantMessages": true
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 943718
+				"maxTokens": 393216
 			},
 			"~deepseek/deepseek-flash-latest": {
 				"id": "~deepseek/deepseek-flash-latest",
@@ -32015,9 +32131,9 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.075,
-					"output": 0.3,
-					"cacheRead": 0.015,
+					"input": 0.06,
+					"output": 0.24,
+					"cacheRead": 0.012,
 					"cacheWrite": 0
 				},
 				"compat": {
@@ -32048,8 +32164,8 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.3,
-					"output": 1,
+					"input": 0.15,
+					"output": 0.5,
 					"cacheRead": 0.03,
 					"cacheWrite": 0
 				},
@@ -32915,7 +33031,7 @@
 				],
 				"cost": {
 					"input": 0.15,
-					"output": 0.47,
+					"output": 0.45,
 					"cacheRead": 0.02,
 					"cacheWrite": 0
 				},
@@ -32924,7 +33040,7 @@
 					"thinkingFormat": "openrouter"
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 8192
+				"maxTokens": 131072
 			},
 			"ricursiveai/ripple-65b-preview": {
 				"id": "ricursiveai/ripple-65b-preview",
@@ -33363,6 +33479,54 @@
 				},
 				"contextWindow": 1000000,
 				"maxTokens": 128000
+			},
+			"inclusionai/lingsante-3.1-air-vl": {
+				"id": "inclusionai/lingsante-3.1-air-vl",
+				"name": "LingSante 3.1 Air VL",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.06,
+					"output": 0.18,
+					"cacheRead": 0.012,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 131072,
+				"maxTokens": 32768
+			},
+			"inclusionai/ling-3.2-flash": {
+				"id": "inclusionai/ling-3.2-flash",
+				"name": "Ling 3.2 Flash",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.3,
+					"output": 0.9,
+					"cacheRead": 0.06,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 262144
 			}
 		},
 		"qwen-token-plan": {
@@ -45247,7 +45411,7 @@
 			}
 		}
 	},
-	"generatedAt": "2026-11-28T06:43:15.081Z",
+	"generatedAt": "2026-11-28T12:43:17.179Z",
 	"modelVendors": {
 		"ant-ling": [],
 		"anthropic": [],
