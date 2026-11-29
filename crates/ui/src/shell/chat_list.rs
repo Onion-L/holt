@@ -1154,33 +1154,35 @@ impl Shell {
             .when_some(self.render_connection_pill(theme, cx), |el, pill| {
                 el.child(pill)
             })
-            // Settings pinned to the column's bottom (user request: the
-            // navigation rail is gone) — the shared bottom-row cloth.
+            // Settings and an available update share the pinned bottom row.
             .child(
-                sidebar_bottom_row(
-                    "sidebar-settings",
-                    icons::SETTINGS_MINIMALISTIC,
-                    t!("sidebar_spaces.sidebar.settings").into(),
-                    theme,
-                )
-                .on_click(
-                    cx.listener(|this, _, _, cx| this.open_settings(SettingsSection::General, cx)),
-                ),
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        sidebar_bottom_row(
+                            "sidebar-settings",
+                            icons::SETTINGS_MINIMALISTIC,
+                            t!("sidebar_spaces.sidebar.settings").into(),
+                            theme,
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_settings(SettingsSection::General, cx)
+                        })),
+                    )
+                    .when_some(self.render_update_button(theme, cx), |el, button| {
+                        el.child(
+                            div()
+                                .mr(px(Theme::SPACE_SM))
+                                .mb(px(12.0))
+                                .flex_none()
+                                .child(button),
+                        )
+                    }),
             )
-            // Holt notices are rendered as top-right overlays in
-            // `render_overlays`, so the sidebar column itself stays a pure
-            // nav surface with no in-flow feedback strip.
-            .when_some(self.render_update_button(theme, cx), |el, button| {
-                el.child(
-                    div()
-                        .px(px(Theme::SPACE_SM))
-                        .pb(px(12.0))
-                        .flex_none()
-                        .flex()
-                        .justify_end()
-                        .child(button),
-                )
-            })
             .into_any_element()
     }
 

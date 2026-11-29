@@ -99,6 +99,7 @@ impl Shell {
         Some(
             div()
                 .id("sidebar-update")
+                .debug_selector(|| "sidebar-update".into())
                 .flex_none()
                 .size(px(24.0))
                 .rounded_full()
@@ -601,6 +602,40 @@ mod tests {
         });
         cx.run_until_parked();
         cx
+    }
+
+    struct SidebarHarness {
+        shell: Entity<Shell>,
+        _observe: Subscription,
+    }
+
+    impl Render for SidebarHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let theme = Theme::of(cx).clone();
+            self.shell
+                .update(cx, |shell, cx| shell.render_chat_sidebar(&theme, cx))
+        }
+    }
+
+    #[gpui::test]
+    fn update_disc_shares_the_sidebar_settings_row(cx: &mut gpui::TestAppContext) {
+        let shell = dialog_shell(cx, true);
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            shell.update(cx, |_, cx| cx.notify());
+            SidebarHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.run_until_parked();
+
+        let settings = cx.debug_bounds("sidebar-settings").expect("Settings drawn");
+        let update = cx
+            .debug_bounds("sidebar-update")
+            .expect("update disc drawn");
+        assert_eq!(settings.center().y, update.center().y);
+        assert!(settings.right() <= update.left());
     }
 
     /// An unmanaged install still hears about a release — but the dialog
