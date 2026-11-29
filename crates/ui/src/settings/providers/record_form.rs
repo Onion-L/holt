@@ -150,6 +150,10 @@ pub(super) struct RecordForm {
     image: bool,
     /// Opened on a row that already exists: the title says so.
     editing: bool,
+    /// The advanced-options disclosure. Opens itself when the record being
+    /// edited carries what the disclosure holds — those fields must not
+    /// silently ride a save the user cannot see.
+    advanced_open: bool,
     /// A save is out: the form stays as typed and refuses to close until the
     /// reply lands.
     saving: bool,
@@ -273,7 +277,7 @@ pub(super) fn record_form_dialog(
     let pair = |left: (&str, Cow<'static, str>), right: Option<(&str, Cow<'static, str>)>| {
         div()
             .flex()
-            .gap(px(8.0))
+            .gap(px(Theme::SPACE_LG))
             .child(
                 div()
                     .flex_1()
@@ -312,37 +316,47 @@ pub(super) fn record_form_dialog(
                 cx.notify();
             }
         }))
-        .w(px(560.0))
+        .w(px(680.0))
         .gap(px(14.0))
         .child(
             div()
                 .flex()
-                .items_center()
-                .child(popover::dialog_title(
-                    theme,
-                    &if form.editing {
-                        t!("settings_providers_usage.providers.record_form.edit_title")
-                    } else {
-                        t!("settings_providers_usage.providers.record_form.title")
-                    },
-                ))
-                .child(div().flex_1())
+                .flex_col()
+                .gap(px(4.0))
                 .child(
-                    widgets::ghost_action(theme)
-                        .id("record-form-close")
-                        .hover(move |style| widgets::ghost_hover(theme, style))
-                        .on_click(cx.listener(|page, _, _, cx| {
-                            if !record_form_saving(page) {
-                                page.record_form = None;
-                                cx.notify();
-                            }
-                        }))
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(popover::dialog_title(
+                            theme,
+                            &if form.editing {
+                                t!("settings_providers_usage.providers.record_form.edit_title")
+                            } else {
+                                t!("settings_providers_usage.providers.record_form.title")
+                            },
+                        ))
+                        .child(div().flex_1())
                         .child(
-                            crate::icons::icon(crate::icons::CLOSE)
-                                .size(px(13.0))
-                                .text_color(theme.text_muted),
+                            widgets::ghost_action(theme)
+                                .id("record-form-close")
+                                .hover(move |style| widgets::ghost_hover(theme, style))
+                                .on_click(cx.listener(|page, _, _, cx| {
+                                    if !record_form_saving(page) {
+                                        page.record_form = None;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    crate::icons::icon(crate::icons::CLOSE)
+                                        .size(px(13.0))
+                                        .text_color(theme.text_muted),
+                                ),
                         ),
-                ),
+                )
+                .child(popover::dialog_body(
+                    theme,
+                    t!("settings_providers_usage.providers.record_form.description"),
+                )),
         );
     card = card
         .child(pair(
@@ -366,6 +380,28 @@ pub(super) fn record_form_dialog(
                 ))
                 .child(api_dropdown),
         )
+        .child(div().w_full().h(px(1.0)).bg(theme.border))
+        .child(
+            div()
+                .flex()
+                .items_baseline()
+                .child(
+                    div()
+                        .text_size(crate::typography::ui_rems(14.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child(t!(
+                            "settings_providers_usage.providers.record_form.pricing_section"
+                        )),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(crate::typography::ui_rems(12.5))
+                        .text_color(theme.text_muted)
+                        .child(t!("settings_providers_usage.providers.record_form.costs_hint")),
+                ),
+        )
         .child(pair(
             (
                 "contextWindow",
@@ -384,16 +420,6 @@ pub(super) fn record_form_dialog(
             Some((
                 "outputCost",
                 t!("settings_providers_usage.providers.record_form.field_output_cost"),
-            )),
-        ))
-        .child(pair(
-            (
-                "cacheReadCost",
-                t!("settings_providers_usage.providers.record_form.field_cache_read_cost"),
-            ),
-            Some((
-                "cacheWriteCost",
-                t!("settings_providers_usage.providers.record_form.field_cache_write_cost"),
             )),
         ))
         .child(
@@ -422,29 +448,114 @@ pub(super) fn record_form_dialog(
         )
         .child(
             div()
+                .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
-                .child(widgets::field_label(
-                    theme,
-                    t!("settings_providers_usage.providers.record_form.advanced_json"),
-                ))
-                .children(field_input("advanced").map(|input| {
+                .rounded(px(Theme::CONTROL_RADIUS))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.input_glass_bg())
+                .overflow_hidden()
+                .child(
                     div()
-                        .id("record-advanced")
-                        .h(px(80.0))
-                        .px(px(12.0))
-                        .py(px(6.0))
+                        .id("record-advanced-toggle")
+                        .debug_selector(|| "record-advanced-toggle".into())
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(10.0))
                         .flex()
-                        .rounded(px(Theme::CONTROL_RADIUS))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.input_glass_bg())
-                        .overflow_y_scroll()
-                        .occlude()
-                        .child(input)
-                        .into_any_element()
-                })),
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|page, _, _, cx| {
+                            if let Some(form) = page.record_form.as_mut() {
+                                form.advanced_open = !form.advanced_open;
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(crate::typography::ui_rems(13.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .child(t!(
+                                            "settings_providers_usage.providers.record_form.advanced_options"
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(crate::typography::ui_rems(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child(t!(
+                                            "settings_providers_usage.providers.record_form.advanced_hint"
+                                        )),
+                                ),
+                        )
+                        .child(
+                            crate::icons::icon(if form.advanced_open {
+                                crate::icons::ALT_ARROW_UP
+                            } else {
+                                crate::icons::ALT_ARROW_RIGHT
+                            })
+                            .size(px(12.0))
+                            .flex_none()
+                            .text_color(theme.text_muted),
+                        ),
+                )
+                .when(form.advanced_open, |panel| {
+                    panel
+                        .child(div().w_full().h(px(1.0)).bg(theme.border))
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(14.0))
+                                .pt(px(12.0))
+                                .pb(px(14.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(12.0))
+                                .child(pair(
+                                    (
+                                        "cacheReadCost",
+                                        t!(
+                                            "settings_providers_usage.providers.record_form.field_cache_read_cost"
+                                        ),
+                                    ),
+                                    Some((
+                                        "cacheWriteCost",
+                                        t!(
+                                            "settings_providers_usage.providers.record_form.field_cache_write_cost"
+                                        ),
+                                    )),
+                                ))
+                                .children(field_input("advanced").map(|input| {
+                                    div()
+                                        .id("record-advanced")
+                                        .debug_selector(|| "record-advanced".into())
+                                        .w_full()
+                                        .h(px(80.0))
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .flex()
+                                        .rounded(px(Theme::CONTROL_RADIUS))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.surface_dialog)
+                                        .overflow_y_scroll()
+                                        .occlude()
+                                        .child(input)
+                                        .into_any_element()
+                                })),
+                        )
+                }),
         )
         .children(form.error.clone().map(|message| {
             div()
@@ -455,31 +566,45 @@ pub(super) fn record_form_dialog(
         .child(
             div()
                 .flex()
+                .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .justify_end()
+                .gap(px(10.0))
                 .child(
-                    action_button(theme)
-                        .id("save-record")
-                        .debug_selector(|| "save-record".into())
-                        .hover(|style| style.bg(crate::theme::ink(0.04)))
-                        .on_click(cx.listener(|page: &mut ProvidersPage, _, _, cx| {
-                            page.save_record(cx);
-                        }))
-                        .child(t!(
-                            "settings_providers_usage.providers.record_form.save_record"
-                        )),
+                    popover::btn_ghost(
+                        theme,
+                        &t!("settings_providers_usage.providers.cancel"),
+                        "cancel-record",
+                    )
+                    .id("cancel-record")
+                    .debug_selector(|| "cancel-record".into())
+                    .h(px(38.0))
+                    .px(px(16.0))
+                    .py(px(0.0))
+                    .flex()
+                    .items_center()
+                    .on_click(cx.listener(|page: &mut ProvidersPage, _, _, cx| {
+                        if !record_form_saving(page) {
+                            page.record_form = None;
+                            cx.notify();
+                        }
+                    })),
                 )
                 .child(
-                    widgets::ghost_action(theme)
-                        .id("cancel-record")
-                        .hover(move |style| widgets::ghost_hover(theme, style))
-                        .on_click(cx.listener(move |page: &mut ProvidersPage, _, _, cx| {
-                            if !record_form_saving(page) {
-                                page.record_form = None;
-                                cx.notify();
-                            }
-                        }))
-                        .child(t!("settings_providers_usage.providers.cancel")),
+                    popover::btn_primary(
+                        theme,
+                        &t!("settings_providers_usage.providers.record_form.save_record"),
+                    )
+                    .id("save-record")
+                    .debug_selector(|| "save-record".into())
+                    .h(px(38.0))
+                    .px(px(16.0))
+                    .py(px(0.0))
+                    .flex()
+                    .items_center()
+                    .on_click(cx.listener(|page: &mut ProvidersPage, _, _, cx| {
+                        page.save_record(cx);
+                    })),
                 ),
         );
     card.into_any_element()
@@ -2087,6 +2212,9 @@ impl ProvidersPage {
         // A stale menu from a previous form must not carry over.
         self.record_api_menu = Popup::default();
         self.load_api_dialects(cx);
+        let advanced_open = !advanced.is_empty()
+            || existing["cost"]["cacheRead"].as_f64().is_some()
+            || existing["cost"]["cacheWrite"].as_f64().is_some();
         self.record_form = Some(RecordForm {
             editing,
             provider,
@@ -2095,6 +2223,7 @@ impl ProvidersPage {
             image: existing["input"]
                 .as_array()
                 .is_some_and(|input| input.contains(&serde_json::json!("image"))),
+            advanced_open,
             inputs,
             saving: false,
             error: None,
@@ -2495,6 +2624,62 @@ mod tests {
             records[0]["record"]["input"],
             serde_json::json!(["text", "image"])
         );
+    }
+
+    /// The Advanced options disclosure holds the cache rates and the raw
+    /// JSON behind one click; a record opened for editing that already
+    /// carries either shows it expanded, so nothing hidden rides a save.
+    #[gpui::test]
+    fn the_record_form_discloses_the_advanced_fields(cx: &mut gpui::TestAppContext) {
+        let mut harness = providers_harness(cx);
+        harness
+            .visual
+            .update(|_window, cx| cx.set_reduce_motion(true));
+        harness.click("provider-row-0");
+        harness.click("toggle-record-form");
+
+        let open = harness
+            .page
+            .update(&mut *harness.visual, |page, _| {
+                page.record_form.as_ref().map(|form| form.advanced_open)
+            })
+            .unwrap_or(false);
+        assert!(!open, "an empty form starts collapsed");
+        assert!(harness.visual.debug_bounds("record-advanced").is_none());
+
+        harness.click("record-advanced-toggle");
+        let open = harness
+            .page
+            .update(&mut *harness.visual, |page, _| {
+                page.record_form.as_ref().map(|form| form.advanced_open)
+            })
+            .unwrap_or(false);
+        assert!(open, "the toggle expands the disclosure");
+        assert!(harness.visual.debug_bounds("record-advanced").is_some());
+
+        // Editing a row that carries cache rates reopens it on its own.
+        harness
+            .engine
+            .records_served
+            .lock()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "acme-custom",
+                "api": "openai-completions",
+                "provider": "acme",
+                "cost": { "input": 2.5, "output": 15, "cacheRead": 0.25 },
+            }));
+        harness.page.update(&mut *harness.visual, |page, cx| {
+            page.edit_model("acme".into(), "acme/acme-custom".into(), cx)
+        });
+        harness.pump();
+        let open = harness
+            .page
+            .update(&mut *harness.visual, |page, _| {
+                page.record_form.as_ref().map(|form| form.advanced_open)
+            })
+            .unwrap_or(false);
+        assert!(open, "cache rates in the record open the disclosure");
     }
 
     /// Every hover transition repaints; a stationary pointer does not.

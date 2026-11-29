@@ -280,6 +280,16 @@ settings_providers_usage:
     record_form:
       title:
         zh-CN: 添加模型记录
+      description:
+        zh-CN: 为自定义提供商注册模型。
+      pricing_section:
+        zh-CN: Token 限制与定价
+      costs_hint:
+        zh-CN: 费用按每百万 Token 计
+      advanced_options:
+        zh-CN: 高级选项
+      advanced_hint:
+        zh-CN: 缓存定价与自定义 JSON
       api_dialect_label:
         zh-CN: API 方言
       field_model_id:
@@ -302,8 +312,6 @@ settings_providers_usage:
         zh-CN: 推理
       image_input:
         zh-CN: 图片输入
-      advanced_json:
-        zh-CN: 高级 JSON
       save_record:
         zh-CN: 保存记录
       fetch_title:

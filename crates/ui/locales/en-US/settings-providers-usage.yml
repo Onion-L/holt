@@ -280,6 +280,16 @@ settings_providers_usage:
     record_form:
       title:
         en-US: Add model record
+      description:
+        en-US: Register a model for your custom provider.
+      pricing_section:
+        en-US: Token limits & pricing
+      costs_hint:
+        en-US: Costs per million tokens
+      advanced_options:
+        en-US: Advanced options
+      advanced_hint:
+        en-US: Cache pricing and custom JSON
       api_dialect_label:
         en-US: API dialect
       field_model_id:
@@ -302,8 +312,6 @@ settings_providers_usage:
         en-US: Reasoning
       image_input:
         en-US: Image input
-      advanced_json:
-        en-US: Advanced JSON
       save_record:
         en-US: Save record
       fetch_title:
