@@ -11,6 +11,7 @@ pub enum NavEntry {
     /// A chat route; the id of the selected chat ("" = the new-chat canvas).
     Chat(String),
     Settings(SettingsSection),
+    Usage,
     ChatManager,
     Scheduled,
 }
@@ -130,6 +131,9 @@ impl Shell {
                     page.update(cx, |page, cx| page.clear_revealed(cx));
                 }
                 self.route = Route::Settings(section);
+            }
+            NavEntry::Usage => {
+                self.route = Route::Usage;
             }
             NavEntry::ChatManager => {
                 self.route = Route::ChatManager;

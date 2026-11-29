@@ -256,19 +256,17 @@ pub enum SettingsSection {
     Shortcuts,
     Skills,
     Mcp,
-    Usage,
     Archived,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 8] = [
+    pub const ALL: [SettingsSection; 7] = [
         SettingsSection::General,
         SettingsSection::Providers,
         SettingsSection::Appearance,
         SettingsSection::Shortcuts,
         SettingsSection::Skills,
         SettingsSection::Mcp,
-        SettingsSection::Usage,
         SettingsSection::Archived,
     ];
 
@@ -284,7 +282,6 @@ impl SettingsSection {
             SettingsSection::Shortcuts => "shortcuts",
             SettingsSection::Skills => "skills",
             SettingsSection::Mcp => "mcp",
-            SettingsSection::Usage => "usage",
             SettingsSection::Archived => "archived",
         }
     }
@@ -299,7 +296,6 @@ impl SettingsSection {
             SettingsSection::Shortcuts => t!("shell_chrome.settings_section.shortcuts"),
             SettingsSection::Skills => t!("shell_chrome.settings_section.skills"),
             SettingsSection::Mcp => t!("shell_chrome.settings_section.mcp"),
-            SettingsSection::Usage => t!("shell_chrome.settings_section.usage"),
             SettingsSection::General => t!("shell_chrome.settings_section.general"),
             SettingsSection::Archived => t!("shell_chrome.settings_section.archived"),
         }
@@ -311,6 +307,8 @@ impl SettingsSection {
 pub enum Route {
     Chat,
     Settings(SettingsSection),
+    /// The usage page (aggregate token usage over time).
+    Usage,
     /// The Chat manager page (glossary) — global batch session operations.
     ChatManager,
     /// The Scheduled page (glossary: Routine).
@@ -804,8 +802,9 @@ impl Shell {
             Some("settings/appearance") => Route::Settings(SettingsSection::Appearance),
             Some("settings/shortcuts") => Route::Settings(SettingsSection::Shortcuts),
             Some("settings/skills") => Route::Settings(SettingsSection::Skills),
-            Some("settings/usage") => Route::Settings(SettingsSection::Usage),
             Some("settings/archived") => Route::Settings(SettingsSection::Archived),
+            // `usage` boots straight into the usage page.
+            Some("usage") | Some("settings/usage") => Route::Usage,
             // `chats` boots straight into the Chat manager page.
             Some("chats") => Route::ChatManager,
             Some("scheduled") => Route::Scheduled,
@@ -833,6 +832,7 @@ impl Shell {
         let nav = NavHistory::new(match route {
             Route::Chat => NavEntry::Chat(String::new()),
             Route::Settings(section) => NavEntry::Settings(section),
+            Route::Usage => NavEntry::Usage,
             Route::ChatManager => NavEntry::ChatManager,
             Route::Scheduled => NavEntry::Scheduled,
         });
@@ -1257,13 +1257,21 @@ impl Shell {
         if section == SettingsSection::General {
             self.general_page = None;
         }
-        // Same for Usage: the aggregate is re-queried on every entry, so a
-        // refresh elsewhere in the app shows up without a restart.
-        if section == SettingsSection::Usage {
-            self.usage_page = None;
-        }
         self.route = Route::Settings(section);
         self.nav.push(NavEntry::Settings(section));
+        self.close_chat_menu(cx);
+        self.close_titlebar_menu(cx);
+        self.close_menu_bar(cx);
+        cx.notify();
+    }
+
+    /// Open the usage page (⌘-less: the sidebar's chart icon). Recreates the
+    /// page per visit — the aggregate is re-queried on every entry, so a
+    /// refresh elsewhere in the app shows up without a restart.
+    fn open_usage(&mut self, cx: &mut Context<Self>) {
+        self.usage_page = None;
+        self.route = Route::Usage;
+        self.nav.push(NavEntry::Usage);
         self.close_chat_menu(cx);
         self.close_titlebar_menu(cx);
         self.close_menu_bar(cx);
@@ -1484,17 +1492,18 @@ impl Shell {
                     None => Empty.into_any_element(),
                 }
             }
-            SettingsSection::Usage => {
-                if self.usage_page.is_none() {
-                    let state = self.state.clone();
-                    self.usage_page =
-                        Some(cx.new(|cx| crate::settings::usage::UsagePage::new(state, cx)));
-                }
-                match &self.usage_page {
-                    Some(page) => page.clone().into_any_element(),
-                    None => Empty.into_any_element(),
-                }
-            }
+        }
+    }
+
+    /// The usage page, created on first use per visit.
+    fn usage_outlet(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.usage_page.is_none() {
+            let state = self.state.clone();
+            self.usage_page = Some(cx.new(|cx| crate::settings::usage::UsagePage::new(state, cx)));
+        }
+        match &self.usage_page {
+            Some(page) => page.clone().into_any_element(),
+            None => Empty.into_any_element(),
         }
     }
 
@@ -2105,6 +2114,7 @@ impl Shell {
         // Pages never underlap: pad below the overlaid titlebar.
         let page_outlet: Option<AnyElement> = match self.route {
             Route::Settings(section) => Some(self.settings_outlet(section, cx)),
+            Route::Usage => Some(self.usage_outlet(cx)),
             Route::ChatManager => Some(self.chat_manager_page(cx).into_any_element()),
             Route::Scheduled => Some(self.scheduled_page(cx).into_any_element()),
             Route::Chat => None,
@@ -2690,6 +2700,7 @@ impl Render for Shell {
             Route::Settings(_) => {
                 format!("{} — holt", t!("sidebar_spaces.sidebar.settings")).into()
             }
+            Route::Usage => format!("{} — holt", t!("shell_chrome.settings_section.usage")).into(),
             Route::Scheduled => {
                 format!("{} — holt", t!("shell_chrome.titlebar.nav_scheduled")).into()
             }
@@ -2776,7 +2787,9 @@ impl Render for Shell {
                     // reads None (the render hook below re-lands focus when the
                     // route returns to Chat; a lingering unmounted handle would
                     // otherwise dead-end keyboard dispatch for good).
-                    Route::Settings(_) | Route::ChatManager | Route::Scheduled => window.blur(cx),
+                    Route::Settings(_) | Route::Usage | Route::ChatManager | Route::Scheduled => {
+                        window.blur(cx)
+                    }
                 }
             }));
         }
@@ -3927,6 +3940,20 @@ mod tests {
             ));
         });
         assert!(cx.debug_bounds("titlebar-menu-card").is_none());
+
+        // The usage icon sits right of Settings and opens its own page
+        // (usage is no longer a Settings section).
+        shell.update(cx, |shell, cx| shell.close_settings(cx));
+        cx.run_until_parked();
+        let usage = cx.debug_bounds("sidebar-usage").unwrap().center();
+        cx.simulate_click(usage, Default::default());
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert!(matches!(shell.route, Route::Usage));
+            assert_eq!(*shell.nav.current(), NavEntry::Usage);
+        });
+        shell.update(cx, |shell, cx| shell.close_settings(cx));
+        cx.run_until_parked();
 
         // Sidebar collapsed: the seam-aligned trigger is gone entirely —
         // the identity parks one group gap past the `+` instead. Windows'
