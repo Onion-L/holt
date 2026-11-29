@@ -181,10 +181,11 @@ impl Render for SidebarTooltip {
 // larger project lists.
 const SPACES_MENU_LIST_MAX_HEIGHT: f32 = 336.0;
 // Sidebar rhythm: every first-level surface shares Theme's 8px inline edge;
-// list items stay tightly related at 2px, while section boundaries use 12px
-// (well over 2x the intra-list gap). Disclosure content gets a small 4px
-// handoff from its header without leaving dead space while collapsed.
-const SIDEBAR_SECTION_GAP: f32 = 12.0;
+// list items stay tightly related at 2px, and so do the group boundaries —
+// a collapsed group reads as one more quiet row, not a new section (user
+// request after the regroup). Disclosure content gets a small 4px handoff
+// from its header without leaving dead space while collapsed.
+const SIDEBAR_SECTION_GAP: f32 = 4.0;
 const SIDEBAR_DISCLOSURE_HEADER_HEIGHT: f32 = 28.0;
 const SIDEBAR_DISCLOSURE_BODY_INSET: f32 = 4.0;
 const SIDEBAR_DISCLOSURE_SECTION_HEIGHT: f32 =
@@ -192,20 +193,31 @@ const SIDEBAR_DISCLOSURE_SECTION_HEIGHT: f32 =
 pub(super) const SIDEBAR_DISCLOSURE_TWEEN_GRACE: std::time::Duration =
     std::time::Duration::from_millis(120);
 
+/// A group's disclosure header: chevron, name, and — swapped in on hover —
+/// the count gives way to the new-session plus. `group_key` scopes the
+/// hover group so only this header's swap reacts; the header carries the
+/// row's quiet hover wash.
 fn sidebar_disclosure_header(
     theme: &Theme,
     label: SharedString,
     count: usize,
     chevron: AnyElement,
+    group_key: SharedString,
+    plus: Option<AnyElement>,
 ) -> gpui::Div {
+    let wash = crate::theme::ink(0.04);
+    let hover_key = group_key.clone();
     div()
+        .group(group_key)
         .flex()
         .flex_row()
         .items_center()
         .gap(px(6.0))
         .h(px(SIDEBAR_DISCLOSURE_HEADER_HEIGHT))
         .px(px(Theme::SPACE_SM))
+        .rounded(px(Theme::CONTROL_RADIUS))
         .cursor_pointer()
+        .hover(move |el| el.bg(wash))
         .child(chevron)
         .child(
             div()
@@ -219,10 +231,30 @@ fn sidebar_disclosure_header(
         )
         .child(
             div()
+                .relative()
                 .flex_none()
-                .text_size(crate::typography::ui_rems(11.0))
-                .text_color(theme.text_faint)
-                .child(SharedString::from(count.to_string())),
+                // One 20px slot for both states: the count and the plus
+                // stack in it, so the hover swap is a cross-fade and their
+                // glyphs share the slot's right edge (the count insets 4px
+                // to meet the plus's centered glyph).
+                .w(px(20.0))
+                .h(px(20.0))
+                .mr(px(-4.0))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .pr(px(4.0))
+                        .text_size(crate::typography::ui_rems(11.0))
+                        .text_color(theme.text_faint)
+                        .child(SharedString::from(count.to_string()))
+                        // The plus replaces the count under the pointer.
+                        .group_hover(hover_key, |el| el.opacity(0.0)),
+                )
+                .children(plus),
         )
 }
 
@@ -506,6 +538,20 @@ impl Shell {
     pub(super) fn land_in_space(&mut self, space_id: String, cx: &mut Context<Self>) {
         self.route = Route::Chat;
         self.settings.space_filter = Some(space_id.clone());
+        self.settings.last_space_id = Some(space_id.clone());
+        self.state.update(cx, |s, cx| {
+            s.select_space(space_id, cx);
+            s.select_chat(None, cx);
+        });
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// A group header's plus: start a session in that space — the new-session
+    /// canvas targets it, without moving the sidebar's filter (the groups all
+    /// stay visible, unlike the add-flow's landing).
+    pub(super) fn new_session_in_space(&mut self, space_id: String, cx: &mut Context<Self>) {
+        self.route = Route::Chat;
         self.settings.last_space_id = Some(space_id.clone());
         self.state.update(cx, |s, cx| {
             s.select_space(space_id, cx);
@@ -1345,26 +1391,74 @@ impl Shell {
             let chevron = self.sidebar_disclosure_chevron(&motion_key, !collapsed, theme);
             let toggle_key = collapse_key.clone();
             let toggle_motion_key = motion_key.clone();
-            let header = sidebar_disclosure_header(theme, label.into(), row_count, chevron)
-                .id(SharedString::from(format!("sidebar-group-{collapse_key}")))
-                .debug_selector({
-                    let selector_key = collapse_key.clone();
-                    move || format!("sidebar-group-{selector_key}")
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let was_open = !this.sidebar_collapsed_groups.contains(&toggle_key);
-                    this.begin_sidebar_disclosure_motion(
-                        &toggle_motion_key,
-                        if was_open { body_height } else { 0.0 },
-                        if was_open { 0.0 } else { body_height },
-                    );
-                    if was_open {
-                        this.sidebar_collapsed_groups.insert(toggle_key.clone());
-                    } else {
-                        this.sidebar_collapsed_groups.remove(&toggle_key);
-                    }
-                    cx.notify();
-                }));
+            // The header's hover swap is scoped to this group; the plus
+            // replaces the count and starts a session in the space. The
+            // dangling-id fallback ("unknown") has no space to target.
+            let hover_group = SharedString::from(format!("group-header-{collapse_key}"));
+            let plus = (key != "unknown").then(|| {
+                let space_id = key.clone();
+                let selector_key = key.clone();
+                div()
+                    .id(SharedString::from(format!(
+                        "group-new-session-{collapse_key}"
+                    )))
+                    .debug_selector(move || format!("group-new-session-{selector_key}"))
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .opacity(0.0)
+                    .group_hover(hover_group.clone(), |el| el.opacity(1.0))
+                    .hover(|el| el.bg(crate::theme::wash(0.12)))
+                    .tooltip(|_, cx| {
+                        cx.new(|_| {
+                            crate::popover::TextTooltip(
+                                t!("sidebar_spaces.spaces.rows.new_session").into(),
+                            )
+                        })
+                        .into()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.new_session_in_space(space_id.clone(), cx);
+                    }))
+                    .child(
+                        icon(icons::PLUS)
+                            .size(px(12.0))
+                            .text_color(theme.text_muted),
+                    )
+                    .into_any_element()
+            });
+            let header = sidebar_disclosure_header(
+                theme,
+                label.into(),
+                row_count,
+                chevron,
+                hover_group,
+                plus,
+            )
+            .id(SharedString::from(format!("sidebar-group-{collapse_key}")))
+            .debug_selector({
+                let selector_key = collapse_key.clone();
+                move || format!("sidebar-group-{selector_key}")
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let was_open = !this.sidebar_collapsed_groups.contains(&toggle_key);
+                this.begin_sidebar_disclosure_motion(
+                    &toggle_motion_key,
+                    if was_open { body_height } else { 0.0 },
+                    if was_open { 0.0 } else { body_height },
+                );
+                if was_open {
+                    this.sidebar_collapsed_groups.insert(toggle_key.clone());
+                } else {
+                    this.sidebar_collapsed_groups.remove(&toggle_key);
+                }
+                cx.notify();
+            }));
             let body = self.render_sidebar_disclosure_body(
                 &motion_key,
                 !collapsed,

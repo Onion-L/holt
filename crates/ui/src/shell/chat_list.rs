@@ -145,11 +145,12 @@ fn sidebar_key_order_changed(old: &[(String, f32)], new: &[(String, f32)]) -> bo
 /// the rows.
 pub(super) const CHAT_ROW_CLUSTER_HEIGHT: f32 = 18.0;
 
-/// Exact active-session row height: the 14px project line over the 18px
-/// identity/action line, with a 2px gap and 6px vertical padding. The FLIP
-/// resort and drop math measure from this constant; keeping it beside the
-/// renderer's metrics prevents drift between the two.
-pub(super) const CHAT_ROW_HEIGHT: f32 = CHAT_ROW_CLUSTER_HEIGHT + 14.0 + 2.0 + 12.0;
+/// Exact active-session row height: one centered single-line row — the 18px
+/// identity/action cluster bounds it, with 8px of air above and below (the
+/// space identity lives in the group header now, not a second line). The
+/// FLIP resort and drop math measure from this constant; keeping it beside
+/// the renderer's metrics prevents drift between the two.
+pub(super) const CHAT_ROW_HEIGHT: f32 = CHAT_ROW_CLUSTER_HEIGHT + 16.0;
 
 /// The hover card behind a session row: the title and space name again, then
 /// the folder path and branch.
@@ -1281,9 +1282,9 @@ mod tests {
 
     #[test]
     fn sidebar_row_height_matches_the_single_line_row() {
-        // One identity/action line, centered in the fixed row height — the
-        // same geometry the FLIP resort and drop math use.
-        assert_eq!(CHAT_ROW_HEIGHT, 46.0);
+        // One centered identity/action line — the same geometry the FLIP
+        // resort and drop math use.
+        assert_eq!(CHAT_ROW_HEIGHT, 34.0);
     }
 
     struct GroupedSidebarHarness {
@@ -1341,7 +1342,7 @@ mod tests {
         });
         let shell = cx.new(|cx| {
             Shell::new(
-                state,
+                state.clone(),
                 EngineBootConfig {
                     data_dir: std::env::temp_dir(),
                 },
@@ -1369,9 +1370,36 @@ mod tests {
             .expect("beta group header");
         let row_a = cx.debug_bounds("chat-c-1").expect("alpha row");
         let row_b = cx.debug_bounds("chat-c-2").expect("beta row");
-        assert!(alpha.bottom() <= row_a.top(), "row under its group");
-        assert!(row_a.bottom() <= beta.top(), "groups do not interleave");
-        assert!(beta.bottom() <= row_b.top(), "row under its group");
+        // The two chats share one `created_at` instant in the test, so the
+        // groups' relative order is not fixed — assert the pairing, not
+        // which space sorts first.
+        let (top_group, bottom_group, top_row, bottom_row) = if alpha.top() < beta.top() {
+            (alpha, beta, row_a, row_b)
+        } else {
+            (beta, alpha, row_b, row_a)
+        };
+        assert!(top_group.bottom() <= top_row.top(), "row under its group");
+        assert!(
+            top_row.bottom() <= bottom_group.top(),
+            "groups do not interleave"
+        );
+        assert!(
+            bottom_group.bottom() <= bottom_row.top(),
+            "row under its group"
+        );
+
+        // The header's hover plus starts a session in that space: the
+        // new-session canvas targets it (no chat selected), without moving
+        // the sidebar's filter.
+        let plus = cx
+            .debug_bounds("group-new-session-space-a")
+            .expect("alpha plus");
+        cx.simulate_click(plus.center(), Default::default());
+        cx.run_until_parked();
+        state.update(&mut *cx, |state, _| {
+            assert_eq!(state.selected_space.as_deref(), Some("space-a"));
+            assert!(state.selected_chat.is_none(), "the canvas is a new session");
+        });
     }
 
     fn chat_list_test_chat(id: &str) -> holt_proto::Chat {
