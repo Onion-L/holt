@@ -1590,20 +1590,11 @@ fn error_chip(
         )
         .child(details_action);
     let raw_details = details_open.then(|| {
-        div()
-            .debug_selector(|| "error-details".into())
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .rounded(px(6.0))
-            .bg(theme.band)
-            .px(px(12.0))
-            .py(px(10.0))
-            .font_family(theme.font_mono.clone())
-            .text_size(crate::typography::ui_rems(11.0))
-            .line_height(px(18.0))
-            .text_color(theme.text_muted)
-            .child(SharedString::from(provider_error_payload(message.as_ref())))
+        payload_block(
+            "error-details",
+            SharedString::from(provider_error_payload(message.as_ref())),
+            theme,
+        )
     });
 
     div()
@@ -1622,7 +1613,7 @@ fn error_chip(
                 .when(details_open, |el| el.items_start().gap(px(8.0)))
                 .when(!details_open, |el| el.justify_center())
                 .overflow_hidden()
-                .rounded(px(6.0))
+                .rounded(px(Theme::PANEL_RADIUS))
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.surface_card)
@@ -1826,7 +1817,7 @@ fn retry_chip(
             .rounded(px(8.0))
             .bg(accent)
             .text_size(crate::typography::ui_rems(13.0))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(theme.on_accent)
             .whitespace_nowrap()
             .cursor_pointer()
@@ -1852,20 +1843,11 @@ fn retry_chip(
         .child(status)
         .children(retry_now);
     let raw_payload = details_open.then(|| {
-        div()
-            .debug_selector(|| "retry-error-details".into())
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .rounded(px(8.0))
-            .bg(theme.band)
-            .px(px(14.0))
-            .py(px(12.0))
-            .font_family(theme.font_mono.clone())
-            .text_size(crate::typography::ui_rems(11.0))
-            .line_height(px(18.0))
-            .text_color(theme.text_faint)
-            .child(SharedString::from(provider_error_payload(error.as_ref())))
+        payload_block(
+            "retry-error-details",
+            SharedString::from(provider_error_payload(error.as_ref())),
+            theme,
+        )
     });
 
     div()
@@ -1881,7 +1863,7 @@ fn retry_chip(
                 .when(details_open, |el| el.items_start().gap(px(14.0)))
                 .when(!details_open, |el| el.justify_center())
                 .overflow_hidden()
-                .rounded(px(14.0))
+                .rounded(px(Theme::PANEL_RADIUS))
                 .border_1()
                 .border_color(theme.border_strong)
                 .bg(theme.surface_card)
@@ -1927,6 +1909,26 @@ fn provider_error_payload(error: &str) -> String {
         return error.to_string();
     };
     serde_json::to_string_pretty(&value).unwrap_or_else(|_| error.to_string())
+}
+
+/// The raw provider payload behind a Details toggle — the one chrome shared
+/// by the error toast's and the retry banner's expanded block: full-width
+/// mono copy on the quiet band, the small control radius.
+fn payload_block(selector: &'static str, payload: SharedString, theme: &Theme) -> gpui::Div {
+    div()
+        .debug_selector(move || selector.into())
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .rounded(px(Theme::CONTROL_RADIUS))
+        .bg(theme.band)
+        .px(px(12.0))
+        .py(px(10.0))
+        .font_family(theme.font_mono.clone())
+        .text_size(crate::typography::ui_rems(11.0))
+        .line_height(px(18.0))
+        .text_color(theme.text_muted)
+        .child(payload)
 }
 
 /// Fraction of the current backoff still remaining, for the countdown ring.

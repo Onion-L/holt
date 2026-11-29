@@ -1177,7 +1177,7 @@ impl Shell {
                         el.child(
                             div()
                                 .mr(px(Theme::SPACE_SM))
-                                .mb(px(12.0))
+                                .mb(px(Theme::SPACE_MD))
                                 .flex_none()
                                 .child(button),
                         )

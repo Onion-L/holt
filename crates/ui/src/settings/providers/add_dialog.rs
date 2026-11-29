@@ -110,8 +110,6 @@ pub(super) fn add_provider_dialog(
         .w(px(620.0))
         .p(px(0.0))
         .gap(px(0.0))
-        .rounded(px(18.0))
-        .border_color(theme.border_strong)
         .child(
             div()
                 .px(px(24.0))
@@ -158,17 +156,19 @@ pub(super) fn add_provider_dialog(
                 .justify_end()
                 .gap(px(10.0))
                 .child(
-                    action_button(theme)
-                        .id("cancel-custom-provider")
-                        .debug_selector(|| "cancel-custom-provider".into())
-                        .h(px(38.0))
-                        .px(px(16.0))
-                        .bg(theme.input_glass_bg())
-                        .text_size(crate::typography::ui_rems(widgets::ROW_TITLE_SIZE))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .hover(move |style| widgets::ghost_hover(theme, style))
-                        .on_click(cx.listener(|page, _, _, cx| page.close_add_dialog(cx)))
-                        .child(t!("settings_providers_usage.providers.cancel")),
+                    popover::btn_ghost(
+                        theme,
+                        &t!("settings_providers_usage.providers.cancel"),
+                        "cancel-custom-provider",
+                    )
+                    .id("cancel-custom-provider")
+                    .debug_selector(|| "cancel-custom-provider".into())
+                    .h(px(38.0))
+                    .px(px(16.0))
+                    .py(px(0.0))
+                    .flex()
+                    .items_center()
+                    .on_click(cx.listener(|page, _, _, cx| page.close_add_dialog(cx))),
                 )
                 .child(
                     popover::btn_primary(
@@ -180,8 +180,8 @@ pub(super) fn add_provider_dialog(
                     .h(px(38.0))
                     .px(px(16.0))
                     .py(px(0.0))
-                    .bg(theme.accent_strong)
-                    .text_color(theme.on_accent)
+                    .flex()
+                    .items_center()
                     .on_click(cx.listener(|page, _, _, cx| page.save_custom_provider(cx))),
                 ),
         )
