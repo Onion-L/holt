@@ -192,25 +192,38 @@ const SIDEBAR_DISCLOSURE_SECTION_HEIGHT: f32 =
 pub(super) const SIDEBAR_DISCLOSURE_TWEEN_GRACE: std::time::Duration =
     std::time::Duration::from_millis(120);
 
-fn sidebar_disclosure_header(theme: &Theme, label: SharedString, chevron: AnyElement) -> gpui::Div {
+fn sidebar_disclosure_header(
+    theme: &Theme,
+    label: SharedString,
+    count: usize,
+    chevron: AnyElement,
+) -> gpui::Div {
     div()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .h(px(SIDEBAR_DISCLOSURE_HEADER_HEIGHT))
         .px(px(Theme::SPACE_SM))
         .cursor_pointer()
+        .child(chevron)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(crate::typography::ui_rems(12.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text_muted)
+                .child(label),
+        )
         .child(
             div()
                 .flex_none()
-                .text_size(crate::typography::ui_rems(12.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme.text_muted.opacity(0.5))
-                .child(label),
+                .text_size(crate::typography::ui_rems(11.0))
+                .text_color(theme.text_faint)
+                .child(SharedString::from(count.to_string())),
         )
-        .child(div().h(px(1.0)).flex_1().bg(theme.border.opacity(0.6)))
-        .child(chevron)
 }
 
 /// One row of the open dropdown, in display order.
@@ -631,39 +644,29 @@ impl Shell {
     /// The sidebar's space-filter row: current filter ("All projects" or the
     /// space's name) + chevron, the dropdown floating beneath while open.
     /// Sits OUTSIDE the sidebar's scroll region so the float never clips.
+    /// The sidebar's header: the Sessions title, and on the right the two
+    /// quiet triggers — the space filter (which spaces' groups show) and the
+    /// view options (sort order, metadata). Both cards float from their own
+    /// trigger; a press that found its card open closes it.
     pub(super) fn render_spaces_filter(
         &mut self,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let filter = self.settings.space_filter.clone();
-        let label: SharedString = {
-            let state = self.state.read(cx);
-            match filter.as_deref().and_then(|id| state.space_row(id)) {
-                Some(space) => space.display_name().to_string().into(),
-                None => t!("sidebar_spaces.spaces.filter.all_projects").into(),
-            }
-        };
         let open = self.spaces_menu.is_open();
 
         let trigger = div()
             .id("spaces-filter")
-            .flex_1()
-            .min_w_0()
-            .h(px(29.0))
+            .role(gpui::Role::Button)
+            .aria_label(t!("sidebar_spaces.spaces.filter.aria_label"))
+            .size(px(29.0))
+            .flex_none()
             .flex()
-            .flex_row()
             .items_center()
-            .gap(px(Theme::SPACE_SM))
+            .justify_center()
             .rounded(px(8.0))
-            .px(px(Theme::SPACE_SM))
-            .text_size(crate::typography::ui_rems(13.0))
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(motion::hover_blend(
-                "spaces-filter",
-                theme.text.opacity(0.8),
-                theme.text,
-            ))
+            .cursor_pointer()
+            .text_color(theme.text_muted)
             .bg(if open {
                 theme.glass_hover()
             } else {
@@ -674,7 +677,6 @@ impl Shell {
                 )
             })
             .on_hover(motion::hover_listener("spaces-filter"))
-            .cursor_pointer()
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, _| this.spaces_menu.note_trigger_press()),
@@ -693,15 +695,6 @@ impl Shell {
                     .size(px(16.0))
                     .flex_none()
                     .text_color(theme.text_muted),
-            )
-            // flex_1 pushes the caret to the trigger's right edge and gives
-            // long space names a bound to truncate against.
-            .child(div().flex_1().min_w_0().truncate().child(label))
-            .child(
-                icon(icons::ALT_ARROW_DOWN)
-                    .size(px(14.0))
-                    .flex_none()
-                    .text_color(theme.text_muted.opacity(0.6)),
             );
         let trigger = if self.spaces_menu.get().is_some() {
             let closing = self.spaces_menu.closing_since();
@@ -797,10 +790,24 @@ impl Shell {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(Theme::SPACE_SM))
             .px(px(Theme::SPACE_SM))
             .pt(px(8.0))
             .pb(px(4.0))
+            .child(
+                icon(icons::CHAT_ROUND_LINE)
+                    .size(px(16.0))
+                    .flex_none()
+                    .text_color(theme.text_muted),
+            )
+            .child(
+                div()
+                    .text_size(crate::typography::ui_rems(15.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child(t!("sidebar_spaces.sidebar.sessions_title")),
+            )
+            .child(div().flex_1())
             .child(trigger)
             .child(view_trigger)
             .into_any_element()
@@ -1185,12 +1192,30 @@ impl Shell {
             chats
                 .into_iter()
                 .map(|(status, chat)| {
-                    // The space identity — name on the hover card's first
-                    // row, absolute folder under it (the row itself is a
-                    // single line now; hover carries the card).
-                    let (folder, space_path) = match state.space_for_chat(&chat) {
-                        Some(space) => (space.display_name().to_string(), Some(space.path.clone())),
-                        None => ("?".to_string(), None),
+                    // The space identity — the group the row files under
+                    // (the group header carries the name now; the hover
+                    // card keeps the absolute folder under it).
+                    let (folder, space_path, group) = match state.space_for_chat(&chat) {
+                        Some(space) => (
+                            space.display_name().to_string(),
+                            Some(space.path.clone()),
+                            Some((
+                                space.id.clone(),
+                                if space.id == holt_proto::HOME_SPACE_ID {
+                                    t!("sidebar_spaces.sidebar.home_group").into_owned()
+                                } else {
+                                    space.display_name().to_string()
+                                },
+                            )),
+                        ),
+                        None => (
+                            "?".to_string(),
+                            None,
+                            Some((
+                                "unknown".to_string(),
+                                t!("sidebar_spaces.sidebar.home_group").into_owned(),
+                            )),
+                        ),
                     };
                     // The branch shows whenever the engine has stamped one —
                     // main-checkout sessions included, not just worktrees.
@@ -1199,7 +1224,6 @@ impl Shell {
                         .filter(|b| !b.is_empty())
                         .map(str::to_string);
                     let change_request = state.change_request_for_chat(&chat).cloned();
-                    let group = None;
                     ActiveChatRow {
                         status,
                         chat: chat.clone(),
@@ -1318,16 +1342,15 @@ impl Shell {
                 .pt(px(SIDEBAR_DISCLOSURE_BODY_INSET))
                 .gap(px(SIDEBAR_LIST_GAP))
                 .children(rendered_rows.into_iter().map(|(_, _, row)| row));
-            let visible_label: SharedString = if collapsed {
-                format!("{label} ({row_count})").into()
-            } else {
-                label.into()
-            };
             let chevron = self.sidebar_disclosure_chevron(&motion_key, !collapsed, theme);
             let toggle_key = collapse_key.clone();
             let toggle_motion_key = motion_key.clone();
-            let header = sidebar_disclosure_header(theme, visible_label, chevron)
+            let header = sidebar_disclosure_header(theme, label.into(), row_count, chevron)
                 .id(SharedString::from(format!("sidebar-group-{collapse_key}")))
+                .debug_selector({
+                    let selector_key = collapse_key.clone();
+                    move || format!("sidebar-group-{selector_key}")
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let was_open = !this.sidebar_collapsed_groups.contains(&toggle_key);
                     this.begin_sidebar_disclosure_motion(

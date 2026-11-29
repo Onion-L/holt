@@ -5,6 +5,8 @@ sidebar_spaces:
       en-US: The engine didn't respond — is it running?
   spaces:
     filter:
+      aria_label:
+        en-US: Filter sessions by project
       all_projects:
         en-US: All projects
       new_project:
@@ -78,6 +80,10 @@ sidebar_spaces:
     remove:
       en-US: Remove
   sidebar:
+    sessions_title:
+      en-US: Sessions
+    home_group:
+      en-US: Home
     settings:
       en-US: Settings
     back:

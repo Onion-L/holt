@@ -803,11 +803,11 @@ impl Shell {
             .debug_selector(move || format!("chat-{row_selector}"))
             .relative()
             .flex()
-            .flex_col()
-            .gap(px(2.0))
+            .flex_row()
+            .items_center()
+            .h(px(CHAT_ROW_HEIGHT))
             .rounded(px(8.0))
             .px(px(Theme::SPACE_SM))
-            .py(px(6.0))
             .text_color(motion::hover_blend(&fade_key, rest_text, text))
             .bg(motion::hover_blend(&fade_key, rest_bg, hover_bg))
             // No selection ring (user request) — the wash alone marks the
@@ -840,24 +840,6 @@ impl Shell {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     this.open_chat_menu(menu_id.clone(), event.position, window, cx);
                 }),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(14.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(crate::typography::ui_rems(11.0))
-                            .line_height(px(14.0))
-                            .text_color(subline)
-                            .child(space_name),
-                    ),
             )
             .child(
                 div()
@@ -1298,10 +1280,127 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_row_height_matches_the_project_and_identity_lines() {
-        // The project line plus the identity/action line, gap, and vertical
-        // padding — the same geometry the FLIP resort and drop math use.
+    fn sidebar_row_height_matches_the_single_line_row() {
+        // One identity/action line, centered in the fixed row height — the
+        // same geometry the FLIP resort and drop math use.
         assert_eq!(CHAT_ROW_HEIGHT, 46.0);
+    }
+
+    struct GroupedSidebarHarness {
+        shell: Entity<Shell>,
+        _observe: Subscription,
+    }
+
+    impl Render for GroupedSidebarHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let theme = Theme::of(cx).clone();
+            self.shell
+                .update(cx, |shell, cx| shell.render_chat_sidebar(&theme, cx))
+        }
+    }
+
+    /// Sessions file under their space's collapsible header: one group per
+    /// space, rows between their group's header and the next one's.
+    #[gpui::test]
+    fn sessions_group_under_their_space_headers(cx: &mut gpui::TestAppContext) {
+        use holt_proto::Space;
+
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.spaces = vec![
+                Space {
+                    id: "space-a".into(),
+                    device_id: "d".into(),
+                    path: "/tmp/alpha".into(),
+                    name: Some("Alpha".into()),
+                    git_detected: false,
+                    git_checked_at: None,
+                    checkout_id: None,
+                    created_at: Utc::now(),
+                },
+                Space {
+                    id: "space-b".into(),
+                    device_id: "d".into(),
+                    path: "/tmp/beta".into(),
+                    name: Some("Beta".into()),
+                    git_detected: false,
+                    git_checked_at: None,
+                    checkout_id: None,
+                    created_at: Utc::now(),
+                },
+            ];
+            let mut one = chat_list_test_chat("c-1");
+            one.space_id = Some("space-a".into());
+            one.title = Some("Alpha session".into());
+            let mut two = chat_list_test_chat("c-2");
+            two.space_id = Some("space-b".into());
+            two.title = Some("Beta session".into());
+            state.chats = vec![one, two];
+            state
+        });
+        let shell = cx.new(|cx| {
+            Shell::new(
+                state,
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            )
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            shell.update(cx, |_, cx| cx.notify());
+            GroupedSidebarHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        // The disclosure body animates its height open — a parked test clock
+        // never finishes it; reduce motion completes on the first layout.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.run_until_parked();
+
+        let alpha = cx
+            .debug_bounds("sidebar-group-list:space-a")
+            .expect("alpha group header");
+        let beta = cx
+            .debug_bounds("sidebar-group-list:space-b")
+            .expect("beta group header");
+        let row_a = cx.debug_bounds("chat-c-1").expect("alpha row");
+        let row_b = cx.debug_bounds("chat-c-2").expect("beta row");
+        assert!(alpha.bottom() <= row_a.top(), "row under its group");
+        assert!(row_a.bottom() <= beta.top(), "groups do not interleave");
+        assert!(beta.bottom() <= row_b.top(), "row under its group");
+    }
+
+    fn chat_list_test_chat(id: &str) -> holt_proto::Chat {
+        holt_proto::Chat {
+            id: id.into(),
+            device_id: "d".into(),
+            title: None,
+            title_source: Default::default(),
+            title_task_started: false,
+            archived: false,
+            pinned: false,
+            cwd: None,
+            branch: None,
+            checkout_id: None,
+            source_context: None,
+            config: None,
+            last_message_preview: None,
+            last_message_at: None,
+            created_at: Utc::now(),
+            space_id: None,
+            last_seen_at: None,
+            room_gen: None,
+            compact_before_next_turn: false,
+            plan_mode: None,
+            worktree: None,
+            provider_mode: false,
+            routine_run: None,
+            goal: None,
+        }
     }
 
     #[test]

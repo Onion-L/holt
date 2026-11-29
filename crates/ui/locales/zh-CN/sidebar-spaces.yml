@@ -5,6 +5,8 @@ sidebar_spaces:
       zh-CN: 引擎没有响应——请确认它是否在运行
   spaces:
     filter:
+      aria_label:
+        zh-CN: 按项目筛选会话
       all_projects:
         zh-CN: 所有项目
       new_project:
@@ -78,6 +80,10 @@ sidebar_spaces:
     remove:
       zh-CN: 移除
   sidebar:
+    sessions_title:
+      zh-CN: 会话
+    home_group:
+      zh-CN: Home
     settings:
       zh-CN: 设置
     back:
