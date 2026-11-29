@@ -24,9 +24,9 @@ pub fn page_column() -> gpui::Div {
         .w_full()
         .max_w(px(960.0))
         .mx_auto()
-        // Tight edge-to-edge margins (user request): the wide settings
-        // column read as padded float, not a page.
-        .px(px(8.0))
+        // Roomy side margins (user request) — the column read cramped
+        // against the sidebar and window edge at 8px.
+        .px(px(24.0))
         .pt(px(12.0))
         .pb(px(32.0))
         .flex()
