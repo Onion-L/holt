@@ -148,9 +148,9 @@ conversation_transcript:
   turn_card:
     edited_files:
       one:
-        zh-CN: "编辑了 %{count} 个文件"
+        zh-CN: "%{count} 个文件变更"
       other:
-        zh-CN: "编辑了 %{count} 个文件"
+        zh-CN: "%{count} 个文件变更"
     undo:
       zh-CN: 撤销
     review_changes:

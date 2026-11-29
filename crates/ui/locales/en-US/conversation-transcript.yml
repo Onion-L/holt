@@ -148,9 +148,9 @@ conversation_transcript:
   turn_card:
     edited_files:
       one:
-        en-US: "Edited %{count} file"
+        en-US: "%{count} file changed"
       other:
-        en-US: "Edited %{count} files"
+        en-US: "%{count} files changed"
     undo:
       en-US: Undo
     review_changes:

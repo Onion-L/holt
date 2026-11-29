@@ -41,22 +41,6 @@ impl Transcript {
             .unwrap_or(false);
         let count = change_set.files.len();
 
-        let tile = div()
-            .flex_none()
-            .size(px(28.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(7.0))
-            .border_1()
-            .border_color(theme.hairline(0.10))
-            .bg(theme.ink(0.04))
-            .child(
-                crate::icons::icon(crate::icons::DOCUMENT)
-                    .size(px(14.0))
-                    .text_color(theme.text_muted),
-            );
-
         // A clean restore leaves the card as history: counts and paths fade.
         let undone = restore_mark == Some(TurnRestoreMark::Restored);
         let mark = restore_mark.map(|mark| match mark {
@@ -78,10 +62,11 @@ impl Transcript {
             ),
         });
         let summary = div()
+            .flex_none()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .when(change_set.additions > 0, |el| {
                 el.child(turn_change_count(change_set.additions, true, undone, theme))
             })
@@ -114,45 +99,30 @@ impl Transcript {
             .min_w_0()
             .flex_1()
             .flex()
-            .flex_col()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
             .child(
                 div()
                     .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(crate::typography::ui_rems(13.0))
-                            .line_height(px(18.0))
-                            .text_color(theme.text)
-                            .child(if count == 1 {
-                                t!(
-                                    "conversation_transcript.turn_card.edited_files.one",
-                                    count = count
-                                )
-                                .into_any_element()
-                            } else {
-                                t!(
-                                    "conversation_transcript.turn_card.edited_files.other",
-                                    count = count
-                                )
-                                .into_any_element()
-                            }),
-                    )
-                    .child(
-                        crate::icons::icon(if open {
-                            crate::icons::ALT_ARROW_DOWN
-                        } else {
-                            crate::icons::ALT_ARROW_RIGHT
-                        })
-                        .flex_none()
-                        .size(px(12.0))
-                        .text_color(theme.text_faint),
-                    ),
+                    .truncate()
+                    .text_size(crate::typography::ui_rems(15.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .line_height(px(20.0))
+                    .text_color(theme.text)
+                    .child(if count == 1 {
+                        t!(
+                            "conversation_transcript.turn_card.edited_files.one",
+                            count = count
+                        )
+                        .into_any_element()
+                    } else {
+                        t!(
+                            "conversation_transcript.turn_card.edited_files.other",
+                            count = count
+                        )
+                        .into_any_element()
+                    }),
             )
             .child(summary);
 
@@ -169,11 +139,11 @@ impl Transcript {
             .id("turn-change-restore")
             .debug_selector(|| "turn-card-restore".to_string())
             .flex_none()
-            .h(px(26.0))
-            .px(px(8.0))
+            .h(px(30.0))
+            .px(px(10.0))
             .flex()
             .items_center()
-            .rounded(px(7.0))
+            .rounded(px(8.0))
             .text_size(crate::typography::ui_rems(12.5))
             .text_color(theme.text_muted)
             .cursor_pointer()
@@ -192,14 +162,15 @@ impl Transcript {
             .id("turn-change-review")
             .debug_selector(|| "turn-card-review".to_string())
             .flex_none()
-            .h(px(26.0))
-            .px(px(10.0))
+            .h(px(30.0))
+            .px(px(12.0))
             .flex()
             .items_center()
-            .rounded(px(7.0))
+            .rounded(px(8.0))
             .border_1()
             .border_color(theme.hairline(0.14))
             .text_size(crate::typography::ui_rems(12.5))
+            .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(theme.text)
             .cursor_pointer()
             .hover(|el| el.bg(crate::theme::wash(0.06)))
@@ -226,9 +197,18 @@ impl Transcript {
             .flex_row()
             .items_center()
             .gap(px(10.0))
-            .px(px(12.0))
-            .py(px(10.0))
-            .child(tile)
+            .px(px(16.0))
+            .py(px(14.0))
+            .child(
+                crate::icons::icon(if open {
+                    crate::icons::ALT_ARROW_DOWN
+                } else {
+                    crate::icons::ALT_ARROW_RIGHT
+                })
+                .flex_none()
+                .size(px(12.0))
+                .text_color(theme.text_faint),
+            )
             .child(title)
             .when(can_undo, |el| el.child(undo))
             .child(review);
@@ -283,12 +263,12 @@ impl Transcript {
                 .debug_selector(move || format!("turn-card-file-{row_selector}"))
                 .group(group)
                 .w_full()
-                .h(px(34.0))
-                .px(px(12.0))
+                .h(px(40.0))
+                .px(px(16.0))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(10.0))
                 .min_w_0()
                 .border_t_1()
                 .border_color(theme.hairline(0.08))
@@ -301,6 +281,7 @@ impl Transcript {
                         path: Some(review_path.clone()),
                     });
                 }))
+                .child(turn_change_status_letter(file.status, undone, theme))
                 .child(turn_change_file_path(file, undone, theme))
                 .children(open)
                 .child(turn_change_file_counts(file, undone, theme))
@@ -359,6 +340,28 @@ impl Transcript {
     }
 }
 
+/// A row's Git status letter — `A`/`M`/`D`/`R` in the diff palette (the
+/// Changes pane's status idiom); faint once the Turn is undone.
+fn turn_change_status_letter(
+    status: TurnFileChangeStatus,
+    undone: bool,
+    theme: &Theme,
+) -> gpui::Div {
+    let (letter, tone) = match status {
+        TurnFileChangeStatus::Added => ("A", theme.diff_add),
+        TurnFileChangeStatus::Modified => ("M", theme.warning),
+        TurnFileChangeStatus::Deleted => ("D", theme.diff_del),
+        TurnFileChangeStatus::Renamed => ("R", theme.warning),
+    };
+    div()
+        .flex_none()
+        .w(px(14.0))
+        .font_family(theme.font_mono.clone())
+        .text_size(crate::typography::ui_rems(12.0))
+        .text_color(if undone { theme.text_faint } else { tone })
+        .child(letter)
+}
+
 /// A Turn card row's path: a faint directory and the brighter file name
 /// (a rename leads with `old → `). The directory gives way first, so a
 /// long path keeps its file name readable.
@@ -391,11 +394,7 @@ fn turn_change_file_path(file: &TurnFileChange, undone: bool, theme: &Theme) -> 
                 .min_w_0()
                 .flex_shrink(0.01)
                 .truncate()
-                .text_color(if undone {
-                    theme.text_faint
-                } else {
-                    theme.text_dim
-                })
+                .text_color(if undone { theme.text_faint } else { theme.text })
                 .child(SharedString::from(name.to_string())),
         )
 }
