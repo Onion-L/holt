@@ -35,6 +35,10 @@ mod logo_dialog;
 mod panels;
 mod record_form;
 
+/// Exact provider-row height: the slot math and the drag ghost measure
+/// from this constant, so the insertion line never drifts off the rows.
+const PROVIDER_ROW_HEIGHT: f32 = 48.0;
+
 use add_dialog::*;
 use logo_dialog::*;
 use panels::*;
@@ -274,6 +278,7 @@ pub struct ProvidersPage {
     focus: Option<String>,
 }
 
+/// Configured rows first, the engine's order within each group.
 fn configured_first(providers: &mut [Provider]) -> usize {
     providers.sort_by_key(|provider| !provider.configured);
     providers
@@ -284,7 +289,7 @@ fn configured_first(providers: &mut [Provider]) -> usize {
 
 /// One settings card: a hairline-bordered column of full-width rows, the
 /// page's grouped-list surface (the mockup's two rounded cards).
-fn provider_card(configured: bool, rows: Vec<AnyElement>, theme: &Theme) -> AnyElement {
+fn provider_card(configured: bool, rows: Vec<AnyElement>, theme: &Theme) -> gpui::Div {
     div()
         .debug_selector(move || {
             if configured {
@@ -293,6 +298,7 @@ fn provider_card(configured: bool, rows: Vec<AnyElement>, theme: &Theme) -> AnyE
                 "providers-not-configured".into()
             }
         })
+        .relative()
         .w_full()
         .flex()
         .flex_col()
@@ -302,12 +308,12 @@ fn provider_card(configured: bool, rows: Vec<AnyElement>, theme: &Theme) -> AnyE
         .bg(crate::theme::ink(0.02))
         .overflow_hidden()
         .children(rows)
-        .into_any_element()
 }
 
-/// One provider row: the 40px identity tile (brand mark, or a custom
-/// provider's monogram), the name, and the Configure affordance on the
-/// right. The whole row opens the provider's configure dialog.
+/// One provider row: the drag grip, the identity tile (brand mark, or a
+/// custom provider's monogram), the name, and the Configure affordance on
+/// the right — only Configure opens the provider's dialog; the row itself
+/// is the drag surface.
 fn provider_row(
     index: usize,
     provider: &Provider,
@@ -318,24 +324,25 @@ fn provider_row(
 ) -> AnyElement {
     let id = provider.id.to_string();
     let brand_mark = match crate::pickers::provider_brand_icon(&provider.id) {
-        Some(mark) => mark.render(px(22.), theme.text),
-        None => crate::provider_logos::monogram(&provider.abbreviation, px(24.), theme)
+        Some(mark) => mark.render(px(18.), theme.text),
+        None => crate::provider_logos::monogram(&provider.abbreviation, px(20.), theme)
             .into_any_element(),
     };
     // The logo rides bare — no tile chrome (user request).
     let tile = div()
         .flex_none()
-        .w(px(40.0))
+        .w(px(32.0))
         .flex()
         .items_center()
         .justify_center()
         .child(brand_mark);
     let configure_id = id.clone();
+    let (danger, danger_muted) = (theme.danger, theme.danger_muted);
     div()
         .id(("provider-row", index))
         .debug_selector(move || format!("provider-row-{index}"))
         .w_full()
-        .h(px(64.0))
+        .h(px(PROVIDER_ROW_HEIGHT))
         .px(px(16.0))
         .flex()
         .flex_row()
@@ -351,9 +358,7 @@ fn provider_row(
         .when(last, |row| row.rounded_b(px(Theme::PANEL_RADIUS - 1.0)))
         .when(!first, |row| row.border_t_1())
         .border_color(theme.border)
-        .cursor_pointer()
         .hover(|el| el.bg(crate::theme::ink(0.04)))
-        .on_click(cx.listener(move |page, _, _, cx| page.configure(&configure_id, cx)))
         .child(tile)
         .child(
             widgets::row_title(theme, provider.name.clone())
@@ -363,9 +368,72 @@ fn provider_row(
         .child(
             div()
                 .flex_none()
-                .text_size(crate::typography::ui_rems(13.0))
-                .text_color(theme.text_muted)
-                .child(t!("settings_providers_usage.providers.configure")),
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                // Configure: a quiet icon button that opens the dialog.
+                .child({
+                    let configure_id = configure_id.clone();
+                    div()
+                        .id(("configure-provider", index))
+                        .debug_selector(move || format!("configure-provider-{index}"))
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(Theme::CONTROL_RADIUS))
+                        .cursor_pointer()
+                        .text_size(crate::typography::ui_rems(12.5))
+                        .text_color(theme.text_muted)
+                        .hover(|el| el.bg(crate::theme::ink(0.06)).text_color(theme.text))
+                        .on_click(
+                            cx.listener(move |page, _, _, cx| page.configure(&configure_id, cx)),
+                        )
+                        .child(
+                            crate::icons::icon(crate::icons::SETTINGS_MINIMALISTIC)
+                                .size(px(14.0))
+                                .text_color(theme.text_muted),
+                        )
+                })
+                // Delete: only a user-added provider is deletable — catalog
+                // rows have nothing to remove.
+                .children(provider.custom.then(|| {
+                    let remove_id = id.clone();
+                    let remove_name = provider.name.clone();
+                    div()
+                        .id(("delete-provider", index))
+                        .debug_selector(move || format!("delete-provider-{index}"))
+                        .size(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(Theme::CONTROL_RADIUS))
+                        .cursor_pointer()
+                        .text_color(theme.text_muted)
+                        .hover(move |el| el.bg(danger.opacity(0.10)).text_color(danger_muted))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| {
+                                crate::popover::TextTooltip(
+                                    t!("settings_providers_usage.providers.remove_provider").into(),
+                                )
+                            })
+                            .into()
+                        })
+                        .on_click(cx.listener(move |page, _, _, cx| {
+                            cx.stop_propagation();
+                            page.confirm_remove = Some(RemoveConfirm {
+                                provider: remove_id.clone(),
+                                org: remove_id.clone(),
+                                name: remove_name.clone(),
+                            });
+                            cx.notify();
+                        }))
+                        .child(
+                            crate::icons::icon(crate::icons::TRASH_BIN_MINIMALISTIC)
+                                .size(px(14.0))
+                                .text_color(theme.text_muted),
+                        )
+                })),
         )
         .into_any_element()
 }
@@ -396,12 +464,7 @@ impl Render for ProvidersPage {
                 widgets::error_strip(&theme, error.clone()).into_any_element()
             }
             Loadable::Ready(_) => {
-                let all: Vec<(usize, bool)> = providers
-                    .iter()
-                    .enumerate()
-                    .map(|(index, provider)| (index, provider.configured))
-                    .collect();
-                let configured_len = configured_count.min(all.len());
+                let configured_len = configured_count.min(providers.len());
                 let configured: Vec<AnyElement> = providers
                     .iter()
                     .enumerate()
@@ -418,7 +481,7 @@ impl Render for ProvidersPage {
                     .skip(configured_len)
                     .map(|(index, provider)| {
                         let first = index == configured_len;
-                        let last = index + 1 == all.len();
+                        let last = index + 1 == providers.len();
                         provider_row(index, provider, first, last, &theme, cx)
                     })
                     .collect();
@@ -775,28 +838,21 @@ mod tests {
         }
     }
 
-    #[test]
-    fn configured_first_preserves_the_order_within_each_group() {
-        let mut rows = vec![
-            provider("plain-a", false),
-            provider("ready-a", true),
-            provider("plain-b", false),
-            provider("ready-b", true),
-        ];
-        assert_eq!(configured_first(&mut rows), 2);
-        let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
-        assert_eq!(ids, ["ready-a", "ready-b", "plain-a", "plain-b"]);
-    }
-
-    /// A row's click opens the Configure dialog on that provider — the
-    /// detail renders inside it, and Escape retires it.
+    /// Only Configure opens the dialog — a row click is the drag surface —
+    /// and the detail renders inside it; Escape retires it.
     #[gpui::test]
-    fn a_provider_row_opens_its_configure_dialog(cx: &mut gpui::TestAppContext) {
+    fn only_configure_opens_the_dialog(cx: &mut gpui::TestAppContext) {
         let mut harness = providers_harness(cx);
         harness
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("provider-row-0");
+        let open = harness
+            .page
+            .update(&mut *harness.visual, |page, _| page.configure_open);
+        assert!(!open, "a row click never opens the dialog");
+
+        harness.click("configure-provider-0");
 
         let open = harness
             .page

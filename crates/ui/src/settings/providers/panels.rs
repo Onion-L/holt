@@ -854,9 +854,9 @@ fn table_header(theme: &Theme, muted: bool) -> AnyElement {
 
 /// A pending custom-provider removal, awaiting its confirm dialog.
 pub(super) struct RemoveConfirm {
-    provider: String,
-    org: String,
-    name: String,
+    pub(super) provider: String,
+    pub(super) org: String,
+    pub(super) name: String,
 }
 
 /// The pane's bottom-left reset: the two-step "Reset to catalog". The

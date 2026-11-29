@@ -882,7 +882,7 @@ mod tests {
         harness
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
-        harness.click("provider-row-0");
+        harness.click("configure-provider-0");
         harness.pump();
         let stored = harness.page.update(&mut *harness.visual, |page, cx| {
             page.inputs
