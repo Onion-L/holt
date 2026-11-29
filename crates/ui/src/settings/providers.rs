@@ -229,6 +229,8 @@ pub struct ProvidersPage {
     /// The logo file picked in the Add Provider dialog, uploaded right
     /// after the definition saves.
     new_provider_logo: Option<std::path::PathBuf>,
+    /// The Add Provider dialog's API-dialect dropdown.
+    add_api_menu: Popup<()>,
     /// The mounted model-record form, targeting the expanded panel's active
     /// variant (ADR-model-setup-applies-stored-proposals's manual half of the write path).
     record_form: Option<RecordForm>,
@@ -911,6 +913,7 @@ impl ProvidersPage {
             new_provider_inputs: HashMap::new(),
             new_provider_error: None,
             new_provider_logo: None,
+            add_api_menu: Popup::default(),
             record_form: None,
             record_form_epoch: 0,
             probes: HashMap::new(),

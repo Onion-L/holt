@@ -204,6 +204,8 @@ settings_providers_usage:
     add_dialog:
       add_provider:
         zh-CN: 添加提供商
+      description:
+        zh-CN: 将自定义模型端点连接到 Holt。
       reset_all_providers:
         zh-CN: 重置所有提供商
       logo_optional:
@@ -211,7 +213,7 @@ settings_providers_usage:
       choose_image:
         zh-CN: 选择图片…
       logo_hint:
-        zh-CN: PNG、JPG、WebP 或 SVG（将按主题着色）
+        zh-CN: PNG、JPG、WebP 或 SVG
       clear:
         zh-CN: 清除
       field_provider_id:

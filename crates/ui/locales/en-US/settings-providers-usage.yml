@@ -203,7 +203,9 @@ settings_providers_usage:
       en-US: "Logo not saved: %{error}"
     add_dialog:
       add_provider:
-        en-US: Add Provider
+        en-US: Add provider
+      description:
+        en-US: Connect a custom model endpoint to Holt.
       reset_all_providers:
         en-US: Reset all providers
       logo_optional:
@@ -211,11 +213,11 @@ settings_providers_usage:
       choose_image:
         en-US: Choose image…
       logo_hint:
-        en-US: PNG, JPG, WebP, or SVG (tinted to the theme)
+        en-US: PNG, JPG, WebP, or SVG
       clear:
         en-US: Clear
       field_provider_id:
-        en-US: Provider id
+        en-US: Provider ID
       field_display_name:
         en-US: Display name
       field_base_url:
@@ -225,9 +227,9 @@ settings_providers_usage:
       field_api_key:
         en-US: API key (optional)
       save_provider:
-        en-US: Save provider
+        en-US: Add provider
       placeholder_provider_id:
-        en-US: "Provider id (e.g. acme)"
+        en-US: "Provider ID (e.g. acme)"
       placeholder_display_name:
         en-US: Display name
       placeholder_base_url:
@@ -239,9 +241,9 @@ settings_providers_usage:
       error_base_url_scheme:
         en-US: Base URL must start with http:// or https://
       error_id_required:
-        en-US: Provider id is required
+        en-US: Provider ID is required
       error_id_slash:
-        en-US: "Provider id cannot contain '/'"
+        en-US: "Provider ID cannot contain '/'"
       error_api_required:
         en-US: Default API dialect is required
     logo_dialog:

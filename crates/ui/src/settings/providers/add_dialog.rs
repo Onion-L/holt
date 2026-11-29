@@ -80,182 +80,382 @@ pub(super) fn top_action_row(theme: &Theme, cx: &mut Context<ProvidersPage>) -> 
         .into_any_element()
 }
 
-/// The Add Provider dialog (design-v2): the manual form. Rendered through
-/// `popover::modal` from the page.
+/// The Add Provider dialog: a grouped definition form with a separate
+/// action bar. Rendered through `popover::modal` from the page.
 pub(super) fn add_provider_dialog(
     page: &mut ProvidersPage,
     theme: &Theme,
     cx: &mut Context<ProvidersPage>,
 ) -> AnyElement {
     popover::dialog_card(theme)
-        .on_mouse_down_out(cx.listener(|page, _, _, cx| page.close_add_dialog(cx)))
-        .w(px(560.0))
-        .gap(px(14.0))
+        .id("add-provider-card")
+        .debug_selector(|| "add-provider-card".into())
+        .on_mouse_down_out(cx.listener(|page, _, _, cx| {
+            if page.add_api_menu.get().is_some() {
+                page.close_add_api_menu(cx);
+            } else {
+                page.close_add_dialog(cx);
+            }
+        }))
+        .on_key_down(cx.listener(|page, event: &gpui::KeyDownEvent, _, cx| {
+            if event.keystroke.key == "escape" {
+                if page.add_api_menu.get().is_some() {
+                    page.close_add_api_menu(cx);
+                } else {
+                    page.close_add_dialog(cx);
+                }
+                cx.stop_propagation();
+            }
+        }))
+        .w(px(620.0))
+        .p(px(0.0))
+        .gap(px(0.0))
+        .rounded(px(18.0))
+        .border_color(theme.border_strong)
         .child(
             div()
+                .px(px(24.0))
+                .pt(px(24.0))
+                .pb(px(20.0))
                 .flex()
-                .items_center()
-                .child(popover::dialog_title(
-                    theme,
-                    &t!("settings_providers_usage.providers.add_dialog.add_provider"),
-                ))
-                .child(div().flex_1())
+                .flex_col()
+                .gap(px(6.0))
                 .child(
-                    widgets::ghost_action(theme)
-                        .id("add-provider-close")
-                        .debug_selector(|| "add-provider-close".into())
-                        .hover(move |style| widgets::ghost_hover(theme, style))
-                        .on_click(cx.listener(|page, _, _, cx| page.close_add_dialog(cx)))
-                        .child(
-                            crate::icons::icon(crate::icons::CLOSE)
-                                .size(px(13.0))
-                                .text_color(theme.text_muted),
-                        ),
+                    popover::dialog_title(
+                        theme,
+                        &t!("settings_providers_usage.providers.add_dialog.add_provider"),
+                    )
+                    .debug_selector(|| "add-provider-title".into()),
+                )
+                .child(
+                    popover::dialog_body(
+                        theme,
+                        t!("settings_providers_usage.providers.add_dialog.description"),
+                    )
+                    .debug_selector(|| "add-provider-description".into()),
                 ),
         )
-        .child(manual_tab(
-            page.new_provider_error.clone(),
-            &page.new_provider_inputs,
-            page.new_provider_logo.as_deref(),
-            theme,
-            cx,
-        ))
+        .child(
+            div()
+                .px(px(24.0))
+                .pb(px(24.0))
+                .flex()
+                .flex_col()
+                .child(manual_tab(page, theme, cx)),
+        )
+        .child(
+            div()
+                .id("add-provider-actions")
+                .debug_selector(|| "add-provider-actions".into())
+                .border_t_1()
+                .border_color(theme.border)
+                .px(px(24.0))
+                .pt(px(16.0))
+                .pb(px(20.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(10.0))
+                .child(
+                    action_button(theme)
+                        .id("cancel-custom-provider")
+                        .debug_selector(|| "cancel-custom-provider".into())
+                        .h(px(38.0))
+                        .px(px(16.0))
+                        .bg(theme.input_glass_bg())
+                        .text_size(crate::typography::ui_rems(widgets::ROW_TITLE_SIZE))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .hover(move |style| widgets::ghost_hover(theme, style))
+                        .on_click(cx.listener(|page, _, _, cx| page.close_add_dialog(cx)))
+                        .child(t!("settings_providers_usage.providers.cancel")),
+                )
+                .child(
+                    popover::btn_primary(
+                        theme,
+                        &t!("settings_providers_usage.providers.add_dialog.save_provider"),
+                    )
+                    .id("save-custom-provider")
+                    .debug_selector(|| "save-custom-provider".into())
+                    .h(px(38.0))
+                    .px(px(16.0))
+                    .py(px(0.0))
+                    .bg(theme.accent_strong)
+                    .text_color(theme.on_accent)
+                    .on_click(cx.listener(|page, _, _, cx| page.save_custom_provider(cx))),
+                ),
+        )
         .into_any_element()
 }
 
-/// The custom-provider definition form (moved from the old page-bottom
-/// section).
-pub(super) fn manual_tab(
-    error: Option<String>,
-    inputs: &HashMap<&'static str, Entity<ComposerInput>>,
-    logo: Option<&std::path::Path>,
+/// The Add Provider dialog's API-dialect dropdown. The engine's registered
+/// dialects are a closed set, so the field is a picker rather than free text.
+pub(super) fn add_api_dropdown(
+    page: &ProvidersPage,
     theme: &Theme,
     cx: &mut Context<ProvidersPage>,
 ) -> AnyElement {
-    let logo_name = logo.map(|path| {
+    let selected = page
+        .new_provider_inputs
+        .get("defaultApi")
+        .map(|input| input.read(cx).text().to_string())
+        .unwrap_or_default();
+    let showing_placeholder = selected.is_empty();
+    let selected_label = if showing_placeholder {
+        t!("settings_providers_usage.providers.add_dialog.placeholder_default_api").into_owned()
+    } else {
+        selected
+    };
+    let rows: Vec<AnyElement> = page
+        .api_dialects
+        .ready()
+        .map(|dialects| {
+            dialects
+                .iter()
+                .map(|dialect| {
+                    let picked = dialect.clone();
+                    let selector = format!("add-provider-api-option-{dialect}");
+                    popover::menu_row(
+                        theme,
+                        *dialect == selected_label,
+                        format!("add-provider-api-row-{dialect}"),
+                    )
+                    .id(SharedString::from(format!("add-provider-api-{dialect}")))
+                    .debug_selector(move || selector.clone())
+                    .on_click(
+                        cx.listener(move |page, _, _, cx| page.pick_add_api(picked.clone(), cx)),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme.font_mono.clone())
+                            .text_size(crate::typography::ui_rems(widgets::ROW_TITLE_SIZE))
+                            .child(SharedString::from(dialect.clone())),
+                    )
+                    .into_any_element()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let menu = popover::popover_card(theme)
+        .w(px(300.0))
+        .occlude()
+        .on_mouse_down_out(cx.listener(|page, _, _, cx| page.close_add_api_menu(cx)))
+        .children(rows)
+        .into_any_element();
+    div()
+        .id("add-provider-api-dropdown")
+        .debug_selector(|| "add-provider-api-dropdown".into())
+        .relative()
+        .h(px(36.0))
+        .px(px(12.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .rounded(px(Theme::CONTROL_RADIUS))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.input_glass_bg())
+        .cursor_pointer()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|page, _, _, _| page.add_api_menu.note_trigger_press()),
+        )
+        .on_click(cx.listener(|page, _, _, cx| page.toggle_add_api_menu(cx)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(theme.font_mono.clone())
+                .text_size(crate::typography::ui_rems(crate::composer::INPUT_TEXT_SIZE))
+                .text_color(if showing_placeholder {
+                    theme.text_faint
+                } else {
+                    theme.text
+                })
+                .child(SharedString::from(selected_label)),
+        )
+        .child(
+            crate::icons::icon(crate::icons::ALT_ARROW_DOWN)
+                .size(px(12.0))
+                .flex_none()
+                .text_color(theme.text_muted),
+        )
+        .when_some(page.add_api_menu.get(), |trigger, _| {
+            trigger.child(popover::anchored_menu_below_end_with_priority(
+                "add-provider-api-menu",
+                menu,
+                page.add_api_menu.closing_since(),
+                popover::ABOVE_MODAL_PRIORITY,
+            ))
+        })
+        .into_any_element()
+}
+
+/// The custom-provider definition form.
+pub(super) fn manual_tab(
+    page: &ProvidersPage,
+    theme: &Theme,
+    cx: &mut Context<ProvidersPage>,
+) -> AnyElement {
+    let inputs = &page.new_provider_inputs;
+    let logo_name = page.new_provider_logo.as_deref().map(|path| {
         SharedString::from(
             path.file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         )
     });
-    let logo_row = div()
+    let api_dropdown = add_api_dropdown(page, theme, cx);
+    let input_control = |key: &'static str| {
+        let input = inputs
+            .get(key)
+            .unwrap_or_else(|| panic!("the {key} field exists"))
+            .clone();
+        bordered_input(theme, input).w_full().into_any_element()
+    };
+    let row = |key: &'static str, label: Cow<'static, str>, control: AnyElement| {
+        div()
+            .w_full()
+            .min_h(px(56.0))
+            .px(px(14.0))
+            .py(px(10.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(16.0))
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                widgets::field_label(theme, label)
+                    .debug_selector(move || format!("new-provider-{key}-label"))
+                    .w(px(138.0))
+                    .flex_none()
+                    .text_color(theme.text_muted),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("new-provider-{key}-control"))
+                    .flex_1()
+                    .min_w_0()
+                    .child(control),
+            )
+    };
+    let group = div()
+        .id("add-provider-details")
+        .debug_selector(|| "add-provider-details".into())
+        .w_full()
         .flex()
         .flex_col()
-        .gap(px(4.0))
-        .child(widgets::field_label(
-            theme,
-            t!("settings_providers_usage.providers.add_dialog.logo_optional"),
+        .rounded(px(Theme::PANEL_RADIUS))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.surface_card)
+        .overflow_hidden()
+        .child(row(
+            "id",
+            t!("settings_providers_usage.providers.add_dialog.field_provider_id"),
+            input_control("id"),
+        ))
+        .child(row(
+            "name",
+            t!("settings_providers_usage.providers.add_dialog.field_display_name"),
+            input_control("name"),
+        ))
+        .child(row(
+            "baseUrl",
+            t!("settings_providers_usage.providers.add_dialog.field_base_url"),
+            input_control("baseUrl"),
+        ))
+        .child(row(
+            "defaultApi",
+            t!("settings_providers_usage.providers.add_dialog.field_default_api"),
+            api_dropdown,
+        ))
+        .child(row(
+            "apiKey",
+            t!("settings_providers_usage.providers.add_dialog.field_api_key"),
+            input_control("apiKey"),
         ))
         .child(
             div()
+                .w_full()
+                .min_h(px(62.0))
+                .px(px(14.0))
+                .py(px(10.0))
                 .flex()
+                .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(16.0))
                 .child(
-                    action_button(theme)
-                        .flex_none()
-                        .id("choose-new-provider-logo")
-                        .hover(move |style| widgets::ghost_hover(theme, style))
-                        .on_click(cx.listener(|page, _, _, cx| page.pick_new_provider_logo(cx)))
-                        .child(t!(
-                            "settings_providers_usage.providers.add_dialog.choose_image"
-                        )),
+                    widgets::field_label(
+                        theme,
+                        t!("settings_providers_usage.providers.add_dialog.logo_optional"),
+                    )
+                    .debug_selector(|| "new-provider-logo-label".into())
+                    .w(px(138.0))
+                    .flex_none()
+                    .text_color(theme.text_muted),
                 )
                 .child(
                     div()
+                        .debug_selector(|| "new-provider-logo-control".into())
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_size(crate::typography::ui_rems(11.0))
-                        .text_color(theme.text_muted)
-                        .child(logo_name.clone().unwrap_or_else(|| {
-                            t!("settings_providers_usage.providers.add_dialog.logo_hint").into()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            action_button(theme)
+                                .flex_none()
+                                .id("choose-new-provider-logo")
+                                .debug_selector(|| "choose-new-provider-logo".into())
+                                .hover(move |style| widgets::ghost_hover(theme, style))
+                                .on_click(
+                                    cx.listener(|page, _, _, cx| page.pick_new_provider_logo(cx)),
+                                )
+                                .child(t!(
+                                    "settings_providers_usage.providers.add_dialog.choose_image"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(crate::typography::ui_rems(
+                                    widgets::ROW_DESCRIPTION_SIZE,
+                                ))
+                                .text_color(theme.text_muted)
+                                .child(logo_name.clone().unwrap_or_else(|| {
+                                    t!("settings_providers_usage.providers.add_dialog.logo_hint")
+                                        .into()
+                                })),
+                        )
+                        .children(logo_name.map(|_| {
+                            widgets::ghost_action(theme)
+                                .flex_none()
+                                .id("clear-new-provider-logo")
+                                .debug_selector(|| "clear-new-provider-logo".into())
+                                .hover(move |style| widgets::ghost_hover(theme, style))
+                                .on_click(cx.listener(|page, _, _, cx| {
+                                    page.new_provider_logo = None;
+                                    cx.notify();
+                                }))
+                                .child(t!("settings_providers_usage.providers.add_dialog.clear"))
                         })),
-                )
-                .children(logo_name.map(|_| {
-                    widgets::ghost_action(theme)
-                        .flex_none()
-                        .id("clear-new-provider-logo")
-                        .hover(move |style| widgets::ghost_hover(theme, style))
-                        .on_click(cx.listener(|page, _, _, cx| {
-                            page.new_provider_logo = None;
-                            cx.notify();
-                        }))
-                        .child(t!("settings_providers_usage.providers.add_dialog.clear"))
-                })),
+                ),
         );
-    let field = |key: &'static str, label: Cow<'static, str>| {
-        div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(widgets::field_label(theme, label))
-            .children(inputs.get(key).map(|input| {
-                bordered_input(theme, input.clone())
-                    .w_full()
-                    .into_any_element()
-            }))
-    };
     div()
+        .w_full()
         .flex()
         .flex_col()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex()
-                .gap(px(8.0))
-                .child(field(
-                    "id",
-                    t!("settings_providers_usage.providers.add_dialog.field_provider_id"),
-                ))
-                .child(field(
-                    "name",
-                    t!("settings_providers_usage.providers.add_dialog.field_display_name"),
-                )),
-        )
-        .child(field(
-            "baseUrl",
-            t!("settings_providers_usage.providers.add_dialog.field_base_url"),
-        ))
-        .child(field(
-            "defaultApi",
-            t!("settings_providers_usage.providers.add_dialog.field_default_api"),
-        ))
-        .child(field(
-            "apiKey",
-            t!("settings_providers_usage.providers.add_dialog.field_api_key"),
-        ))
-        .child(logo_row)
-        .children(error.map(|message| {
-            div()
-                .text_size(crate::typography::ui_rems(11.0))
-                .text_color(theme.danger_muted.opacity(0.9))
-                .child(SharedString::from(message))
-        }))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    action_button(theme)
-                        .id("save-custom-provider")
-                        .hover(|style| style.bg(crate::theme::ink(0.04)))
-                        .on_click(cx.listener(move |page, _, _, cx| page.save_custom_provider(cx)))
-                        .child(t!(
-                            "settings_providers_usage.providers.add_dialog.save_provider"
-                        )),
-                )
-                .child(
-                    widgets::ghost_action(theme)
-                        .id("cancel-custom-provider")
-                        .hover(move |style| widgets::ghost_hover(theme, style))
-                        .on_click(cx.listener(move |page, _, _, cx| page.close_add_dialog(cx)))
-                        .child(t!("settings_providers_usage.providers.cancel")),
-                ),
+        .child(group)
+        .children(
+            page.new_provider_error
+                .clone()
+                .map(|message| widgets::error_strip(theme, message)),
         )
         .into_any_element()
 }
@@ -304,14 +504,22 @@ impl ProvidersPage {
             let secret = key == "apiKey";
             self.new_provider_inputs.entry(key).or_insert_with(|| {
                 cx.new(|cx| {
-                    if secret {
+                    let mut input = if secret {
                         ComposerInput::new_secret(placeholder, cx)
                     } else {
                         ComposerInput::new(placeholder, cx)
+                    };
+                    if key == "defaultApi" {
+                        input.set_text(
+                            t!("settings_providers_usage.providers.add_dialog.placeholder_default_api"),
+                            cx,
+                        );
                     }
+                    input
                 })
             });
         }
+        self.load_api_dialects(cx);
         cx.notify();
     }
 
@@ -319,6 +527,32 @@ impl ProvidersPage {
         self.add_dialog = false;
         self.new_provider_error = None;
         self.new_provider_logo = None;
+        self.add_api_menu = Popup::default();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_add_api_menu(&mut self, cx: &mut Context<Self>) {
+        if self.add_api_menu.take_press_was_open() || self.add_api_menu.is_open() {
+            self.close_add_api_menu(cx);
+        } else {
+            self.add_api_menu.open(());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_add_api_menu(&mut self, cx: &mut Context<Self>) {
+        if self.add_api_menu.begin_close() {
+            popover::reap_popup(cx, |page: &mut ProvidersPage| &mut page.add_api_menu);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn pick_add_api(&mut self, dialect: String, cx: &mut Context<Self>) {
+        if let Some(input) = self.new_provider_inputs.get("defaultApi") {
+            input.update(cx, |input, cx| input.set_text(dialect, cx));
+        }
+        self.new_provider_error = None;
+        self.close_add_api_menu(cx);
         cx.notify();
     }
 
@@ -387,8 +621,14 @@ impl ProvidersPage {
                 match result {
                     Ok(_) => {
                         page.close_add_dialog(cx);
-                        for input in page.new_provider_inputs.values() {
-                            input.update(cx, |input, cx| input.set_text("", cx));
+                        for (key, input) in &page.new_provider_inputs {
+                            let value = if *key == "defaultApi" {
+                                t!("settings_providers_usage.providers.add_dialog.placeholder_default_api")
+                                    .into_owned()
+                            } else {
+                                String::new()
+                            };
+                            input.update(cx, |input, cx| input.set_text(value, cx));
                         }
                         crate::pickers::bump_provider_catalog(cx);
                         page.load(cx);
@@ -488,6 +728,130 @@ mod tests {
             new_provider_problem("acme", "http://192.168.1.10:11434/v1", "openai-completions")
                 .is_none()
         );
+    }
+
+    #[gpui::test]
+    fn the_add_dialog_uses_the_grouped_form_layout(cx: &mut gpui::TestAppContext) {
+        let mut harness = providers_harness(cx);
+        harness
+            .visual
+            .update(|_window, cx| cx.set_reduce_motion(true));
+        harness.click("open-add-provider");
+
+        let card = harness.visual.debug_bounds("add-provider-card").unwrap();
+        assert!((f32::from(card.size.width) - 620.0).abs() < 0.01);
+
+        let first = harness
+            .visual
+            .debug_bounds("new-provider-id-control")
+            .unwrap();
+        for selector in [
+            "new-provider-name-control",
+            "new-provider-baseUrl-control",
+            "new-provider-defaultApi-control",
+            "new-provider-apiKey-control",
+            "new-provider-logo-control",
+        ] {
+            let bounds = harness.visual.debug_bounds(selector).unwrap();
+            assert!((f32::from(bounds.left()) - f32::from(first.left())).abs() < 0.01);
+            assert!((f32::from(bounds.size.width) - f32::from(first.size.width)).abs() < 0.01);
+        }
+        let label = harness
+            .visual
+            .debug_bounds("new-provider-id-label")
+            .unwrap();
+        assert!(label.right() <= first.left());
+
+        let cancel = harness
+            .visual
+            .debug_bounds("cancel-custom-provider")
+            .unwrap();
+        let save = harness.visual.debug_bounds("save-custom-provider").unwrap();
+        assert!(cancel.right() <= save.left());
+        assert!((f32::from(cancel.top()) - f32::from(save.top())).abs() < 0.01);
+        assert!(save.right() <= card.right());
+    }
+
+    #[gpui::test]
+    fn the_add_dialog_type_scale_tracks_the_window_rem_size(cx: &mut gpui::TestAppContext) {
+        let mut harness = providers_harness(cx);
+        harness
+            .visual
+            .update(|window, _| window.set_rem_size(px(16.0)));
+        harness.pump();
+        harness.click("open-add-provider");
+
+        let title = harness.visual.debug_bounds("add-provider-title").unwrap();
+        let label = harness
+            .visual
+            .debug_bounds("new-provider-id-label")
+            .unwrap();
+        let ratio = f32::from(title.size.height) / f32::from(label.size.height);
+        assert!(
+            ratio < 1.35,
+            "dialog title stays within the settings type scale"
+        );
+
+        harness.visual.update(|window, cx| {
+            window.set_rem_size(px(20.0));
+            cx.refresh_windows();
+        });
+        harness.pump();
+        let zoomed_title = harness.visual.debug_bounds("add-provider-title").unwrap();
+        let zoomed_label = harness
+            .visual
+            .debug_bounds("new-provider-id-label")
+            .unwrap();
+        assert!(zoomed_title.size.height > title.size.height);
+        assert!(zoomed_label.size.height > label.size.height);
+        let zoomed_ratio =
+            f32::from(zoomed_title.size.height) / f32::from(zoomed_label.size.height);
+        assert!((ratio - zoomed_ratio).abs() < 0.08);
+    }
+
+    #[gpui::test]
+    fn the_add_dialog_picks_the_api_dialect_from_a_dropdown(cx: &mut gpui::TestAppContext) {
+        let mut harness = providers_harness(cx);
+        harness
+            .visual
+            .update(|_window, cx| cx.set_reduce_motion(true));
+        harness.click("open-add-provider");
+
+        let selected = harness.page.update(&mut *harness.visual, |page, cx| {
+            page.new_provider_inputs
+                .get("defaultApi")
+                .map(|input| input.read(cx).text().to_string())
+        });
+        assert_eq!(selected.as_deref(), Some("openai-completions"));
+
+        harness.click("add-provider-api-dropdown");
+        harness.click("add-provider-api-option-anthropic-messages");
+        let selected = harness.page.update(&mut *harness.visual, |page, cx| {
+            page.new_provider_inputs
+                .get("defaultApi")
+                .map(|input| input.read(cx).text().to_string())
+        });
+        assert_eq!(selected.as_deref(), Some("anthropic-messages"));
+
+        harness.page.update(&mut *harness.visual, |page, cx| {
+            for (field, text) in [
+                ("id", "acme"),
+                ("name", "Acme Labs"),
+                ("baseUrl", "https://acme.example/v1"),
+            ] {
+                page.new_provider_inputs
+                    .get(field)
+                    .unwrap_or_else(|| panic!("the {field} field exists"))
+                    .clone()
+                    .update(cx, |input, cx| input.set_text(text, cx));
+            }
+        });
+        harness.click("save-custom-provider");
+        harness.pump();
+
+        let saves = harness.engine.custom_saves.lock().unwrap().clone();
+        assert_eq!(saves.len(), 1, "one SaveCustomProvider");
+        assert_eq!(saves[0]["defaultApi"], "anthropic-messages");
     }
 
     /// Fills the manual form and saves. Returns the fake's recorded calls.
