@@ -203,10 +203,13 @@ impl EventEmitter<ProvidersPageEvent> for ProvidersPage {}
 pub struct ProvidersPage {
     state: Entity<AppState>,
     providers: Loadable<Vec<Provider>>,
-    /// The provider the detail pane shows (the organization key). The pane
-    /// is persistent — selecting loads that provider's key, models, and
-    /// hidden list; there is no accordion to collapse anymore.
+    /// The provider the configure dialog acts on (the organization key).
+    /// Selecting loads that provider's key, models, and hidden list.
     selected: Option<String>,
+    /// The Configure dialog is open on `selected`.
+    configure_open: bool,
+    /// The Configure dialog card's focus — key dispatch (Escape) rides it.
+    configure_focus: gpui::FocusHandle,
     selected_variant: HashMap<String, String>,
     inputs: HashMap<String, Entity<ComposerInput>>,
     models: HashMap<String, Loadable<Vec<Model>>>,
@@ -279,140 +282,104 @@ fn configured_first(providers: &mut [Provider]) -> usize {
         .count()
 }
 
-fn provider_section(
-    theme: &Theme,
-    configured: bool,
-    separated: bool,
-    rows: Vec<AnyElement>,
-) -> AnyElement {
-    if rows.is_empty() {
-        return div().into_any_element();
-    }
-    let count = rows.len();
-    let (label, selector) = if configured {
-        (
-            t!("settings_providers_usage.providers.connected_label"),
-            "providers-configured",
-        )
-    } else {
-        (
-            t!("settings_providers_usage.providers.available_label"),
-            "providers-not-configured",
-        )
-    };
+/// One settings card: a hairline-bordered column of full-width rows, the
+/// page's grouped-list surface (the mockup's two rounded cards).
+fn provider_card(configured: bool, rows: Vec<AnyElement>, theme: &Theme) -> AnyElement {
     div()
-        .debug_selector(move || selector.into())
-        .mt(px(if separated { 24.0 } else { 4.0 }))
+        .debug_selector(move || {
+            if configured {
+                "providers-configured".into()
+            } else {
+                "providers-not-configured".into()
+            }
+        })
+        .w_full()
         .flex()
         .flex_col()
-        .gap(px(6.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .px(px(8.0))
-                .child(widgets::section_label(theme, label))
-                .child(
-                    div()
-                        .text_size(crate::typography::ui_rems(11.0))
-                        .text_color(theme.text_faint)
-                        .child(count.to_string()),
-                )
-                .child(div().flex_1().h(px(1.0)).bg(theme.border.opacity(0.6))),
-        )
-        .child(div().flex().flex_col().gap(px(2.0)).children(rows))
+        .rounded(px(Theme::PANEL_RADIUS))
+        .border_1()
+        .border_color(theme.border)
+        .bg(crate::theme::ink(0.02))
+        .overflow_hidden()
+        .children(rows)
         .into_any_element()
 }
 
-/// One sidebar row: the status dot, the provider's name, and its picker
-/// count (connected rows) or the plus affordance (available rows). The
-/// whole row selects; the selected one reads raised.
+/// One provider row: the 40px identity tile (brand mark, or a custom
+/// provider's monogram), the name, and the Configure affordance on the
+/// right. The whole row opens the provider's configure dialog.
 fn provider_row(
-    page: &ProvidersPage,
     index: usize,
     provider: &Provider,
-    selected: bool,
+    first: bool,
+    last: bool,
     theme: &Theme,
     cx: &mut Context<ProvidersPage>,
 ) -> AnyElement {
     let id = provider.id.to_string();
-    let dot = if provider.configured {
-        theme.success
-    } else {
-        theme.text_muted.opacity(0.4)
+    let brand_mark = match crate::pickers::provider_brand_icon(&provider.id) {
+        Some(mark) => mark.render(px(22.), theme.text),
+        None => crate::provider_logos::monogram(&provider.abbreviation, px(24.), theme)
+            .into_any_element(),
     };
-    // The sidebar counts what the picker holds for the provider's active
-    // variant; an available row shows the plus instead of a number.
-    let count = if provider.configured {
-        page.active_variant_id(&id)
-            .and_then(|variant| page.models.get(&variant))
-            .and_then(|models| models.ready())
-            .map(|models| models.len().to_string())
-    } else {
-        None
-    };
-    widgets::flat_row()
+    // The logo rides bare — no tile chrome (user request).
+    let tile = div()
+        .flex_none()
+        .w(px(40.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(brand_mark);
+    let configure_id = id.clone();
+    div()
         .id(("provider-row", index))
         .debug_selector(move || format!("provider-row-{index}"))
-        .cursor_pointer()
         .w_full()
-        .h(px(32.0))
-        .px(px(10.0))
-        .rounded(px(Theme::CONTROL_RADIUS))
-        .gap(px(10.0))
-        .when(selected, |row| row.bg(crate::theme::ink(0.05)))
-        .hover(|style| style.bg(crate::theme::ink(0.04)))
-        .on_click(cx.listener(move |page, _, _, cx| page.select(&id, cx)))
-        .child(div().size(px(6.0)).flex_none().rounded_full().bg(dot))
+        .h(px(64.0))
+        .px(px(16.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        // The first row skips its separator (the card's own border sits
+        // there) and the end rows carry the card's corner radius: the hover
+        // wash then follows the silhouette instead of relying on the
+        // card's clip, which gpui's hover paint can escape.
+        .when(first, |row| {
+            row.rounded_t(px(Theme::PANEL_RADIUS - 1.0)).border_t_0()
+        })
+        .when(last, |row| row.rounded_b(px(Theme::PANEL_RADIUS - 1.0)))
+        .when(!first, |row| row.border_t_1())
+        .border_color(theme.border)
+        .cursor_pointer()
+        .hover(|el| el.bg(crate::theme::ink(0.04)))
+        .on_click(cx.listener(move |page, _, _, cx| page.configure(&configure_id, cx)))
+        .child(tile)
+        .child(
+            widgets::row_title(theme, provider.name.clone())
+                .flex_1()
+                .min_w_0(),
+        )
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
+                .flex_none()
                 .text_size(crate::typography::ui_rems(13.0))
-                .text_color(theme.text)
-                .child(SharedString::from(provider.name.clone())),
-        )
-        .children(count.map(|count| {
-            div()
-                .flex_none()
-                .text_size(crate::typography::ui_rems(11.0))
-                .text_color(theme.text_faint)
-                .child(SharedString::from(count))
-        }))
-        .children((!provider.configured).then(|| {
-            crate::icons::icon(crate::icons::PLUS)
-                .size(px(12.0))
-                .flex_none()
                 .text_color(theme.text_muted)
-        }))
+                .child(t!("settings_providers_usage.providers.configure")),
+        )
         .into_any_element()
 }
 
-/// The sidebar's bottom row: re-read the provider catalog from the engine.
-fn refresh_catalog_row(theme: &Theme, cx: &mut Context<ProvidersPage>) -> AnyElement {
-    div()
-        .mt(px(18.0))
-        .child(
-            widgets::ghost_action(theme)
-                .id("refresh-provider-catalog")
-                .debug_selector(|| "refresh-provider-catalog".into())
-                .px(px(10.0))
-                .hover(|style| style.bg(crate::theme::ink(0.04)))
-                .on_click(cx.listener(|page, _, _, cx| {
-                    crate::pickers::bump_provider_catalog(cx);
-                    page.reload_models(cx);
-                    page.load(cx);
-                }))
-                .child(
-                    crate::icons::icon(crate::icons::REFRESH)
-                        .size(px(12.0))
-                        .text_color(theme.text_muted),
-                )
-                .child(t!("settings_providers_usage.providers.refresh_catalog")),
-        )
-        .into_any_element()
+/// Whether any dialog is stacked above the Configure dialog — its
+/// mask-close must yield to the upper card (a click in the record form
+/// reads as "outside" the card beneath it).
+fn stacked_dialog_open(page: &ProvidersPage) -> bool {
+    page.record_form.is_some()
+        || page.fetch_dialog.is_some()
+        || page.logo_dialog.is_some()
+        || page.add_dialog
+        || page.confirm_remove.is_some()
+        || page.confirm_reset_all
 }
 
 impl Render for ProvidersPage {
@@ -429,59 +396,54 @@ impl Render for ProvidersPage {
                 widgets::error_strip(&theme, error.clone()).into_any_element()
             }
             Loadable::Ready(_) => {
-                let selected = self.selected.clone();
-                let mut rows: Vec<AnyElement> = providers
+                let all: Vec<(usize, bool)> = providers
                     .iter()
                     .enumerate()
+                    .map(|(index, provider)| (index, provider.configured))
+                    .collect();
+                let configured_len = configured_count.min(all.len());
+                let configured: Vec<AnyElement> = providers
+                    .iter()
+                    .enumerate()
+                    .take(configured_len)
                     .map(|(index, provider)| {
-                        provider_row(
-                            self,
-                            index,
-                            provider,
-                            selected.as_deref() == Some(provider.id.as_str()),
-                            &theme,
-                            cx,
-                        )
+                        let first = index == 0;
+                        let last = index + 1 == configured_len;
+                        provider_row(index, provider, first, last, &theme, cx)
                     })
                     .collect();
-                let unconfigured = rows.split_off(configured_count.min(rows.len()));
-                let configured = rows;
-                let separated = !configured.is_empty();
-                let sidebar = div()
-                    .w(px(220.0))
-                    .flex_none()
+                let unconfigured: Vec<AnyElement> = providers
+                    .iter()
+                    .enumerate()
+                    .skip(configured_len)
+                    .map(|(index, provider)| {
+                        let first = index == configured_len;
+                        let last = index + 1 == all.len();
+                        provider_row(index, provider, first, last, &theme, cx)
+                    })
+                    .collect();
+                div()
+                    .mt(px(20.0))
                     .flex()
                     .flex_col()
-                    .child(provider_section(&theme, true, false, configured))
-                    .child(provider_section(&theme, false, separated, unconfigured))
-                    .child(refresh_catalog_row(&theme, cx));
-                // The detail pane shows the selection; the ids follow the
-                // grouped display order, so the index comes from the same
-                // enumeration the sidebar used.
-                let selected_index = providers
-                    .iter()
-                    .position(|provider| selected.as_deref() == Some(provider.id.as_str()));
-                let detail = match selected_index {
-                    Some(index) => provider_detail(self, index, &providers[index], &theme, cx),
-                    None => div()
-                        .flex_1()
-                        .min_w_0()
-                        .pt(px(48.0))
-                        .text_size(crate::typography::ui_rems(13.0))
-                        .text_color(theme.text_muted)
-                        .child(t!(
-                            "settings_providers_usage.providers.no_provider_selected"
-                        ))
-                        .into_any_element(),
-                };
-                div()
-                    .mt(px(18.0))
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(32.0))
-                    .child(sidebar)
-                    .child(detail)
+                    .gap(px(12.0))
+                    .child(widgets::section_label(
+                        &theme,
+                        t!("settings_providers_usage.providers.model_providers_label").into_owned(),
+                    ))
+                    .child(provider_card(true, configured, &theme))
+                    .child(
+                        widgets::section_label(
+                            &theme,
+                            t!("settings_providers_usage.providers.available_providers_label")
+                                .into_owned(),
+                        )
+                        .mt(px(12.0)),
+                    )
+                    .children(
+                        (!unconfigured.is_empty())
+                            .then(|| provider_card(false, unconfigured, &theme)),
+                    )
                     .into_any_element()
             }
         };
@@ -501,8 +463,58 @@ impl Render for ProvidersPage {
                                 None,
                             ))
                             .child(div().flex_1())
-                            .child(top_action_row(&theme, cx)),
-                    )
+                            // The header carries the page's two global
+                            // actions: the bordered Add provider and the
+                            // destructive reset (which must not live inside
+                            // the card it resets).
+                            .child({
+                                let hover_theme = theme.clone();
+                                let (danger, danger_muted) =
+                                    (theme.danger, theme.danger_muted);
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(action_button(&theme)
+                                        .id("open-add-provider")
+                                        .debug_selector(|| "open-add-provider".into())
+                                        .hover(move |style| {
+                                            widgets::ghost_hover(&hover_theme, style)
+                                        })
+                                        .on_click(cx.listener(|page, _, _, cx| {
+                                            page.open_add_dialog(cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    crate::icons::icon(crate::icons::PLUS)
+                                                        .size(px(13.0))
+                                                        .text_color(theme.text_muted),
+                                                )
+                                                .child(t!(
+                                                    "settings_providers_usage.providers.add_dialog.add_provider"
+                                                )),
+                                        ),
+                                    )
+                                    .child(widgets::ghost_action(&theme)
+                                        .id("reset-all-providers")
+                                        .debug_selector(|| "reset-all-providers".into())
+                                        .hover(move |style| {
+                                            style.bg(danger.opacity(0.10)).text_color(danger_muted)
+                                        })
+                                        .on_click(cx.listener(|page, _, _, cx| {
+                                            page.confirm_reset_all = true;
+                                            cx.notify();
+                                        }))
+                                        .child(t!(
+                                            "settings_providers_usage.providers.add_dialog.reset_all_providers"
+                                        )),
+                                    )
+                            }),
+                        )
                     .child(widgets::page_subtitle(
                         &theme,
                         t!("settings_providers_usage.providers.page_subtitle"),
@@ -510,74 +522,98 @@ impl Render for ProvidersPage {
                     .child(body),
             );
         // The page hosts its own deferred-layer modals (the appearance
-        // library's review dialog does the same).
+        // library's review dialog does the same). The Configure dialog sits
+        // at the bottom of the stack: the record form, fetch dialog, logo
+        // dialog, and confirm dialogs all open on top of it.
+        let mut overlays: Vec<AnyElement> = Vec::new();
+        if self.configure_open
+            && let Some(index) = providers
+                .iter()
+                .position(|provider| self.selected.as_deref() == Some(provider.id.as_str()))
+        {
+            // The card holds the window's focus so its key dispatch
+            // (Escape) fires; the pattern the rename dialog uses.
+            window.focus(&self.configure_focus, cx);
+            let card = popover::dialog_card(&theme)
+                .track_focus(&self.configure_focus)
+                .w(px(720.0))
+                .max_w_full()
+                .gap(px(16.0))
+                .on_mouse_down_out(cx.listener(|page, _, _, cx| {
+                    // A press inside a dialog stacked ABOVE this card is
+                    // still "outside" it — the stack, not the mask, decides
+                    // what closes.
+                    if page.record_api_menu.get().is_none() && !stacked_dialog_open(page) {
+                        page.close_configure(cx);
+                    }
+                }))
+                .on_key_down(cx.listener(|page, event: &gpui::KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        if page.record_api_menu.get().is_some() {
+                            page.close_record_api_menu(cx);
+                        } else {
+                            page.close_configure(cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(provider_detail(self, index, &providers[index], &theme, cx));
+            overlays.push(popover::modal(
+                "configure-provider-dialog",
+                window.viewport_size(),
+                card.into_any_element(),
+            ));
+        }
         if self.confirm_reset_all {
-            let card = reset_all_dialog(&theme, cx);
-            return div()
-                .child(page)
-                .child(popover::modal(
-                    "reset-all-providers-dialog",
-                    window.viewport_size(),
-                    card,
-                ))
-                .into_any_element();
+            overlays.push(popover::modal(
+                "reset-all-providers-dialog",
+                window.viewport_size(),
+                reset_all_dialog(&theme, cx),
+            ));
         }
         if let Some(confirm) = self.confirm_remove.as_ref() {
-            let card = remove_provider_dialog(confirm, &theme, cx);
-            return div()
-                .child(page)
-                .child(popover::modal(
-                    "remove-provider-dialog",
-                    window.viewport_size(),
-                    card,
-                ))
-                .into_any_element();
+            overlays.push(popover::modal(
+                "remove-provider-dialog",
+                window.viewport_size(),
+                remove_provider_dialog(confirm, &theme, cx),
+            ));
         }
         if let Some(dialog) = self.logo_dialog.as_ref() {
-            let card = logo_dialog(dialog, &theme, cx);
-            return div()
-                .child(page)
-                .child(popover::modal(
-                    "provider-logo-dialog",
-                    window.viewport_size(),
-                    card,
-                ))
-                .into_any_element();
+            overlays.push(popover::modal(
+                "provider-logo-dialog",
+                window.viewport_size(),
+                logo_dialog(dialog, &theme, cx),
+            ));
         }
         if self.add_dialog {
-            let card = add_provider_dialog(self, &theme, cx);
-            return div()
-                .child(page)
-                .child(popover::modal(
-                    "add-provider-dialog",
-                    window.viewport_size(),
-                    card,
-                ))
-                .into_any_element();
+            overlays.push(popover::modal(
+                "add-provider-dialog",
+                window.viewport_size(),
+                add_provider_dialog(self, &theme, cx),
+            ));
         }
         if self.record_form.is_some() {
-            let card = record_form_dialog(self, &theme, cx);
-            return div()
-                .child(page)
-                .child(popover::modal(
-                    "record-form-dialog",
-                    window.viewport_size(),
-                    card,
-                ))
-                .into_any_element();
+            overlays.push(popover::modal(
+                "record-form-dialog",
+                window.viewport_size(),
+                record_form_dialog(self, &theme, cx),
+            ));
         }
         if self.fetch_dialog.is_some() {
-            let card = fetch_models_dialog(self, &theme, cx);
-            return div()
-                .child(page)
-                .child(popover::modal(
-                    "fetch-models-dialog",
-                    window.viewport_size(),
-                    card,
-                ))
-                .into_any_element();
+            overlays.push(popover::modal(
+                "fetch-models-dialog",
+                window.viewport_size(),
+                fetch_models_dialog(self, &theme, cx),
+            ));
         }
-        page.into_any_element()
+        // The wrapper carries the outlet's full height: the page's own
+        // size_full (and with it the list's scroll region) collapses inside
+        // an auto-height parent.
+        div()
+            .size_full()
+            .child(page)
+            .children(overlays)
+            .into_any_element()
     }
 }
 
@@ -668,6 +704,8 @@ impl ProvidersPage {
             state,
             providers: Loadable::Idle,
             selected: None,
+            configure_open: false,
+            configure_focus: cx.focus_handle(),
             selected_variant: HashMap::new(),
             inputs: HashMap::new(),
             models: HashMap::new(),
@@ -748,6 +786,33 @@ mod tests {
         assert_eq!(configured_first(&mut rows), 2);
         let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids, ["ready-a", "ready-b", "plain-a", "plain-b"]);
+    }
+
+    /// A row's click opens the Configure dialog on that provider — the
+    /// detail renders inside it, and Escape retires it.
+    #[gpui::test]
+    fn a_provider_row_opens_its_configure_dialog(cx: &mut gpui::TestAppContext) {
+        let mut harness = providers_harness(cx);
+        harness
+            .visual
+            .update(|_window, cx| cx.set_reduce_motion(true));
+        harness.click("provider-row-0");
+
+        let open = harness
+            .page
+            .update(&mut *harness.visual, |page, _| page.configure_open);
+        assert!(open, "the row opens the configure dialog");
+        assert!(
+            harness.visual.debug_bounds("test-provider").is_some(),
+            "the detail renders inside the dialog"
+        );
+
+        harness.visual.simulate_keystrokes("escape");
+        harness.pump();
+        let open = harness
+            .page
+            .update(&mut *harness.visual, |page, _| page.configure_open);
+        assert!(!open, "escape closes the dialog");
     }
 
     #[gpui::test]

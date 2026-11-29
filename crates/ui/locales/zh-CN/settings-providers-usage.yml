@@ -146,12 +146,12 @@ settings_providers_usage:
       zh-CN: 已配置
     status_not_configured:
       zh-CN: 未配置
-    connected_label:
-      zh-CN: 已连接
-    available_label:
-      zh-CN: 可添加
-    refresh_catalog:
-      zh-CN: 刷新目录
+    model_providers_label:
+      zh-CN: 模型提供商
+    available_providers_label:
+      zh-CN: 可用提供商
+    configure:
+      zh-CN: 配置
     models_in_picker:
       zh-CN: 选择器中 %{picker_count} / %{total}
     not_in_picker:
@@ -172,8 +172,6 @@ settings_providers_usage:
       zh-CN: 输入
     col_picker:
       zh-CN: 选择器
-    no_provider_selected:
-      zh-CN: 选择一个提供商进行配置
     save:
       zh-CN: 保存
     test:

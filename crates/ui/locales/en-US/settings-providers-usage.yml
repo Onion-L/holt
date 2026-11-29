@@ -141,17 +141,17 @@ settings_providers_usage:
     page_title:
       en-US: Providers
     page_subtitle:
-      en-US: "Configure API keys for the providers Holt can use. Organizations with several endpoints are configured per endpoint."
+      en-US: Coding providers and accounts on this device.
     status_configured:
       en-US: Configured
     status_not_configured:
       en-US: Not configured
-    connected_label:
-      en-US: Connected
-    available_label:
-      en-US: Available
-    refresh_catalog:
-      en-US: Refresh catalog
+    model_providers_label:
+      en-US: Model providers
+    available_providers_label:
+      en-US: Available providers
+    configure:
+      en-US: Configure
     models_in_picker:
       en-US: "%{picker_count} of %{total} in picker"
     not_in_picker:
@@ -172,8 +172,6 @@ settings_providers_usage:
       en-US: Input
     col_picker:
       en-US: Picker
-    no_provider_selected:
-      en-US: Select a provider to configure
     save:
       en-US: Save
     test:

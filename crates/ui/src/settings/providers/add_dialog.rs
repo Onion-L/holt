@@ -30,53 +30,6 @@ pub(super) fn new_provider_fields() -> [(&'static str, Cow<'static, str>); 5] {
     ]
 }
 
-/// The header's right-side actions: the manual Add Provider button next to
-/// the global reset ghost button; the reset opens the confirm dialog.
-pub(super) fn top_action_row(theme: &Theme, cx: &mut Context<ProvidersPage>) -> AnyElement {
-    let danger = theme.danger;
-    let danger_muted = theme.danger_muted;
-    let hover_theme = theme.clone();
-    div()
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .child(
-            action_button(theme)
-                .id("open-add-provider")
-                .debug_selector(|| "open-add-provider".into())
-                .hover(move |style| widgets::ghost_hover(&hover_theme, style))
-                .on_click(cx.listener(|page, _, _, cx| page.open_add_dialog(cx)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            crate::icons::icon(crate::icons::PLUS)
-                                .size(px(13.0))
-                                .text_color(theme.text_muted),
-                        )
-                        .child(t!(
-                            "settings_providers_usage.providers.add_dialog.add_provider"
-                        )),
-                ),
-        )
-        .child(
-            widgets::ghost_action(theme)
-                .id("reset-all-providers")
-                .debug_selector(|| "reset-all-providers".into())
-                .hover(move |style| style.bg(danger.opacity(0.10)).text_color(danger_muted))
-                .on_click(cx.listener(|page, _, _, cx| {
-                    page.confirm_reset_all = true;
-                    cx.notify();
-                }))
-                .child(t!(
-                    "settings_providers_usage.providers.add_dialog.reset_all_providers"
-                )),
-        )
-        .into_any_element()
-}
-
 /// The Add Provider dialog: a grouped definition form with a separate
 /// action bar. Rendered through `popover::modal` from the page.
 pub(super) fn add_provider_dialog(

@@ -1166,29 +1166,6 @@ pub(super) fn hidden_section(
     )
 }
 impl ProvidersPage {
-    /// Refresh catalog clicked: drop every cached model list (cancelling the
-    /// reads in flight) so the sidebar counts and the open pane re-read the
-    /// engine's current catalog.
-    pub(super) fn reload_models(&mut self, cx: &mut Context<Self>) {
-        self.models.clear();
-        self.model_tasks = HashMap::new();
-        let rows = self.providers.ready().cloned().unwrap_or_default();
-        for row in rows.iter().filter(|row| row.configured) {
-            let org_id = row.id.to_string();
-            if let Some(variant_id) = self.active_variant_id(&org_id) {
-                self.load_models(&variant_id, true, cx);
-            }
-        }
-        let Some(variant_id) = self
-            .selected
-            .clone()
-            .and_then(|org| self.active_variant_id(&org))
-        else {
-            return;
-        };
-        self.load_hidden(&variant_id, true, cx);
-    }
-
     pub(super) fn load(&mut self, cx: &mut Context<Self>) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
@@ -1213,26 +1190,7 @@ impl ProvidersPage {
                 if let Some(rows) = page.providers.ready() {
                     crate::provider_logos::sync(rows, cx);
                 }
-                // The sidebar counts a connected provider by its picker rows:
-                // every configured provider's active variant lists up front.
-                if let Some(rows) = page.providers.ready().cloned() {
-                    for row in rows.iter().filter(|row| row.configured) {
-                        let org_id = row.id.to_string();
-                        if let Some(variant_id) = page.active_variant_id(&org_id) {
-                            page.load_models(&variant_id, false, cx);
-                        }
-                    }
-                }
                 page.apply_focus(cx);
-                // Nothing selected yet: land on the first connected provider
-                // so the detail pane is never an empty half.
-                if page.selected.is_none()
-                    && let Some(rows) = page.providers.ready()
-                    && let Some(first) = rows.iter().find(|row| row.configured)
-                {
-                    let org_id = first.id.to_string();
-                    page.select(&org_id, cx);
-                }
                 cx.notify();
             })
             .ok();
@@ -1270,9 +1228,7 @@ impl ProvidersPage {
         {
             self.selected_variant.insert(org_id.clone(), provider_id);
         }
-        if self.selected.as_deref() != Some(org_id.as_str()) {
-            self.select(&org_id, cx);
-        }
+        self.configure(&org_id, cx);
     }
 
     /// The concrete provider the expanded card acts on: the remembered pick
@@ -1360,9 +1316,27 @@ impl ProvidersPage {
         cx.notify();
     }
 
-    /// Select the provider the detail pane shows: its active variant's key,
-    /// models, and hidden list all load here. Re-selecting the shown
-    /// provider is a no-op — the pane is stateful, unlike the old accordion.
+    /// A row's Configure: open the dialog on that provider and load its
+    /// key, models, and hidden list.
+    pub(super) fn configure(&mut self, org_id: &str, cx: &mut Context<Self>) {
+        self.select(org_id, cx);
+        self.configure_open = true;
+        cx.notify();
+    }
+
+    /// The Configure dialog closed: its transients (armed reset, record
+    /// form draft) retire with it and the key re-masks.
+    pub(super) fn close_configure(&mut self, cx: &mut Context<Self>) {
+        self.configure_open = false;
+        self.conceal_keys(cx);
+        self.close_panel_forms();
+        cx.notify();
+    }
+
+    /// Select the provider the configure dialog acts on: its active
+    /// variant's key, models, and hidden list all load here. Re-selecting
+    /// the shown provider re-runs the reads (the reveal fills only an
+    /// untouched input).
     pub(super) fn select(&mut self, org_id: &str, cx: &mut Context<Self>) {
         let switching = self.selected.as_deref() != Some(org_id);
         self.selected = Some(org_id.to_string());
