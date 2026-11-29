@@ -47,14 +47,21 @@ pub(super) struct ChatRowDrag {
 
 /// Live sidebar reorder: the dragged chat and the insertion slot
 /// (`0..=rows`) under the pointer — `None` while it is off the list.
+/// One rendered row's drag geometry: (chat id, content y, pinned, group key
+/// — `None` = the pinned flat section).
+pub(super) type SidebarDragGeometry = std::rc::Rc<Vec<(String, f32, bool, Option<String>)>>;
+
 pub(super) struct SidebarRowDragState {
     chat_id: String,
+    /// Insertion slot within the dragged row's OWN group (`0..=rows`) —
+    /// reordering is a within-group move by contract.
     slot: Option<usize>,
     /// Last drag-move position: the edge autoscroll re-reads it each tick,
     /// since a pointer held still at the edge sends no further moves.
     pointer: Point<Pixels>,
-    /// (chat id, height, pinned) per row as last rendered.
-    rows: std::rc::Rc<Vec<(String, f32, bool)>>,
+    /// (chat id, pinned) per rendered row, in on-screen order — the group
+    /// the row belongs to rides the geometry map.
+    rows: std::rc::Rc<Vec<String>>,
     /// Pending edge-autoscroll tick; dropped (cancelled) with the drag.
     scroll_task: Option<Task<()>>,
 }
@@ -85,7 +92,7 @@ impl Render for ChatRowGhost {
 }
 
 /// Top padding above the first sidebar row; drop math measures from below it.
-const SIDEBAR_LIST_TOP_INSET: f32 = 4.0;
+pub(super) const SIDEBAR_LIST_TOP_INSET: f32 = 4.0;
 
 /// Insertion slot (`0..=heights.len()`) for a pointer `y` px below the list's
 /// first row: the first row whose midpoint sits below the pointer.
@@ -98,6 +105,17 @@ pub fn row_drop_slot(heights: &[f32], gap: f32, y: f32) -> usize {
         top += height + gap;
     }
     heights.len()
+}
+
+/// A rendered row's group key (`None` = the pinned flat section).
+fn drag_group_of(
+    geometry: &[(String, f32, bool, Option<String>)],
+    chat_id: &str,
+) -> Option<String> {
+    geometry
+        .iter()
+        .find(|(id, _, _, _)| id == chat_id)
+        .and_then(|(_, _, _, group)| group.clone())
 }
 
 /// Move `chat_id` to insertion `slot` of the on-screen `visible` list and
@@ -942,35 +960,36 @@ impl Shell {
         }
         // (chat id, height, pinned) per row, top to bottom — the drop math's
         // geometry, and pinned rows only reorder among themselves.
-        let drag_rows: std::rc::Rc<Vec<(String, f32, bool)>> = {
-            let state = self.state.read(cx);
-            std::rc::Rc::new(
-                keyed
-                    .iter()
-                    .filter_map(|(key, height, _)| {
-                        let id = key.strip_prefix("c:")?;
-                        let pinned = state.chat_row(id).is_some_and(|chat| chat.pinned);
-                        Some((id.to_string(), *height, pinned))
-                    })
-                    .collect(),
-            )
-        };
+        // Drag geometry from the last render: (chat id, content y, pinned,
+        // group key) in on-screen order. The drop math is group-local — a
+        // session reorders only within its own space group.
+        let geometry = self.sidebar_drag_geometry.clone().unwrap_or_default();
+        let drag_rows: std::rc::Rc<Vec<String>> =
+            std::rc::Rc::new(geometry.iter().map(|(id, _, _, _)| id.clone()).collect());
         let dragging = self
             .sidebar_drag
             .as_ref()
             .map(|d| format!("c:{}", d.chat_id));
-        // The insertion line's y, hidden on slots that would leave the row
-        // where it is.
+        // The insertion line's y — inside the dragged row's own group, and
+        // hidden on slots that would leave the row where it is.
         let drop_line_y = self.sidebar_drag.as_ref().and_then(|drag| {
             let slot = drag.slot?;
-            let from = drag_rows
+            let group_rows: Vec<&(String, f32, bool, Option<String>)> = geometry
                 .iter()
-                .position(|(id, _, _)| *id == drag.chat_id)?;
+                .filter(|row| row.3 == drag_group_of(&geometry, &drag.chat_id))
+                .collect();
+            let from = group_rows
+                .iter()
+                .position(|(id, _, _, _)| id == &drag.chat_id)?;
             if slot == from || slot == from + 1 {
                 return None;
             }
-            let above: f32 = drag_rows[..slot].iter().map(|(_, h, _)| h).sum();
-            Some(above + SIDEBAR_LIST_GAP * slot as f32 - SIDEBAR_LIST_GAP / 2.0)
+            let y = if slot < group_rows.len() {
+                group_rows[slot].1
+            } else {
+                group_rows.last()?.1 + CHAT_ROW_HEIGHT
+            };
+            Some(y - 1.0)
         });
 
         // Resort glide (§1.6 View Transitions parity): when the ORDER of a live
@@ -1181,19 +1200,24 @@ impl Shell {
         let slot = bounds
             .contains(&drag.pointer)
             .then(|| {
-                let pinned = drag.rows.iter().find(|(id, _, _)| *id == drag.chat_id)?.2;
+                // The dragged row's own group, in on-screen order: the
+                // insertion slot is group-local, measured from the group's
+                // first row.
+                let geometry = self.sidebar_drag_geometry.as_ref()?;
+                let group = drag_group_of(geometry, &drag.chat_id)?;
+                let group_rows: Vec<&(String, f32, bool, Option<String>)> = geometry
+                    .iter()
+                    .filter(|row| row.3.as_deref() == Some(group.as_str()))
+                    .collect();
+
                 let y = f32::from(drag.pointer.y)
                     - f32::from(bounds.top())
                     - offset_y
                     - SIDEBAR_LIST_TOP_INSET;
-                let heights: Vec<f32> = drag.rows.iter().map(|(_, h, _)| *h).collect();
-                let pinned_count = drag.rows.iter().take_while(|row| row.2).count();
-                let (lo, hi) = if pinned {
-                    (0, pinned_count)
-                } else {
-                    (pinned_count, drag.rows.len())
-                };
-                Some(row_drop_slot(&heights, SIDEBAR_LIST_GAP, y).clamp(lo, hi))
+                let local_y = y - group_rows.first()?.1;
+                let heights: Vec<f32> = group_rows.iter().map(|row| row.1).collect();
+                let slot = row_drop_slot(&heights, SIDEBAR_LIST_GAP, local_y);
+                Some(slot.min(group_rows.len()))
             })
             .flatten();
         if drag.slot != slot {
@@ -1255,15 +1279,35 @@ impl Shell {
 
     /// Commit a session-row drop: the on-screen move lands in the stored
     /// manual order, and the sidebar switches to Manual sort.
+    /// Commit a session-row drop: the move applies within the dragged row's
+    /// own group, and the stored manual order is the whole on-screen
+    /// sequence with that group's ids replaced — Manual sort then renders
+    /// exactly what the drop line showed.
     fn drop_sidebar_row(&mut self, chat_id: &str, slot: usize, cx: &mut Context<Self>) {
-        let Some(order) = reorder_manual(
-            self.sidebar_order_for(None, cx),
-            self.sidebar_visible_order(cx),
-            chat_id,
-            slot,
-        ) else {
+        let Some(geometry) = self.sidebar_drag_geometry.clone() else {
             return;
         };
+        let group = drag_group_of(&geometry, chat_id);
+        let group_ids: Vec<String> = geometry
+            .iter()
+            .filter(|row| row.3 == group)
+            .map(|(id, _, _, _)| id.clone())
+            .collect();
+        let Some(new_group) = reorder_manual(group_ids.clone(), group_ids.clone(), chat_id, slot)
+        else {
+            return;
+        };
+        let mut next = new_group.into_iter();
+        let order: Vec<String> = geometry
+            .iter()
+            .map(|(id, _, _, row_group)| {
+                if *row_group == group {
+                    next.next().unwrap_or_else(|| id.clone())
+                } else {
+                    id.clone()
+                }
+            })
+            .collect();
         self.settings.sidebar_order = order;
         self.settings.sidebar_sort = SidebarSort::Manual;
         self.schedule_save(cx);

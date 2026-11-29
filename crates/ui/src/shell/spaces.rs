@@ -1313,8 +1313,14 @@ impl Shell {
         // chip always names the key that opens its row.
         let mut slot = 0usize;
         let mut rendered = Vec::new();
+        // Drag geometry: each visible row's content y (from the list's top
+        // inset), pinned flag, and group key — the drop math reads it instead
+        // of assuming a flat list, since group chrome offsets the rows.
+        let mut drag_cursor = SIDEBAR_LIST_TOP_INSET;
+        let mut drag_geometry: Vec<(String, f32, bool, Option<String>)> = Vec::new();
         for (group, rows) in groups {
             let mut rendered_rows = Vec::with_capacity(rows.len());
+            let mut row_ids: Vec<(String, bool)> = Vec::with_capacity(rows.len());
             for row in rows {
                 let ActiveChatRow {
                     status,
@@ -1365,9 +1371,14 @@ impl Shell {
                         cx,
                     );
                 rendered_rows.push((format!("c:{}", chat.id), height, element));
+                row_ids.push((chat.id.clone(), chat.pinned));
             }
 
             let Some((key, label)) = group else {
+                for (id, pinned) in &row_ids {
+                    drag_geometry.push((id.clone(), drag_cursor, *pinned, None));
+                    drag_cursor += CHAT_ROW_HEIGHT + SIDEBAR_LIST_GAP;
+                }
                 rendered.extend(rendered_rows);
                 continue;
             };
@@ -1467,6 +1478,18 @@ impl Shell {
             );
             let height =
                 SIDEBAR_DISCLOSURE_SECTION_HEIGHT + if collapsed { 0.0 } else { body_height };
+            if !collapsed {
+                // Rows sit under the group's header, offset by its chrome.
+                let mut row_y = drag_cursor
+                    + SIDEBAR_SECTION_GAP
+                    + SIDEBAR_DISCLOSURE_HEADER_HEIGHT
+                    + SIDEBAR_DISCLOSURE_BODY_INSET;
+                for (id, pinned) in &row_ids {
+                    drag_geometry.push((id.clone(), row_y, *pinned, Some(key.clone())));
+                    row_y += CHAT_ROW_HEIGHT + SIDEBAR_LIST_GAP;
+                }
+            }
+            drag_cursor += height + SIDEBAR_LIST_GAP;
             let element = div()
                 .w_full()
                 .flex()
@@ -1477,6 +1500,7 @@ impl Shell {
                 .into_any_element();
             rendered.push((format!("g:{collapse_key}"), height, element));
         }
+        self.sidebar_drag_geometry = Some(std::rc::Rc::new(drag_geometry));
         rendered
     }
 

@@ -577,6 +577,10 @@ pub struct Shell {
     resort_epoch: usize,
     /// In-flight session-row drag (sidebar manual reorder).
     sidebar_drag: Option<SidebarRowDragState>,
+    /// Each rendered session row's (chat id, content y, pinned, group key) —
+    /// the drag slot math reads it instead of assuming a flat list (rows now
+    /// live inside space groups whose chrome offsets the rows).
+    sidebar_drag_geometry: Option<chat_list::SidebarDragGeometry>,
     /// Delayed, row-anchored identity card for the hovered session.
     session_row_hover: SessionRowHover,
     /// Last observed `window.is_window_active()` — rising edge fires a
@@ -942,6 +946,7 @@ impl Shell {
             sidebar_new_keys: std::collections::HashSet::new(),
             resort_epoch: 0,
             sidebar_drag: None,
+            sidebar_drag_geometry: None,
             session_row_hover: SessionRowHover::default(),
             was_window_active: false,
             debug_dialog,
