@@ -24,9 +24,11 @@ pub fn page_column() -> gpui::Div {
         .w_full()
         .max_w(px(960.0))
         .mx_auto()
-        .px(px(24.0))
-        .pt(px(32.0))
-        .pb(px(64.0))
+        // Tight edge-to-edge margins (user request): the wide settings
+        // column read as padded float, not a page.
+        .px(px(8.0))
+        .pt(px(12.0))
+        .pb(px(32.0))
         .flex()
         .flex_col()
 }
