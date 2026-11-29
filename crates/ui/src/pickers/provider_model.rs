@@ -1066,6 +1066,8 @@ mod tests {
             custom: false,
             context_window: None,
             image_capability: holt_proto::ImageCapability::Unknown,
+            max_output_tokens: None,
+            cost: None,
         }
     }
 

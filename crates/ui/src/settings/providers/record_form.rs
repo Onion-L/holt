@@ -1051,7 +1051,7 @@ fn thousands(value: u64) -> String {
 }
 
 /// A price as the catalog states it: `2.5`, not `2.50` nor `2.5000001`.
-fn price_text(value: f64) -> String {
+pub(super) fn price_text(value: f64) -> String {
     format!("{value}")
 }
 
@@ -3490,7 +3490,7 @@ mod tests {
         page.update(visual, |page, cx| page.focus_provider("gw".into(), cx));
         settle(runtime, visual, |visual| {
             page.update(&mut *visual, |page, _| {
-                page.expanded.as_deref() == Some("gw")
+                page.selected.as_deref() == Some("gw")
             })
         });
         body(visual, &page);

@@ -58,10 +58,19 @@ impl ProviderAdapter {
         let mut rows: Vec<HoltProvider> = Vec::new();
         let mut row_index: HashMap<String, usize> = HashMap::new();
         for provider in eligible_providers(&self.catalog) {
+            // The variant's endpoint and dialect (the settings detail
+            // header's subtitle and dialect line) ride the same lookup the
+            // probe uses, so what the page shows is what a Test would hit.
+            let (base_url, api) = self
+                .transport_target(&provider.id)
+                .map(|(base_url, api)| (Some(base_url), Some(api)))
+                .unwrap_or((None, None));
             let variant = ProviderVariant {
                 id: ProviderId(provider.id.clone()),
                 name: provider.name.clone(),
                 configured: configured.contains(&provider.id),
+                base_url,
+                api,
             };
             let org_key = provider
                 .organization_id
@@ -96,6 +105,11 @@ impl ProviderAdapter {
                 continue;
             }
             let configured = configured.contains(&provider.id);
+            // A custom definition always knows its own endpoint and dialect.
+            let (base_url, api) = (
+                Some(provider.base_url.clone()),
+                Some(provider.default_api.clone()),
+            );
             rows.push(HoltProvider {
                 id: ProviderId(provider.id.clone()),
                 name: provider.name.clone(),
@@ -105,6 +119,8 @@ impl ProviderAdapter {
                     id: ProviderId(provider.id.clone()),
                     name: provider.name.clone(),
                     configured,
+                    base_url,
+                    api,
                 }],
                 custom: true,
                 logo: self.settings.custom_provider_logo(&provider.id),
@@ -679,6 +695,22 @@ fn project_models(
                 holt_proto::ImageCapability::Supported
             } else {
                 holt_proto::ImageCapability::Unsupported
+            },
+            // The max output and the headline rates follow the window's
+            // rule: the opaque template's values are guesses, the record's
+            // or the catalog entry's are the row's own.
+            max_output_tokens: if opaque_ids.contains(&model.id) {
+                None
+            } else {
+                Some(model.max_tokens)
+            },
+            cost: if opaque_ids.contains(&model.id) {
+                None
+            } else {
+                Some(holt_proto::ModelCostSummary {
+                    input: model.cost.rates.input.0,
+                    output: model.cost.rates.output.0,
+                })
             },
         });
     }

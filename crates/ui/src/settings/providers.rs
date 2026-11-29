@@ -17,14 +17,13 @@ use gpui::{
     AnyElement, Context, Entity, EventEmitter, IntoElement, Render, SharedString, Task, Window,
     div, prelude::*, px,
 };
-use holt_proto::{Model, Provider};
+use holt_proto::{ImageCapability, Model, ModelCostSummary, Provider};
 use holt_rpc::methods;
 use serde::Deserialize;
 
 use crate::{
     composer::ComposerInput,
     i18n::t,
-    motion::{self, AnimationExt as _},
     popover::{self, Loadable, Popup},
     settings::widgets,
     state::AppState,
@@ -204,23 +203,22 @@ impl EventEmitter<ProvidersPageEvent> for ProvidersPage {}
 pub struct ProvidersPage {
     state: Entity<AppState>,
     providers: Loadable<Vec<Provider>>,
-    expanded: Option<String>,
-    collapsing: Option<String>,
-    panel_epochs: HashMap<String, u64>,
-    /// Per-organization selected variant (concrete provider id); falls back
-    /// to the first variant when unset.
+    /// The provider the detail pane shows (the organization key). The pane
+    /// is persistent — selecting loads that provider's key, models, and
+    /// hidden list; there is no accordion to collapse anymore.
+    selected: Option<String>,
     selected_variant: HashMap<String, String>,
     inputs: HashMap<String, Entity<ComposerInput>>,
     models: HashMap<String, Loadable<Vec<Model>>>,
     model_tasks: HashMap<String, Task<()>>,
-    /// Per-variant reveal tasks: the panel expansion fires the reveal and
-    /// the hidden-models fetch together, and both used to share the page
-    /// task slot — the second spawn cancelled the first, so a stored key
-    /// never filled its input on a first expansion.
+    /// Per-variant reveal tasks: selection fires the reveal and the
+    /// model-list fetch together, and both used to share the page task
+    /// slot — the second spawn cancelled the first, so a stored key never
+    /// filled its input on a first selection.
     key_tasks: HashMap<String, Task<()>>,
     /// Variants whose API-key input is currently unmasked; everything starts
-    /// masked on every expansion and re-masks when the panel collapses or the
-    /// page is left.
+    /// masked on every selection and re-masks when the selection switches or
+    /// the page is left.
     revealed: HashSet<String>,
     /// The Add Provider dialog (the manual form) is open.
     add_dialog: bool,
@@ -250,18 +248,16 @@ pub struct ProvidersPage {
     /// The engine's registered API dialects (the dropdown's options),
     /// loaded once per page.
     api_dialects: Loadable<Vec<String>>,
-    /// Hidden rows per variant, loaded beside the model list.
+    /// Hidden rows per variant, loaded beside the model list; the detail
+    /// pane shows them as its Not-in-picker section.
     hidden: HashMap<String, Loadable<Vec<HiddenModel>>>,
-    /// Variants whose Hidden block is expanded; it starts collapsed on
-    /// every panel expansion (like the masked key).
-    hidden_expanded: HashSet<String>,
     /// Two-step per-provider reset confirmation: the first click arms, the
     /// second executes. The GLOBAL reset rides a confirm dialog instead
     /// (`confirm_reset_all`) — the armed-button copy never fit the row.
     armed_reset: Option<String>,
     /// The remove-custom-provider confirm dialog.
     confirm_remove: Option<RemoveConfirm>,
-    /// The logo dialog of an expanded custom provider.
+    /// The logo dialog of the selected custom provider.
     logo_dialog: Option<LogoDialog>,
     /// The global reset's confirm dialog is open.
     confirm_reset_all: bool,
@@ -270,7 +266,6 @@ pub struct ProvidersPage {
     /// pencil (which spawns into `task`) does not cancel a listing already on
     /// its way.
     probe_task: Option<Task<()>>,
-    collapse_task: Option<Task<()>>,
     /// A provider to open on once the list loads ("Open in Settings" on a
     /// written proposal card).
     focus: Option<String>,
@@ -296,21 +291,21 @@ fn provider_section(
     let count = rows.len();
     let (label, selector) = if configured {
         (
-            t!("settings_providers_usage.providers.status_configured"),
+            t!("settings_providers_usage.providers.connected_label"),
             "providers-configured",
         )
     } else {
         (
-            t!("settings_providers_usage.providers.status_not_configured"),
+            t!("settings_providers_usage.providers.available_label"),
             "providers-not-configured",
         )
     };
     div()
         .debug_selector(move || selector.into())
-        .mt(px(if separated { 24.0 } else { 18.0 }))
+        .mt(px(if separated { 24.0 } else { 4.0 }))
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .child(
             div()
                 .flex()
@@ -330,375 +325,101 @@ fn provider_section(
         .into_any_element()
 }
 
+/// One sidebar row: the status dot, the provider's name, and its picker
+/// count (connected rows) or the plus affordance (available rows). The
+/// whole row selects; the selected one reads raised.
+fn provider_row(
+    page: &ProvidersPage,
+    index: usize,
+    provider: &Provider,
+    selected: bool,
+    theme: &Theme,
+    cx: &mut Context<ProvidersPage>,
+) -> AnyElement {
+    let id = provider.id.to_string();
+    let dot = if provider.configured {
+        theme.success
+    } else {
+        theme.text_muted.opacity(0.4)
+    };
+    // The sidebar counts what the picker holds for the provider's active
+    // variant; an available row shows the plus instead of a number.
+    let count = if provider.configured {
+        page.active_variant_id(&id)
+            .and_then(|variant| page.models.get(&variant))
+            .and_then(|models| models.ready())
+            .map(|models| models.len().to_string())
+    } else {
+        None
+    };
+    widgets::flat_row()
+        .id(("provider-row", index))
+        .debug_selector(move || format!("provider-row-{index}"))
+        .cursor_pointer()
+        .w_full()
+        .h(px(32.0))
+        .px(px(10.0))
+        .rounded(px(Theme::CONTROL_RADIUS))
+        .gap(px(10.0))
+        .when(selected, |row| row.bg(crate::theme::ink(0.05)))
+        .hover(|style| style.bg(crate::theme::ink(0.04)))
+        .on_click(cx.listener(move |page, _, _, cx| page.select(&id, cx)))
+        .child(div().size(px(6.0)).flex_none().rounded_full().bg(dot))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(crate::typography::ui_rems(13.0))
+                .text_color(theme.text)
+                .child(SharedString::from(provider.name.clone())),
+        )
+        .children(count.map(|count| {
+            div()
+                .flex_none()
+                .text_size(crate::typography::ui_rems(11.0))
+                .text_color(theme.text_faint)
+                .child(SharedString::from(count))
+        }))
+        .children((!provider.configured).then(|| {
+            crate::icons::icon(crate::icons::PLUS)
+                .size(px(12.0))
+                .flex_none()
+                .text_color(theme.text_muted)
+        }))
+        .into_any_element()
+}
+
+/// The sidebar's bottom row: re-read the provider catalog from the engine.
+fn refresh_catalog_row(theme: &Theme, cx: &mut Context<ProvidersPage>) -> AnyElement {
+    div()
+        .mt(px(18.0))
+        .child(
+            widgets::ghost_action(theme)
+                .id("refresh-provider-catalog")
+                .debug_selector(|| "refresh-provider-catalog".into())
+                .px(px(10.0))
+                .hover(|style| style.bg(crate::theme::ink(0.04)))
+                .on_click(cx.listener(|page, _, _, cx| {
+                    crate::pickers::bump_provider_catalog(cx);
+                    page.reload_models(cx);
+                    page.load(cx);
+                }))
+                .child(
+                    crate::icons::icon(crate::icons::REFRESH)
+                        .size(px(12.0))
+                        .text_color(theme.text_muted),
+                )
+                .child(t!("settings_providers_usage.providers.refresh_catalog")),
+        )
+        .into_any_element()
+}
+
 impl Render for ProvidersPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         let mut providers = self.providers.ready().cloned().unwrap_or_default();
         let configured_count = configured_first(&mut providers);
-        let rows = providers
-            .into_iter()
-            .enumerate()
-            // Element ids follow the grouped display order.
-            .map(|(index, provider)| {
-                let id = provider.id.to_string();
-                let brand_mark = match crate::pickers::provider_brand_icon(&provider.id) {
-                    Some(mark) => mark.render(px(22.), theme.text),
-                    // A custom provider without a logo: its monogram tile.
-                    None => {
-                        crate::provider_logos::monogram(&provider.abbreviation, px(26.), &theme)
-                            .into_any_element()
-                    }
-                };
-                let expanded = self.expanded.as_deref() == Some(id.as_str());
-                let collapsing = self.collapsing.as_deref() == Some(id.as_str());
-                let panel_mounted = expanded || collapsing;
-                let status = if provider.configured {
-                    t!("settings_providers_usage.providers.status_configured")
-                } else {
-                    t!("settings_providers_usage.providers.status_not_configured")
-                };
-                let controls: Option<AnyElement> = panel_mounted.then(|| {
-                    let variant_id = self.active_variant_id(&id).unwrap_or_else(|| id.clone());
-                    let input = self.inputs.get(&variant_id).cloned();
-                    let models = self
-                        .models
-                        .get(&variant_id)
-                        .cloned()
-                        .unwrap_or(Loadable::Idle);
-                    let hidden = self
-                        .hidden
-                        .get(&variant_id)
-                        .cloned()
-                        .unwrap_or(Loadable::Idle);
-                    let hidden_count = hidden.ready().map(|rows| rows.len()).unwrap_or(0);
-                    let hidden_expanded = self.hidden_expanded.contains(&variant_id);
-                    let revealed = self.revealed.contains(&variant_id);
-                    let probe = self.probes.get(&variant_id);
-                    let panel_height = provider_controls_height(
-                        &models,
-                        hidden_count,
-                        hidden_expanded,
-                        provider.variants.len() > 1,
-                        probe.is_some(),
-                    );
-                    let panel_epoch = self.panel_epochs.get(&id).copied().unwrap_or_default();
-                    let save_id = variant_id.clone();
-                    let remove_id = variant_id.clone();
-                    let model_count = models.ready().map(|models| models.len());
-                    let danger = theme.danger;
-                    let danger_muted = theme.danger_muted;
-                    let model_list =
-                        provider_model_list(index, &variant_id, models, &theme, cx.entity(), cx);
-                    let hidden_list =
-                        hidden_rows(index, &variant_id, hidden, hidden_expanded, &theme, cx);
-                    let add_record_id = variant_id.clone();
-                    let fetch_id = variant_id.clone();
-                    let test_id = variant_id.clone();
-                    let danger_row = panel_danger_row(
-                        index,
-                        &variant_id,
-                        &provider,
-                        self.armed_reset.as_deref() == Some(variant_id.as_str()),
-                        &theme,
-                        cx,
-                    );
-                    let variant_selector = variant_selector(&provider, &variant_id, &theme, cx);
-                    let hover_theme = theme.clone();
-                    let key_row =
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .children(input.map(|input| {
-                                secret_field(&theme, input, revealed, index, &variant_id, cx)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .into_any_element()
-                            }))
-                            .child(
-                                action_button(&theme)
-                                    .flex_none()
-                                    .id(("save-provider", index))
-                                    .hover(move |style| widgets::ghost_hover(&hover_theme, style))
-                                    .on_click(cx.listener(move |page, _, _, cx| {
-                                        page.save(save_id.clone(), cx)
-                                    }))
-                                    .child(t!("settings_providers_usage.providers.save")),
-                            )
-                            .child(
-                                action_button(&theme)
-                                    .flex_none()
-                                    .id(("test-provider", index))
-                                    .debug_selector(|| "test-provider".into())
-                                    .text_color(theme.text_muted)
-                                    .hover(|style| style.bg(crate::theme::ink(0.04)))
-                                    .on_click(cx.listener(move |page, _, _, cx| {
-                                        page.probe(test_id.clone(), cx)
-                                    }))
-                                    .child(t!("settings_providers_usage.providers.test")),
-                            );
-                    let key_header = div()
-                        .flex()
-                        .items_center()
-                        .child(widgets::field_label(
-                            &theme,
-                            t!("settings_providers_usage.providers.api_key_label"),
-                        ))
-                        .child(div().flex_1())
-                        .child(
-                            widgets::ghost_action(&theme)
-                                .id(("remove-provider", index))
-                                .mr(px(-10.0))
-                                .py(px(2.0))
-                                .hover(move |style| {
-                                    style.bg(danger.opacity(0.10)).text_color(danger_muted)
-                                })
-                                .on_click(cx.listener(move |page, _, _, cx| {
-                                    page.remove(remove_id.clone(), cx)
-                                }))
-                                .child(t!("settings_providers_usage.providers.remove_key")),
-                        );
-                    let models_header = div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(widgets::field_label(
-                            &theme,
-                            t!("settings_providers_usage.providers.models_label"),
-                        ))
-                        .children(model_count.map(|count| {
-                            div()
-                                .text_size(crate::typography::ui_rems(11.0))
-                                .text_color(theme.text_muted.opacity(0.7))
-                                .child(SharedString::from(format!("{count}")))
-                                .into_any_element()
-                        }))
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(2.0))
-                                // Pull the ghost padding back so the action
-                                // text lines up with the key row's right edge.
-                                .mr(px(-10.0))
-                                .child(
-                                    widgets::ghost_action(&theme)
-                                        .id(("fetch-vendor", index))
-                                        .debug_selector(|| "fetch-vendor".into())
-                                        .py(px(2.0))
-                                        .hover(|style| style.bg(crate::theme::ink(0.04)))
-                                        .on_click(cx.listener(move |page, _, _, cx| {
-                                            page.open_fetch(fetch_id.clone(), cx)
-                                        }))
-                                        .child(
-                                            crate::icons::icon(crate::icons::REFRESH)
-                                                .size(px(12.0))
-                                                .text_color(theme.text_muted),
-                                        )
-                                        .child(t!(
-                                            "settings_providers_usage.providers.fetch_models"
-                                        )),
-                                )
-                                .child(
-                                    widgets::ghost_action(&theme)
-                                        .id(("toggle-record-form", index))
-                                        .debug_selector(|| "toggle-record-form".into())
-                                        .py(px(2.0))
-                                        .hover(|style| style.bg(crate::theme::ink(0.04)))
-                                        .on_click(cx.listener(move |page, _, _, cx| {
-                                            page.open_record_form(add_record_id.clone(), None, cx);
-                                        }))
-                                        .child(
-                                            crate::icons::icon(crate::icons::PLUS)
-                                                .size(px(12.0))
-                                                .text_color(theme.text_muted),
-                                        )
-                                        .child(t!("settings_providers_usage.providers.add_model")),
-                                ),
-                        );
-                    let content = div()
-                        .pl(px(56.0))
-                        .pr(px(16.0))
-                        .pt(px(4.0))
-                        .pb(px(12.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(20.0))
-                        .children(variant_selector)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .child(key_header)
-                                .child(key_row)
-                                .children(probe_status_line(index, probe, &theme)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(models_header)
-                                .child(model_list),
-                        )
-                        .children(hidden_list)
-                        .child(danger_row);
-                    let panel = div().w_full().overflow_hidden().child(content);
-                    if collapsing {
-                        panel
-                            .with_animation(
-                                ("provider-panel-close", panel_epoch),
-                                motion::PROVIDER_COLLAPSE.animation(),
-                                move |panel, progress| {
-                                    panel
-                                        .h(px(motion::lerp(panel_height, 0.0, progress)))
-                                        .opacity(1.0 - progress)
-                                        .relative()
-                                        .top(px(-2.0 * progress))
-                                },
-                            )
-                            .into_any_element()
-                    } else {
-                        panel
-                            .with_animation(
-                                ("provider-panel-open", panel_epoch),
-                                motion::PROVIDER_EXPAND.animation(),
-                                move |panel, progress| {
-                                    // Settled panels size to their content: the
-                                    // height estimate only drives the reveal, so a
-                                    // miscount never clips or pads the open panel.
-                                    if progress >= 1.0 {
-                                        return panel;
-                                    }
-                                    panel
-                                        .h(px(motion::lerp(0.0, panel_height, progress)))
-                                        .opacity(progress)
-                                        .relative()
-                                        .top(px(-4.0 * (1.0 - progress)))
-                                },
-                            )
-                            .into_any_element()
-                    }
-                });
-                let expand_id = id.clone();
-                // An open custom provider's mark opens its logo dialog:
-                // hover shows the pen (the row toggle stays on the rest of
-                // the header).
-                let mark_slot = if provider.custom && expanded {
-                    let logo_provider = provider.clone();
-                    let group = SharedString::from(format!("provider-logo-{index}"));
-                    div()
-                        .id(("provider-logo", index))
-                        .debug_selector(|| "provider-logo".into())
-                        .group(group.clone())
-                        .relative()
-                        .size(px(36.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(8.))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            cx.stop_propagation();
-                            page.open_logo_dialog(&logo_provider, cx);
-                        }))
-                        .child(brand_mark)
-                        .child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .rounded(px(8.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(theme.bg.opacity(0.75))
-                                .opacity(0.)
-                                .group_hover(group, |style| style.opacity(1.))
-                                .child(
-                                    crate::icons::icon(crate::icons::PEN)
-                                        .size(px(14.))
-                                        .text_color(theme.text),
-                                ),
-                        )
-                        .into_any_element()
-                } else {
-                    div()
-                        .w(px(36.))
-                        .flex()
-                        .justify_center()
-                        .child(brand_mark)
-                        .into_any_element()
-                };
-                let header_children: Vec<AnyElement> = vec![
-                    mark_slot,
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .child(widgets::row_title(&theme, provider.name))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(div().size(px(6.0)).flex_none().rounded_full().bg(
-                                    if provider.configured {
-                                        theme.success
-                                    } else {
-                                        theme.text_muted.opacity(0.4)
-                                    },
-                                ))
-                                .child(widgets::row_description(&theme, status)),
-                        )
-                        .into_any_element(),
-                    // The row's affordance: the whole row toggles, so the
-                    // chevron carries the expanded/collapsing state.
-                    crate::icons::icon(if panel_mounted {
-                        crate::icons::ALT_ARROW_DOWN
-                    } else {
-                        crate::icons::ALT_ARROW_RIGHT
-                    })
-                    .size(px(13.0))
-                    .flex_none()
-                    .text_color(theme.text_muted)
-                    .into_any_element(),
-                ];
-                // The open organization reads as one card: header and panel
-                // share a quiet surface, so its controls never bleed into the
-                // next row. The border is always present (transparent when
-                // closed) so opening doesn't shift the list by a pixel.
-                div()
-                    .flex()
-                    .flex_col()
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(if panel_mounted {
-                        theme.border
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .when(panel_mounted, |card| card.bg(crate::theme::ink(0.02)))
-                    .child(
-                        widgets::flat_row()
-                            .id(("provider-row", index))
-                            .debug_selector(move || format!("provider-row-{index}"))
-                            .cursor_pointer()
-                            .px(px(8.0))
-                            .rounded(px(8.0))
-                            .hover(|style| style.bg(crate::theme::ink(0.04)))
-                            .gap(px(12.))
-                            .on_click(
-                                cx.listener(move |page, _, _, cx| page.toggle(&expand_id, cx)),
-                            )
-                            .children(header_children),
-                    )
-                    .children(controls)
-                    .into_any_element()
-            });
         let body = match &self.providers {
             Loadable::Idle | Loadable::Loading => {
                 popover::skeleton_rows("providers-skeleton", &theme, 6, cx.entity_id(), cx)
@@ -708,20 +429,59 @@ impl Render for ProvidersPage {
                 widgets::error_strip(&theme, error.clone()).into_any_element()
             }
             Loadable::Ready(_) => {
-                // Materialized first: the row builder borrows `cx` lazily,
-                // and the action row needs it mutably next.
-                let mut rows: Vec<AnyElement> = rows.collect();
+                let selected = self.selected.clone();
+                let mut rows: Vec<AnyElement> = providers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, provider)| {
+                        provider_row(
+                            self,
+                            index,
+                            provider,
+                            selected.as_deref() == Some(provider.id.as_str()),
+                            &theme,
+                            cx,
+                        )
+                    })
+                    .collect();
                 let unconfigured = rows.split_off(configured_count.min(rows.len()));
                 let configured = rows;
                 let separated = !configured.is_empty();
+                let sidebar = div()
+                    .w(px(220.0))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .child(provider_section(&theme, true, false, configured))
+                    .child(provider_section(&theme, false, separated, unconfigured))
+                    .child(refresh_catalog_row(&theme, cx));
+                // The detail pane shows the selection; the ids follow the
+                // grouped display order, so the index comes from the same
+                // enumeration the sidebar used.
+                let selected_index = providers
+                    .iter()
+                    .position(|provider| selected.as_deref() == Some(provider.id.as_str()));
+                let detail = match selected_index {
+                    Some(index) => provider_detail(self, index, &providers[index], &theme, cx),
+                    None => div()
+                        .flex_1()
+                        .min_w_0()
+                        .pt(px(48.0))
+                        .text_size(crate::typography::ui_rems(13.0))
+                        .text_color(theme.text_muted)
+                        .child(t!(
+                            "settings_providers_usage.providers.no_provider_selected"
+                        ))
+                        .into_any_element(),
+                };
                 div()
                     .mt(px(18.0))
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(top_action_row(&theme, cx))
-                    .child(provider_section(&theme, true, false, configured))
-                    .child(provider_section(&theme, false, separated, unconfigured))
+                    .flex_row()
+                    .items_start()
+                    .gap(px(32.0))
+                    .child(sidebar)
+                    .child(detail)
                     .into_any_element()
             }
         };
@@ -731,11 +491,18 @@ impl Render for ProvidersPage {
             .overflow_y_scroll()
             .child(
                 widgets::page_column()
-                    .child(widgets::page_header(
-                        &theme,
-                        &t!("settings_providers_usage.providers.page_title"),
-                        None,
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(widgets::page_header(
+                                &theme,
+                                &t!("settings_providers_usage.providers.page_title"),
+                                None,
+                            ))
+                            .child(div().flex_1())
+                            .child(top_action_row(&theme, cx)),
+                    )
                     .child(widgets::page_subtitle(
                         &theme,
                         t!("settings_providers_usage.providers.page_subtitle"),
@@ -900,9 +667,7 @@ impl ProvidersPage {
         let mut page = Self {
             state,
             providers: Loadable::Idle,
-            expanded: None,
-            collapsing: None,
-            panel_epochs: HashMap::new(),
+            selected: None,
             selected_variant: HashMap::new(),
             inputs: HashMap::new(),
             models: HashMap::new(),
@@ -921,14 +686,12 @@ impl ProvidersPage {
             record_api_menu: Popup::default(),
             api_dialects: Loadable::Idle,
             hidden: HashMap::new(),
-            hidden_expanded: HashSet::new(),
             armed_reset: None,
             confirm_remove: None,
             logo_dialog: None,
             confirm_reset_all: false,
             task: None,
             probe_task: None,
-            collapse_task: None,
             focus: None,
         };
         page.load(cx);

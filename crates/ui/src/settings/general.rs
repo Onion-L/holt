@@ -1316,6 +1316,8 @@ mod tests {
             custom: false,
             context_window: None,
             image_capability: holt_proto::ImageCapability::Unknown,
+            max_output_tokens: None,
+            cost: None,
         }
     }
 
@@ -1379,11 +1381,15 @@ mod tests {
                     id: ProviderId::from("acme-us"),
                     name: "Acme US".into(),
                     configured: true,
+                    base_url: None,
+                    api: None,
                 },
                 ProviderVariant {
                     id: ProviderId::from("acme-eu"),
                     name: "Acme EU".into(),
                     configured: false,
+                    base_url: None,
+                    api: None,
                 },
             ],
             custom: false,

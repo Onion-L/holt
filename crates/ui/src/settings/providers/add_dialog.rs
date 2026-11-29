@@ -30,9 +30,8 @@ pub(super) fn new_provider_fields() -> [(&'static str, Cow<'static, str>); 5] {
     ]
 }
 
-/// The page's top action row: the manual Add Provider button next to the
-/// global reset ghost button, all pushed right by a spacer; the reset opens
-/// the confirm dialog.
+/// The header's right-side actions: the manual Add Provider button next to
+/// the global reset ghost button; the reset opens the confirm dialog.
 pub(super) fn top_action_row(theme: &Theme, cx: &mut Context<ProvidersPage>) -> AnyElement {
     let danger = theme.danger;
     let danger_muted = theme.danger_muted;
@@ -41,8 +40,6 @@ pub(super) fn top_action_row(theme: &Theme, cx: &mut Context<ProvidersPage>) -> 
         .flex()
         .items_center()
         .gap(px(8.0))
-        .pb(px(6.0))
-        .child(div().flex_1())
         .child(
             action_button(theme)
                 .id("open-add-provider")
@@ -694,8 +691,12 @@ impl ProvidersPage {
                 match result {
                     Ok(_) => {
                         page.close_panel_forms();
-                        page.expanded = None;
-                        page.begin_collapse(org_id, cx);
+                        // The removed provider must not keep the pane: the
+                        // reload that follows re-selects the first connected
+                        // row when nothing is selected.
+                        if page.selected.as_deref() == Some(org_id.as_str()) {
+                            page.selected = None;
+                        }
                         crate::pickers::bump_provider_catalog(cx);
                         page.load(cx);
                     }

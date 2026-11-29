@@ -1647,6 +1647,8 @@ mod tests {
                 id: ProviderId(id.into()),
                 name: id.into(),
                 configured: true,
+                base_url: None,
+                api: None,
             }],
             custom: false,
             logo: None,
@@ -1665,6 +1667,8 @@ mod tests {
             custom: false,
             context_window: None,
             image_capability: holt_proto::ImageCapability::Unknown,
+            max_output_tokens: None,
+            cost: None,
         }
     }
 

@@ -182,12 +182,38 @@ impl EngineService {
             .hidden_models_for(provider)
             .iter()
             .map(|model_id| {
-                let label = self
+                // The Not-in-picker table shows the same columns as the
+                // picker's: resolve the row and carry its summary fields
+                // when the model still resolves.
+                let model = self
                     .providers
                     .resolve_model(provider, &format!("{provider}/{model_id}"))
-                    .ok()
-                    .map(|model| model.name);
-                serde_json::json!({ "id": format!("{provider}/{model_id}"), "label": label })
+                    .ok();
+                let label = model.as_ref().map(|model| model.name.clone());
+                match model {
+                    Some(resolved) => serde_json::json!({
+                        "id": format!("{provider}/{model_id}"),
+                        "label": label,
+                        "contextWindow": resolved.context_window,
+                        "maxOutputTokens": resolved.max_tokens,
+                        "cost": {
+                            "input": resolved.cost.rates.input.0,
+                            "output": resolved.cost.rates.output.0,
+                        },
+                        "imageCapability": if resolved
+                            .input
+                            .contains(&holt_core::ai::types::ModelInput::Image)
+                        {
+                            "supported"
+                        } else {
+                            "unsupported"
+                        },
+                    }),
+                    None => serde_json::json!({
+                        "id": format!("{provider}/{model_id}"),
+                        "label": label,
+                    }),
+                }
             })
             .collect();
         RpcReply::value(&rows)

@@ -146,6 +146,34 @@ settings_providers_usage:
       zh-CN: 已配置
     status_not_configured:
       zh-CN: 未配置
+    connected_label:
+      zh-CN: 已连接
+    available_label:
+      zh-CN: 可添加
+    refresh_catalog:
+      zh-CN: 刷新目录
+    models_in_picker:
+      zh-CN: 选择器中 %{picker_count} / %{total}
+    not_in_picker:
+      zh-CN: 未在选择器中
+    stay_in_catalog:
+      zh-CN: "%{count} 个保留在目录中"
+    col_model:
+      zh-CN: 模型
+    col_context:
+      zh-CN: 上下文
+    col_max_out:
+      zh-CN: 最大输出
+    col_cost_in:
+      zh-CN: 输入 $/M
+    col_cost_out:
+      zh-CN: 输出 $/M
+    col_input:
+      zh-CN: 输入
+    col_picker:
+      zh-CN: 选择器
+    no_provider_selected:
+      zh-CN: 选择一个提供商进行配置
     save:
       zh-CN: 保存
     test:

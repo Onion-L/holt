@@ -1,50 +1,23 @@
-//! Provider panel rows: the key input, model list, hidden models,
-//! variant switching, and the per-provider/global resets.
+//! Provider panel rows: the detail pane, key input, model table, hidden
+//! models, variant switching, and the per-provider/global resets.
 
 use super::*;
 
-/// One hidden-model row as `ListHiddenModels` reports it.
+/// One hidden-model row as `ListHiddenModels` reports it — the same summary
+/// fields a picker row carries, so the Not-in-picker section reads the
+/// table's columns too.
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct HiddenModel {
     id: String,
     label: Option<String>,
-}
-
-pub(super) fn provider_controls_height(
-    models: &Loadable<Vec<Model>>,
-    hidden_count: usize,
-    hidden_expanded: bool,
-    variants: bool,
-    probe_status: bool,
-) -> f32 {
-    let list_height = match models {
-        Loadable::Idle | Loadable::Loading => 138.0,
-        Loadable::Error(_) => 40.0,
-        Loadable::Ready(models) if models.is_empty() => 32.0,
-        Loadable::Ready(models) => (models.len() as f32 * 32.0).min(192.0),
-    };
-    // The Hidden block's header always shows; its rows only when expanded.
-    let hidden_height = if hidden_count > 0 {
-        30.0 + if hidden_expanded {
-            (hidden_count as f32 * 32.0).min(96.0)
-        } else {
-            0.0
-        }
-    } else {
-        0.0
-    };
-    // The key section is its header (label + Remove key) over the input
-    // row that carries Save/Test inline, plus the probe status line while a
-    // probe has run on this variant. The danger row (separator + resets) is
-    // always mounted; the hidden block adds its own height when present.
-    // Only the reveal animation reads this — a settled panel sizes to its
-    // content.
-    150.0
-        + list_height
-        + hidden_height
-        + if variants { 60.0 } else { 0.0 }
-        + 44.0
-        + if probe_status { 26.0 } else { 0.0 }
+    #[serde(default)]
+    context_window: Option<u64>,
+    #[serde(default)]
+    max_output_tokens: Option<u64>,
+    #[serde(default)]
+    cost: Option<ModelCostSummary>,
+    #[serde(default)]
+    image_capability: ImageCapability,
 }
 
 /// The probe status line under the key row: what the Test button learned.
@@ -171,18 +144,417 @@ pub(super) fn variant_selector(
     )
 }
 
-pub(super) fn provider_model_list(
+/// The detail pane for the selected provider: header (mark, name, endpoint,
+/// status, removal), the variant pills, the key/dialect row with Test and
+/// Save, the model table with its picker toggles, the Not-in-picker section,
+/// and the reset link.
+pub(super) fn provider_detail(
+    page: &ProvidersPage,
+    index: usize,
+    provider: &Provider,
+    theme: &Theme,
+    cx: &mut Context<ProvidersPage>,
+) -> AnyElement {
+    let org_id = provider.id.to_string();
+    let variant_id = page
+        .active_variant_id(&org_id)
+        .unwrap_or_else(|| org_id.clone());
+    let input = page.inputs.get(&variant_id).cloned();
+    let models = page
+        .models
+        .get(&variant_id)
+        .cloned()
+        .unwrap_or(Loadable::Idle);
+    let hidden = page
+        .hidden
+        .get(&variant_id)
+        .cloned()
+        .unwrap_or(Loadable::Idle);
+    let revealed = page.revealed.contains(&variant_id);
+    let probe = page.probes.get(&variant_id);
+    let armed = page.armed_reset.as_deref() == Some(variant_id.as_str());
+    let in_picker = models.ready().map(|rows| rows.len()).unwrap_or(0);
+    let not_in_picker = hidden.ready().map(|rows| rows.len()).unwrap_or(0);
+
+    let brand_mark = match crate::pickers::provider_brand_icon(&provider.id) {
+        Some(mark) => mark.render(px(28.), theme.text),
+        // A custom provider without a logo: its monogram tile.
+        None => crate::provider_logos::monogram(&provider.abbreviation, px(28.), theme)
+            .into_any_element(),
+    };
+    // The selected custom provider's mark opens its logo dialog: hover
+    // shows the pen.
+    let mark_slot = if provider.custom {
+        let logo_provider = provider.clone();
+        let group = SharedString::from(format!("provider-logo-{index}"));
+        div()
+            .id(("provider-logo", index))
+            .debug_selector(|| "provider-logo".into())
+            .group(group.clone())
+            .relative()
+            .size(px(40.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |page, _, _, cx| {
+                cx.stop_propagation();
+                page.open_logo_dialog(&logo_provider, cx);
+            }))
+            .child(brand_mark)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(theme.bg.opacity(0.75))
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.))
+                    .child(
+                        crate::icons::icon(crate::icons::PEN)
+                            .size(px(14.))
+                            .text_color(theme.text),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .w(px(40.))
+            .flex_none()
+            .flex()
+            .justify_center()
+            .child(brand_mark)
+            .into_any_element()
+    };
+    let endpoint = provider
+        .variants
+        .iter()
+        .find(|variant| variant.id.as_str() == variant_id)
+        .and_then(|variant| variant.base_url.clone());
+    let danger = theme.danger;
+    let danger_muted = theme.danger_muted;
+    let remove_provider = org_id.clone();
+    let remove_name = provider.name.clone();
+
+    let header =
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .child(mark_slot)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(widgets::row_title(theme, provider.name.clone()))
+                    .children(endpoint.map(|endpoint| {
+                        div()
+                            .truncate()
+                            .text_size(crate::typography::ui_rems(12.0))
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(endpoint))
+                    })),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().size(px(6.0)).flex_none().rounded_full().bg(
+                        if provider.configured {
+                            theme.success
+                        } else {
+                            theme.text_muted.opacity(0.4)
+                        },
+                    ))
+                    .child(widgets::row_description(
+                        theme,
+                        if provider.configured {
+                            t!("settings_providers_usage.providers.status_configured")
+                        } else {
+                            t!("settings_providers_usage.providers.status_not_configured")
+                        },
+                    )),
+            )
+            .children(provider.custom.then(|| {
+                widgets::ghost_action(theme)
+                    .id(("remove-custom-provider", index))
+                    .hover(move |style| style.bg(danger.opacity(0.10)).text_color(danger_muted))
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.confirm_remove = Some(RemoveConfirm {
+                            provider: remove_provider.clone(),
+                            org: remove_provider.clone(),
+                            name: remove_name.clone(),
+                        });
+                        cx.notify();
+                    }))
+                    .child(t!("settings_providers_usage.providers.remove_provider"))
+            }));
+
+    // The key row carries Test and Save on its right edge, like the
+    // mockup's action pair; the dialect reads beside the key.
+    let probe_id = variant_id.clone();
+    let save_id = variant_id.clone();
+    let remove_id = variant_id.clone();
+    let fetch_id = variant_id.clone();
+    let add_record_id = variant_id.clone();
+    let key_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .children(input.map(|input| {
+            secret_field(theme, input, revealed, index, &variant_id, cx)
+                .flex_1()
+                .min_w_0()
+                .into_any_element()
+        }))
+        .child(
+            action_button(theme)
+                .flex_none()
+                .h(px(36.0))
+                .id(("test-provider", index))
+                .debug_selector(|| "test-provider".into())
+                .text_color(theme.text_muted)
+                .hover(|style| style.bg(crate::theme::ink(0.04)))
+                .on_click(cx.listener(move |page, _, _, cx| page.probe(probe_id.clone(), cx)))
+                .child(t!("settings_providers_usage.providers.test")),
+        )
+        .child(
+            popover::btn_primary(theme, &t!("settings_providers_usage.providers.save"))
+                .id(("save-provider", index))
+                .h(px(36.0))
+                .px(px(14.0))
+                .py(px(0.0))
+                .flex()
+                .items_center()
+                .on_click(cx.listener(move |page, _, _, cx| page.save(save_id.clone(), cx))),
+        );
+    let key_block = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .child(widgets::section_label(
+                    theme,
+                    t!("settings_providers_usage.providers.api_key_label"),
+                ))
+                .child(div().flex_1())
+                .child(
+                    widgets::ghost_action(theme)
+                        .id(("remove-provider", index))
+                        .mr(px(-10.0))
+                        .py(px(2.0))
+                        .hover(move |style| style.bg(danger.opacity(0.10)).text_color(danger_muted))
+                        .on_click(
+                            cx.listener(move |page, _, _, cx| page.remove(remove_id.clone(), cx)),
+                        )
+                        .child(t!("settings_providers_usage.providers.remove_key")),
+                ),
+        )
+        .child(key_row)
+        .children(probe_status_line(index, probe, theme));
+    let dialect_text = provider
+        .variants
+        .iter()
+        .find(|variant| variant.id.as_str() == variant_id)
+        .and_then(|variant| variant.api.clone());
+    let dialect_block = div()
+        .w(px(200.0))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(widgets::section_label(
+            theme,
+            t!("settings_providers_usage.providers.record_form.api_dialect_label"),
+        ))
+        .child(
+            div()
+                .h(px(36.0))
+                .flex()
+                .items_center()
+                .text_size(crate::typography::ui_rems(13.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(
+                    dialect_text.unwrap_or_else(|| "—".into()),
+                )),
+        );
+
+    let models_header =
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(widgets::section_label(
+                theme,
+                t!("settings_providers_usage.providers.models_label"),
+            ))
+            .children(
+                (total_columns_in_picker(in_picker, not_in_picker)).map(|copy| {
+                    div()
+                        .text_size(crate::typography::ui_rems(11.0))
+                        .text_color(theme.text_faint)
+                        .child(copy)
+                }),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    // Pull the ghost padding back so the action text lines up
+                    // with the table's right edge.
+                    .mr(px(-10.0))
+                    .child(
+                        widgets::ghost_action(theme)
+                            .id(("fetch-vendor", index))
+                            .debug_selector(|| "fetch-vendor".into())
+                            .py(px(2.0))
+                            .hover(|style| style.bg(crate::theme::ink(0.04)))
+                            .on_click(cx.listener(move |page, _, _, cx| {
+                                page.open_fetch(fetch_id.clone(), cx)
+                            }))
+                            .child(
+                                crate::icons::icon(crate::icons::REFRESH)
+                                    .size(px(12.0))
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(t!("settings_providers_usage.providers.fetch_models")),
+                    )
+                    .child(
+                        widgets::ghost_action(theme)
+                            .id(("toggle-record-form", index))
+                            .debug_selector(|| "toggle-record-form".into())
+                            .py(px(2.0))
+                            .hover(|style| style.bg(crate::theme::ink(0.04)))
+                            .on_click(cx.listener(move |page, _, _, cx| {
+                                page.open_record_form(add_record_id.clone(), None, cx);
+                            }))
+                            .child(
+                                crate::icons::icon(crate::icons::PLUS)
+                                    .size(px(12.0))
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(t!("settings_providers_usage.providers.add_model")),
+                    ),
+            );
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(20.0))
+        .child(header)
+        .children(variant_selector(provider, &variant_id, theme, cx))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_end()
+                .gap(px(24.0))
+                .child(key_block.w_full().min_w_0().flex_1())
+                .child(dialect_block),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(models_header)
+                .child(model_table(
+                    cx.entity(),
+                    index,
+                    &variant_id,
+                    models,
+                    theme,
+                    cx,
+                )),
+        )
+        .children(hidden_section(
+            cx.entity(),
+            index,
+            &variant_id,
+            hidden,
+            theme,
+        ))
+        .child(reset_catalog_link(index, &variant_id, armed, theme, cx))
+        .into_any_element()
+}
+
+/// "4 of 7 in picker" — None while nothing has landed, so the header never
+/// reads "0 of 0" during a load.
+fn total_columns_in_picker(in_picker: usize, not_in_picker: usize) -> Option<SharedString> {
+    (in_picker + not_in_picker > 0).then(|| {
+        t!(
+            "settings_providers_usage.providers.models_in_picker",
+            picker_count = in_picker,
+            total = in_picker + not_in_picker
+        )
+        .into()
+    })
+}
+
+/// A token budget as the table shows it: `1.0M`, `128K`, `8K` — one decimal
+/// only in the millions, whole thousands otherwise. None renders a dash.
+fn budget_text(value: Option<u64>) -> String {
+    let Some(value) = value else {
+        return "—".into();
+    };
+    if value >= 1_000_000 {
+        format!("{:.1}M", value as f64 / 1_000_000.0)
+    } else if value >= 1_000 {
+        format!("{}K", value / 1_000)
+    } else {
+        value.to_string()
+    }
+}
+
+/// A model row's INPUT column: the modalities the engine reports.
+fn input_text(image_capability: ImageCapability) -> String {
+    match image_capability {
+        ImageCapability::Supported => "text · img".into(),
+        ImageCapability::Unsupported => "text".into(),
+        ImageCapability::Unknown => "—".into(),
+    }
+}
+
+/// The model table: a column header row over the picker rows, each with its
+/// PICKER toggle and — for user-owned rows — the hover edit/delete pair.
+pub(super) fn model_table(
+    page_entity: gpui::Entity<ProvidersPage>,
     index: usize,
     provider_id: &str,
     models: Loadable<Vec<Model>>,
     theme: &Theme,
-    page: gpui::Entity<ProvidersPage>,
-    cx: &mut gpui::App,
+    cx: &mut Context<ProvidersPage>,
 ) -> AnyElement {
     match models {
-        Loadable::Idle | Loadable::Loading => {
-            popover::skeleton_rows("provider-model-skeleton", theme, 4, page.entity_id(), cx)
-        }
+        Loadable::Idle | Loadable::Loading => popover::skeleton_rows(
+            "provider-model-skeleton",
+            theme,
+            4,
+            page_entity.entity_id(),
+            cx,
+        ),
         Loadable::Error(error) => widgets::error_strip(theme, error).into_any_element(),
         Loadable::Ready(models) if models.is_empty() => div()
             .py(px(8.0))
@@ -192,9 +564,9 @@ pub(super) fn provider_model_list(
             .into_any_element(),
         Loadable::Ready(models) => {
             let count = models.len();
-            let height = (count as f32 * 32.0).min(192.0);
+            let height = (count as f32 * 40.0).min(200.0);
             let provider_prefix = format!("{provider_id}/");
-            let provider_for_removal = provider_id.to_string();
+            let provider_for_edit = provider_id.to_string();
             let models = Arc::new(models);
             let row_models = Arc::clone(&models);
             let row_theme = theme.clone();
@@ -202,7 +574,7 @@ pub(super) fn provider_model_list(
                 ("provider-model-list", index),
                 count,
                 move |range, _window, cx| {
-                    page.update(cx, |_page, cx| {
+                    page_entity.update(cx, |_page, cx| {
                         range
                             .filter_map(|row| row_models.get(row))
                             .map(|model| {
@@ -211,43 +583,82 @@ pub(super) fn provider_model_list(
                                 let group = SharedString::from(format!(
                                     "provider-model-row-{index}-{raw_id}"
                                 ));
+                                let toggle_provider = provider_for_edit.clone();
+                                let toggle_model = model.id.clone();
                                 let mut list_row = div()
                                     .group(group.clone())
                                     .w_full()
-                                    .h(px(32.0))
-                                    .px(px(8.0))
-                                    .rounded(px(6.0))
+                                    .h(px(40.0))
+                                    .px(px(4.0))
                                     .flex()
                                     .items_center()
-                                    .gap(px(12.0))
+                                    .gap(px(8.0))
                                     .hover(|style| style.bg(crate::theme::ink(0.03)))
-                                    .child(
-                                        div()
-                                            .w(px(220.0))
-                                            .flex_none()
-                                            .truncate()
-                                            .text_size(crate::typography::ui_rems(12.0))
-                                            .text_color(row_theme.text)
-                                            .child(SharedString::from(model.label.clone())),
-                                    )
+                                    // The name and its mono id share the
+                                    // model column; both truncate.
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .truncate()
-                                            .font_family(row_theme.font_mono.clone())
-                                            .text_size(crate::typography::ui_rems(11.0))
-                                            .text_color(row_theme.text_muted)
-                                            .child(SharedString::from(raw_id.to_string())),
-                                    );
-                                // Only user-added rows are editable and deletable;
-                                // builtin catalog rows get the hide action
-                                // instead — hiding is reversible, deleting a
-                                // catalog entry is not expressible.
+                                            .flex()
+                                            .items_baseline()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .max_w(px(320.0))
+                                                    .truncate()
+                                                    .text_size(crate::typography::ui_rems(12.5))
+                                                    .text_color(row_theme.text)
+                                                    .child(SharedString::from(model.label.clone())),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(row_theme.font_mono.clone())
+                                                    .text_size(crate::typography::ui_rems(11.0))
+                                                    .text_color(row_theme.text_muted)
+                                                    .child(SharedString::from(raw_id.to_string())),
+                                            ),
+                                    )
+                                    .child(number_cell(
+                                        budget_text(model.context_window),
+                                        px(64.0),
+                                        &row_theme,
+                                    ))
+                                    .child(number_cell(
+                                        budget_text(model.max_output_tokens),
+                                        px(64.0),
+                                        &row_theme,
+                                    ))
+                                    .child(number_cell(
+                                        model
+                                            .cost
+                                            .map(|cost| price_text(cost.input))
+                                            .unwrap_or_else(|| "—".into()),
+                                        px(56.0),
+                                        &row_theme,
+                                    ))
+                                    .child(number_cell(
+                                        model
+                                            .cost
+                                            .map(|cost| price_text(cost.output))
+                                            .unwrap_or_else(|| "—".into()),
+                                        px(56.0),
+                                        &row_theme,
+                                    ))
+                                    .child(number_cell(
+                                        input_text(model.image_capability),
+                                        px(72.0),
+                                        &row_theme,
+                                    ));
+                                // Only user-added rows are editable and
+                                // deletable — the hover pair rides before the
+                                // toggle.
                                 if model.custom {
                                     let idle_icon = row_theme.text_muted;
                                     let hover_icon = row_theme.text;
-                                    let edit_provider = provider_for_removal.clone();
+                                    let edit_provider = provider_for_edit.clone();
                                     let edit_model = model.id.clone();
                                     list_row = list_row.child(
                                         widgets::ghost_action(&row_theme)
@@ -276,7 +687,7 @@ pub(super) fn provider_model_list(
                                                     }),
                                             ),
                                     );
-                                    let provider = provider_for_removal.clone();
+                                    let provider = provider_for_edit.clone();
                                     let model_id = model.id.clone();
                                     list_row = list_row.child(
                                         widgets::ghost_action(&row_theme)
@@ -309,38 +720,30 @@ pub(super) fn provider_model_list(
                                             ),
                                     );
                                 } else {
-                                    let provider = provider_for_removal.clone();
-                                    let model_id = model.id.clone();
-                                    let idle_icon = row_theme.text_muted;
-                                    let hover_icon = row_theme.text;
-                                    list_row = list_row.child(
-                                        widgets::ghost_action(&row_theme)
-                                            .id((
-                                                gpui::ElementId::from(("hide-model", index)),
-                                                raw_id.to_string(),
-                                            ))
-                                            .flex_none()
-                                            .px(px(6.0))
-                                            .py(px(4.0))
-                                            .opacity(0.0)
-                                            .group_hover(group.clone(), |s| s.opacity(1.0))
-                                            .on_click(cx.listener(move |page, _, _, cx| {
-                                                page.hide_model(
-                                                    provider.clone(),
-                                                    model_id.clone(),
-                                                    cx,
-                                                )
-                                            }))
-                                            .child(
-                                                crate::icons::icon(crate::icons::EYE_SLASH)
-                                                    .size(px(13.0))
-                                                    .text_color(idle_icon)
-                                                    .hover(move |style| {
-                                                        style.text_color(hover_icon)
-                                                    }),
-                                            ),
-                                    );
+                                    // Keep the hover affordance column from
+                                    // collapsing the toggle's position: the
+                                    // builtin rows carry nothing there.
+                                    list_row = list_row.child(div().flex_none().w(px(30.0)));
                                 }
+                                list_row = list_row.child(
+                                    div()
+                                        .id((
+                                            gpui::ElementId::from(("picker-toggle", index)),
+                                            raw_id.to_string(),
+                                        ))
+                                        .flex_none()
+                                        .px(px(4.0))
+                                        .py(px(4.0))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |page, _, _, cx| {
+                                            page.hide_model(
+                                                toggle_provider.clone(),
+                                                toggle_model.clone(),
+                                                cx,
+                                            )
+                                        }))
+                                        .child(widgets::toggle_switch(&row_theme, true)),
+                                );
                                 list_row.into_any_element()
                             })
                             .collect()
@@ -351,9 +754,102 @@ pub(super) fn provider_model_list(
             .w_full()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .into_any_element();
-            div().mx(px(-8.0)).child(list).into_any_element()
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(table_header(theme, false))
+                .child(div().w_full().mx(px(-4.0)).child(list))
+                .into_any_element()
         }
     }
+}
+
+/// One right-aligned table cell.
+fn number_cell(text: String, width: gpui::Pixels, theme: &Theme) -> AnyElement {
+    div()
+        .flex_none()
+        .w(width)
+        .text_right()
+        .truncate()
+        .text_size(crate::typography::ui_rems(12.0))
+        .text_color(theme.text_muted)
+        .child(SharedString::from(text))
+        .into_any_element()
+}
+
+/// The table's uppercase column header. The Not-in-picker section reuses it
+/// with its own muted tone.
+fn table_header(theme: &Theme, muted: bool) -> AnyElement {
+    let tone = if muted {
+        theme.text_muted.opacity(0.7)
+    } else {
+        theme.text_faint
+    };
+    let cell = |label: Cow<'static, str>, width: gpui::Pixels| {
+        div()
+            .flex_none()
+            .w(width)
+            .text_right()
+            .text_size(crate::typography::ui_rems(10.5))
+            .text_color(tone)
+            .child(SharedString::from(label.into_owned().to_uppercase()))
+    };
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(4.0))
+        .pb(px(6.0))
+        .border_b_1()
+        .border_color(theme.border.opacity(0.6))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(crate::typography::ui_rems(10.5))
+                .text_color(tone)
+                .child(SharedString::from(
+                    t!("settings_providers_usage.providers.col_model")
+                        .into_owned()
+                        .to_uppercase(),
+                )),
+        )
+        .child(cell(
+            t!("settings_providers_usage.providers.col_context"),
+            px(64.0),
+        ))
+        .child(cell(
+            t!("settings_providers_usage.providers.col_max_out"),
+            px(64.0),
+        ))
+        .child(cell(
+            t!("settings_providers_usage.providers.col_cost_in"),
+            px(56.0),
+        ))
+        .child(cell(
+            t!("settings_providers_usage.providers.col_cost_out"),
+            px(56.0),
+        ))
+        .child(cell(
+            t!("settings_providers_usage.providers.col_input"),
+            px(72.0),
+        ))
+        .child(
+            div()
+                .flex_none()
+                .w(px(56.0))
+                .text_right()
+                .text_size(crate::typography::ui_rems(10.5))
+                .text_color(tone)
+                .child(SharedString::from(
+                    t!("settings_providers_usage.providers.col_picker")
+                        .into_owned()
+                        .to_uppercase(),
+                )),
+        )
+        .into_any_element()
 }
 
 /// A pending custom-provider removal, awaiting its confirm dialog.
@@ -363,59 +859,36 @@ pub(super) struct RemoveConfirm {
     name: String,
 }
 
-/// The panel's bottom row: reset to the catalog (two-step), and for custom
-/// providers the definition removal (through a confirm dialog).
-pub(super) fn panel_danger_row(
+/// The pane's bottom-left reset: the two-step "Reset to catalog". The
+/// definition removal for custom providers lives in the header instead.
+pub(super) fn reset_catalog_link(
     index: usize,
     provider_id: &str,
-    provider: &Provider,
     armed: bool,
     theme: &Theme,
     cx: &mut Context<ProvidersPage>,
 ) -> AnyElement {
     let danger = theme.danger;
     let danger_muted = theme.danger_muted;
-    let custom = provider.custom;
     let reset_provider = provider_id.to_string();
-    let remove_provider = provider_id.to_string();
-    let remove_name = provider.name.clone();
     div()
         .pt(px(12.0))
         .border_t_1()
         .border_color(theme.border)
         .child(
-            div()
-                .ml(px(-10.0))
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .child(
-                    widgets::ghost_action(theme)
-                        .id(("reset-provider", index))
-                        .hover(move |style| style.bg(danger.opacity(0.10)).text_color(danger_muted))
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            page.arm_or_reset(reset_provider.clone(), cx)
-                        }))
-                        .child(if armed {
-                            t!("settings_providers_usage.providers.reset_confirm")
-                        } else {
-                            t!("settings_providers_usage.providers.reset_to_catalog")
-                        }),
-                )
-                .children(custom.then(|| {
-                    widgets::ghost_action(theme)
-                        .id(("remove-custom-provider", index))
-                        .hover(move |style| style.bg(danger.opacity(0.10)).text_color(danger_muted))
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            page.confirm_remove = Some(RemoveConfirm {
-                                provider: remove_provider.clone(),
-                                org: remove_provider.clone(),
-                                name: remove_name.clone(),
-                            });
-                            cx.notify();
-                        }))
-                        .child(t!("settings_providers_usage.providers.remove_provider"))
-                })),
+            div().ml(px(-10.0)).flex().items_center().child(
+                widgets::ghost_action(theme)
+                    .id(("reset-provider", index))
+                    .hover(move |style| style.bg(danger.opacity(0.10)).text_color(danger_muted))
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.arm_or_reset(reset_provider.clone(), cx)
+                    }))
+                    .child(if armed {
+                        t!("settings_providers_usage.providers.reset_confirm")
+                    } else {
+                        t!("settings_providers_usage.providers.reset_to_catalog")
+                    }),
+            ),
         )
         .into_any_element()
 }
@@ -528,116 +1001,117 @@ pub(super) fn reset_all_dialog(theme: &Theme, cx: &mut Context<ProvidersPage>) -
 /// The hidden block: a collapsible header (chevron + count, collapsed by
 /// default) over one greyed row per hidden model with an unhide action.
 /// `None` when the provider hides nothing.
-pub(super) fn hidden_rows(
+/// The Not-in-picker section: the same table's columns over the provider's
+/// hidden rows, greyed, each toggle reading off — clicking one unhides the
+/// row. Always visible when the provider carries hidden rows.
+pub(super) fn hidden_section(
+    page_entity: gpui::Entity<ProvidersPage>,
     index: usize,
     provider_id: &str,
     hidden: Loadable<Vec<HiddenModel>>,
-    expanded: bool,
     theme: &Theme,
-    cx: &mut Context<ProvidersPage>,
 ) -> Option<AnyElement> {
     let rows = hidden.ready()?;
     if rows.is_empty() {
         return None;
     }
     let count = rows.len();
-    let toggle_id = provider_id.to_string();
-    let chevron = if expanded {
-        crate::icons::ALT_ARROW_DOWN
-    } else {
-        crate::icons::ALT_ARROW_RIGHT
-    };
-    let header = div()
-        .id(("hidden-header", index))
-        .cursor_pointer()
-        .w_auto()
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .on_click(cx.listener(move |page, _, _, cx| page.toggle_hidden(toggle_id.clone(), cx)))
-        .child(
-            crate::icons::icon(chevron)
-                .size(px(11.0))
-                .text_color(theme.text_muted),
-        )
-        .child(widgets::field_label(
-            theme,
-            t!("settings_providers_usage.providers.hidden_label"),
-        ))
-        .child(
-            div()
-                .text_size(crate::typography::ui_rems(11.0))
-                .text_color(theme.text_muted.opacity(0.7))
-                .child(SharedString::from(format!("{count}"))),
-        );
-    let block = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .items_start()
-        .gap(px(6.0))
-        .child(header);
-    if !expanded {
-        return Some(block.into_any_element());
-    }
-    let height = (count as f32 * 32.0).min(96.0);
+    let height = (count as f32 * 40.0).min(120.0);
     let provider_prefix = format!("{provider_id}/");
     let provider = provider_id.to_string();
     let rows = Arc::new(rows.clone());
     let row_theme = theme.clone();
-    let page = cx.entity();
     let list = gpui::uniform_list(
         ("provider-hidden-list", index),
         count,
         move |range, _window, cx| {
-            page.update(cx, |_page, cx| {
+            page_entity.update(cx, |_page, cx| {
                 range
                     .filter_map(|row| rows.get(row))
                     .map(|model| {
                         let raw_id = model.id.strip_prefix(&provider_prefix).unwrap_or(&model.id);
                         let unhide_provider = provider.clone();
                         let unhide_id = model.id.clone();
-                        let idle = row_theme.text_muted.opacity(0.55);
-                        let hover = row_theme.text_muted;
                         div()
                             .w_full()
-                            .h(px(32.0))
-                            .px(px(8.0))
+                            .h(px(40.0))
+                            .px(px(4.0))
                             .flex()
                             .items_center()
-                            .gap(px(12.0))
+                            .gap(px(8.0))
                             .opacity(0.55)
-                            .child(
-                                div()
-                                    .w(px(220.0))
-                                    .flex_none()
-                                    .truncate()
-                                    .text_size(crate::typography::ui_rems(12.0))
-                                    .text_color(row_theme.text_muted)
-                                    .child(SharedString::from(
-                                        model.label.clone().unwrap_or_else(|| raw_id.to_string()),
-                                    )),
-                            )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .font_family(row_theme.font_mono.clone())
-                                    .text_size(crate::typography::ui_rems(11.0))
-                                    .text_color(row_theme.text_muted.opacity(0.7))
-                                    .child(SharedString::from(raw_id.to_string())),
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .max_w(px(320.0))
+                                            .truncate()
+                                            .text_size(crate::typography::ui_rems(12.5))
+                                            .text_color(row_theme.text_muted)
+                                            .child(SharedString::from(
+                                                model
+                                                    .label
+                                                    .clone()
+                                                    .unwrap_or_else(|| raw_id.to_string()),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(row_theme.font_mono.clone())
+                                            .text_size(crate::typography::ui_rems(11.0))
+                                            .text_color(row_theme.text_muted.opacity(0.7))
+                                            .child(SharedString::from(raw_id.to_string())),
+                                    ),
                             )
+                            .child(number_cell(
+                                budget_text(model.context_window),
+                                px(64.0),
+                                &row_theme,
+                            ))
+                            .child(number_cell(
+                                budget_text(model.max_output_tokens),
+                                px(64.0),
+                                &row_theme,
+                            ))
+                            .child(number_cell(
+                                model
+                                    .cost
+                                    .map(|cost| price_text(cost.input))
+                                    .unwrap_or_else(|| "—".into()),
+                                px(56.0),
+                                &row_theme,
+                            ))
+                            .child(number_cell(
+                                model
+                                    .cost
+                                    .map(|cost| price_text(cost.output))
+                                    .unwrap_or_else(|| "—".into()),
+                                px(56.0),
+                                &row_theme,
+                            ))
+                            .child(number_cell(
+                                input_text(model.image_capability),
+                                px(72.0),
+                                &row_theme,
+                            ))
+                            .child(div().flex_none().w(px(30.0)))
                             .child(
-                                widgets::ghost_action(&row_theme)
+                                div()
                                     .id((
                                         gpui::ElementId::from(("unhide-model", index)),
                                         raw_id.to_string(),
                                     ))
                                     .flex_none()
-                                    .px(px(6.0))
+                                    .px(px(4.0))
                                     .py(px(4.0))
-                                    .hover(move |style| style.text_color(hover))
+                                    .cursor_pointer()
                                     .on_click(cx.listener(move |page, _, _, cx| {
                                         page.unhide_model(
                                             unhide_provider.clone(),
@@ -645,11 +1119,7 @@ pub(super) fn hidden_rows(
                                             cx,
                                         )
                                     }))
-                                    .child(
-                                        crate::icons::icon(crate::icons::EYE)
-                                            .size(px(13.0))
-                                            .text_color(idle),
-                                    ),
+                                    .child(widgets::toggle_switch(&row_theme, false)),
                             )
                             .into_any_element()
                     })
@@ -662,13 +1132,63 @@ pub(super) fn hidden_rows(
     .occlude()
     .on_scroll(|_, _, cx| cx.stop_propagation());
     Some(
-        block
-            .child(div().w_full().mx(px(-8.0)).child(list))
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .pt(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(8.0))
+                    .child(widgets::section_label(
+                        theme,
+                        t!("settings_providers_usage.providers.not_in_picker"),
+                    ))
+                    .child(
+                        div()
+                            .text_size(crate::typography::ui_rems(11.0))
+                            .text_color(theme.text_faint)
+                            .child(SharedString::from(
+                                t!(
+                                    "settings_providers_usage.providers.stay_in_catalog",
+                                    count = count
+                                )
+                                .into_owned(),
+                            )),
+                    ),
+            )
+            .child(table_header(theme, true))
+            .child(div().w_full().mx(px(-4.0)).child(list))
             .into_any_element(),
     )
 }
-
 impl ProvidersPage {
+    /// Refresh catalog clicked: drop every cached model list (cancelling the
+    /// reads in flight) so the sidebar counts and the open pane re-read the
+    /// engine's current catalog.
+    pub(super) fn reload_models(&mut self, cx: &mut Context<Self>) {
+        self.models.clear();
+        self.model_tasks = HashMap::new();
+        let rows = self.providers.ready().cloned().unwrap_or_default();
+        for row in rows.iter().filter(|row| row.configured) {
+            let org_id = row.id.to_string();
+            if let Some(variant_id) = self.active_variant_id(&org_id) {
+                self.load_models(&variant_id, true, cx);
+            }
+        }
+        let Some(variant_id) = self
+            .selected
+            .clone()
+            .and_then(|org| self.active_variant_id(&org))
+        else {
+            return;
+        };
+        self.load_hidden(&variant_id, true, cx);
+    }
+
     pub(super) fn load(&mut self, cx: &mut Context<Self>) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
@@ -693,7 +1213,26 @@ impl ProvidersPage {
                 if let Some(rows) = page.providers.ready() {
                     crate::provider_logos::sync(rows, cx);
                 }
+                // The sidebar counts a connected provider by its picker rows:
+                // every configured provider's active variant lists up front.
+                if let Some(rows) = page.providers.ready().cloned() {
+                    for row in rows.iter().filter(|row| row.configured) {
+                        let org_id = row.id.to_string();
+                        if let Some(variant_id) = page.active_variant_id(&org_id) {
+                            page.load_models(&variant_id, false, cx);
+                        }
+                    }
+                }
                 page.apply_focus(cx);
+                // Nothing selected yet: land on the first connected provider
+                // so the detail pane is never an empty half.
+                if page.selected.is_none()
+                    && let Some(rows) = page.providers.ready()
+                    && let Some(first) = rows.iter().find(|row| row.configured)
+                {
+                    let org_id = first.id.to_string();
+                    page.select(&org_id, cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -731,8 +1270,8 @@ impl ProvidersPage {
         {
             self.selected_variant.insert(org_id.clone(), provider_id);
         }
-        if self.expanded.as_deref() != Some(org_id.as_str()) {
-            self.toggle(&org_id, cx);
+        if self.selected.as_deref() != Some(org_id.as_str()) {
+            self.select(&org_id, cx);
         }
     }
 
@@ -821,30 +1360,24 @@ impl ProvidersPage {
         cx.notify();
     }
 
-    pub(super) fn toggle(&mut self, org_id: &str, cx: &mut Context<Self>) {
-        if self.expanded.as_deref() == Some(org_id) {
-            self.expanded = None;
+    /// Select the provider the detail pane shows: its active variant's key,
+    /// models, and hidden list all load here. Re-selecting the shown
+    /// provider is a no-op — the pane is stateful, unlike the old accordion.
+    pub(super) fn select(&mut self, org_id: &str, cx: &mut Context<Self>) {
+        let switching = self.selected.as_deref() != Some(org_id);
+        self.selected = Some(org_id.to_string());
+        if switching {
             self.conceal_keys(cx);
             self.close_panel_forms();
-            self.begin_collapse(org_id.to_string(), cx);
-        } else {
-            if let Some(previous) = self.expanded.take() {
-                self.close_panel_forms();
-                self.begin_collapse(previous, cx);
-            }
-            if self.collapsing.as_deref() == Some(org_id) {
-                self.collapsing = None;
-            }
-            self.expanded = Some(org_id.to_string());
-            self.conceal_keys(cx);
-            self.close_panel_forms();
-            *self.panel_epochs.entry(org_id.to_string()).or_default() += 1;
-            if let Some(variant_id) = self.active_variant_id(org_id) {
-                self.ensure_variant_inputs(&variant_id, cx);
-                self.load_key(&variant_id, cx);
-                self.load_models(&variant_id, false, cx);
-                self.load_hidden(&variant_id, false, cx);
-            }
+        }
+        // Re-selecting still re-runs the reads: the reveal fills only an
+        // untouched input, so a key stored since the pane first opened
+        // lands on the next click without clobbering a draft.
+        if let Some(variant_id) = self.active_variant_id(org_id) {
+            self.ensure_variant_inputs(&variant_id, cx);
+            self.load_key(&variant_id, cx);
+            self.load_models(&variant_id, false, cx);
+            self.load_hidden(&variant_id, false, cx);
         }
         cx.notify();
     }
@@ -868,45 +1401,14 @@ impl ProvidersPage {
         cx.notify();
     }
 
-    /// Retire the per-panel transients: the record form and any armed
-    /// reset belong to the variant the panel was showing.
+    /// Retire the per-provider transients: the record form and any armed
+    /// reset belong to the provider the pane was showing.
     pub(super) fn close_panel_forms(&mut self) {
-        // A record still on its way must not reopen the form over a panel the
-        // user has collapsed or switched away from.
+        // A record still on its way must not reopen the form over a provider
+        // the user has switched away from.
         self.record_form_epoch += 1;
         self.record_form = None;
         self.armed_reset = None;
-        self.hidden_expanded.clear();
-    }
-
-    /// The Hidden block's collapse state flips per variant.
-    pub(super) fn toggle_hidden(&mut self, variant_id: String, cx: &mut Context<Self>) {
-        if !self.hidden_expanded.insert(variant_id.clone()) {
-            self.hidden_expanded.remove(&variant_id);
-        }
-        cx.notify();
-    }
-
-    pub(super) fn begin_collapse(&mut self, provider: String, cx: &mut Context<Self>) {
-        self.collapsing = Some(provider.clone());
-        *self.panel_epochs.entry(provider.clone()).or_default() += 1;
-        let delay = if cx.reduce_motion() {
-            std::time::Duration::ZERO
-        } else {
-            motion::PROVIDER_COLLAPSE
-                .total()
-                .mul_f32(motion::speed_scale())
-        };
-        self.collapse_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
-            this.update(cx, |page, cx| {
-                if page.collapsing.as_deref() == Some(provider.as_str()) {
-                    page.collapsing = None;
-                    cx.notify();
-                }
-            })
-            .ok();
-        }));
     }
 
     pub(super) fn load_models(&mut self, provider: &str, force: bool, cx: &mut Context<Self>) {
@@ -1256,6 +1758,8 @@ impl ProvidersPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::providers::test_support::ProvidersHarness;
+    use crate::settings::providers::test_support::providers_harness;
 
     #[test]
     fn refresh_keeps_ready_provider_rows_mounted() {
@@ -1266,62 +1770,49 @@ mod tests {
         assert!(matches!(providers, Loadable::Ready(_)));
     }
 
-    #[test]
-    fn panel_heights_account_for_the_new_sections() {
-        let models = Loadable::Ready(Vec::<Model>::new());
-        let bare = provider_controls_height(&models, 0, false, false, false);
-        // Hidden rows and their absence move the panel's animated height;
-        // the collapsed Hidden block adds only its header. The probe
-        // status line adds its own row only once a probe has run.
-        let collapsed = provider_controls_height(&models, 2, false, false, false);
-        let expanded = provider_controls_height(&models, 2, true, false, false);
-        assert!(collapsed > bare);
-        assert!(expanded > collapsed);
-        let probed = provider_controls_height(&models, 0, false, false, true);
-        assert_eq!(probed, bare + 26.0);
-    }
-
-    /// "Open in Settings" names a concrete variant: the page expands its
-    /// organization on that variant, not the first one.
+    /// "Open in Settings" names a concrete variant: the pane shows its
+    /// organization selected on that variant, not the first one. Removing a
+    /// custom provider goes through the confirm dialog: Cancel sends
+    /// nothing, Remove sends the definition removal.
     #[gpui::test]
-    fn focusing_a_variant_expands_its_organization_on_it(cx: &mut gpui::TestAppContext) {
+    fn focusing_a_variant_selects_its_organization_on_it(cx: &mut gpui::TestAppContext) {
         use crate::settings::providers::test_support::*;
-
-        /// Removing a custom provider goes through the confirm dialog: Cancel
-        /// sends nothing, Remove sends the definition removal.
-        #[gpui::test]
-        fn removing_a_custom_provider_asks_first(cx: &mut gpui::TestAppContext) {
-            let mut harness = providers_harness(cx);
-            let arm = |harness: &mut ProvidersHarness<'_>| {
-                harness.page.update(&mut *harness.visual, |page, cx| {
-                    page.confirm_remove = Some(RemoveConfirm {
-                        provider: "acme".into(),
-                        org: "acme".into(),
-                        name: "Acme".into(),
-                    });
-                    cx.notify();
-                });
-                harness.pump();
-            };
-            arm(&mut harness);
-            harness.click("remove-provider-cancel");
-            assert!(harness.engine.removed.lock().unwrap().is_empty());
-            arm(&mut harness);
-            harness.click("remove-provider-confirm");
-            let removed = harness.engine.removed.lock().unwrap().clone();
-            assert_eq!(removed.len(), 1, "{removed:?}");
-            assert_eq!(removed[0]["providerId"], "acme");
-        }
 
         let harness = providers_harness(cx);
         harness.page.update(&mut *harness.visual, |page, cx| {
             page.focus_provider("beta-cn".into(), cx)
         });
         harness.pump();
-        let (expanded, variant) = harness.page.update(&mut *harness.visual, |page, _| {
-            (page.expanded.clone(), page.active_variant_id("beta"))
+        let (selected, variant) = harness.page.update(&mut *harness.visual, |page, _| {
+            (page.selected.clone(), page.active_variant_id("beta"))
         });
-        assert_eq!(expanded.as_deref(), Some("beta"));
+        assert_eq!(selected.as_deref(), Some("beta"));
         assert_eq!(variant.as_deref(), Some("beta-cn"));
+    }
+
+    /// Removing a custom provider goes through the confirm dialog: Cancel
+    /// sends nothing, Remove sends the definition removal.
+    #[gpui::test]
+    fn removing_a_custom_provider_asks_first(cx: &mut gpui::TestAppContext) {
+        let mut harness = providers_harness(cx);
+        let arm = |harness: &mut ProvidersHarness<'_>| {
+            harness.page.update(&mut *harness.visual, |page, cx| {
+                page.confirm_remove = Some(RemoveConfirm {
+                    provider: "acme".into(),
+                    org: "acme".into(),
+                    name: "Acme".into(),
+                });
+                cx.notify();
+            });
+            harness.pump();
+        };
+        arm(&mut harness);
+        harness.click("remove-provider-cancel");
+        assert!(harness.engine.removed.lock().unwrap().is_empty());
+        arm(&mut harness);
+        harness.click("remove-provider-confirm");
+        let removed = harness.engine.removed.lock().unwrap().clone();
+        assert_eq!(removed.len(), 1, "{removed:?}");
+        assert_eq!(removed[0]["providerId"], "acme");
     }
 }

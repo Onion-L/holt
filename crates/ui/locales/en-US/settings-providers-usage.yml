@@ -146,6 +146,34 @@ settings_providers_usage:
       en-US: Configured
     status_not_configured:
       en-US: Not configured
+    connected_label:
+      en-US: Connected
+    available_label:
+      en-US: Available
+    refresh_catalog:
+      en-US: Refresh catalog
+    models_in_picker:
+      en-US: "%{picker_count} of %{total} in picker"
+    not_in_picker:
+      en-US: Not in picker
+    stay_in_catalog:
+      en-US: "%{count} stay in the catalog"
+    col_model:
+      en-US: Model
+    col_context:
+      en-US: Context
+    col_max_out:
+      en-US: Max out
+    col_cost_in:
+      en-US: "$ /M in"
+    col_cost_out:
+      en-US: "$ /M out"
+    col_input:
+      en-US: Input
+    col_picker:
+      en-US: Picker
+    no_provider_selected:
+      en-US: Select a provider to configure
     save:
       en-US: Save
     test:

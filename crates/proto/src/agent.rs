@@ -41,6 +41,14 @@ pub struct ProviderVariant {
     pub id: ProviderId,
     pub name: String,
     pub configured: bool,
+    /// The variant's transport endpoint (a custom definition's `baseUrl`,
+    /// else the catalog entry's) — the settings detail header's subtitle.
+    /// Hosts predating the field leave both extras None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// The variant's API dialect — the probe target's dialect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
 }
 
 /// One provider-catalog row. Standalone providers carry a single variant that
@@ -229,6 +237,22 @@ pub struct Model {
     pub context_window: Option<u64>,
     #[serde(default)]
     pub image_capability: ImageCapability,
+    /// The row's max output tokens — a live record's own, or the catalog
+    /// entry's. A legacy bare id's guess stays None (unknown beats fabricated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    /// The row's per-million rates, when the catalog states them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<ModelCostSummary>,
+}
+
+/// The two headline rates of a catalog cost (`$/M` in and out) — what the
+/// settings table shows. Tiers and cache rates stay engine-side.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCostSummary {
+    pub input: f64,
+    pub output: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
