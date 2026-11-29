@@ -27,6 +27,19 @@ pub const TERM_LINE_HEIGHT: f32 = 18.0;
 /// Inner padding of the grid area.
 pub const TERM_PADDING: f32 = 12.0;
 
+/// Nerd Font icon glyphs (Powerline arrows/branches, dev icons) live in the
+/// Unicode Private Use Area, which system font fallback never covers. The
+/// bundled symbols face is registered with CoreText at startup exactly so
+/// shaping can cascade to it; without this, starship-style prompts render
+/// their icons as missing-glyph boxes. Advance widths still differ from the
+/// cell grid, but `shape_row` pins every non-ASCII glyph to its own column.
+fn mono_with_symbols_fallback(mut mono: gpui::Font) -> gpui::Font {
+    mono.fallbacks = Some(gpui::FontFallbacks::from_fonts(vec![
+        crate::typography::SYMBOLS_FONT_FAMILY.to_owned(),
+    ]));
+    mono
+}
+
 /// Keyboard input coalescing window before a `WriteTerminal` flush.
 pub const COALESCE_MS: u64 = 12;
 /// Debounce for `ResizeTerminal` after viewport-driven size changes.
@@ -493,7 +506,7 @@ impl gpui::Element for TerminalElement {
         // to the pty (the command runs), only the painted run lost a cell.
         // The landing page disables the same three features on its ASCII art
         // for the same reason.
-        let mut mono = font(theme.font_mono.clone());
+        let mut mono = mono_with_symbols_fallback(font(theme.font_mono.clone()));
         mono.features = gpui::FontFeatures(std::sync::Arc::new(vec![
             ("liga".into(), 0),
             ("calt".into(), 0),
@@ -684,7 +697,7 @@ impl gpui::Element for TerminalElement {
                         px(TERM_FONT_SIZE),
                         &[TextRun {
                             len: composition.len(),
-                            font: font(theme.font_mono.clone()),
+                            font: mono_with_symbols_fallback(font(theme.font_mono.clone())),
                             color: theme.text,
                             background_color: Some(theme.surface_raised),
                             underline: Some(gpui::UnderlineStyle {
