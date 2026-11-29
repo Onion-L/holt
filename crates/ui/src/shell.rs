@@ -115,16 +115,6 @@ const SHELL_INSET: f32 = 0.0;
 /// Corner radius of the app's rounded frame.
 const APP_RADIUS: f32 = 12.0;
 
-/// Random index into `loaders::MARK_SHAPES` — time-seeded, display-only (no
-/// crypto need). Re-rolled per new-chat canvas visit.
-fn random_mark_index() -> usize {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as usize)
-        .unwrap_or(0)
-        % loaders::MARK_SHAPES.len()
-}
-
 /// Open the session at `slot` (zero-based) of the sidebar's active list. One
 /// action carrying the slot, rather than nine near-identical action types.
 #[derive(Clone, PartialEq, Action)]
@@ -375,10 +365,6 @@ pub struct Shell {
     /// The window title this process last pushed to the platform — the
     /// render pass only crosses the FFI on a change.
     window_title: Option<String>,
-    /// Which `loaders::MARK_SHAPES` variant the new-chat canvas shows —
-    /// re-rolled at random each time a chat is selected, so the next visit
-    /// to the bare canvas gets a fresh shape.
-    new_chat_mark: usize,
     /// Lazy panes: no entity (and no RPC) until first opened.
     terminal: Option<Entity<TerminalPanel>>,
     /// The titlebar's background-process popover (the icon next to the
@@ -853,7 +839,6 @@ impl Shell {
             sidebar_disclosure_motion: std::collections::HashMap::new(),
             jump_hints: false,
             window_title: None,
-            new_chat_mark: random_mark_index(),
             terminal: None,
             background_menu: popover::Popup::default(),
             workflow_stop_arm: None,
@@ -2140,120 +2125,101 @@ impl Shell {
             !state.transcript.is_empty()
         };
 
-        // Content outlet: selected chat → transcript; nothing selected → a
-        // bare canvas (the composer stack carries the affordances). The
-        // composer sits below (new-chat mode mints the chat id on first
-        // send). The Home space guarantees a working directory from the
-        // first boot, so there is no blocking onboarding step anymore —
-        // a first-project hint rides the canvas instead (ADR-home-space-for-project-less-chats).
+        // Content outlet: a selected chat shows its transcript. With nothing
+        // selected the canvas has no body of its own — the composer column
+        // itself is the page (centred, see the dock below). The Home space
+        // guarantees a working directory from the first boot, so there is no
+        // blocking onboarding step anymore — a first-project hint rides under
+        // the composer instead (ADR-home-space-for-project-less-chats).
         let outlet: AnyElement = if has_selection {
-            // Re-roll the new-chat mark while the canvas is hidden, so the
-            // next bare-canvas visit shows a fresh random shape.
-            self.new_chat_mark = random_mark_index();
             self.transcript.clone().into_any_element()
         } else {
-            // New-chat canvas: the holt mark (mona) over a prompt naming the
-            // selected project (user request). The project selectors live
-            // above the composer pill (composer.rs renders them via
-            // `render_target_selectors`).
-            let project = self
+            Empty.into_any_element()
+        };
+        // First-project hint: only while the Home space is the whole world —
+        // the canvas works without a project, the hint just keeps the folder
+        // onboarding one click away.
+        let show_hint = !has_selection
+            && !self.settings.home_hint_dismissed
+            && self.state.read(cx).spaces.len() == 1
+            && self
                 .state
                 .read(cx)
                 .selected_space_row()
-                .map(|space| space.display_name().to_string());
-            let prompt: SharedString = match project {
-                Some(name) => t!("shell_chrome.canvas.prompt_in_project", name = name).into(),
-                None => t!("shell_chrome.canvas.prompt").into(),
-            };
-            // First-project hint: only while the Home space is the whole
-            // world (ADR-home-space-for-project-less-chats) — the canvas works without a project, the
-            // hint just keeps the folder onboarding one click away.
-            let show_hint = !self.settings.home_hint_dismissed
-                && self.state.read(cx).spaces.len() == 1
-                && self
-                    .state
-                    .read(cx)
-                    .selected_space_row()
-                    .is_some_and(|space| space.id == holt_proto::HOME_SPACE_ID);
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .child(motion::fade_in(
-                    "new-chat-canvas",
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .child(loaders::holt_mark_loader(
-                            "new-chat-mark",
-                            theme,
-                            56.0,
-                            loaders::MARK_SHAPES[self.new_chat_mark],
-                            cx.entity_id(),
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .mt(px(16.0))
-                                .text_size(crate::typography::ui_rems(16.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.text)
-                                .child(prompt),
-                        )
-                        .when(show_hint, |canvas| {
-                            canvas.child(
-                                div()
-                                    .mt(px(20.0))
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        popover::btn_primary(
-                                            &theme_owned,
-                                            &t!("shell_chrome.canvas.add_project"),
-                                        )
-                                        .id("home-add-space")
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.open_add_space(cx);
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("home-add-space-dismiss")
-                                            .ml(px(10.0))
-                                            .text_size(crate::typography::ui_rems(12.0))
-                                            .text_color(theme.text_faint)
-                                            .hover(|style| style.text_color(theme.text_muted))
-                                            .child(t!("shell_chrome.canvas.dismiss"))
-                                            .on_click(cx.listener(|_, _, _, cx| {
-                                                crate::settings::update(
-                                                    crate::settings::SavePolicy::Immediate,
-                                                    cx,
-                                                    |current| {
-                                                        current.home_hint_dismissed = true;
-                                                    },
-                                                );
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                        }),
-                ))
-                .into_any_element()
-        };
+                .is_some_and(|space| space.id == holt_proto::HOME_SPACE_ID);
 
         let status = self.render_status_strip(cx);
+        // The composer dock: reserved status strip (h-6, the WorkingIndicator
+        // — the composer below never shifts), the composer, and on the empty
+        // canvas the first-project hint. A paint-time canvas measures the dock
+        // for next frame's transcript clearance and jump-pill anchor.
+        let dock = {
+            let measured = self.bottom_stack.clone();
+            div()
+                .flex_none()
+                .relative()
+                .flex()
+                .flex_col()
+                .child(
+                    gpui::canvas(
+                        move |bounds, _, _| measured.set(f32::from(bounds.size.height)),
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .when(has_selection, |el| el.child(status))
+                .child(self.composer.clone())
+                .when(show_hint, |el| {
+                    el.child(
+                        div()
+                            .mx(px(Theme::SPACE_LG))
+                            .mb(px(Theme::SPACE_LG))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                popover::btn_primary(
+                                    &theme_owned,
+                                    &t!("shell_chrome.canvas.add_project"),
+                                )
+                                .id("home-add-space")
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.open_add_space(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .id("home-add-space-dismiss")
+                                    .ml(px(10.0))
+                                    .text_size(crate::typography::ui_rems(12.0))
+                                    .text_color(theme.text_faint)
+                                    .hover(|style| style.text_color(theme.text_muted))
+                                    .child(t!("shell_chrome.canvas.dismiss"))
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        crate::settings::update(
+                                            crate::settings::SavePolicy::Immediate,
+                                            cx,
+                                            |current| {
+                                                current.home_hint_dismissed = true;
+                                            },
+                                        );
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                })
+        };
         // File dropzone over the ENTIRE conversation column (transcript +
         // composer, not just the pill): dragging OS files anywhere across the
         // chat area shows the "Drop images to attach" veil; a drop stages the
         // files in the composer. GPUI derives the veil's visibility from the
         // active payload type: an internal drag such as a pane resize must
         // never be able to resurrect stale external-file hover state.
-        div()
+        let column = div()
             .id("chat-dropzone")
             .relative()
             .flex_1()
@@ -2270,56 +2236,42 @@ impl Shell {
                 &theme_owned,
                 chat_frosted,
                 cx,
-            ))
-            .child(
+            ));
+        // A chat docks the composer under its transcript; the empty canvas
+        // centres the same dock in the column — the input IS the page. Equal
+        // flex spacers above and below keep the dock on the column's middle.
+        let column = if has_selection {
+            let stack_h = self.bottom_stack.get();
+            // An expanded workflow canvas is a spatial surface, not scrolling
+            // content: it meets the chrome unfaded.
+            let faded = !self.transcript.read(cx).workflow_expanded();
+            let underlay = div()
                 // Full-height underlay: the transcript viewport spans the
                 // whole column, scrolling UNDER the titlebar above and the
                 // composer stack below. Edge scrims melt the scrolled-under
                 // content into the chrome (the vendored fork's per-glyph
                 // EdgeFade is gone with gpui-kit). The jump pill floats
                 // outside the scrims, anchored above the measured stack.
-                {
-                    // The dock sits below this entire row; only the composer
-                    // and status strip overlap the transcript viewport.
-                    let stack_h = self.bottom_stack.get();
-                    // An expanded workflow canvas is a spatial surface, not
-                    // scrolling content: it meets the chrome unfaded.
-                    let faded = !self.transcript.read(cx).workflow_expanded();
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .child(div().size_full().child(outlet))
-                        .when(faded, |el| {
-                            el.children(crate::chat_backdrop::edge_scrims(&theme_owned, stack_h))
-                        })
-                        .children(self.render_jump_to_bottom(stack_h, cx))
-                },
-            )
-            // The glass chrome stack, floating over the transcript's bottom:
-            // reserved status strip (h-6, the WorkingIndicator — the composer
-            // below never shifts) and composer. A paint-time
-            // canvas measures the stack for next frame's transcript clearance
-            // and jump-pill anchor. The flex_1 spacer has no id/listeners, so
-            // pointer + wheel events over it fall through to the list below.
-            .child(div().flex_1().min_h_0())
-            .child({
-                let measured = self.bottom_stack.clone();
-                div()
-                    .flex_none()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        gpui::canvas(
-                            move |bounds, _, _| measured.set(f32::from(bounds.size.height)),
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-                    .child(status)
-                    .child(self.composer.clone())
-            })
+                .absolute()
+                .inset_0()
+                .child(div().size_full().child(outlet))
+                .when(faded, |el| {
+                    el.children(crate::chat_backdrop::edge_scrims(&theme_owned, stack_h))
+                })
+                .children(self.render_jump_to_bottom(stack_h, cx));
+            column
+                .child(underlay)
+                // The flex_1 spacer has no id/listeners, so pointer + wheel
+                // events over it fall through to the list below.
+                .child(div().flex_1().min_h_0())
+                .child(dock)
+        } else {
+            column
+                .child(div().flex_1())
+                .child(dock)
+                .child(div().flex_1())
+        };
+        column
             .child(
                 div()
                     .invisible()
