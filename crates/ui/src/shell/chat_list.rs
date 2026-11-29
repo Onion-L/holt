@@ -1222,6 +1222,11 @@ impl Shell {
                                 .mr(px(Theme::SPACE_SM))
                                 .mb(px(Theme::SPACE_MD))
                                 .flex_none()
+                                // The row stretches its children to the
+                                // Settings row's height; centre the disc in
+                                // that box so its middle matches the row's.
+                                .flex()
+                                .items_center()
                                 .child(button),
                         )
                     }),
