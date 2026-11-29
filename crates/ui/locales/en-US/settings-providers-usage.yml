@@ -152,6 +152,14 @@ settings_providers_usage:
       en-US: Available providers
     configure:
       en-US: Configure
+    configure_subtitle:
+      en-US: Connection and model access
+    models_selected:
+      en-US: "%{count} of %{total} selected"
+    advanced_label:
+      en-US: Advanced
+    logo_label:
+      en-US: Logo
     models_in_picker:
       en-US: "%{picker_count} of %{total} in picker"
     not_in_picker:

@@ -152,6 +152,14 @@ settings_providers_usage:
       zh-CN: 可用提供商
     configure:
       zh-CN: 配置
+    configure_subtitle:
+      zh-CN: 连接与模型访问
+    models_selected:
+      zh-CN: 已选 %{count} / %{total}
+    advanced_label:
+      zh-CN: 高级
+    logo_label:
+      zh-CN: Logo
     models_in_picker:
       zh-CN: 选择器中 %{picker_count} / %{total}
     not_in_picker:

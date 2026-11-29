@@ -214,6 +214,14 @@ pub struct ProvidersPage {
     configure_open: bool,
     /// The Configure dialog card's focus — key dispatch (Escape) rides it.
     configure_focus: gpui::FocusHandle,
+    /// The dialog's disclosures (the Models table, the Advanced block).
+    configure_models_open: bool,
+    configure_advanced_open: bool,
+    /// A custom provider's definition draft: the dialect pick and the Base
+    /// URL input (builtin rows show both read-only and draft nothing).
+    configure_api: String,
+    configure_api_menu: Popup<()>,
+    configure_base_url: Option<Entity<ComposerInput>>,
     selected_variant: HashMap<String, String>,
     inputs: HashMap<String, Entity<ComposerInput>>,
     models: HashMap<String, Loadable<Vec<Model>>>,
@@ -438,6 +446,107 @@ fn provider_row(
         .into_any_element()
 }
 
+/// The Configure dialog's API-dialect dropdown for a custom provider: the
+/// engine's registered dialects, the draft lives in
+/// [`ProvidersPage::configure_api`].
+pub(super) fn configure_api_dropdown(
+    page: &ProvidersPage,
+    theme: &Theme,
+    cx: &mut Context<ProvidersPage>,
+) -> AnyElement {
+    let selected = page.configure_api.clone();
+    let rows: Vec<AnyElement> = page
+        .api_dialects
+        .ready()
+        .map(|dialects| {
+            dialects
+                .iter()
+                .map(|dialect| {
+                    let picked = dialect.clone();
+                    let selector = format!("configure-api-option-{dialect}");
+                    popover::menu_row(
+                        theme,
+                        *dialect == selected,
+                        format!("configure-api-row-{dialect}"),
+                    )
+                    .id(SharedString::from(format!("configure-api-{dialect}")))
+                    .debug_selector(move || selector.clone())
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.pick_configure_api(picked.clone(), cx)
+                    }))
+                    .child(
+                        div()
+                            .font_family(theme.font_mono.clone())
+                            .text_size(crate::typography::ui_rems(12.0))
+                            .child(SharedString::from(dialect.clone())),
+                    )
+                    .into_any_element()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let menu = popover::popover_card(theme)
+        .w(px(280.0))
+        .occlude()
+        .on_mouse_down_out(cx.listener(|page, _, _, cx| {
+            if page.configure_api_menu.begin_close() {
+                popover::reap_popup(cx, |page: &mut ProvidersPage| &mut page.configure_api_menu);
+                cx.notify();
+            }
+        }))
+        .children(rows)
+        .into_any_element();
+    div()
+        .id("configure-api-dropdown")
+        .debug_selector(|| "configure-api-dropdown".into())
+        .w(px(240.0))
+        .h(px(36.0))
+        .px(px(12.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .rounded(px(Theme::CONTROL_RADIUS))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.input_glass_bg())
+        .cursor_pointer()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|page, _, _, _| page.configure_api_menu.note_trigger_press()),
+        )
+        .on_click(cx.listener(|page, _, _, cx| page.toggle_configure_api_menu(cx)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(theme.font_mono.clone())
+                .text_size(crate::typography::ui_rems(12.0))
+                .text_color(theme.text)
+                .child(SharedString::from(if selected.is_empty() {
+                    t!("settings_providers_usage.providers.add_dialog.placeholder_default_api")
+                        .into_owned()
+                } else {
+                    selected
+                })),
+        )
+        .child(
+            crate::icons::icon(crate::icons::ALT_ARROW_DOWN)
+                .size(px(12.0))
+                .flex_none()
+                .text_color(theme.text_muted),
+        )
+        .when_some(page.configure_api_menu.get(), |trigger, _| {
+            trigger.child(popover::anchored_menu_below_end_with_priority(
+                "configure-api-menu",
+                menu,
+                page.configure_api_menu.closing_since(),
+                popover::ABOVE_MODAL_PRIORITY,
+            ))
+        })
+        .into_any_element()
+}
+
 /// Whether any dialog is stacked above the Configure dialog — its
 /// mask-close must yield to the upper card (a click in the record form
 /// reads as "outside" the card beneath it).
@@ -620,7 +729,13 @@ impl Render for ProvidersPage {
                         cx.stop_propagation();
                     }
                 }))
-                .child(provider_detail(self, index, &providers[index], &theme, cx));
+                .child(provider_configure_dialog(
+                    self,
+                    index,
+                    &providers[index],
+                    &theme,
+                    cx,
+                ));
             overlays.push(popover::modal(
                 "configure-provider-dialog",
                 window.viewport_size(),
@@ -769,6 +884,11 @@ impl ProvidersPage {
             selected: None,
             configure_open: false,
             configure_focus: cx.focus_handle(),
+            configure_models_open: false,
+            configure_advanced_open: false,
+            configure_api: String::new(),
+            configure_api_menu: Popup::default(),
+            configure_base_url: None,
             selected_variant: HashMap::new(),
             inputs: HashMap::new(),
             models: HashMap::new(),
