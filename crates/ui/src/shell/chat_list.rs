@@ -594,9 +594,16 @@ impl Shell {
         // (the same mark the session tab wears); Working swaps it for the
         // composer-strip pixel loader. The row carries no status dot (user
         // request).
+        //
+        // The slot is a fixed column AND clips: a raster brand logo keeps its
+        // own aspect ratio, so a wide mark centred in a 13px box would paint
+        // past the row's left padding and read as a title column that shifts
+        // row to row (user report). Clipping pins the column, so every title
+        // starts on the same x whether the row wears a mark or not.
         let leading: AnyElement = div()
             .size(px(SIDEBAR_ACTIVE_HARNESS_ICON_SIZE))
             .flex_none()
+            .overflow_hidden()
             .flex()
             .items_center()
             .justify_center()
@@ -628,6 +635,7 @@ impl Shell {
         let select_id = id.clone();
         let menu_id = id.clone();
         let row_selector = id.clone();
+        let title_selector = id.clone();
         // Hover fades over transition-colors (holt session-row.tsx) — both
         // the wash and the title brighten ride the same 150ms blend.
         let fade_key = format!("chat-row-{id}");
@@ -868,6 +876,7 @@ impl Shell {
                     .child(leading)
                     .child(
                         div()
+                            .debug_selector(move || format!("chat-title-{title_selector}"))
                             .flex_1()
                             .min_w_0()
                             .truncate()
@@ -1410,6 +1419,16 @@ mod tests {
             let mut one = chat_list_test_chat("c-1");
             one.space_id = Some("space-a".into());
             one.title = Some("Alpha session".into());
+            // One row wears a provider mark, the other does not — their title
+            // columns must still land on the same x.
+            one.config = Some(holt_proto::ChatConfig {
+                provider: holt_proto::ProviderId("anthropic".into()),
+                model: "claude".into(),
+                reasoning: None,
+                model_options: Default::default(),
+                permission_mode: Default::default(),
+                scope: Default::default(),
+            });
             let mut two = chat_list_test_chat("c-2");
             two.space_id = Some("space-b".into());
             two.title = Some("Beta session".into());
@@ -1446,6 +1465,19 @@ mod tests {
             .expect("beta group header");
         let row_a = cx.debug_bounds("chat-c-1").expect("alpha row");
         let row_b = cx.debug_bounds("chat-c-2").expect("beta row");
+        // The leading provider mark is a fixed, clipped column: a row with a
+        // mark and a row without one start their titles on the same x.
+        let title_a = cx
+            .debug_bounds("chat-title-c-1")
+            .expect("alpha title column");
+        let title_b = cx
+            .debug_bounds("chat-title-c-2")
+            .expect("beta title column");
+        assert_eq!(
+            title_a.left(),
+            title_b.left(),
+            "provider marks must not shift the title column"
+        );
         // The two chats share one `created_at` instant in the test, so the
         // groups' relative order is not fixed — assert the pairing, not
         // which space sorts first.
