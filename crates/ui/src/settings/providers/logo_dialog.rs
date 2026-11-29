@@ -2,7 +2,7 @@
 //! preview it, save or remove. Opened from the expanded panel's mark tile.
 
 use super::*;
-use gpui::{App, Focusable as _};
+use gpui::App;
 
 use crate::composer::ComposerInputEvent;
 use crate::provider_logos::{self, BrandMark};

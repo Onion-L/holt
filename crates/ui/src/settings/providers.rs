@@ -14,10 +14,10 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, IntoElement, Render, SharedString, Task, Window,
-    div, prelude::*, px,
+    AnyElement, Context, Entity, EventEmitter, Focusable, IntoElement, Render, SharedString, Task,
+    Window, div, prelude::*, px,
 };
-use holt_proto::{ImageCapability, Model, ModelCostSummary, Provider};
+use holt_proto::{Model, Provider};
 use holt_rpc::methods;
 use serde::Deserialize;
 
@@ -213,9 +213,13 @@ pub struct ProvidersPage {
     /// The Configure dialog is open on `selected`.
     configure_open: bool,
     /// The Configure dialog card's focus — key dispatch (Escape) rides it.
+    /// Taken once when the dialog opens. Focusing it on every frame stole
+    /// the API-key field: the input entity re-renders this page on each edit.
     configure_focus: gpui::FocusHandle,
-    /// The dialog's disclosures (the Models table, the Advanced block).
-    configure_models_open: bool,
+    configure_focus_pending: bool,
+    /// The Models multi-select menu.
+    configure_models_menu: Popup<()>,
+    /// The Advanced disclosure.
     configure_advanced_open: bool,
     /// A custom provider's definition draft: the dialect pick and the Base
     /// URL input (builtin rows show both read-only and draft nothing).
@@ -703,19 +707,27 @@ impl Render for ProvidersPage {
                 .iter()
                 .position(|provider| self.selected.as_deref() == Some(provider.id.as_str()))
         {
-            // The card holds the window's focus so its key dispatch
-            // (Escape) fires; the pattern the rename dialog uses.
-            window.focus(&self.configure_focus, cx);
+            // Focus the card once, so Escape closes it. Repeating this on
+            // every frame moves focus off the API-key field as soon as the
+            // field notifies — the rename dialog's focus_pending pattern.
+            if std::mem::take(&mut self.configure_focus_pending) {
+                window.focus(&self.configure_focus, cx);
+            }
             let card = popover::dialog_card(&theme)
                 .track_focus(&self.configure_focus)
                 .w(px(720.0))
                 .max_w_full()
                 .gap(px(16.0))
                 .on_mouse_down_out(cx.listener(|page, _, _, cx| {
-                    // A press inside a dialog stacked ABOVE this card is
-                    // still "outside" it — the stack, not the mask, decides
-                    // what closes.
-                    if page.record_api_menu.get().is_none() && !stacked_dialog_open(page) {
+                    // A press inside a dialog stacked ABOVE this card, or on
+                    // a menu that hangs outside the card, is still "outside"
+                    // it — the stack, not the mask, decides what closes. An
+                    // open menu eats the press (its own handler dismisses it).
+                    if page.record_api_menu.get().is_none()
+                        && page.configure_models_menu.get().is_none()
+                        && page.configure_api_menu.get().is_none()
+                        && !stacked_dialog_open(page)
+                    {
                         page.close_configure(cx);
                     }
                 }))
@@ -804,10 +816,17 @@ fn secret_field(
     index: usize,
     variant_id: &str,
     cx: &mut Context<ProvidersPage>,
-) -> gpui::Div {
+) -> gpui::Stateful<gpui::Div> {
     let hover_theme = theme.clone();
     let toggle_id = variant_id.to_string();
+    // The whole bordered box focuses the field. Clicks on the padding
+    // otherwise miss the text element's hitbox and look like a dead input.
+    let focus = input.focus_handle(cx);
     div()
+        .id(("secret-field", index))
+        .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+            window.focus(&focus, cx);
+        })
         .h(px(36.0))
         .pl(px(12.0))
         .pr(px(6.0))
@@ -884,7 +903,8 @@ impl ProvidersPage {
             selected: None,
             configure_open: false,
             configure_focus: cx.focus_handle(),
-            configure_models_open: false,
+            configure_focus_pending: false,
+            configure_models_menu: Popup::default(),
             configure_advanced_open: false,
             configure_api: String::new(),
             configure_api_menu: Popup::default(),
@@ -989,6 +1009,35 @@ mod tests {
             .page
             .update(&mut *harness.visual, |page, _| page.configure_open);
         assert!(!open, "escape closes the dialog");
+    }
+
+    /// A keystroke re-renders this page (the input entity is a child). That
+    /// render must not pull focus back onto the dialog card.
+    #[gpui::test]
+    fn the_key_field_keeps_focus_when_the_dialog_rerenders(cx: &mut gpui::TestAppContext) {
+        let mut harness = providers_harness(cx);
+        harness
+            .visual
+            .update(|_window, cx| cx.set_reduce_motion(true));
+        harness.click("configure-provider-0");
+        let input_focus = harness.page.update(&mut *harness.visual, |page, cx| {
+            let org = page.selected.clone().unwrap();
+            let id = page.active_variant_id(&org).unwrap();
+            page.inputs.get(&id).unwrap().clone().focus_handle(cx)
+        });
+        harness.visual.update(|window, cx| {
+            window.focus(&input_focus, cx);
+        });
+        harness
+            .page
+            .update(&mut *harness.visual, |_page, cx| cx.notify());
+        harness.pump();
+        let focused = harness.visual.update(|window, cx| {
+            window
+                .focused(cx)
+                .is_some_and(|handle| handle == input_focus)
+        });
+        assert!(focused, "the key field stays focused across a re-render");
     }
 
     #[gpui::test]

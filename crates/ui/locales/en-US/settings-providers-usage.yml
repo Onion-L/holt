@@ -158,6 +158,8 @@ settings_providers_usage:
       en-US: "%{count} of %{total} selected"
     advanced_label:
       en-US: Advanced
+    base_url_label:
+      en-US: Base URL
     logo_label:
       en-US: Logo
     models_in_picker:

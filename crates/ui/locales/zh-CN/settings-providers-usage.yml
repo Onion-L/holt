@@ -158,6 +158,8 @@ settings_providers_usage:
       zh-CN: 已选 %{count} / %{total}
     advanced_label:
       zh-CN: 高级
+    base_url_label:
+      zh-CN: Base URL
     logo_label:
       zh-CN: Logo
     models_in_picker:

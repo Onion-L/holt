@@ -2558,6 +2558,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("toggle-record-form");
 
         // The dropdown defaults to openai-completions.
@@ -2600,6 +2601,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("toggle-record-form");
         harness.click("record-flag-reasoning");
         harness.click("record-flag-image");
@@ -2636,6 +2638,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("toggle-record-form");
 
         let open = harness
@@ -2698,6 +2701,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
         harness.pump();
 
@@ -2803,6 +2807,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
 
         let opened = harness
@@ -2846,6 +2851,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
 
         let (ids, checked, added, fresh) = harness.page.update(&mut *harness.visual, |page, _| {
@@ -2896,6 +2902,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
 
         let (name, context, max) = harness.page.update(&mut *harness.visual, |page, _| {
@@ -2966,6 +2973,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
 
         let (name, source, inputs, levels) =
@@ -3016,6 +3024,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
 
         assert!(
@@ -3050,6 +3059,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
         harness.click("save-fetch");
         harness.pump();
@@ -3078,6 +3088,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
 
         harness.page.update(&mut *harness.visual, |page, cx| {
@@ -3110,6 +3121,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
 
         let (ids, added, checked) = harness.page.update(&mut *harness.visual, |page, _| {
@@ -3146,6 +3158,7 @@ mod tests {
         harness.engine.preview_rows.lock().unwrap().push(hidden);
         *harness.engine.probe_ids.lock().unwrap() = vec!["acme-hidden".into()];
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
         harness.pump();
 
@@ -3182,6 +3195,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
 
         let open = harness
@@ -3239,6 +3253,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
 
         assert!(
@@ -3263,6 +3278,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
         harness.pump();
 
@@ -3286,6 +3302,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
 
         // As the dialog would stand with the list still loading: both of
@@ -3311,6 +3328,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
 
         let (context, max) = harness.page.update(&mut *harness.visual, |page, _| {
@@ -3348,6 +3366,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
 
         assert!(harness.visual.debug_bounds("fetch-apply-all").is_some());
@@ -3378,6 +3397,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
 
         let name = harness.page.update(&mut *harness.visual, |page, _| {
@@ -3521,6 +3541,8 @@ mod tests {
         visual: &mut gpui::VisualTestContext,
         page: &Entity<ProvidersPage>,
     ) -> (Vec<String>, Vec<bool>, String) {
+        // The Models disclosure opens collapsed; the fetch action lives in it.
+        click(runtime, visual, "configure-models-toggle");
         click(runtime, visual, "fetch-vendor");
         settle(runtime, visual, |visual| {
             page.update(&mut *visual, |page, _| page.fetch_dialog.is_some())
@@ -3756,6 +3778,7 @@ mod tests {
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
         harness.click("configure-provider-0");
+        harness.click("configure-models-toggle");
         harness.click("toggle-record-form");
 
         harness.page.update(&mut *harness.visual, |page, cx| {
