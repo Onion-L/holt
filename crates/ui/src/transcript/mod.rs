@@ -2911,6 +2911,63 @@ mod tests {
         );
     }
 
+    /// Error toast Details exposes the untouched part without a dismiss action.
+    #[gpui::test]
+    fn error_toast_expands_without_deleting_the_part(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        cx.update(|cx| cx.set_global(crate::theme::Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let (_, cx) = cx.add_window_view(|_, cx| Transcript::new(state.clone(), cx));
+        let message = "The provider stopped responding: no event arrived for 300000 ms, so the request was closed";
+        state.update(cx, |s, cx| {
+            s.selected_chat = Some("chat-1".into());
+            s.transcript = vec![holt_doc::SessionMessageEntry {
+                id: "a-1".into(),
+                role: holt_doc::MessageRole::Assistant,
+                parts: vec![holt_doc::MessagePart::Error {
+                    id: "e0".into(),
+                    message: message.into(),
+                }],
+                created_at: 7,
+                device_id: "dev".into(),
+                status: Some(holt_doc::MessageStatus::Complete),
+                continuation_of: None,
+            }];
+            s.transcript_replayed = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let toast = cx.debug_bounds("error-toast").expect("error toast drawn");
+        assert!(f32::from(toast.size.height) <= 40.0);
+        assert_eq!(f32::from(toast.size.width), 640.0);
+        assert!(cx.debug_bounds("error-summary").is_some());
+        assert!(cx.debug_bounds("error-detail").is_some());
+        assert!(cx.debug_bounds("error-details").is_none());
+        assert!(cx.debug_bounds("error-dismiss").is_none());
+        let toggle = cx
+            .debug_bounds("error-details-toggle")
+            .expect("Details action drawn");
+        cx.simulate_click(toggle.center(), Default::default());
+        cx.run_until_parked();
+        let details = cx
+            .debug_bounds("error-details")
+            .expect("raw diagnostic drawn");
+        let row = cx
+            .debug_bounds("error-toast-row")
+            .expect("toast summary row drawn");
+        assert_eq!(details.origin.x, row.origin.x);
+        assert_eq!(details.size.width, row.size.width);
+        assert!(details.top() >= row.bottom());
+
+        cx.update(|_, cx| {
+            assert!(matches!(
+                state.read(cx).transcript[0].parts.first(),
+                Some(holt_doc::MessagePart::Error { message: actual, .. }) if actual == message
+            ));
+        });
+    }
+
     /// A skill invocation's "Open SKILL.md" affordance emits the
     /// shell-facing open event with the file's absolute catalog path —
     /// never an external `open_url` (user request: the file opens in the

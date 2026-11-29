@@ -271,6 +271,7 @@ icon_assets![
     // Hand-drawn info glyph in the Solar Linear style (like the terminal/
     // plus/return ports) — the embedded set has no info-circle.
     (INFO_CIRCLE, "info-circle"),
+    (DANGER_CIRCLE, "danger-circle"),
     (DANGER_TRIANGLE, "danger-triangle"),
     (CHAT_ROUND_LINE, "chat-round-line"),
     // Inbox tray — the titlebar nav menu's Chat manager row.

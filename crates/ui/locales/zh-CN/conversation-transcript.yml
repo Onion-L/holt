@@ -31,6 +31,28 @@ conversation_transcript:
       zh-CN: 查看详情
     hide_details:
       zh-CN: 收起详情
+  error:
+    provider_timed_out:
+      zh-CN: Provider 响应超时
+    details:
+      zh-CN: 详情
+    hide_details:
+      zh-CN: 收起详情
+    no_response_minutes:
+      one:
+        zh-CN: "%{count} 分钟无响应，请求已关闭。"
+      other:
+        zh-CN: "%{count} 分钟无响应，请求已关闭。"
+    no_response_seconds:
+      one:
+        zh-CN: "%{count} 秒无响应，请求已关闭。"
+      other:
+        zh-CN: "%{count} 秒无响应，请求已关闭。"
+    no_response_milliseconds:
+      one:
+        zh-CN: "%{count} 毫秒无响应，请求已关闭。"
+      other:
+        zh-CN: "%{count} 毫秒无响应，请求已关闭。"
   question:
     label:
       zh-CN: 问题

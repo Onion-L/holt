@@ -619,7 +619,13 @@ impl Transcript {
                     skill_chip(name.clone(), file.clone(), *pending, open, &theme)
                 }
             },
-            RowKind::ErrorChip { message } => error_chip(message.clone(), &theme),
+            RowKind::ErrorChip { message } => {
+                let details_open = self
+                    .folds
+                    .get(&row.id)
+                    .is_some_and(|fold| fold.open.unwrap_or(false));
+                error_chip(&row.id, message.clone(), details_open, &theme, cx)
+            }
             RowKind::RetryChip {
                 attempt,
                 max_retries,
@@ -1497,67 +1503,194 @@ fn render_user_directive(
     )
 }
 
-/// The transcript ErrorChip — a port of holt chat-view.tsx `ErrorChip`
-/// (34px-minimum row, `rounded-[10px] border border-red-400/[0.16]
-/// bg-red-400/[0.05] px-2 text-[12px]`) with a 20px red-washed tile holding a
-/// 12px DangerTriangle (`bg-red-400/[0.12] text-red-300/80`), a medium
-/// "Error" label, then the human message at `text-foreground/80` — a subtle
-/// red-tinted wash, never a bare red-stroke box. Unlike the web port, the
-/// message WRAPS instead of truncating: startup-crash errors carry the
-/// agent's exit status and stderr, and a one-line ellipsis was exactly what
-/// made holtsh/holt#95 undiagnosable from the screenshot.
-fn error_chip(message: SharedString, theme: &Theme) -> AnyElement {
-    let red_300 = theme.danger_muted; // tailwind red-300
-    let danger = theme.danger; // red-400
+/// A quiet transcript error toast: neutral chrome, a compact summary, and
+/// explicit access to the untouched diagnostic.
+fn error_chip(
+    row_id: &SharedString,
+    message: SharedString,
+    details_open: bool,
+    theme: &Theme,
+    cx: &mut Context<Transcript>,
+) -> AnyElement {
+    let (summary, detail) = error_copy(message.as_ref());
+    let toggle_id = row_id.clone();
+    let details_action = div()
+        .id(SharedString::from(format!("error-details-{row_id}")))
+        .debug_selector(|| "error-details-toggle".into())
+        .flex_none()
+        .h(px(24.0))
+        .px(px(6.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .hover(|el| el.bg(theme.ink(0.06)))
+        .text_size(crate::typography::ui_rems(12.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(theme.text)
+        .whitespace_nowrap()
+        .child(if details_open {
+            t!("conversation_transcript.error.hide_details")
+        } else {
+            t!("conversation_transcript.error.details")
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            let fold = this.folds.entry(toggle_id.clone()).or_default();
+            fold.open = Some(!fold.open.unwrap_or(false));
+            this.remeasure_row(&toggle_id);
+            cx.notify();
+        }));
+
+    let row = div()
+        .debug_selector(|| "error-toast-row".into())
+        .flex_none()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            crate::icons::icon(crate::icons::DANGER_CIRCLE)
+                .flex_none()
+                .size(px(16.0))
+                .text_color(theme.danger),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .debug_selector(|| "error-summary".into())
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_size(crate::typography::ui_rems(13.0))
+                        .line_height(px(18.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child(SharedString::from(summary)),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "error-detail".into())
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(crate::typography::ui_rems(12.0))
+                        .line_height(px(16.0))
+                        .text_color(theme.text_muted)
+                        .line_clamp(1)
+                        .child(SharedString::from(detail)),
+                ),
+        )
+        .child(details_action);
+    let raw_details = details_open.then(|| {
+        div()
+            .debug_selector(|| "error-details".into())
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .rounded(px(6.0))
+            .bg(theme.band)
+            .px(px(12.0))
+            .py(px(10.0))
+            .font_family(theme.font_mono.clone())
+            .text_size(crate::typography::ui_rems(11.0))
+            .line_height(px(18.0))
+            .text_color(theme.text_muted)
+            .child(SharedString::from(provider_error_payload(message.as_ref())))
+    });
+
     div()
         .py(px(4.0))
         .w_full()
+        .flex()
+        .justify_start()
         .child(
             div()
-                .min_h(px(34.0))
-                .w_full()
+                .debug_selector(|| "error-toast".into())
+                .min_h(px(36.0))
+                .w(px(640.0))
+                .max_w_full()
                 .flex()
-                .items_center()
-                .gap(px(8.0))
+                .flex_col()
+                .when(details_open, |el| el.items_start().gap(px(8.0)))
+                .when(!details_open, |el| el.justify_center())
                 .overflow_hidden()
-                .rounded(px(10.0))
+                .rounded(px(6.0))
                 .border_1()
-                .border_color(danger.opacity(0.16))
-                .bg(danger.opacity(0.05))
-                .px(px(8.0))
-                .py(px(7.0))
-                .text_size(px(12.0))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(20.0))
-                        .rounded(px(6.0))
-                        .bg(danger.opacity(0.12))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            crate::icons::icon(crate::icons::DANGER_TRIANGLE)
-                                .size(px(12.0))
-                                .text_color(red_300.opacity(0.8)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(red_300.opacity(0.8))
-                        .child(t!("conversation_transcript.common.error")),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .text_color(theme.text.opacity(0.8))
-                        .child(message),
-                ),
+                .border_color(theme.border)
+                .bg(theme.surface_card)
+                .px(px(12.0))
+                .py(px(6.0))
+                .child(row)
+                .children(raw_details),
         )
         .into_any_element()
+}
+
+fn error_copy(message: &str) -> (String, String) {
+    if let Some(ms) = provider_idle_timeout_ms(message) {
+        let detail = if ms % 60_000 == 0 {
+            let count = ms / 60_000;
+            if count == 1 {
+                t!(
+                    "conversation_transcript.error.no_response_minutes.one",
+                    count = count
+                )
+            } else {
+                t!(
+                    "conversation_transcript.error.no_response_minutes.other",
+                    count = count
+                )
+            }
+        } else if ms % 1_000 == 0 {
+            let count = ms / 1_000;
+            if count == 1 {
+                t!(
+                    "conversation_transcript.error.no_response_seconds.one",
+                    count = count
+                )
+            } else {
+                t!(
+                    "conversation_transcript.error.no_response_seconds.other",
+                    count = count
+                )
+            }
+        } else if ms == 1 {
+            t!(
+                "conversation_transcript.error.no_response_milliseconds.one",
+                count = ms
+            )
+        } else {
+            t!(
+                "conversation_transcript.error.no_response_milliseconds.other",
+                count = ms
+            )
+        };
+        return (
+            t!("conversation_transcript.error.provider_timed_out").into_owned(),
+            detail.into_owned(),
+        );
+    }
+    (
+        t!("conversation_transcript.common.error").into_owned(),
+        holt_proto::view::single_line(&provider_error_summary(message)),
+    )
+}
+
+fn provider_idle_timeout_ms(message: &str) -> Option<u64> {
+    message
+        .strip_prefix("The provider stopped responding: no event arrived for ")?
+        .strip_suffix(", so the request was closed")?
+        .strip_suffix(" ms")?
+        .parse()
+        .ok()
 }
 
 /// The transcript retry banner (WatchTurnRetry): the streaming entry's
@@ -1644,7 +1777,7 @@ fn retry_chip(
             cx.notify();
         }));
 
-    let summary = SharedString::from(retry_error_summary(error.as_ref()));
+    let summary = SharedString::from(provider_error_summary(error.as_ref()));
     let status = div()
         .min_w_0()
         .flex_1()
@@ -1732,7 +1865,7 @@ fn retry_chip(
             .text_size(crate::typography::ui_rems(11.0))
             .line_height(px(18.0))
             .text_color(theme.text_faint)
-            .child(SharedString::from(retry_error_payload(error.as_ref())))
+            .child(SharedString::from(provider_error_payload(error.as_ref())))
     });
 
     div()
@@ -1762,7 +1895,7 @@ fn retry_chip(
 
 /// Compact the common `"429 {\"error\":{\"message\":…}}"` provider shape
 /// for the collapsed banner. The full string stays available in Details.
-fn retry_error_summary(error: &str) -> String {
+fn provider_error_summary(error: &str) -> String {
     let Some(json_start) = error.find(['{', '[']) else {
         return error.to_string();
     };
@@ -1786,7 +1919,7 @@ fn retry_error_summary(error: &str) -> String {
     }
 }
 
-fn retry_error_payload(error: &str) -> String {
+fn provider_error_payload(error: &str) -> String {
     let Some(json_start) = error.find(['{', '[']) else {
         return error.to_string();
     };
@@ -3107,25 +3240,40 @@ mod tests {
     }
 
     #[test]
-    fn retry_banner_summarizes_and_formats_provider_json() {
+    fn provider_errors_compact_summaries_and_format_payloads() {
         let raw = r#"429 {"error":{"type":"exceeded_current_quota_error","message":"You've reached your 5-hour usage limit."},"type":"error"}"#;
         assert_eq!(
-            retry_error_summary(raw),
+            provider_error_summary(raw),
             "429 · You've reached your 5-hour usage limit."
         );
-        let payload = retry_error_payload(raw);
+        let payload = provider_error_payload(raw);
         assert!(payload.starts_with("{\n  \"error\": {"));
         assert!(payload.contains("\n    \"message\": \"You've reached your 5-hour usage limit.\""));
         assert_eq!(
-            retry_error_payload("connection reset by peer"),
+            provider_error_payload("connection reset by peer"),
             "connection reset by peer"
         );
-        assert_eq!(retry_error_payload("429 {not-json}"), "429 {not-json}");
+        assert_eq!(provider_error_payload("429 {not-json}"), "429 {not-json}");
         assert_eq!(
-            retry_error_summary("connection reset by peer"),
+            provider_error_summary("connection reset by peer"),
             "connection reset by peer"
         );
-        assert_eq!(retry_error_summary("429 {not-json}"), "429 {not-json}");
+        assert_eq!(provider_error_summary("429 {not-json}"), "429 {not-json}");
+    }
+
+    #[test]
+    fn provider_timeout_compacts_to_friendly_toast_copy() {
+        let _locale = crate::i18n::tests::locale_lock();
+        let message = "The provider stopped responding: no event arrived for 300000 ms, so the request was closed";
+        assert_eq!(provider_idle_timeout_ms(message), Some(300_000));
+        assert_eq!(
+            error_copy(message),
+            (
+                "Provider timed out".into(),
+                "No response for 5 minutes. The request was closed.".into()
+            )
+        );
+        assert_eq!(provider_idle_timeout_ms("connection reset by peer"), None);
     }
 
     #[test]

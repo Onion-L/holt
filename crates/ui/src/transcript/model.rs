@@ -1283,8 +1283,9 @@ pub fn rows_for_entry(
                             version: message.len() as u64,
                             turn_start: false,
                             kind: RowKind::ErrorChip {
-                                // Provider-generated; the chip is one line.
-                                message: single_line(message).into(),
+                                // The collapsed toast derives its own summary;
+                                // Details needs the untouched provider/startup text.
+                                message: message.clone().into(),
                             },
                             entry_id: entry_id.clone(),
                             timestamp: None,
