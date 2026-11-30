@@ -245,7 +245,7 @@ settings_providers_usage:
       description:
         zh-CN: 将自定义模型端点连接到 Holt。
       reset_all_providers:
-        zh-CN: 重置所有提供商
+        zh-CN: 重置
       logo_optional:
         zh-CN: 徽标（可选）
       choose_image:

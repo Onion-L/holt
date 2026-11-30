@@ -245,7 +245,7 @@ settings_providers_usage:
       description:
         en-US: Connect a custom model endpoint to Holt.
       reset_all_providers:
-        en-US: Reset all providers
+        en-US: Reset
       logo_optional:
         en-US: Logo (optional)
       choose_image:
