@@ -701,18 +701,37 @@ impl Shell {
     ) -> AnyElement {
         let open = self.spaces_menu.is_open();
 
+        // The active filter's name: the picked project, else "All projects".
+        let filter_label: SharedString = {
+            let state = self.state.read(cx);
+            self.settings
+                .space_filter
+                .clone()
+                .filter(|id| state.space_row(id).is_some())
+                .and_then(|id| {
+                    state
+                        .space_row(&id)
+                        .map(|s| s.display_name().to_string().into())
+                })
+                .unwrap_or_else(|| t!("sidebar_spaces.spaces.filter.all_projects").into())
+        };
+
         let trigger = div()
             .id("spaces-filter")
             .role(gpui::Role::Button)
             .aria_label(t!("sidebar_spaces.spaces.filter.aria_label"))
-            .size(px(29.0))
-            .flex_none()
+            .flex_1()
+            .min_w_0()
+            .h(px(32.0))
             .flex()
+            .flex_row()
             .items_center()
-            .justify_center()
+            .gap(px(8.0))
+            .px(px(8.0))
             .rounded(px(8.0))
             .cursor_pointer()
             .text_color(theme.text_muted)
+            .hover(|el| el.text_color(theme.text))
             .bg(if open {
                 theme.glass_hover()
             } else {
@@ -741,6 +760,20 @@ impl Shell {
                     .size(px(16.0))
                     .flex_none()
                     .text_color(theme.text_muted),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(crate::typography::ui_rems(13.0))
+                    .child(filter_label),
+            )
+            .child(
+                icon(icons::ALT_ARROW_DOWN)
+                    .size(px(12.0))
+                    .flex_none()
+                    .text_color(theme.text_muted.opacity(0.5)),
             );
         let trigger = if self.spaces_menu.get().is_some() {
             let closing = self.spaces_menu.closing_since();
@@ -831,31 +864,54 @@ impl Shell {
             view_trigger
         };
 
+        // The sidebar's top block (reference layout): the New chat row, then
+        // the project filter as a full-width row with its chevron on the
+        // right, the view-options trigger beside it.
+        let new_chat: SharedString = t!("sidebar_spaces.sidebar.new_chat").into();
         div()
             .flex_none()
             .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(Theme::SPACE_SM))
+            .flex_col()
             .px(px(Theme::SPACE_SM))
             .pt(px(8.0))
-            .pb(px(4.0))
+            .pb(px(6.0))
+            .gap(px(4.0))
             .child(
-                icon(icons::CHAT_ROUND_LINE)
-                    .size(px(16.0))
-                    .flex_none()
-                    .text_color(theme.text_muted),
+                div()
+                    .id("sidebar-new-chat")
+                    .debug_selector(|| "sidebar-new-chat".into())
+                    .h(px(32.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .text_color(theme.text)
+                    .hover(|el| el.bg(theme.glass_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_new_session(cx)))
+                    .child(
+                        icon(icons::PLUS)
+                            .size(px(16.0))
+                            .flex_none()
+                            .text_color(theme.text_muted),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::typography::ui_rems(13.0))
+                            .child(new_chat),
+                    ),
             )
             .child(
                 div()
-                    .text_size(crate::typography::ui_rems(15.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.text)
-                    .child(t!("sidebar_spaces.sidebar.sessions_title")),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(trigger)
+                    .child(view_trigger),
             )
-            .child(div().flex_1())
-            .child(trigger)
-            .child(view_trigger)
             .into_any_element()
     }
 

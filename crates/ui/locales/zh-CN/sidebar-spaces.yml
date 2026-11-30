@@ -80,8 +80,8 @@ sidebar_spaces:
     remove:
       zh-CN: 移除
   sidebar:
-    sessions_title:
-      zh-CN: 会话
+    new_chat:
+      zh-CN: 新对话
     home_group:
       zh-CN: Home
     settings:

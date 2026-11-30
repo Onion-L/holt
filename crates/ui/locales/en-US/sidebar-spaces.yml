@@ -80,8 +80,8 @@ sidebar_spaces:
     remove:
       en-US: Remove
   sidebar:
-    sessions_title:
-      en-US: Sessions
+    new_chat:
+      en-US: New chat
     home_group:
       en-US: Home
     settings:
