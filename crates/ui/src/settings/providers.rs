@@ -500,16 +500,10 @@ pub(super) fn configure_api_dropdown(
     div()
         .id("configure-api-dropdown")
         .debug_selector(|| "configure-api-dropdown".into())
-        .w(px(240.0))
-        .h(px(36.0))
-        .px(px(12.0))
+        .h(px(24.0))
         .flex()
         .items_center()
         .gap(px(8.0))
-        .rounded(px(Theme::CONTROL_RADIUS))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.input_glass_bg())
         .cursor_pointer()
         .on_mouse_down(
             gpui::MouseButton::Left,
@@ -714,7 +708,12 @@ impl Render for ProvidersPage {
                 .track_focus(&self.configure_focus)
                 .w(px(720.0))
                 .max_w_full()
-                .gap(px(16.0))
+                // Sections own their padding: the form card insets 24, the
+                // footer rule runs edge to edge (reference layout).
+                .p(px(0.0))
+                .gap(px(0.0))
+                .rounded(px(18.0))
+                .bg(theme.surface_overlay)
                 .on_mouse_down_out(cx.listener(|page, _, _, cx| {
                     // A press inside a dialog stacked ABOVE this card, or on
                     // a menu that hangs outside the card, is still "outside"
@@ -825,17 +824,12 @@ fn secret_field(
             window.focus(&focus, cx);
         })
         .h(px(36.0))
-        .pl(px(12.0))
         .pr(px(6.0))
         .flex()
         .items_center()
         .gap(px(8.0))
-        .rounded(px(Theme::CONTROL_RADIUS))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.input_glass_bg())
-        // The input's root is `w_full`: without a shrinkable track it claims
-        // the whole content box and pushes the flex-none eye past the border.
+        // Borderless: the row itself is the field's frame (reference
+        // layout) — the eye is the row's trailing control.
         .child(div().flex_1().min_w_0().child(input))
         .child(
             widgets::ghost_action(theme)

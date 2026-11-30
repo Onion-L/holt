@@ -185,7 +185,6 @@ pub(super) fn provider_configure_dialog(
         .child(
             div()
                 .text_size(crate::typography::ui_rems(17.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.text)
                 .child(SharedString::from(provider.name.clone())),
         )
@@ -199,9 +198,9 @@ pub(super) fn provider_configure_dialog(
     let form_row = |label: AnyElement, value: AnyElement, first: bool, theme: &Theme| {
         div()
             .w_full()
-            .min_h(px(56.0))
-            .px(px(16.0))
-            .py(px(10.0))
+            .min_h(px(60.0))
+            .px(px(24.0))
+            .py(px(12.0))
             .flex()
             .flex_row()
             .items_center()
@@ -241,7 +240,7 @@ pub(super) fn provider_configure_dialog(
             .gap(px(8.0))
             .children(input.map(|input| {
                 secret_field(theme, input, revealed, index, &variant_id, cx)
-                    .w(px(280.0))
+                    .w(px(300.0))
                     .into_any_element()
             }))
             .child(
@@ -256,7 +255,7 @@ pub(super) fn provider_configure_dialog(
                     .cursor_pointer()
                     .text_size(crate::typography::ui_rems(12.5))
                     .text_color(theme.text_muted)
-                    .hover(|el| el.bg(crate::theme::ink(0.06)))
+                    .hover(|el| el.bg(crate::theme::ink(0.06)).text_color(theme.text))
                     .on_click(cx.listener(move |page, _, _, cx| page.probe(probe_id.clone(), cx)))
                     .child(t!("settings_providers_usage.providers.test")),
             )
@@ -273,7 +272,9 @@ pub(super) fn provider_configure_dialog(
         div()
             .text_size(crate::typography::ui_rems(13.0))
             .text_color(theme.text)
-            .child(SharedString::from(dialect.unwrap_or_else(|| "—".into())))
+            .child(SharedString::from(
+                dialect.clone().unwrap_or_else(|| "—".into()),
+            ))
             .into_any_element()
     };
     let dialect_row = form_row(
@@ -299,10 +300,10 @@ pub(super) fn provider_configure_dialog(
         .mx(px(24.0))
         .flex()
         .flex_col()
-        .rounded(px(Theme::PANEL_RADIUS))
+        .rounded(px(14.0))
         .border_1()
         .border_color(theme.border)
-        .bg(crate::theme::ink(0.02))
+        .bg(crate::theme::ink(0.04))
         .overflow_hidden()
         .child(name_row)
         .child(key_row)
@@ -327,23 +328,22 @@ pub(super) fn provider_configure_dialog(
             ))
             .into_any_element()
     };
+    let advanced_summary = endpoint
+        .clone()
+        .or_else(|| dialect.clone())
+        .unwrap_or_default();
     let advanced = div()
         .mx(px(24.0))
-        .mt(px(12.0))
+        .mt(px(8.0))
         .flex()
         .flex_col()
-        .rounded(px(Theme::CONTROL_RADIUS))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.input_glass_bg())
-        .overflow_hidden()
         .child(
             div()
                 .id(("configure-advanced-toggle", index))
                 .debug_selector(|| "configure-advanced-toggle".into())
                 .w_full()
-                .px(px(14.0))
-                .py(px(10.0))
+                .min_h(px(56.0))
+                .py(px(12.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -357,17 +357,27 @@ pub(super) fn provider_configure_dialog(
                     div()
                         .flex_1()
                         .text_size(crate::typography::ui_rems(13.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text)
                         .child(t!("settings_providers_usage.providers.advanced_label")),
+                )
+                .child(
+                    // The current endpoint at a glance — the disclosure's own
+                    // summary, like the reference row.
+                    div()
+                        .flex_none()
+                        .max_w(px(360.0))
+                        .truncate()
+                        .text_size(crate::typography::ui_rems(12.5))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(advanced_summary)),
                 )
                 .child(
                     crate::icons::icon(if page.configure_advanced_open {
                         crate::icons::ALT_ARROW_UP
                     } else {
-                        crate::icons::ALT_ARROW_RIGHT
+                        crate::icons::ALT_ARROW_DOWN
                     })
-                    .size(px(12.0))
+                    .size(px(13.0))
                     .flex_none()
                     .text_color(theme.text_muted),
                 ),
@@ -378,9 +388,8 @@ pub(super) fn provider_configure_dialog(
                 .child(
                     div()
                         .w_full()
-                        .px(px(14.0))
                         .pt(px(12.0))
-                        .pb(px(10.0))
+                        .pb(px(4.0))
                         .flex()
                         .flex_col()
                         .gap(px(12.0))
@@ -476,7 +485,7 @@ pub(super) fn provider_configure_dialog(
                                 .size(px(13.0))
                                 .text_color(theme.text_muted),
                         )
-                        .child(t!("settings_providers_usage.providers.remove")),
+                        .child(t!("settings_providers_usage.providers.delete")),
                 )
                 .into_any_element()
         }))
@@ -489,7 +498,7 @@ pub(super) fn provider_configure_dialog(
             )
             .id("configure-cancel")
             .debug_selector(|| "configure-cancel".into())
-            .h(px(38.0))
+            .h(px(44.0))
             .px(px(16.0))
             .py(px(0.0))
             .flex()
@@ -497,17 +506,24 @@ pub(super) fn provider_configure_dialog(
             .on_click(cx.listener(|page, _, _, cx| page.close_configure(cx))),
         )
         .child(
-            popover::btn_primary(theme, &t!("settings_providers_usage.providers.save"))
+            div()
                 .id(("configure-save", index))
                 .debug_selector(|| "configure-save".into())
-                .h(px(38.0))
-                .px(px(16.0))
-                .py(px(0.0))
+                .h(px(44.0))
+                .px(px(26.0))
                 .flex()
                 .items_center()
+                .rounded_full()
+                .bg(crate::theme::ink(0.14))
+                .text_size(crate::typography::ui_rems(13.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text)
+                .cursor_pointer()
+                .hover(|el| el.bg(crate::theme::ink(0.20)))
                 .on_click(cx.listener(move |page, _, _, cx| {
                     page.save_configure(save_variant.clone(), save_org.clone(), cx)
-                })),
+                }))
+                .child(t!("settings_providers_usage.providers.save")),
         );
 
     div()
@@ -794,16 +810,11 @@ fn models_dropdown(
     div()
         .id(("configure-models-toggle", index))
         .debug_selector(|| "configure-models-toggle".into())
-        .h(px(36.0))
-        .px(px(12.0))
+        .h(px(24.0))
         .flex()
         .flex_none()
         .items_center()
         .gap(px(8.0))
-        .rounded(px(Theme::CONTROL_RADIUS))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.input_glass_bg())
         .cursor_pointer()
         .on_mouse_down(
             gpui::MouseButton::Left,

@@ -208,6 +208,8 @@ settings_providers_usage:
       zh-CN: 需要填写 API 密钥
     remove:
       zh-CN: 移除
+    delete:
+      zh-CN: 删除
     cancel:
       zh-CN: 取消
     probe:

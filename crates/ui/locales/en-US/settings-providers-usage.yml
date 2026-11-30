@@ -208,6 +208,8 @@ settings_providers_usage:
       en-US: API key is required
     remove:
       en-US: Remove
+    delete:
+      en-US: Delete
     cancel:
       en-US: Cancel
     probe:
