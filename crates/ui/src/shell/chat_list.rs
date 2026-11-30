@@ -952,6 +952,9 @@ impl Shell {
         // buttons (18px) define the normal cluster, and the jump chip must
         // not shrink the row when it replaces them — a 1px reflow on every
         // modifier hold read as the list jittering (user report).
+        // Whether this row is the one under the pointer — the tail swaps
+        // the relative time for its "..." menu while the row is hovered.
+        let hovered = self.session_row_hover.chat_id.as_deref() == Some(id.as_str());
         let right: AnyElement = if let Some(label) = jump_label {
             // Cut to the sidebar PR badge's exact cloth (`pull_request_badge`,
             // Sidebar surface): pinned 16px, px 4, rounded 4, borderless
@@ -1093,13 +1096,57 @@ impl Shell {
                                 .text_color(subline),
                         )
                 })
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(crate::typography::ui_rems(11.0))
-                        .text_color(subline)
-                        .child(time_ago),
-                )
+                // The row's tail: the relative time at rest, a "..." menu
+                // trigger under the pointer. Both live in one fixed slot so
+                // the title column never reflows between the two.
+                .child({
+                    let slot = div().w(px(22.0)).flex_none().flex().justify_end();
+                    if hovered {
+                        let menu_open_id = id.clone();
+                        let menu_selector = id.clone();
+                        slot.child(
+                            div()
+                                .id(SharedString::from(format!("chat-menu-{id}")))
+                                .debug_selector(move || format!("chat-menu-{menu_selector}"))
+                                .size(px(18.0))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(crate::theme::wash(0.12)))
+                                .on_click(cx.listener(
+                                    move |this, event: &gpui::ClickEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        let gpui::ClickEvent::Mouse(click) = event else {
+                                            return;
+                                        };
+                                        this.open_chat_menu(
+                                            menu_open_id.clone(),
+                                            click.up.position,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .child(
+                                    icon(icons::MENU_DOTS)
+                                        .size(px(14.0))
+                                        .flex_none()
+                                        .text_color(theme.text_muted),
+                                ),
+                        )
+                    } else {
+                        slot.child(
+                            div()
+                                .text_size(crate::typography::ui_rems(11.0))
+                                .text_color(subline)
+                                .child(time_ago),
+                        )
+                    }
+                    .into_any_element()
+                })
                 .into_any_element()
         };
         let hover_fade = motion::hover_listener(fade_key.clone());
