@@ -1606,8 +1606,9 @@ fn error_chip(
             div()
                 .debug_selector(|| "error-toast".into())
                 .min_h(px(36.0))
-                .w(px(640.0))
-                .max_w_full()
+                // Full column width — a narrow toast read as a stray chip
+                // beside dead space (user report).
+                .w_full()
                 .flex()
                 .flex_col()
                 .when(details_open, |el| el.items_start().gap(px(8.0)))

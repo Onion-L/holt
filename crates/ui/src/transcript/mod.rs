@@ -2940,7 +2940,9 @@ mod tests {
 
         let toast = cx.debug_bounds("error-toast").expect("error toast drawn");
         assert!(f32::from(toast.size.height) <= 40.0);
-        assert_eq!(f32::from(toast.size.width), 640.0);
+        // The toast spans the transcript's content column (MAX_CONTENT_WIDTH),
+        // not a narrower chip beside dead space.
+        assert_eq!(f32::from(toast.size.width), 736.0);
         assert!(cx.debug_bounds("error-summary").is_some());
         assert!(cx.debug_bounds("error-detail").is_some());
         assert!(cx.debug_bounds("error-details").is_none());
