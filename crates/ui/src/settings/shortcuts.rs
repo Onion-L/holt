@@ -196,7 +196,10 @@ impl ShortcutsPage {
                     .px(px(8.0))
                     .py(px(4.0))
                     .flex()
-                    .justify_center()
+                    // Right-aligned, not centred: a centred combo wider or
+                    // narrower than the 88px slot put its last keycap a few
+                    // pixels off the other rows' right edge.
+                    .justify_end()
                     .cursor_pointer()
                     .map(|el| {
                         if is_recording {
