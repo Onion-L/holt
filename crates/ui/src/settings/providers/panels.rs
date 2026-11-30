@@ -1286,12 +1286,21 @@ impl ProvidersPage {
                 )
                 .await;
             this.update(cx, |page, cx| {
-                if let Some(Err(error)) = definition {
+                let definition_error = definition.and_then(Result::err);
+                if let Some(error) = &definition_error {
                     page.fail(error.to_string(), cx);
                 }
                 match key_result {
                     Ok(_) => {
                         crate::pickers::bump_provider_catalog(cx);
+                        if definition_error.is_none() {
+                            page.close_configure(cx);
+                            cx.emit(ProvidersPageEvent::Saved(
+                                t!("settings_providers_usage.providers.save_success")
+                                    .into_owned()
+                                    .into(),
+                            ));
+                        }
                         page.load(cx);
                     }
                     Err(error) => page.fail(error.to_string(), cx),

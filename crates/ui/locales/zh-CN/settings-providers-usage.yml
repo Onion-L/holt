@@ -138,6 +138,8 @@ settings_providers_usage:
     import_entry_failed:
       zh-CN: "%{name}：%{error}"
   providers:
+    save_success:
+      zh-CN: 提供商设置已保存
     page_title:
       zh-CN: 提供商
     page_subtitle:

@@ -138,6 +138,8 @@ settings_providers_usage:
     import_entry_failed:
       en-US: "%{name}: %{error}"
   providers:
+    save_success:
+      en-US: Provider settings saved
     page_title:
       en-US: Providers
     page_subtitle:

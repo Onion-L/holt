@@ -585,10 +585,13 @@ impl ProvidersPage {
                         // The definition is saved and the dialog closed; a
                         // failed key write is a storage fault, not a form
                         // error — surface it at the window top for a retry.
-                        if let Some(Err(error)) = key_result {
+                        // A clean save reports success to the shell.
+                        let mut failed = false;
+                        if let Some(Err(error)) = &key_result {
                             page.fail(error.to_string(), cx);
+                            failed = true;
                         }
-                        if let Some(Err(error)) = logo_result {
+                        if let Some(Err(error)) = &logo_result {
                             page.fail(
                                 t!(
                                     "settings_providers_usage.providers.logo_not_saved",
@@ -596,6 +599,14 @@ impl ProvidersPage {
                                 ),
                                 cx,
                             );
+                            failed = true;
+                        }
+                        if !failed {
+                            cx.emit(ProvidersPageEvent::Saved(
+                                t!("settings_providers_usage.providers.save_success")
+                                    .into_owned()
+                                    .into(),
+                            ));
                         }
                     }
                     Err(error) => page.new_provider_error = Some(error.to_string()),

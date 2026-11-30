@@ -484,12 +484,6 @@ pub struct Shell {
     chat_manager_sub: Option<Subscription>,
     scheduled_page: Option<Entity<ScheduledPage>>,
     scheduled_sub: Option<Subscription>,
-    /// Last action failure from the providers page, shown as the window-top
-    /// error alert until its 2s timer fires or the close button is pressed.
-    provider_error: Option<SharedString>,
-    /// The auto-dismiss timer. Replaced on every new error and dropped on
-    /// manual dismissal — dropping a `Task` cancels it, so no epoch guard.
-    provider_error_timer: Option<Task<()>>,
     shortcuts_sub: Option<Subscription>,
     /// Session-row context menu, including the Copy submenu.
     chat_menu: popover::Popup<ChatMenuState>,
@@ -894,8 +888,6 @@ impl Shell {
             chat_manager_sub: None,
             scheduled_page: None,
             scheduled_sub: None,
-            provider_error: None,
-            provider_error_timer: None,
             shortcuts_sub: None,
             chat_menu: popover::Popup::default(),
             menu_bar: popover::Popup::default(),
@@ -1200,23 +1192,9 @@ impl Shell {
         cx.notify();
     }
 
-    /// Raise the top-center error alert and arm its 2s auto-dismiss. Each
-    /// new error replaces the timer, so a rapid error never inherits a
-    /// previous (shorter) deadline.
+    /// Report a providers-page failure through the shared toast stack.
     fn show_provider_error(&mut self, message: SharedString, cx: &mut Context<Self>) {
-        self.provider_error = Some(message);
-        self.provider_error_timer = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(2000))
-                .await;
-            this.update(cx, |this, cx| {
-                this.provider_error = None;
-                this.provider_error_timer = None;
-                cx.notify();
-            })
-            .ok();
-        }));
-        cx.notify();
+        self.push_holt_notice(HoltNoticeKind::Error, message, cx);
     }
 
     fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
@@ -1370,6 +1348,13 @@ impl Shell {
             |this: &mut Shell, _, event: &ProvidersPageEvent, cx| match event {
                 ProvidersPageEvent::Error(message) => {
                     this.show_provider_error(message.clone(), cx);
+                }
+                ProvidersPageEvent::Saved(message) => {
+                    this.push_holt_notice(
+                        crate::shell::HoltNoticeKind::Success,
+                        message.clone(),
+                        cx,
+                    );
                 }
             },
         ));
@@ -1952,66 +1937,6 @@ impl Shell {
             overlays.push(popover::modal("archive-chat-dialog", viewport, card));
         }
 
-        if let Some(error) = self.provider_error.clone() {
-            // Top-center alert: danger tint, 2s auto-dismiss (the timer is
-            // armed in `show_provider_error`), dedicated close button, and no
-            // scrim — the page stays live underneath.
-            let card = div()
-                .id("provider-error-alert")
-                .occlude()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .max_w(px(640.0))
-                .pl(px(14.0))
-                .pr(px(8.0))
-                .py(px(8.0))
-                .rounded(px(12.0))
-                .border_1()
-                .border_color(theme.danger.opacity(0.35))
-                .bg(theme.surface_dialog)
-                .shadow_lg()
-                .text_size(crate::typography::ui_rems(12.5))
-                .text_color(theme.danger_muted)
-                .child(
-                    icon(icons::DANGER_TRIANGLE)
-                        .size(px(15.0))
-                        .flex_none()
-                        .text_color(theme.danger),
-                )
-                // min_w(0) beats flex `min-width: auto` — gpui measures text
-                // min-content as the full unwrapped width, so without it a
-                // long unbreakable URL cannot shrink and overflows the chip.
-                .child(div().min_w(px(0.0)).overflow_hidden().child(error))
-                .child(
-                    div()
-                        .id("provider-error-dismiss")
-                        .flex_none()
-                        .cursor_pointer()
-                        .p(px(4.0))
-                        .rounded(px(6.0))
-                        .hover(|style| style.bg(crate::theme::ink(0.08)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.provider_error = None;
-                            this.provider_error_timer = None;
-                            cx.notify();
-                        }))
-                        .child(
-                            icon(icons::CLOSE)
-                                .size(px(12.0))
-                                .text_color(theme.text_muted),
-                        ),
-                )
-                .into_any_element();
-            overlays.push(popover::top_alert(
-                "provider-error-alert",
-                viewport,
-                Theme::flow_chrome_height(),
-                card,
-            ));
-        }
-
         // The chat-state card (ADR-goal-mode-verified-loop-at-turn-settle's goal card, now also carrying the
         // Plan/Provider Mode forms): the chat's live state pinned at the
         // column's head, notices flowing beneath it. Chat route only — the
@@ -2037,10 +1962,10 @@ impl Shell {
         };
         if !self.holt_notices.is_empty() || state_card.is_some() || todo_capsule.is_some() {
             // Top-right stacked holt notices. Newest at the bottom of the
-            // visual stack (matches the top alert above) so a fresh notice
-            // does not push existing ones off-screen; a single fixed slot
-            // means the column only grows downward and only ever needs one
-            // anchor. Each chip animates in independently on its own id.
+            // visual stack, so a fresh notice does not push existing ones
+            // off-screen; a single fixed slot means the column only grows
+            // downward and only ever needs one anchor. Each toast animates
+            // in independently on its own id.
             let pane_inset = if matches!(self.route, Route::Chat) && self.right_pane_open(cx) {
                 self.settings.right_pane_width
             } else {

@@ -598,7 +598,7 @@ pub fn anchored_menu_above_end(
 /// globally by priority, so the modal (2) would paint its card — scrim and
 /// all — over a default-priority menu nested in its subtree, hiding the
 /// open menu entirely (hitboxes still registered, so it clicked blindly).
-/// Above the modal and the [`top_alert`] (3).
+/// Above the modal (2) and the toast stack (3).
 pub const ABOVE_MODAL_PRIORITY: usize = 4;
 
 /// [`anchored_menu_above_end`] at an explicit deferred priority — the
@@ -713,37 +713,6 @@ fn modal_with(
             ),
     )
     .priority(2)
-    .into_any_element()
-}
-
-/// A non-blocking top-center alert: floats above all content (priority above
-/// the modals) with NO scrim — the window stays fully interactive underneath.
-/// `card` carries its own styling and dismiss wiring; `occlude()` it so
-/// clicks on the alert don't fall through to the page. `top_inset` is the
-/// chrome that must be cleared first (`Theme::flow_chrome_height`: the flow
-/// titlebar rows on Windows, 0 where the titlebar is an overlay).
-pub fn top_alert(
-    id: impl Into<ElementId>,
-    viewport: gpui::Size<Pixels>,
-    top_inset: f32,
-    card: AnyElement,
-) -> AnyElement {
-    gpui::deferred(
-        gpui::anchored()
-            .position(gpui::point(px(0.0), px(0.0)))
-            .child(
-                div()
-                    .w(viewport.width)
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    // Window-anchored: clear the whole chrome band, which is
-                    // two rows tall where the titlebar runs in normal flow.
-                    .pt(px(top_inset + 14.0))
-                    .child(motion::dialog_in(id, div().child(card))),
-            ),
-    )
-    .priority(3)
     .into_any_element()
 }
 

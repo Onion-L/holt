@@ -47,11 +47,12 @@ use record_form::*;
 #[cfg(test)]
 mod test_support;
 
-/// Action failures surface to the shell, which renders them as a
-/// window-top modal.
+/// Action outcomes surface to the shell: failures and a completed save both
+/// as top-right toast notices.
 #[derive(Debug, Clone)]
 pub enum ProvidersPageEvent {
     Error(SharedString),
+    Saved(SharedString),
 }
 
 /// One ProbeProvider reply, as the settings page consumes it. `status`
@@ -954,7 +955,7 @@ impl ProvidersPage {
         cx.notify();
     }
 
-    /// Surface a failure to the shell's window-top error modal.
+    /// Surface a failure to the shell's top-right error toast.
     fn fail(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
         cx.emit(ProvidersPageEvent::Error(message.into()));
         cx.notify();
@@ -1038,6 +1039,71 @@ mod tests {
                 .is_some_and(|handle| handle == input_focus)
         });
         assert!(focused, "the key field stays focused across a re-render");
+    }
+
+    /// A save with no error retires the dialog and reports success to the
+    /// shell — the settings page closes itself, the notice chip is the
+    /// shell's.
+    #[gpui::test]
+    fn a_successful_save_closes_the_dialog_and_emits_saved(cx: &mut gpui::TestAppContext) {
+        let _locale = crate::i18n::tests::locale_lock();
+        crate::i18n::tests::reset_locale();
+        let mut harness = providers_harness(cx);
+        harness
+            .visual
+            .update(|_window, cx| cx.set_reduce_motion(true));
+        harness.click("configure-provider-0");
+
+        let (input, variant) = harness.page.update(&mut *harness.visual, |page, cx| {
+            let org = page.selected.clone().unwrap();
+            let variant = page.active_variant_id(&org).unwrap();
+            page.ensure_variant_inputs(&variant, cx);
+            (page.inputs.get(&variant).unwrap().clone(), variant)
+        });
+        harness.page.update(&mut *harness.visual, |_, cx| {
+            input.update(cx, |input, cx| input.set_text("sk-test".to_string(), cx))
+        });
+
+        let saved = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = saved.clone();
+        let page = harness.page.clone();
+        let _listener = harness.visual.update(|_window, cx| {
+            cx.new(|cx| {
+                cx.subscribe(&page, move |_, _, event, _| {
+                    if let ProvidersPageEvent::Saved(message) = event {
+                        sink.lock().unwrap().push(message.to_string());
+                    }
+                })
+                .detach();
+            })
+        });
+
+        harness.click("configure-save");
+        harness.pump();
+
+        let open = harness
+            .page
+            .update(&mut *harness.visual, |page, _| page.configure_open);
+        assert!(!open, "a clean save closes the dialog");
+        assert_eq!(
+            saved.lock().unwrap().as_slice(),
+            [t!("settings_providers_usage.providers.save_success").to_string()],
+            "the shell receives one success report"
+        );
+        assert_eq!(
+            harness
+                .engine
+                .saved_keys
+                .lock()
+                .unwrap()
+                .first()
+                .map(|params| params["providerId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()),
+            Some(variant),
+            "the key went to the engine"
+        );
     }
 
     #[gpui::test]

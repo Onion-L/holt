@@ -797,7 +797,7 @@ impl Theme {
     }
     /// Height the window chrome occupies from the window's top edge: the one
     /// overlaid titlebar band elsewhere, the strip PLUS its flow header row on
-    /// Windows. Window-anchored overlays (the notice stack, the top alert) pad
+    /// Windows. Window-anchored overlays (the notice stack) pad
     /// themselves down by this; in-flow content uses [`Self::chrome_top_inset`].
     pub const fn window_chrome_height() -> f32 {
         if cfg!(target_os = "windows") {

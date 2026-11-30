@@ -2789,8 +2789,9 @@ mod tests {
         let listener = harness.visual.update(|_window, cx| {
             cx.new(|cx| {
                 cx.subscribe(&page, move |_, _, event, _| {
-                    let ProvidersPageEvent::Error(message) = event;
-                    sink.lock().unwrap().push(message.to_string());
+                    if let ProvidersPageEvent::Error(message) = event {
+                        sink.lock().unwrap().push(message.to_string());
+                    }
                 })
                 .detach();
             })
@@ -3185,8 +3186,9 @@ mod tests {
         let _listener = harness.visual.update(|_window, cx| {
             cx.new(|cx| {
                 cx.subscribe(&page, move |_, _, event, _| {
-                    let ProvidersPageEvent::Error(message) = event;
-                    sink.lock().unwrap().push(message.to_string());
+                    if let ProvidersPageEvent::Error(message) = event {
+                        sink.lock().unwrap().push(message.to_string());
+                    }
                 })
                 .detach();
             })
