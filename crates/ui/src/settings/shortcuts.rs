@@ -213,6 +213,7 @@ impl ShortcutsPage {
                                 .hover(|s| s.text_color(theme.accent))
                         }
                     })
+                    .debug_selector(move || format!("shortcut-combo-{ix}"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.recording = Some(id);
                         this.conflict_notice = None;
@@ -228,7 +229,7 @@ impl ShortcutsPage {
                         )
                     })
                     .when(!is_recording, |el| {
-                        el.child(render_keycaps(&combo, typed_key, theme))
+                        el.child(render_keycaps(&combo, typed_key, theme, ix))
                     }),
             )
     }
@@ -238,7 +239,7 @@ impl ShortcutsPage {
 /// what the user actually typed when the combo was recorded (`∫` for a
 /// recorded Opt+B, per [`typed_key_char`]) — replaces the canonical label
 /// there. Defaults and file-loaded combos pass `None` and render canonically.
-fn render_keycaps(combo: &str, typed_key: Option<&str>, theme: &Theme) -> gpui::Div {
+fn render_keycaps(combo: &str, typed_key: Option<&str>, theme: &Theme, row: usize) -> gpui::Div {
     let parts: Vec<&str> = combo.split('-').collect();
     let last = parts.len().saturating_sub(1);
     div()
@@ -263,7 +264,10 @@ fn render_keycaps(combo: &str, typed_key: Option<&str>, theme: &Theme) -> gpui::
                 }
             };
             div()
-                .min_w(px(28.0))
+                // The final key gets the wider track: it is the combo's
+                // anchor, and a single character there sat visibly shorter
+                // than the other rows' last cap. Modifiers stay content-sized.
+                .min_w(px(if ix == last { 35.0 } else { 28.0 }))
                 .h(px(28.0))
                 .px(px(6.0))
                 .rounded(px(6.0))
@@ -271,6 +275,7 @@ fn render_keycaps(combo: &str, typed_key: Option<&str>, theme: &Theme) -> gpui::
                 .flex()
                 .items_center()
                 .justify_center()
+                .debug_selector(move || format!("shortcut-key-{row}-{ix}"))
                 .font_family(theme.font_mono.clone())
                 .text_size(crate::typography::ui_rems(12.0))
                 .text_color(theme.text_muted)
@@ -580,6 +585,33 @@ mod tests {
                 name
             );
         }
+    }
+
+    /// The reference layout gives the final key a wider, shared track: the
+    /// single-character combos and the spelled-out ones end on one right
+    /// edge and start on one left edge.
+    #[gpui::test]
+    fn keycaps_share_one_right_edge(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let (_page, visual) = cx.add_window_view(|_, cx| {
+            ShortcutsPage::new(state.clone(), KeymapConfig::default(), cx)
+        });
+        visual.run_until_parked();
+
+        // Row 0 = mod-b, row 1 = mod-alt-b: their final caps land in the
+        // same column.
+        let single = visual.debug_bounds("shortcut-key-0-1").expect("mod-b cap");
+        let spelled = visual
+            .debug_bounds("shortcut-key-1-2")
+            .expect("mod-alt-b cap");
+        assert_eq!(single.right(), spelled.right(), "one right edge");
+        assert_eq!(single.left(), spelled.left(), "one final-key track");
+        assert!(
+            (f32::from(single.size.width) - 35.0).abs() < 0.5,
+            "the final cap keeps its 35px track, got {:?}",
+            single.size.width
+        );
     }
 
     #[test]
