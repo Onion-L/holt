@@ -211,10 +211,6 @@ shell_chrome:
     confirm:
       zh-CN: 归档
   canvas:
-    prompt_in_project:
-      zh-CN: 想在 %{name} 中构建什么？
-    prompt:
-      zh-CN: 想构建什么？
     add_project:
       zh-CN: 添加项目
     dismiss:

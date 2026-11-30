@@ -19,55 +19,7 @@ use crate::theme::{GlyphPalette, Theme};
 
 // Shared with the terminal viewport (`holt_proto::motion`) so both animate the
 // same loaders from the same numbers.
-pub use holt_proto::motion::{
-    HOLT_CELLS, MARK_SHAPES, MARK_SPREAD, MATRIX_SIDE, mark_cell_stagger,
-};
-
-/// The animated holt mark (holt-loader.tsx `HoltLoader`): a pixel-grid logo
-/// shape with a light wave sweeping bottom-left → top-right. Each cell rests
-/// dim (opacity 0.08, scale 0.9) and flares to full as the crest passes;
-/// per-cell stagger follows the sweep axis. `cells` is one of [`MARK_SHAPES`]
-/// (the shell picks one at random per new-chat canvas). `height_px` sets the
-/// mark's height (width follows the 820:940 canvas).
-pub fn holt_mark_loader(
-    _id: &'static str,
-    theme: &Theme,
-    height_px: f32,
-    cells: &'static [(f32, f32)],
-    view: EntityId,
-    cx: &mut App,
-) -> impl IntoElement {
-    let color = theme.text;
-    let scale = height_px / 940.0;
-    let cell = 100.0 * scale;
-    let delta = motion::pulse_delta(&HOLT_PULSE, view, cx);
-    div()
-        .relative()
-        .w(px(820.0 * scale))
-        .h(px(height_px))
-        .children(cells.iter().map(move |&(x, y)| {
-            let stagger = mark_cell_stagger(x, y);
-            // Fixed slot; the animated cell breathes inside it (paint-local).
-            div()
-                .absolute()
-                .left(px(x * scale))
-                .top(px(y * scale))
-                .size(px(cell))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child({
-                    // Negative CSS delay ⇒ the cell starts mid-cycle:
-                    // the stagger ADDS phase (holt-loader.tsx delayFor).
-                    let phase = (delta + stagger).rem_euclid(1.0);
-                    div()
-                        .rounded(px(16.0 * scale))
-                        .bg(color)
-                        .opacity(motion::pulse_opacity(phase))
-                        .size(px(cell * motion::pulse_scale(phase)))
-                })
-        }))
-}
+pub use holt_proto::motion::HOLT_CELLS;
 
 /// The holt wave loader: a row of cells pulsing opacity 0.08→1 / scale 0.9→1
 /// over 2.4s with a 0.15s stagger per cell.
@@ -288,32 +240,3 @@ const _: () = {
     assert!(HOLT_PULSE.duration_ms == 2400);
     assert!(DOT_PULSE.duration_ms == 1200);
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mark_stagger_follows_sweep_axis() {
-        // Bottom-left corner leads: maximal stagger (starts deepest into the
-        // cycle); top-right corner trails with stagger ≈ 0.
-        let lead = mark_cell_stagger(0.0, 840.0);
-        let trail = mark_cell_stagger(720.0, 0.0);
-        assert!(lead > trail, "corner {lead} should lead {trail}");
-        assert!(
-            (lead - MARK_SPREAD).abs() < 1e-6,
-            "lead stagger = SPREAD, got {lead}"
-        );
-        assert!(trail >= 0.0, "trail stagger ≥ 0, got {trail}");
-        // Every cell of every shape stays inside [0, SPREAD].
-        for cells in MARK_SHAPES {
-            for &(x, y) in cells {
-                let s = mark_cell_stagger(x, y);
-                assert!(
-                    (0.0..=MARK_SPREAD + 1e-6).contains(&s),
-                    "cell ({x},{y}) stagger {s}"
-                );
-            }
-        }
-    }
-}

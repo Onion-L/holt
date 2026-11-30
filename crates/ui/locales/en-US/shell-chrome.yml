@@ -211,10 +211,6 @@ shell_chrome:
     confirm:
       en-US: Archive
   canvas:
-    prompt_in_project:
-      en-US: What should we build in %{name}?
-    prompt:
-      en-US: What should we build?
     add_project:
       en-US: Add a project
     dismiss:

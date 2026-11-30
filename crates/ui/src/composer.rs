@@ -901,6 +901,7 @@ impl Render for Composer {
         };
         // Centered composer column (holt `mx-auto w-full max-w-3xl`).
         let container = div()
+            .debug_selector(|| "composer-column".into())
             .w_full()
             .max_w(px(COMPOSER_MAX_WIDTH))
             .mx_auto()
@@ -1347,7 +1348,7 @@ impl Render for Composer {
                         ),
                 )
         };
-        // New sessions: the TARGET row (device + project chips) sits ABOVE
+        // New sessions: the TARGET row (project + branch chips) sits ABOVE
         // the pill, left-aligned like the checkout toolbar below it (user
         // request — moved off the canvas). Existing sessions name their
         // target in the titlebar instead.

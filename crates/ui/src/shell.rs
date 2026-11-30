@@ -2148,7 +2148,7 @@ impl Shell {
                 .selected_space_row()
                 .is_some_and(|space| space.id == holt_proto::HOME_SPACE_ID);
 
-        let status = self.render_status_strip(cx);
+        let status = has_selection.then(|| self.render_status_strip(cx));
         // The composer dock: reserved status strip (h-6, the WorkingIndicator
         // — the composer below never shifts), the composer, and on the empty
         // canvas the first-project hint. A paint-time canvas measures the dock
@@ -2168,7 +2168,7 @@ impl Shell {
                     .absolute()
                     .inset_0(),
                 )
-                .when(has_selection, |el| el.child(status))
+                .children(status)
                 .child(self.composer.clone())
                 .when(show_hint, |el| {
                     el.child(
@@ -2221,6 +2221,7 @@ impl Shell {
         // never be able to resurrect stale external-file hover state.
         let column = div()
             .id("chat-dropzone")
+            .debug_selector(|| "chat-dropzone".into())
             .relative()
             .flex_1()
             .min_w_0()
@@ -4024,5 +4025,43 @@ mod tests {
             Some(NavEntry::Settings(SettingsSection::Providers))
         );
         assert_eq!(nav.back(), Some(chat("a")));
+    }
+
+    /// The empty canvas is the composer: it sits on the conversation column's
+    /// vertical middle (equal spacers above and below), not docked at the
+    /// bottom. A regression here would silently restore the old bottom row.
+    #[gpui::test]
+    fn the_empty_canvas_centres_the_composer(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let (_shell, cx) = cx.add_window_view(|_, cx| {
+            let mut shell = Shell::new(
+                state.clone(),
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            );
+            shell.debug_gate = Some(GatePhase::Ready);
+            shell
+        });
+        cx.run_until_parked();
+        let selected = state.update(&mut *cx, |state, _| state.selected_chat.clone());
+        assert!(selected.is_none(), "this test needs the empty canvas");
+
+        let column = cx
+            .debug_bounds("chat-dropzone")
+            .expect("conversation column");
+        let composer = cx.debug_bounds("composer-column").expect("composer");
+        let drift = f32::from(composer.center().y - column.center().y).abs();
+        assert!(
+            drift <= 1.0,
+            "the empty canvas centres the composer (drift {drift}px)"
+        );
+        // It is the middle of the page, not merely off the bottom edge.
+        assert!(
+            composer.top() > column.top() + px(40.0),
+            "composer sits below the titlebar, not against it"
+        );
     }
 }
