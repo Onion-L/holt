@@ -74,21 +74,6 @@ fn header_count_text(chat_count: u64, days: u32) -> String {
     .into_owned()
 }
 
-/// The hero Total's caption: the exact count, comma-separated, so the
-/// headline's precision is on the page (the compact value never shows
-/// past three significant figures) instead of a hover away.
-fn exact_tokens(tokens: u64) -> String {
-    let digits = tokens.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, ch) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
-
 /// The Y scale's rung step: the smallest of 1/2/2.5/5 × 10^k that clears
 /// a quarter of the peak — the reference chart's clean round rung values
 /// (0 · 50M · 100M · 150M · 200M), never a raw "136.1M" mid-rung.
@@ -1141,18 +1126,6 @@ impl UsagePage {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.text)
                             .child(SharedString::from(compact_tokens(total))),
-                    )
-                    .child(
-                        div()
-                            .text_size(crate::typography::ui_rems(11.0))
-                            .text_color(theme.text_faint)
-                            .child(SharedString::from(
-                                t!(
-                                    "settings_providers_usage.usage.tokens_count",
-                                    count = exact_tokens(total)
-                                )
-                                .into_owned(),
-                            )),
                     ),
             )
             .child(
@@ -2242,14 +2215,6 @@ mod tests {
 
         // A day outside the axis reads as zero rather than panicking.
         assert_eq!(summary.day_total(9), 0);
-    }
-
-    #[test]
-    fn the_hero_caption_prints_the_exact_count() {
-        assert_eq!(exact_tokens(0), "0");
-        assert_eq!(exact_tokens(999), "999");
-        assert_eq!(exact_tokens(1_000), "1,000");
-        assert_eq!(exact_tokens(858_392_112), "858,392,112");
     }
 
     #[gpui::test]

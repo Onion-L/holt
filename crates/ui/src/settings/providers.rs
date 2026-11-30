@@ -384,7 +384,7 @@ fn provider_row(
                 .flex()
                 .items_center()
                 .gap(px(4.0))
-                // Configure: a quiet icon button that opens the dialog.
+                // Configure: a quiet text button that opens the dialog.
                 .child({
                     let configure_id = configure_id.clone();
                     div()
@@ -402,11 +402,7 @@ fn provider_row(
                         .on_click(
                             cx.listener(move |page, _, _, cx| page.configure(&configure_id, cx)),
                         )
-                        .child(
-                            crate::icons::icon(crate::icons::SETTINGS_MINIMALISTIC)
-                                .size(px(14.0))
-                                .text_color(theme.text_muted),
-                        )
+                        .child(t!("settings_providers_usage.providers.configure"))
                 })
                 // Delete: only a user-added provider is deletable — catalog
                 // rows have nothing to remove.
