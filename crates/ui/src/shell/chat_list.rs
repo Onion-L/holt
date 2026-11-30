@@ -445,6 +445,11 @@ impl NavMenuRow {
 pub(super) const SIDEBAR_ACTIVE_HARNESS_ICON_SIZE: f32 = 13.0;
 pub(super) const SIDEBAR_ACTIVE_HARNESS_TITLE_GAP: f32 = Theme::SPACE_SM;
 
+/// Session rows indent their content one beat past their space header's
+/// folder glyph (reference layout) — the row's hover wash still spans the
+/// full column; only the content moves.
+const SIDEBAR_ROW_GROUP_INDENT: f32 = 20.0;
+
 impl Shell {
     pub(super) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         // The sidebar is part of the resolved theme. A second fixed-Holt
@@ -1115,7 +1120,11 @@ impl Shell {
             .items_center()
             .h(px(CHAT_ROW_HEIGHT))
             .rounded(px(8.0))
-            .px(px(Theme::SPACE_SM))
+            // Session rows sit UNDER their space's header (reference
+            // layout): the content indents one beat past the header's own
+            // folder glyph; the time keeps the shared right inset.
+            .pl(px(Theme::SPACE_SM + SIDEBAR_ROW_GROUP_INDENT))
+            .pr(px(Theme::SPACE_SM))
             .text_color(motion::hover_blend(&fade_key, rest_text, text))
             .bg(motion::hover_blend(&fade_key, rest_bg, hover_bg))
             // No selection ring (user request) — the wash alone marks the

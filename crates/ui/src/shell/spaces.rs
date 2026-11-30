@@ -181,27 +181,27 @@ impl Render for SidebarTooltip {
 // larger project lists.
 const SPACES_MENU_LIST_MAX_HEIGHT: f32 = 336.0;
 // Sidebar rhythm: every first-level surface shares Theme's 8px inline edge;
-// list items stay tightly related at 2px, and so do the group boundaries —
-// a collapsed group reads as one more quiet row, not a new section (user
-// request after the regroup). Disclosure content gets a small 4px handoff
-// from its header without leaving dead space while collapsed.
-const SIDEBAR_SECTION_GAP: f32 = 4.0;
-const SIDEBAR_DISCLOSURE_HEADER_HEIGHT: f32 = 28.0;
+// list items stay tightly related at 2px, and group boundaries get one 8px
+// beat of air so a space's block reads at a glance (reference layout).
+// Disclosure content gets a small 4px handoff from its header without
+// leaving dead space while collapsed.
+const SIDEBAR_SECTION_GAP: f32 = 8.0;
+const SIDEBAR_DISCLOSURE_HEADER_HEIGHT: f32 = 30.0;
 const SIDEBAR_DISCLOSURE_BODY_INSET: f32 = 4.0;
 const SIDEBAR_DISCLOSURE_SECTION_HEIGHT: f32 =
     SIDEBAR_SECTION_GAP + SIDEBAR_DISCLOSURE_HEADER_HEIGHT;
 pub(super) const SIDEBAR_DISCLOSURE_TWEEN_GRACE: std::time::Duration =
     std::time::Duration::from_millis(120);
 
-/// A group's disclosure header: chevron, name, and — swapped in on hover —
-/// the count gives way to the new-session plus. `group_key` scopes the
-/// hover group so only this header's swap reacts; the header carries the
+/// A group's disclosure header: folder glyph, name, and — swapped in on
+/// hover — the count gives way to the new-session plus. `group_key` scopes
+/// the hover group so only this header's swap reacts; the header carries the
 /// row's quiet hover wash.
 fn sidebar_disclosure_header(
     theme: &Theme,
     label: SharedString,
     count: usize,
-    chevron: AnyElement,
+    leading: AnyElement,
     group_key: SharedString,
     plus: Option<AnyElement>,
 ) -> gpui::Div {
@@ -212,20 +212,19 @@ fn sidebar_disclosure_header(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(8.0))
         .h(px(SIDEBAR_DISCLOSURE_HEADER_HEIGHT))
         .px(px(Theme::SPACE_SM))
         .rounded(px(Theme::CONTROL_RADIUS))
         .cursor_pointer()
         .hover(move |el| el.bg(wash))
-        .child(chevron)
+        .child(leading)
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(crate::typography::ui_rems(12.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_size(crate::typography::ui_rems(13.0))
                 .text_color(theme.text_muted)
                 .child(label),
         )
@@ -466,46 +465,6 @@ impl Shell {
             .into_any_element()
     }
 
-    fn sidebar_disclosure_chevron(&self, key: &str, open: bool, theme: &Theme) -> AnyElement {
-        let resting_reveal = if open { 1.0 } else { 0.0 };
-        let chevron = icon(icons::ALT_ARROW_RIGHT)
-            .size(px(12.0))
-            .text_color(theme.text_muted.opacity(0.5));
-        if let Some(tween) = self
-            .sidebar_disclosure_motion
-            .get(key)
-            .copied()
-            .filter(|motion| motion.animating())
-        {
-            let denominator = tween.from.max(tween.to).max(1.0);
-            let from = (tween.from / denominator).clamp(0.0, 1.0);
-            let to = (tween.to / denominator).clamp(0.0, 1.0);
-            div()
-                .flex_none()
-                .size(px(12.0))
-                .child(chevron.with_animation(
-                    SharedString::from(format!("sidebar-chevron-{key}-{}", tween.epoch)),
-                    motion::COLLAPSE.animation(),
-                    move |el, t| {
-                        let reveal = motion::lerp(from, to, t);
-                        el.with_transformation(gpui::Transformation::rotate(gpui::percentage(
-                            reveal * 0.25,
-                        )))
-                    },
-                ))
-                .into_any_element()
-        } else {
-            div()
-                .flex_none()
-                .size(px(12.0))
-                .child(
-                    chevron.with_transformation(gpui::Transformation::rotate(gpui::percentage(
-                        resting_reveal * 0.25,
-                    ))),
-                )
-                .into_any_element()
-        }
-    }
     // ---- space filter ----
 
     /// Set the sidebar's session filter (`None` = All spaces). On the
@@ -1455,7 +1414,21 @@ impl Shell {
                 .pt(px(SIDEBAR_DISCLOSURE_BODY_INSET))
                 .gap(px(SIDEBAR_LIST_GAP))
                 .children(rendered_rows.into_iter().map(|(_, _, row)| row));
-            let chevron = self.sidebar_disclosure_chevron(&motion_key, !collapsed, theme);
+            // The reference's group header: a folder glyph, no chevron —
+            // collapse still toggles on the header click, the motion key
+            // stays for the body's height tween.
+            let folder = div()
+                .flex_none()
+                .size(px(16.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    icon(icons::FOLDER)
+                        .size(px(16.0))
+                        .text_color(theme.text_muted),
+                )
+                .into_any_element();
             let toggle_key = collapse_key.clone();
             let toggle_motion_key = motion_key.clone();
             // The header's hover swap is scoped to this group; the plus
@@ -1503,7 +1476,7 @@ impl Shell {
                 theme,
                 label.into(),
                 row_count,
-                chevron,
+                folder,
                 hover_group,
                 plus,
             )
