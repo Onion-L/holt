@@ -69,11 +69,12 @@ shell_chrome:
       zh-CN: 切换终端
     toggle_changes:
       zh-CN: 切换更改面板
-  titlebar:
-    nav_scheduled:
+  nav_menu:
+    scheduled:
       zh-CN: 定时任务
-    nav_chat_manager:
+    chat_manager:
       zh-CN: 会话管理
+  titlebar:
     update_pill:
       zh-CN: 更新
     tooltip_background:

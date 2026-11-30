@@ -69,11 +69,12 @@ shell_chrome:
       en-US: Toggle Terminal
     toggle_changes:
       en-US: Toggle Changes
-  titlebar:
-    nav_scheduled:
+  nav_menu:
+    scheduled:
       en-US: Scheduled
-    nav_chat_manager:
+    chat_manager:
       en-US: Chat manager
+  titlebar:
     update_pill:
       en-US: Update
     tooltip_background:

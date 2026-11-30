@@ -102,9 +102,7 @@ actions!(
         PrevSession,
         ArchiveSession,
         OpenChatManager,
-        /// ⌘⇧R — Scheduled reached without the titlebar menu, which the
-        /// collapsed/narrow sidebar hides (the menu only mounts while the
-        /// seam affords it).
+        /// ⌘⇧R — Scheduled reached without the sidebar's "..." menu.
         OpenScheduled
     ]
 );
@@ -385,7 +383,7 @@ pub struct Shell {
     right_plus: popover::Popup<()>,
     /// External workspace application picker in the session titlebar.
     external_app_menu: popover::Popup<ExternalApp>,
-    titlebar_menu: popover::Popup<titlebar::TitlebarMenu>,
+    nav_menu: popover::Popup<chat_list::NavMenu>,
     /// Applications detected on the host and offered by the picker.
     external_apps: Vec<ExternalApp>,
     /// Diff surfaces by id — each tab its own [`Changes`] viewer with its own
@@ -846,7 +844,7 @@ impl Shell {
             context_usage: None,
             right_plus: popover::Popup::default(),
             external_app_menu: popover::Popup::default(),
-            titlebar_menu: popover::Popup::default(),
+            nav_menu: popover::Popup::default(),
             external_apps: available_external_apps(),
             diffs: std::collections::HashMap::new(),
             diff_subs: std::collections::HashMap::new(),
@@ -1245,7 +1243,7 @@ impl Shell {
         self.route = Route::Settings(section);
         self.nav.push(NavEntry::Settings(section));
         self.close_chat_menu(cx);
-        self.close_titlebar_menu(cx);
+        self.close_nav_menu(cx);
         self.close_menu_bar(cx);
         cx.notify();
     }
@@ -1258,7 +1256,7 @@ impl Shell {
         self.route = Route::Usage;
         self.nav.push(NavEntry::Usage);
         self.close_chat_menu(cx);
-        self.close_titlebar_menu(cx);
+        self.close_nav_menu(cx);
         self.close_menu_bar(cx);
         cx.notify();
     }
@@ -1275,7 +1273,7 @@ impl Shell {
         self.nav.push(NavEntry::ChatManager);
         self.reveal_chat_manager(cx);
         self.close_chat_menu(cx);
-        self.close_titlebar_menu(cx);
+        self.close_nav_menu(cx);
         self.close_menu_bar(cx);
         cx.notify();
     }
@@ -1311,7 +1309,7 @@ impl Shell {
         self.nav.push(NavEntry::Scheduled);
         self.reveal_scheduled(cx);
         self.close_chat_menu(cx);
-        self.close_titlebar_menu(cx);
+        self.close_nav_menu(cx);
         self.close_menu_bar(cx);
         cx.notify();
     }
@@ -2654,11 +2652,9 @@ impl Render for Shell {
                 format!("{} — holt", t!("sidebar_spaces.sidebar.settings")).into()
             }
             Route::Usage => format!("{} — holt", t!("shell_chrome.settings_section.usage")).into(),
-            Route::Scheduled => {
-                format!("{} — holt", t!("shell_chrome.titlebar.nav_scheduled")).into()
-            }
+            Route::Scheduled => format!("{} — holt", t!("shell_chrome.nav_menu.scheduled")).into(),
             Route::ChatManager => {
-                format!("{} — holt", t!("shell_chrome.titlebar.nav_chat_manager")).into()
+                format!("{} — holt", t!("shell_chrome.nav_menu.chat_manager")).into()
             }
         };
         if self.window_title.as_deref() != Some(title.as_ref()) {
@@ -3801,7 +3797,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_live_run_marks_the_titlebar_menu_and_the_card(cx: &mut gpui::TestAppContext) {
+    fn a_live_run_marks_the_nav_menu_and_the_card(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| cx.set_global(Theme::default()));
         let state = cx.new(|_| routine_state("waiting"));
         let (shell, cx) = cx.add_window_view(|_, cx| {
@@ -3816,7 +3812,7 @@ mod tests {
             shell
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("titlebar-scheduled-live").is_some());
+        assert!(cx.debug_bounds("sidebar-nav-live").is_some());
 
         shell.update(cx, |shell, cx| shell.open_scheduled(cx));
         cx.run_until_parked();
@@ -3827,7 +3823,7 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("titlebar-scheduled-live").is_none());
+        assert!(cx.debug_bounds("sidebar-nav-live").is_none());
         assert!(cx.debug_bounds("routine-live-r1").is_none());
     }
 
@@ -3848,38 +3844,38 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // The "..." trigger next to the new-session `+` opens the nav menu.
-        let more = cx.debug_bounds("titlebar-menu").unwrap().center();
+        // The "..." trigger on the sidebar's Settings row opens the nav menu.
+        let more = cx.debug_bounds("sidebar-nav-menu").unwrap().center();
         cx.simulate_click(more, Default::default());
         cx.run_until_parked();
-        assert!(cx.debug_bounds("titlebar-menu-row-0").is_some());
-        let scheduled = cx.debug_bounds("titlebar-menu-row-0").unwrap().center();
+        assert!(cx.debug_bounds("nav-menu-row-0").is_some());
+        let scheduled = cx.debug_bounds("nav-menu-row-0").unwrap().center();
         cx.simulate_click(scheduled, Default::default());
         cx.run_until_parked();
         shell.read_with(cx, |shell, _| {
             assert!(matches!(shell.route, Route::Scheduled));
-            assert!(shell.titlebar_menu.closing_since().is_some());
+            assert!(shell.nav_menu.closing_since().is_some());
         });
 
         // Reopen (programmatically — a mid-exit press counts as mounted by
         // design) and open the Chat manager row from the keyboard.
-        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.open_titlebar_menu(window, cx)));
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.open_nav_menu(window, cx)));
         cx.run_until_parked();
         cx.simulate_keystrokes("down down enter");
         cx.run_until_parked();
         shell.read_with(cx, |shell, _| {
             assert!(matches!(shell.route, Route::ChatManager));
-            assert!(shell.titlebar_menu.closing_since().is_some());
+            assert!(shell.nav_menu.closing_since().is_some());
         });
 
         // Esc closes without navigating.
-        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.open_titlebar_menu(window, cx)));
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.open_nav_menu(window, cx)));
         cx.run_until_parked();
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         shell.read_with(cx, |shell, _| {
             assert!(matches!(shell.route, Route::ChatManager));
-            assert!(shell.titlebar_menu.closing_since().is_some());
+            assert!(shell.nav_menu.closing_since().is_some());
         });
 
         // Settings sits at the sidebar column's bottom.
@@ -3892,7 +3888,7 @@ mod tests {
                 Route::Settings(SettingsSection::General)
             ));
         });
-        assert!(cx.debug_bounds("titlebar-menu-card").is_none());
+        assert!(cx.debug_bounds("nav-menu-card").is_none());
 
         // The usage icon sits right of Settings and opens its own page
         // (usage is no longer a Settings section).
@@ -3908,27 +3904,20 @@ mod tests {
         shell.update(cx, |shell, cx| shell.close_settings(cx));
         cx.run_until_parked();
 
-        // Sidebar collapsed: the seam-aligned trigger is gone entirely —
-        // the identity parks one group gap past the `+` instead. Windows'
-        // trigger lives in the content header's nav cluster and stays put
-        // by design.
-        if !cfg!(target_os = "windows") {
-            shell.update(cx, |shell, cx| {
-                shell.toggle_sidebar(cx);
-                // Tests don't run real-time tweens — snap to the target.
-                shell.sidebar_tween = None;
-                cx.notify();
-            });
-            cx.run_until_parked();
-            assert!(cx.debug_bounds("titlebar-menu").is_none());
-            shell.update(cx, |shell, cx| {
-                shell.toggle_sidebar(cx);
-                shell.sidebar_tween = None;
-                cx.notify();
-            });
-            cx.run_until_parked();
-            assert!(cx.debug_bounds("titlebar-menu").is_some());
-        }
+        // The nav menu's "..." rides the sidebar's Settings row now — the
+        // trigger is a sidebar footer control, not titlebar chrome. The
+        // keyboard path opens it: a trigger click right after another close
+        // lands while the dying card is still mounted (its exit runs on the
+        // wall clock, which a parked test never advances), so the press-note
+        // logic would read the reopen as a dismissal.
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.open_nav_menu(window, cx)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down down down enter");
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert!(matches!(shell.route, Route::Usage));
+            assert!(shell.nav_menu.closing_since().is_some());
+        });
     }
 
     // ---- navigation history (titlebar back/forward) ----

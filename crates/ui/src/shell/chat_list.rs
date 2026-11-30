@@ -390,6 +390,56 @@ pub(super) fn sidebar_bottom_row(
         )
         .child(label)
 }
+
+// ---- the sidebar's "..." nav menu (Scheduled / Chat manager / Usage) ----
+
+/// The sidebar's nav menu (Scheduled / Chat manager / Usage), `Some` while
+/// open.
+///
+/// Key bindings dispatch BEFORE the card's `on_key_down` (gpui runs a matched
+/// binding first), so ⌘⇧R/⌘⇧M navigate with the card still focused and unable
+/// to intercept — every route-changing entry (`open_settings`, `open_chat`,
+/// `open_new_session`, `apply_nav`) closes the menu itself.
+pub(super) struct NavMenu {
+    /// Keyboard highlight within [`NAV_MENU_ROWS`] — `None` until ↑↓ is
+    /// pressed, so no row wears a wash on open without a hover.
+    active: Option<usize>,
+    /// Tracked on the card — the keyboard dispatch path while it holds focus.
+    focus: gpui::FocusHandle,
+}
+
+/// One row of the nav menu, in draw order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavMenuRow {
+    Scheduled,
+    ChatManager,
+    Usage,
+}
+
+const NAV_MENU_ROWS: [NavMenuRow; 3] = [
+    NavMenuRow::Scheduled,
+    NavMenuRow::ChatManager,
+    NavMenuRow::Usage,
+];
+
+impl NavMenuRow {
+    fn label(self) -> std::borrow::Cow<'static, str> {
+        match self {
+            NavMenuRow::Scheduled => t!("shell_chrome.nav_menu.scheduled"),
+            NavMenuRow::ChatManager => t!("shell_chrome.nav_menu.chat_manager"),
+            NavMenuRow::Usage => t!("shell_chrome.settings_section.usage"),
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            NavMenuRow::Scheduled => icons::CLOCK_CIRCLE,
+            NavMenuRow::ChatManager => icons::INBOX,
+            NavMenuRow::Usage => icons::CHART_COLUMN,
+        }
+    }
+}
+
 /// Provider/title geometry for the active multi-line cards: identity close
 /// on the standard 8px rhythm.
 pub(super) const SIDEBAR_ACTIVE_HARNESS_ICON_SIZE: f32 = 13.0;
@@ -543,6 +593,239 @@ impl Shell {
             .ok();
         })
         .detach();
+    }
+
+    // ---- the sidebar's "..." nav menu ----
+
+    /// Open the nav menu. No row is highlighted on open — the keyboard cursor
+    /// appears with the first ↑↓ (the current page's row carries the standing
+    /// selected wash instead).
+    pub(super) fn open_nav_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = cx.focus_handle();
+        self.nav_menu.open(NavMenu {
+            active: None,
+            focus: focus.clone(),
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// Close the nav menu through the exit animation (no-op when it isn't
+    /// open).
+    pub(super) fn close_nav_menu(&mut self, cx: &mut Context<Self>) {
+        if self.nav_menu.begin_close() {
+            popover::reap_popup(cx, |shell: &mut Self| &mut shell.nav_menu);
+            cx.notify();
+        }
+    }
+
+    fn activate_nav_menu_row(&mut self, row: NavMenuRow, cx: &mut Context<Self>) {
+        eprintln!("DBG activate row={row:?}");
+        self.close_nav_menu(cx);
+        match row {
+            // Re-entering the page already showing must not push a duplicate
+            // history entry (the old clock button was a no-op there).
+            NavMenuRow::Scheduled => {
+                if !matches!(self.route, Route::Scheduled) {
+                    self.open_scheduled(cx);
+                }
+            }
+            // The manager toggles: picking it on its own page walks back
+            // (the ⌘⇧M behavior).
+            NavMenuRow::ChatManager => self.open_chat_manager(cx),
+            NavMenuRow::Usage => {
+                if !matches!(self.route, Route::Usage) {
+                    self.open_usage(cx);
+                }
+            }
+        }
+    }
+
+    /// Card keys: ↑↓ navigate, ⏎ opens the highlighted page, esc closes.
+    fn nav_menu_key(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+        // The card stays mounted (and focused) through its exit animation —
+        // keys must not drive a dying card.
+        if !self.nav_menu.is_open() {
+            return;
+        }
+        let key = popover::classify_key(
+            event.keystroke.key.as_str(),
+            event.keystroke.modifiers.platform,
+            event.keystroke.modifiers.control,
+        );
+        match key {
+            popover::MenuKey::Escape => self.close_nav_menu(cx),
+            popover::MenuKey::Up | popover::MenuKey::Down => {
+                let delta = if key == popover::MenuKey::Up { -1 } else { 1 };
+                if let Some(menu) = self.nav_menu.open_mut() {
+                    menu.active = popover::menu_step(menu.active, NAV_MENU_ROWS.len(), delta);
+                }
+                cx.notify();
+            }
+            popover::MenuKey::Enter | popover::MenuKey::ModEnter => {
+                let row = self
+                    .nav_menu
+                    .get()
+                    .and_then(|menu| menu.active)
+                    .map(|active| NAV_MENU_ROWS[active]);
+                if let Some(row) = row {
+                    self.activate_nav_menu_row(row, cx);
+                }
+            }
+            popover::MenuKey::Backspace | popover::MenuKey::Other => {}
+        }
+    }
+
+    /// The nav menu's "..." trigger in the sidebar's Settings row. A Routine
+    /// run in flight still shows on the trigger — amber while one waits on
+    /// the user, the busy colour while one runs. The card opens UPWARD: the
+    /// trigger sits on the column's bottom edge.
+    pub(super) fn render_nav_menu_trigger(
+        &mut self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = self.nav_menu.is_open();
+        let live = {
+            let state = self.state.read(cx);
+            let outcomes = || {
+                state
+                    .routines
+                    .iter()
+                    .filter_map(|view| crate::scheduled::live_run(&view.routine))
+                    .map(|run| run.outcome)
+            };
+            if outcomes().any(|outcome| outcome == holt_proto::RunOutcome::Waiting) {
+                Some(theme.warning)
+            } else if outcomes().next().is_some() {
+                Some(theme.busy)
+            } else {
+                None
+            }
+        };
+        let fade_key = "sidebar-nav-menu";
+        let mut trigger = div()
+            .id("sidebar-nav-menu")
+            .debug_selector(|| "sidebar-nav-menu".into())
+            .size(px(24.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .text_color(theme.text_muted)
+            .bg(if open {
+                theme.glass_hover()
+            } else {
+                motion::hover_blend(
+                    fade_key,
+                    theme.glass_hover().opacity(0.0),
+                    theme.glass_hover(),
+                )
+            })
+            .on_hover(motion::hover_listener(fade_key))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, _| {
+                    window.prevent_default();
+                    this.nav_menu.note_trigger_press();
+                }),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                // A press that found the menu open closes it (the card's
+                // mouse-down-out already began the close) — never reopen.
+                if this.nav_menu.take_press_was_open() {
+                    this.close_nav_menu(cx);
+                } else {
+                    this.open_nav_menu(window, cx);
+                }
+            }))
+            .child(
+                icon(icons::MENU_DOTS)
+                    .size(px(16.0))
+                    .text_color(theme.text_muted),
+            );
+
+        if self.nav_menu.get().is_some() {
+            let closing = self.nav_menu.closing_since();
+            let card = self.render_nav_menu_card(theme, cx);
+            trigger = trigger.relative().child(popover::anchored_menu_below_gap(
+                "nav-menu-card",
+                card,
+                closing,
+                8.0,
+            ));
+        }
+
+        div()
+            .flex_none()
+            .relative()
+            .child(trigger)
+            .when_some(live, |el, color| {
+                el.child(
+                    div()
+                        .debug_selector(|| "sidebar-nav-live".into())
+                        .absolute()
+                        .top(px(3.0))
+                        .right(px(3.0))
+                        .size(px(5.0))
+                        .rounded_full()
+                        .bg(color),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The nav-menu card: one row per destination, the current page washed.
+    fn render_nav_menu_card(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some((active, focus)) = self
+            .nav_menu
+            .get()
+            .map(|menu| (menu.active, menu.focus.clone()))
+        else {
+            return div().into_any_element();
+        };
+        let rows = NAV_MENU_ROWS.into_iter().enumerate().map(|(ix, row)| {
+            let selected = match row {
+                NavMenuRow::Scheduled => matches!(self.route, Route::Scheduled),
+                NavMenuRow::ChatManager => matches!(self.route, Route::ChatManager),
+                NavMenuRow::Usage => matches!(self.route, Route::Usage),
+            };
+            popover::menu_row_nav(
+                theme,
+                selected,
+                active == Some(ix),
+                format!("nav-menu-row-{ix}"),
+            )
+            .id(("nav-menu-row", ix))
+            .debug_selector(move || format!("nav-menu-row-{ix}"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.activate_nav_menu_row(row, cx);
+            }))
+            .child(
+                icon(row.icon())
+                    .size(px(15.0))
+                    .flex_none()
+                    .text_color(theme.text_muted.opacity(0.8)),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(row.label()))
+            .into_any_element()
+        });
+
+        popover::popover_card(theme)
+            .w(px(200.0))
+            .track_focus(&focus)
+            .on_key_down(
+                cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| this.nav_menu_key(event, cx)),
+            )
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.close_nav_menu(cx);
+            }))
+            .child(div().flex().flex_col().gap(px(2.0)).children(rows))
+            .into_any_element()
     }
 
     /// One session row: the project name over the identity line — provider
@@ -1229,7 +1512,16 @@ impl Shell {
                                 .items_center()
                                 .child(button),
                         )
-                    }),
+                    })
+                    .child(
+                        div()
+                            .mr(px(Theme::SPACE_SM))
+                            .mb(px(12.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .child(self.render_nav_menu_trigger(theme, cx)),
+                    ),
             )
             .into_any_element()
     }
