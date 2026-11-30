@@ -646,13 +646,122 @@ impl Shell {
         }
     }
 
+    /// The view-options trigger's titlebar-row home: floats over the
+    /// sidebar's top-right corner, matching the reference's top nav row.
+    /// Hidden when the settings nav owns the column or the sidebar is
+    /// collapsed.
+    pub(super) fn render_sidebar_view_overlay(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if cfg!(target_os = "windows") || matches!(self.route, Route::Settings(_)) {
+            return div().into_any_element();
+        }
+        let width = self.eval_tween(self.sidebar_tween, self.sidebar_target());
+        if width < 160.0 {
+            return div().into_any_element();
+        }
+        let theme = Theme::of(cx).clone();
+        div()
+            .absolute()
+            .top(px(Theme::TITLEBAR_TOP_PAD))
+            .left(px(width - 29.0 - Theme::SPACE_SM))
+            .h(px(Theme::TITLEBAR_HEIGHT - Theme::TITLEBAR_TOP_PAD))
+            .flex()
+            .items_center()
+            .child(self.render_sidebar_view_trigger(&theme, cx))
+            .into_any_element()
+    }
+
+    /// Sidebar view-options entry: which sessions sort where, and which
+    /// metadata each row carries. Sits on the titlebar row over the
+    /// sidebar's right edge (reference layout). The card is right-aligned
+    /// to the trigger's right edge — a trailing sidebar control opens
+    /// leftward rather than out over the conversation.
+    pub(super) fn render_sidebar_view_trigger(
+        &mut self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view_focus = self.sidebar_view_trigger_focus.clone();
+        let view_open = self.sidebar_view_menu.is_open();
+        let view_trigger = div()
+            .id("sidebar-view-options")
+            .role(gpui::Role::Button)
+            .aria_label(t!("sidebar_spaces.spaces.view.aria_label"))
+            .track_focus(&view_focus)
+            .size(px(29.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(theme.border.opacity(0.0))
+            .in_focus(|el| el.border_color(theme.border_strong))
+            .cursor_pointer()
+            .text_color(theme.text_muted)
+            .bg(if view_open {
+                theme.glass_hover()
+            } else {
+                theme.glass_hover().opacity(0.0)
+            })
+            .hover(|el| el.bg(theme.glass_hover()))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, _| {
+                    window.prevent_default();
+                    this.sidebar_view_menu.note_trigger_press();
+                }),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                if this.sidebar_view_menu.take_press_was_open() {
+                    this.close_sidebar_view_menu(cx);
+                } else {
+                    this.open_sidebar_view_menu(window, cx);
+                }
+            }))
+            // The button is the sidebar row's one tab stop, so it also opens
+            // from the keyboard; the card takes focus and owns the rest.
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    if this.sidebar_view_menu.is_open() {
+                        this.close_sidebar_view_menu(cx);
+                    } else {
+                        this.open_sidebar_view_menu(window, cx);
+                    }
+                }
+            }))
+            .tooltip(|_, cx| {
+                cx.new(|_| SidebarTooltip(t!("sidebar_spaces.spaces.view.aria_label").into()))
+                    .into()
+            })
+            .tooltip_show_delay(std::time::Duration::from_millis(350))
+            .child(
+                icon(icons::SORT)
+                    .size(px(16.0))
+                    .text_color(theme.text_muted),
+            );
+        let view_trigger = if self.sidebar_view_menu.get().is_some() {
+            let closing = self.sidebar_view_menu.closing_since();
+            let menu = self.render_sidebar_view_menu(theme, cx);
+            view_trigger
+                .relative()
+                .child(popover::anchored_menu_below_end(
+                    "sidebar-view-menu",
+                    menu,
+                    closing,
+                ))
+        } else {
+            view_trigger
+        };
+
+        view_trigger.into_any_element()
+    }
+
     /// The sidebar's space-filter row: current filter ("All projects" or the
     /// space's name) + chevron, the dropdown floating beneath while open.
     /// Sits OUTSIDE the sidebar's scroll region so the float never clips.
-    /// The sidebar's header: the Sessions title, and on the right the two
-    /// quiet triggers — the space filter (which spaces' groups show) and the
-    /// view options (sort order, metadata). Both cards float from their own
-    /// trigger; a press that found its card open closes it.
+    /// The view options trigger lives on the titlebar row above the
+    /// sidebar's right edge; both cards float from their own trigger, and a
+    /// press that found its card open closes it.
     pub(super) fn render_spaces_filter(
         &mut self,
         theme: &Theme,
@@ -746,86 +855,11 @@ impl Shell {
             trigger
         };
 
-        // Sidebar view-options entry: which sessions sort where, and which
-        // metadata each row carries. The card is right-aligned to the
-        // trigger's right edge — a trailing sidebar control opens leftward
-        // rather than out over the conversation.
-        let view_focus = self.sidebar_view_trigger_focus.clone();
-        let view_open = self.sidebar_view_menu.is_open();
-        let view_trigger = div()
-            .id("sidebar-view-options")
-            .role(gpui::Role::Button)
-            .aria_label(t!("sidebar_spaces.spaces.view.aria_label"))
-            .track_focus(&view_focus)
-            .size(px(29.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(theme.border.opacity(0.0))
-            .in_focus(|el| el.border_color(theme.border_strong))
-            .cursor_pointer()
-            .text_color(theme.text_muted)
-            .bg(if view_open {
-                theme.glass_hover()
-            } else {
-                theme.glass_hover().opacity(0.0)
-            })
-            .hover(|el| el.bg(theme.glass_hover()))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _, window, _| {
-                    window.prevent_default();
-                    this.sidebar_view_menu.note_trigger_press();
-                }),
-            )
-            .on_click(cx.listener(|this, _, window, cx| {
-                if this.sidebar_view_menu.take_press_was_open() {
-                    this.close_sidebar_view_menu(cx);
-                } else {
-                    this.open_sidebar_view_menu(window, cx);
-                }
-            }))
-            // The button is the sidebar row's one tab stop, so it also opens
-            // from the keyboard; the card takes focus and owns the rest.
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    if this.sidebar_view_menu.is_open() {
-                        this.close_sidebar_view_menu(cx);
-                    } else {
-                        this.open_sidebar_view_menu(window, cx);
-                    }
-                }
-            }))
-            .tooltip(|_, cx| {
-                cx.new(|_| SidebarTooltip(t!("sidebar_spaces.spaces.view.aria_label").into()))
-                    .into()
-            })
-            .tooltip_show_delay(std::time::Duration::from_millis(350))
-            .child(
-                icon(icons::SORT)
-                    .size(px(16.0))
-                    .text_color(theme.text_muted),
-            );
-        let view_trigger = if self.sidebar_view_menu.get().is_some() {
-            let closing = self.sidebar_view_menu.closing_since();
-            let menu = self.render_sidebar_view_menu(theme, cx);
-            view_trigger
-                .relative()
-                .child(popover::anchored_menu_below_end(
-                    "sidebar-view-menu",
-                    menu,
-                    closing,
-                ))
-        } else {
-            view_trigger
-        };
-
         // The sidebar's top block (reference layout): the New chat row, then
         // the project filter as a full-width row with its chevron on the
-        // right, the view-options trigger beside it.
+        // right. The view-options trigger rides the titlebar row above the
+        // sidebar's right edge; Windows draws its chrome as a flow strip, so
+        // there it stays beside the filter.
         let new_chat: SharedString = t!("sidebar_spaces.sidebar.new_chat").into();
         div()
             .flex_none()
@@ -869,7 +903,9 @@ impl Shell {
                     .items_center()
                     .gap(px(4.0))
                     .child(trigger)
-                    .child(view_trigger),
+                    .when(cfg!(target_os = "windows"), |row| {
+                        row.child(self.render_sidebar_view_trigger(theme, cx))
+                    }),
             )
             .into_any_element()
     }

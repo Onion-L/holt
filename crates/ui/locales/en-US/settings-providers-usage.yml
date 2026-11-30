@@ -452,8 +452,6 @@ settings_providers_usage:
   usage:
     page_title:
       en-US: Usage
-    page_description:
-      en-US: Model token usage
     header_count:
       en-US: "%{chats} chats · last %{days} days"
     version_skew:
@@ -504,6 +502,12 @@ settings_providers_usage:
       en-US: By model
     by_project:
       en-US: By project
+    column_model:
+      en-US: Model
+    column_project:
+      en-US: Project
+    share:
+      en-US: Share
     others:
       en-US: Others
     deleted_chats:

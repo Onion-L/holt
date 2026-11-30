@@ -3111,6 +3111,7 @@ impl Render for Shell {
                                 title_bar.take().unwrap_or_else(|| div().into_any_element()),
                             ))
                             .child(self.render_titlebar_cluster(cx))
+                            .child(self.render_sidebar_view_overlay(cx))
                     };
                 let page = page
                     .children(self.render_windows_caption_controls(window, cx))
@@ -3890,17 +3891,8 @@ mod tests {
         });
         assert!(cx.debug_bounds("nav-menu-card").is_none());
 
-        // The usage icon sits right of Settings and opens its own page
-        // (usage is no longer a Settings section).
-        shell.update(cx, |shell, cx| shell.close_settings(cx));
-        cx.run_until_parked();
-        let usage = cx.debug_bounds("sidebar-usage").unwrap().center();
-        cx.simulate_click(usage, Default::default());
-        cx.run_until_parked();
-        shell.read_with(cx, |shell, _| {
-            assert!(matches!(shell.route, Route::Usage));
-            assert_eq!(*shell.nav.current(), NavEntry::Usage);
-        });
+        // The usage page opens from the "..." nav menu (usage is not a
+        // Settings section and no longer has a sidebar icon of its own).
         shell.update(cx, |shell, cx| shell.close_settings(cx));
         cx.run_until_parked();
 
@@ -3916,6 +3908,7 @@ mod tests {
         cx.run_until_parked();
         shell.read_with(cx, |shell, _| {
             assert!(matches!(shell.route, Route::Usage));
+            assert_eq!(*shell.nav.current(), NavEntry::Usage);
             assert!(shell.nav_menu.closing_since().is_some());
         });
     }

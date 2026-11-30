@@ -1455,11 +1455,10 @@ impl Shell {
             .when_some(self.render_connection_pill(theme, cx), |el, pill| {
                 el.child(pill)
             })
-            // Settings and an available update share the pinned bottom row;
-            // the usage page's own icon sits between them (user request: it
-            // is a page of its own, not a Settings section). The row stretches
-            // its children vertically so the icon button is exactly as tall as
-            // the Settings row above/beside it.
+            // Settings, an available update, and the "..." nav menu share
+            // the pinned bottom row. The row stretches its children
+            // vertically so the icon buttons are exactly as tall as the
+            // Settings row above/beside them.
             .child(
                 div()
                     .flex_none()
@@ -1477,36 +1476,6 @@ impl Shell {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.open_settings(SettingsSection::General, cx)
                         })),
-                    )
-                    .child(
-                        div()
-                            .id("sidebar-usage")
-                            .debug_selector(|| "sidebar-usage".into())
-                            .mr(px(Theme::SPACE_SM))
-                            .mb(px(12.0))
-                            .flex_none()
-                            .w(px(28.0))
-                            .rounded(px(8.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .text_color(theme.text_muted)
-                            .hover(|s| s.bg(theme.glass_hover()).text_color(theme.text))
-                            .tooltip({
-                                let tooltip: SharedString =
-                                    t!("sidebar_spaces.settings_nav.usage").into();
-                                move |_, cx| {
-                                    cx.new(|_| crate::popover::TextTooltip(tooltip.clone()))
-                                        .into()
-                                }
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.open_usage(cx)))
-                            .child(
-                                icon(icons::CHART_COLUMN)
-                                    .size(px(16.0))
-                                    .text_color(theme.text_muted),
-                            ),
                     )
                     .when_some(self.render_update_button(theme, cx), |el, button| {
                         el.child(

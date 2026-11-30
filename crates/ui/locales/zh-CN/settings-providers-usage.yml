@@ -452,8 +452,6 @@ settings_providers_usage:
   usage:
     page_title:
       zh-CN: 用量
-    page_description:
-      zh-CN: 模型 token 用量
     header_count:
       zh-CN: "%{chats} 个会话 · 最近 %{days} 天"
     version_skew:
@@ -504,6 +502,12 @@ settings_providers_usage:
       zh-CN: 按模型
     by_project:
       zh-CN: 按项目
+    column_model:
+      zh-CN: 模型
+    column_project:
+      zh-CN: 项目
+    share:
+      zh-CN: 占比
     others:
       zh-CN: 其他
     deleted_chats:
