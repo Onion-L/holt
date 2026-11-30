@@ -377,6 +377,8 @@ conversation_transcript:
       sha:
         zh-CN: SHA
   usage:
+    view_report:
+      zh-CN: 查看报告
     title:
       zh-CN: 上下文用量
     full:
@@ -465,12 +467,8 @@ conversation_transcript:
     window_unknown:
       zh-CN: · 窗口未知
     note:
-      estimated_unknown:
-        zh-CN: "由历史记录估算；窗口大小未知。"
       estimated:
         zh-CN: 在下一条回复报告用量之前，此数值由历史记录估算。
-      window_unknown:
-        zh-CN: 上下文窗口大小未知。
   user_row:
     open_skill:
       zh-CN: 打开 SKILL.md

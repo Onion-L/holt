@@ -3,10 +3,10 @@
 //! pins above the composer — occupancy on top, the context breakdown as a
 //! stacked bar and one row per category below.
 //!
-//! The card's rows open the right-pane report: the latest request's full
-//! context (system prompt, rules, tools, skills, MCP servers, the
-//! conversation grouped by turns), fed by the same frame's context
-//! snapshot. The engine's `ChatUsage` frame is the only input: the headline
+//! The card's rows and its View Report link open the right-pane report: the
+//! latest request's full context (system prompt, rules, tools, skills, MCP
+//! servers, the conversation grouped by turns), fed by the same frame's
+//! context snapshot. The engine's `ChatUsage` frame is the only input: the headline
 //! numbers — gross, per-kind sums, occupancy, per-entry estimates — are the
 //! engine's, never recomputed here. The one re-derivation is the report's
 //! rule rows: the frame carries the System Prompt as one entry, so each
@@ -85,17 +85,6 @@ pub(crate) fn occupancy_of(usage: &ChatUsage) -> Occupancy {
 pub(crate) fn percent(fraction: f64) -> String {
     let value = format!("{:.1}", fraction * 100.0);
     format!("{}%", value.trim_end_matches(".0"))
-}
-
-/// The one line of prose the card keeps: where the occupancy number came
-/// from, and what is missing when the window is unknown.
-fn source_note(occupancy: &Occupancy) -> Option<std::borrow::Cow<'static, str>> {
-    match (occupancy.estimated, occupancy.window) {
-        (true, None) => Some(t!("conversation_transcript.usage.note.estimated_unknown")),
-        (true, Some(_)) => Some(t!("conversation_transcript.usage.note.estimated")),
-        (false, None) => Some(t!("conversation_transcript.usage.note.window_unknown")),
-        (false, Some(_)) => None,
-    }
 }
 
 /// The ring beside the branch chip. A click pins the card above the composer;
@@ -194,7 +183,7 @@ fn occupancy_ring(fraction: f32, theme: &Theme) -> AnyElement {
 pub(crate) fn card_content(usage: &ChatUsage, theme: &Theme) -> Div {
     let occupancy = occupancy_of(usage);
     let categories = context_categories(usage);
-    let mut card = div()
+    div()
         .debug_selector(|| "chat-usage-card".into())
         .flex()
         .flex_col()
@@ -212,11 +201,7 @@ pub(crate) fn card_content(usage: &ChatUsage, theme: &Theme) -> Div {
                     .iter()
                     .map(|category| category_row(category, theme)),
             ),
-        );
-    if let Some(note) = source_note(&occupancy) {
-        card = card.child(footnote(note.into_owned(), theme));
-    }
-    card
+        )
 }
 
 /// Format an integer token count with thousands commas (`1,729`, `4,262`).
@@ -324,14 +309,30 @@ pub(crate) struct ContextCategoryShare {
 
 pub(crate) fn category_color(key: &str) -> Hsla {
     match key {
-        "system" => gpui::rgb(0xd2b83f).into(),
-        "tools" => gpui::rgb(0x6366b3).into(),
-        "rules" => gpui::rgb(0xd99a3d).into(),
-        "skills" => gpui::rgb(0x5aa6c8).into(),
-        "mcp" => gpui::rgb(0xb65e32).into(),
-        "conversation" => gpui::rgb(0x249b78).into(),
+        "system" => gpui::rgb(0x8b8b8b).into(),
+        "tools" => gpui::rgb(0xa78bfa).into(),
+        "rules" => gpui::rgb(0x34d399).into(),
+        "skills" => gpui::rgb(0xf5a524).into(),
+        "mcp" => gpui::rgb(0xf0427a).into(),
+        "conversation" => gpui::rgb(0xfb7a54).into(),
         _ => gpui::rgb(0x9ca3af).into(),
     }
+}
+
+/// A token count in the card's own voice: the shared compact form with its
+/// scale suffix capitalized and one decimal kept (`1.9K`, `5.0K`,
+/// `186.0K`), matching the reference card.
+fn card_tokens(tokens: u64) -> String {
+    let compact = compact_tokens(tokens);
+    if tokens < 1_000 {
+        return compact;
+    }
+    let (number, suffix) = compact.split_at(compact.len() - 1);
+    format!(
+        "{number}{}{}",
+        if number.contains('.') { "" } else { ".0" },
+        suffix.to_uppercase()
+    )
 }
 
 pub(crate) fn context_categories(usage: &ChatUsage) -> Vec<ContextCategoryShare> {
@@ -434,17 +435,17 @@ fn card_occupancy_header(occupancy: &Occupancy, theme: &Theme) -> Div {
     };
     // The `≈` mark follows the frame's `estimated` flag exactly as the report
     // summary's does — a measured occupancy prints bare numbers.
-    let mark = if occupancy.estimated { "≈" } else { "" };
+    let mark = if occupancy.estimated { "~" } else { "" };
     let right = match occupancy.window.filter(|window| *window > 0) {
         Some(window) => t!(
             "conversation_transcript.usage.tokens_of_window",
-            tokens = format!("{mark}{}", compact_tokens(occupancy.tokens)),
-            window = compact_tokens(window)
+            tokens = format!("{mark}{}", card_tokens(occupancy.tokens)),
+            window = compact_tokens(window).to_uppercase()
         )
         .into_owned(),
         None => t!(
             "conversation_transcript.usage.tokens_only",
-            tokens = format!("{mark}{}", compact_tokens(occupancy.tokens))
+            tokens = format!("{mark}{}", card_tokens(occupancy.tokens))
         )
         .into_owned(),
     };
@@ -487,6 +488,9 @@ fn context_stacked_bar(fraction: f32, categories: &[ContextCategoryShare], theme
     if active.is_empty() || total == 0 {
         fill = fill.bg(theme.accent);
     } else {
+        // A sliver of usage still shows its colour: a sub-pixel fraction
+        // rounds away at the track's width.
+        fill = fill.min_w(px(3.0));
         for (index, category) in active.iter().enumerate() {
             let key = category.key;
             let share = (category.tokens as f32 / total as f32).clamp(0.0, 1.0);
@@ -503,11 +507,11 @@ fn context_stacked_bar(fraction: f32, categories: &[ContextCategoryShare], theme
     }
     div()
         .debug_selector(|| "usage-context-track".into())
-        .h(px(6.0))
+        .h(px(8.0))
         .w_full()
-        .rounded(px(3.0))
+        .rounded(px(4.0))
         .overflow_hidden()
-        .bg(theme.ink(0.12))
+        .bg(theme.ink(0.14))
         .child(fill)
 }
 
@@ -540,8 +544,8 @@ fn category_row(category: &ContextCategoryShare, theme: &Theme) -> gpui::Statefu
         .child(
             div()
                 .flex_none()
-                .size(px(10.0))
-                .rounded(px(2.5))
+                .size(px(11.0))
+                .rounded(px(3.0))
                 .bg(category.color),
         )
         .child(
@@ -556,16 +560,8 @@ fn category_row(category: &ContextCategoryShare, theme: &Theme) -> gpui::Statefu
             div()
                 .flex_none()
                 .text_color(theme.text_muted)
-                .child(SharedString::from(compact_tokens(category.tokens))),
+                .child(SharedString::from(card_tokens(category.tokens))),
         )
-}
-
-/// The card's small print: the occupancy's source note.
-fn footnote(text: String, theme: &Theme) -> Div {
-    div()
-        .text_size(crate::typography::ui_rems(10.0))
-        .text_color(theme.text_faint)
-        .child(SharedString::from(text))
 }
 
 /// Repo and branch of the selected chat, plus the occupancy the summary
@@ -2056,31 +2052,13 @@ mod tests {
     }
 
     #[test]
-    fn the_source_note_covers_every_state_of_the_two_flags() {
-        let _locale = crate::i18n::tests::locale_lock();
-        let of = |estimated, window| {
-            source_note(&occupancy_of(&ChatUsage {
-                occupancy: holt_proto::ChatOccupancy {
-                    tokens: 1,
-                    context_window: window,
-                    estimated,
-                },
-                ..Default::default()
-            }))
-        };
-        assert_eq!(of(false, Some(1_000)), None);
-        assert_eq!(
-            of(false, None),
-            Some(t!("conversation_transcript.usage.note.window_unknown"))
-        );
-        assert_eq!(
-            of(true, Some(1_000)),
-            Some(t!("conversation_transcript.usage.note.estimated"))
-        );
-        assert_eq!(
-            of(true, None),
-            Some(t!("conversation_transcript.usage.note.estimated_unknown"))
-        );
+    fn card_counts_keep_one_decimal_and_an_uppercase_suffix() {
+        assert_eq!(card_tokens(0), "0");
+        assert_eq!(card_tokens(999), "999");
+        assert_eq!(card_tokens(1_900), "1.9K");
+        assert_eq!(card_tokens(5_000), "5.0K");
+        assert_eq!(card_tokens(186_000), "186.0K");
+        assert_eq!(card_tokens(1_500_000), "1.5M");
     }
 
     /// The ring and the card both paint, at the geometry the bars claim:
@@ -2142,7 +2120,7 @@ mod tests {
 
         let track = visual.debug_bounds("usage-context-track").unwrap();
         let fill = visual.debug_bounds("usage-context-fill").unwrap();
-        assert_eq!(track.size.height, px(6.0));
+        assert_eq!(track.size.height, px(8.0));
         assert_close(fill.size.width / track.size.width, 0.04, "occupancy fill");
 
         let system_seg = visual

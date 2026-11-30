@@ -1134,9 +1134,32 @@ impl Pickers {
             .gap(px(8.0))
             .child(
                 div()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.text)
-                    .child(t!("conversation_transcript.usage.title")),
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .text_size(crate::typography::ui_rems(13.0))
+                            .text_color(theme.text_muted)
+                            .child(t!("conversation_transcript.usage.title")),
+                    )
+                    .child(
+                        div()
+                            .id("chat-usage-view-report")
+                            .debug_selector(|| "chat-usage-view-report".into())
+                            .text_size(crate::typography::ui_rems(12.5))
+                            .text_color(theme.text_muted)
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(theme.text))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(crate::shell::OpenContextUsageSection("".into())),
+                                    cx,
+                                );
+                            })
+                            .child(t!("conversation_transcript.usage.view_report")),
+                    ),
             )
             .child(
                 div()

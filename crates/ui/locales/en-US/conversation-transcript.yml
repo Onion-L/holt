@@ -377,6 +377,8 @@ conversation_transcript:
       sha:
         en-US: SHA
   usage:
+    view_report:
+      en-US: View Report
     title:
       en-US: Context Usage
     full:
@@ -465,12 +467,8 @@ conversation_transcript:
     window_unknown:
       en-US: · window unknown
     note:
-      estimated_unknown:
-        en-US: "Estimated from history; the window is unknown."
       estimated:
         en-US: Estimated from history until the next reply reports usage.
-      window_unknown:
-        en-US: Context window size is unknown.
   user_row:
     open_skill:
       en-US: Open SKILL.md
