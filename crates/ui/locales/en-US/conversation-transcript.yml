@@ -263,6 +263,8 @@ conversation_transcript:
       en-US: "Expand"
     collapse:
       en-US: "Collapse"
+    drag_hint:
+      en-US: "DRAG TO PAN / %{zoom}%"
     step_waiting:
       en-US: "waiting"
     step_skipped:

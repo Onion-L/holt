@@ -263,6 +263,8 @@ conversation_transcript:
       zh-CN: "展开"
     collapse:
       zh-CN: "收起"
+    drag_hint:
+      zh-CN: "拖动平移 / %{zoom}%"
     step_waiting:
       zh-CN: "等待中"
     step_skipped:

@@ -61,6 +61,8 @@ settings_providers_usage:
       zh-CN: "移除 %{name}？"
     test_failed:
       zh-CN: "测试失败：%{reason}"
+    test_failed_default:
+      zh-CN: 探测失败
     cancel:
       zh-CN: 取消
     import:
@@ -327,7 +329,7 @@ settings_providers_usage:
       advanced_options:
         zh-CN: 高级选项
       advanced_hint:
-        zh-CN: 缓存定价与自定义 JSON
+        zh-CN: 缓存定价与自定义 JSON（可选）
       api_dialect_label:
         zh-CN: API 方言
       field_model_id:
@@ -472,6 +474,8 @@ settings_providers_usage:
       zh-CN: 用量
     header_count:
       zh-CN: "%{chats} 个会话 · 最近 %{days} 天"
+    range_days:
+      zh-CN: "%{days} 天"
     version_skew:
       zh-CN: 用量统计不可用 — 引擎尚不支持该功能
     error_title:

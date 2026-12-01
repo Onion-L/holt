@@ -289,6 +289,8 @@ settings_general_appearance:
         en-US: Import selected
       analyze:
         en-US: Analyze theme
+      default_name:
+        en-US: Custom theme
       errors:
         choose_source:
           en-US: Choose a local theme file or extension folder.

@@ -61,6 +61,8 @@ settings_providers_usage:
       en-US: "Remove %{name}?"
     test_failed:
       en-US: "Test failed: %{reason}"
+    test_failed_default:
+      en-US: the probe failed
     cancel:
       en-US: Cancel
     import:
@@ -327,7 +329,7 @@ settings_providers_usage:
       advanced_options:
         en-US: Advanced options
       advanced_hint:
-        en-US: Cache pricing and custom JSON
+        en-US: Cache pricing and custom JSON (optional)
       api_dialect_label:
         en-US: API dialect
       field_model_id:
@@ -472,6 +474,8 @@ settings_providers_usage:
       en-US: Usage
     header_count:
       en-US: "%{chats} chats · last %{days} days"
+    range_days:
+      en-US: "%{days}d"
     version_skew:
       en-US: Usage stats aren't available — the engine doesn't support them yet
     error_title:
