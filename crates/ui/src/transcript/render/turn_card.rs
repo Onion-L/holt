@@ -3,6 +3,7 @@
 //! the card is a Turn result with its own fold geometry (see `row_outer_pads`).
 
 use super::*;
+use crate::file_icons::FileIcon;
 
 /// Files a Turn card lists before "Show more".
 const TURN_CARD_VISIBLE_FILES: usize = 8;
@@ -226,6 +227,7 @@ impl Transcript {
             let review_path = file.path.clone();
             let row_selector = review_path.clone();
             let group = SharedString::from(format!("turn-change-row-{}", file.path));
+            let icon = crate::file_icons::file_icon(&file.path);
             let open = (file.status != TurnFileChangeStatus::Deleted).then(|| {
                 let open_path = file.path.clone();
                 let open_selector = file.path.clone();
@@ -281,7 +283,7 @@ impl Transcript {
                         path: Some(review_path.clone()),
                     });
                 }))
-                .child(turn_change_status_letter(file.status, undone, theme))
+                .child(turn_change_file_icon(icon, undone))
                 .child(turn_change_file_path(file, undone, theme))
                 .children(open)
                 .child(turn_change_file_counts(file, undone, theme))
@@ -340,26 +342,15 @@ impl Transcript {
     }
 }
 
-/// A row's Git status letter — `A`/`M`/`D`/`R` in the diff palette (the
-/// Changes pane's status idiom); faint once the Turn is undone.
-fn turn_change_status_letter(
-    status: TurnFileChangeStatus,
-    undone: bool,
-    theme: &Theme,
-) -> gpui::Div {
-    let (letter, tone) = match status {
-        TurnFileChangeStatus::Added => ("A", theme.diff_add),
-        TurnFileChangeStatus::Modified => ("M", theme.warning),
-        TurnFileChangeStatus::Deleted => ("D", theme.diff_del),
-        TurnFileChangeStatus::Renamed => ("R", theme.warning),
-    };
-    div()
+/// A row's file-type icon (`crate::file_icons`), drawn in its own colours
+/// through `img` at its 16px intrinsic size — faded once the Turn is undone,
+/// like the rest of the row. The icon says what the file is; what happened to
+/// it reads from the counts and the row (a deleted file offers no Open).
+fn turn_change_file_icon(icon: FileIcon, undone: bool) -> gpui::Img {
+    gpui::img(icon.asset)
         .flex_none()
-        .w(px(14.0))
-        .font_family(theme.font_mono.clone())
-        .text_size(crate::typography::ui_rems(12.0))
-        .text_color(if undone { theme.text_faint } else { tone })
-        .child(letter)
+        .size(px(16.0))
+        .when(undone, |el| el.opacity(0.45))
 }
 
 /// A Turn card row's path: a faint directory and the brighter file name
