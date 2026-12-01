@@ -433,8 +433,6 @@ settings_providers_usage:
   skills:
     page_title:
       en-US: Skills
-    page_subtitle:
-      en-US: "Every skill discovered across your project, personal, and Holt roots — referenced in place, never copied. Nearest root wins on name collisions; broken entries explain themselves here."
     version_skew:
       en-US: Skills aren't available — the engine doesn't support them yet
     empty:
@@ -451,6 +449,24 @@ settings_providers_usage:
       en-US: "shadowed by %{root}"
     status_invalid:
       en-US: invalid
+    status_shadowed_short:
+      en-US: shadowed
+    filter_placeholder:
+      en-US: Filter skills...
+    mode_auto:
+      en-US: auto
+    field_root:
+      en-US: Root
+    field_mode:
+      en-US: Mode
+    field_path:
+      en-US: Path
+    enabled_count:
+      en-US: "%{enabled} of %{total} enabled"
+    no_matches:
+      en-US: No skills match.
+    shadowed_detail:
+      en-US: This entry is shadowed by the %{root} root — the nearer skill of the same name wins.
   usage:
     page_title:
       en-US: Usage

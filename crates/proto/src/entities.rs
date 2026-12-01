@@ -898,6 +898,10 @@ pub struct SkillEntry {
     /// through `/skill` only (ADR-metadata-only-skill-advertising).
     #[serde(default)]
     pub disable_model_invocation: bool,
+    /// The instructions body (frontmatter stripped) — the Settings detail
+    /// pane's read-only preview. Defaulted so older engines still decode.
+    #[serde(default)]
+    pub content: String,
 }
 
 /// A valid skill that lost a name collision to a nearer root: reported so
@@ -1493,6 +1497,7 @@ mod tests {
                 file: "/home/u/.agents/skills/grill/SKILL.md".into(),
                 root: SkillRoot::Personal,
                 disable_model_invocation: true,
+                content: "# Grill\n".into(),
             }],
             shadowed: vec![ShadowedSkillEntry {
                 name: "grill".into(),

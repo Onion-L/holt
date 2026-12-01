@@ -514,6 +514,7 @@ mod tests {
             file: format!("/roots/{name}/SKILL.md"),
             root: holt_proto::SkillRoot::Personal,
             disable_model_invocation: false,
+            content: String::new(),
         }
     }
 

@@ -1,24 +1,38 @@
-//! The Skills settings page: every catalog entry across the three skill
-//! roots with its status — the diagnostics surface the `/` menu
-//! deliberately is not (ADR-skills-referenced-in-place-from-standard-roots). Placement is still the only way IN (a
-//! skill becomes available by being placed in a root), but each invocable
-//! row carries an enable switch: a disabled skill hides from the `/` menu
-//! and a `$` mention naming it is refused at submit (ADR-skill-invocation-is-an-inline-mention). The disabled set persists
-//! by catalog-unique name in `ui-settings.json` (`disabledSkills`).
+//! The Skills settings page: a master-detail surface over every catalog
+//! entry across the three skill roots. The left column groups the catalog
+//! (personal, project, holt) behind a name/description filter, each row
+//! carrying its mode and enable switch; the right pane shows the selected
+//! skill's root, mode, path, description, and instructions body. Placement
+//! is still the only way IN (a skill becomes available by being placed in a
+//! root), but a disabled skill hides from the `/` menu and a `$` mention
+//! naming it is refused at submit (ADR-skill-invocation-is-an-inline-mention).
+//! The disabled set persists by catalog-unique name in `ui-settings.json`
+//! (`disabledSkills`).
 
 use std::borrow::Cow;
 
-use gpui::{Context, Entity, IntoElement, Render, SharedString, Task, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, Entity, IntoElement, Render, SharedString, Subscription, Task, Window,
+    div, prelude::*, px,
+};
 use holt_proto::{InvalidSkillEntry, ShadowedSkillEntry, SkillEntry, SkillListing, SkillRoot};
 use holt_rpc::methods;
 
 use crate::{
+    composer::{ComposerInput, ComposerInputEvent},
     i18n::t,
+    motion::AnimationExt as _,
     popover::{self, Loadable},
     settings::{self, SavePolicy, widgets},
     state::AppState,
     theme::{Theme, ink},
 };
+
+/// The detail pane's entrance: a short fade with an 8px slide from the
+/// right edge, so opening a skill reads as a panel arriving rather than
+/// popping into place.
+const DETAIL_IN: crate::motion::MotionSpec =
+    crate::motion::MotionSpec::new(200, crate::motion::EASE_OUT_EXPO);
 
 /// One rendered catalog row, carrying everything the page explains: the
 /// invocable winners, the shadowed losers, and the loader's diagnostics.
@@ -102,15 +116,58 @@ pub struct SkillsPage {
     /// switch (same end state) outside it, so opening the page or reloading
     /// the listing never replays every knob slide at once.
     toggle_flip: Option<(String, std::time::Instant)>,
+    /// The filter field above the list.
+    filter: Entity<ComposerInput>,
+    _filter_events: Subscription,
+    query: String,
+    /// The detail pane's skill, keyed by its source file.
+    selected: Option<String>,
+    /// The list's scroll position, so a reload or a detail switch keeps it.
+    list_scroll: gpui::ScrollHandle,
+}
+
+/// Rows matching the filter query, name/description/file searched
+/// case-insensitively. Pure — the page re-derives it per render.
+fn filter_rows(rows: Vec<SkillRow>, query: &str) -> Vec<SkillRow> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return rows;
+    }
+    rows.into_iter()
+        .filter(|row| {
+            let haystack = match row {
+                SkillRow::Ok(skill) => {
+                    format!("{} {} {}", skill.name, skill.description, skill.file)
+                }
+                SkillRow::Shadowed(entry) => format!("{} {}", entry.name, entry.file),
+                SkillRow::Invalid(entry) => format!("{} {}", row.name(), entry.file),
+            };
+            haystack.to_lowercase().contains(&query)
+        })
+        .collect()
 }
 
 impl SkillsPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let filter = cx.new(|cx| {
+            ComposerInput::new(t!("settings_providers_usage.skills.filter_placeholder"), cx)
+        });
+        let filter_events = cx.subscribe(&filter, |page: &mut Self, _, event, cx| {
+            if matches!(event, ComposerInputEvent::Edited) {
+                page.query = page.filter.read(cx).text().to_string();
+                cx.notify();
+            }
+        });
         let mut page = Self {
             state,
             listing: Loadable::Idle,
             task: None,
             toggle_flip: None,
+            filter,
+            _filter_events: filter_events,
+            query: String::new(),
+            selected: None,
+            list_scroll: gpui::ScrollHandle::new(),
         };
         page.load(cx);
         page
@@ -138,9 +195,21 @@ impl SkillsPage {
                 .await;
             this.update(cx, |page, cx| {
                 page.listing = match result {
-                    Ok(value) => serde_json::from_value(value)
-                        .map(Loadable::Ready)
-                        .unwrap_or_else(|error| Loadable::Error(error.to_string())),
+                    Ok(value) => match serde_json::from_value::<SkillListing>(value) {
+                        Ok(listing) => {
+                            // The page opens with no selection; a reload
+                            // keeps a surviving pick and clears a vanished
+                            // one.
+                            let still_there = page.selected.as_ref().is_some_and(|selected| {
+                                listing.skills.iter().any(|skill| &skill.file == selected)
+                            });
+                            if !still_there {
+                                page.selected = None;
+                            }
+                            Loadable::Ready(listing)
+                        }
+                        Err(error) => Loadable::Error(error.to_string()),
+                    },
                     // UnknownMethod is version skew, same as the composer's
                     // popup: name it rather than echoing the raw error.
                     Err(holt_rpc::RpcError::UnknownMethod(_)) => Loadable::Error(
@@ -153,10 +222,381 @@ impl SkillsPage {
             .ok();
         }));
     }
+
+    /// Flip one skill's enable switch: a disabled skill hides from the `/`
+    /// menu and a `$` mention naming it is refused at submit.
+    fn set_enabled(&mut self, name: String, file: String, enabled: bool, cx: &mut Context<Self>) {
+        settings::update(SavePolicy::Immediate, cx, |settings| {
+            if enabled {
+                if !settings.disabled_skills.contains(&name) {
+                    settings.disabled_skills.push(name.clone());
+                    settings.disabled_skills.sort();
+                }
+            } else {
+                settings.disabled_skills.retain(|n| n != &name);
+            }
+        });
+        self.toggle_flip = Some((file, std::time::Instant::now()));
+        cx.notify();
+    }
+
+    /// The switch one skill wears, animated only just after its own flip.
+    fn skill_switch(&self, file: &str, enabled: bool, theme: &Theme) -> gpui::AnyElement {
+        let animating = self.toggle_flip.as_ref().is_some_and(|(flipped, at)| {
+            flipped == file && at.elapsed() < std::time::Duration::from_millis(400)
+        });
+        if animating {
+            // The state in the key restarts gpui's element-id-keyed clock,
+            // so the flip plays exactly once as the transition.
+            widgets::animated_toggle_switch(
+                theme,
+                enabled,
+                format!("skill-switch-{file}-{enabled}"),
+            )
+            .into_any_element()
+        } else {
+            widgets::toggle_switch(theme, enabled).into_any_element()
+        }
+    }
+
+    /// One list row: name over description, the mode label and its switch
+    /// trailing. The selected row wears the wash.
+    fn render_row(
+        &self,
+        row: &SkillRow,
+        enabled: bool,
+        selected: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let name = row.name();
+        let file = row.file().to_string();
+        let mode: Option<gpui::SharedString> = match row {
+            SkillRow::Ok(skill) if skill.disable_model_invocation => {
+                Some(t!("settings_providers_usage.skills.status_manual_only").into())
+            }
+            SkillRow::Ok(_) => Some(t!("settings_providers_usage.skills.mode_auto").into()),
+            SkillRow::Shadowed(entry) => Some(
+                t!(
+                    "settings_providers_usage.skills.status_shadowed",
+                    root = root_label(entry.shadowed_by)
+                )
+                .into(),
+            ),
+            SkillRow::Invalid(_) => {
+                Some(t!("settings_providers_usage.skills.status_invalid").into())
+            }
+        };
+        let mode_color = match row {
+            SkillRow::Invalid(_) => theme.danger_muted.opacity(0.9),
+            SkillRow::Shadowed(_) => theme.warning_muted.opacity(0.9),
+            _ => theme.text_muted.opacity(0.7),
+        };
+        let description: gpui::SharedString = match row {
+            SkillRow::Ok(skill) => SharedString::from(skill.description.clone()),
+            SkillRow::Shadowed(entry) => SharedString::from(entry.file.clone()),
+            SkillRow::Invalid(entry) => SharedString::from(entry.message.clone()),
+        };
+        let description_color = match row {
+            SkillRow::Invalid(_) => theme.danger_muted.opacity(0.9),
+            _ if !enabled => theme.text_muted.opacity(0.5),
+            _ => theme.text_muted,
+        };
+        let title_color = if enabled {
+            theme.text
+        } else {
+            theme.text_muted
+        };
+        let select_file = file.clone();
+        let mut trailing = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .when_some(mode, |trailing, mode| {
+                trailing.child(
+                    div()
+                        .text_size(crate::typography::ui_rems(11.5))
+                        .text_color(mode_color)
+                        .child(mode),
+                )
+            });
+        if let SkillRow::Ok(_) = row {
+            let toggle_name = name.clone();
+            let toggle_file = file.clone();
+            let toggle_selector = file.clone();
+            trailing = trailing.child(
+                div()
+                    .id(SharedString::from(format!("skill-toggle-{file}")))
+                    .debug_selector(move || format!("skill-toggle-{toggle_selector}"))
+                    .flex_none()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        cx.stop_propagation();
+                        page.set_enabled(toggle_name.clone(), toggle_file.clone(), enabled, cx);
+                    }))
+                    .child(self.skill_switch(&file, enabled, theme)),
+            );
+        }
+        div()
+            .id(SharedString::from(format!("skill-row-{file}")))
+            .debug_selector(move || format!("skill-row-{file}"))
+            .w_full()
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(10.0))
+            .cursor_pointer()
+            .when(selected, |row| row.bg(ink(0.05)))
+            .when(!selected, |row| row.hover(|s| s.bg(ink(0.03))))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(14.0))
+            .on_click(cx.listener(move |page, _, _, cx| {
+                // Click selects; a second click on the same row clears it.
+                page.selected = if page.selected.as_deref() == Some(select_file.as_str()) {
+                    None
+                } else {
+                    Some(select_file.clone())
+                };
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(crate::typography::ui_rems(13.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(title_color)
+                            .child(SharedString::from(name)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(crate::typography::ui_rems(12.0))
+                            .line_height(px(17.0))
+                            .text_color(description_color)
+                            .child(description),
+                    ),
+            )
+            .child(trailing)
+    }
+
+    /// The right pane: the selected skill's facts and its instructions.
+    fn render_detail(
+        &self,
+        row: Option<&SkillRow>,
+        window: &Window,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Nothing picked: the pane stays blank, no placeholder copy.
+        let Some(row) = row else {
+            return div().flex_1().into_any_element();
+        };
+        let name = row.name();
+        let file = row.file().to_string();
+        let enabled = match row {
+            SkillRow::Ok(_) => {
+                let disabled = settings::current(cx).disabled_skills;
+                !disabled.iter().any(|n| n == &name)
+            }
+            _ => true,
+        };
+        let mode: gpui::SharedString = match row {
+            SkillRow::Ok(skill) if skill.disable_model_invocation => {
+                t!("settings_providers_usage.skills.status_manual_only").into()
+            }
+            SkillRow::Ok(_) => t!("settings_providers_usage.skills.mode_auto").into(),
+            SkillRow::Shadowed(_) => {
+                t!("settings_providers_usage.skills.status_shadowed", root = "").into()
+            }
+            SkillRow::Invalid(_) => t!("settings_providers_usage.skills.status_invalid").into(),
+        };
+        let mut header = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .debug_selector(|| "skill-detail-name".into())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(crate::typography::ui_rems(18.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child(SharedString::from(name.clone())),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(crate::typography::ui_rems(11.5))
+                    .text_color(theme.text_muted.opacity(0.7))
+                    .child(mode),
+            );
+        if let SkillRow::Ok(_) = row {
+            let toggle_name = name.clone();
+            let toggle_file = file.clone();
+            header = header.child(
+                div()
+                    .id("skill-detail-toggle")
+                    .debug_selector(|| "skill-detail-toggle".into())
+                    .flex_none()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.set_enabled(toggle_name.clone(), toggle_file.clone(), enabled, cx);
+                    }))
+                    .child(self.skill_switch(&file, enabled, theme)),
+            );
+        }
+        let info_row = |label: gpui::SharedString,
+                        value: gpui::SharedString,
+                        selector: &'static str,
+                        theme: &Theme| {
+            div()
+                .w_full()
+                .py(px(10.0))
+                .border_b_1()
+                .border_color(theme.border)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(16.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(crate::typography::ui_rems(12.5))
+                        .text_color(theme.text_muted)
+                        .child(label),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .debug_selector(move || selector.to_string())
+                        .flex_none()
+                        .max_w(px(360.0))
+                        .truncate()
+                        .text_size(crate::typography::ui_rems(12.5))
+                        .text_color(theme.text)
+                        .child(value),
+                )
+        };
+        let mut pane = div().flex().flex_col().gap(px(16.0)).child(header).child(
+            div()
+                .flex()
+                .flex_col()
+                .child(info_row(
+                    t!("settings_providers_usage.skills.field_root").into(),
+                    root_label(row.root()).into(),
+                    "skill-detail-root",
+                    theme,
+                ))
+                .child(info_row(
+                    t!("settings_providers_usage.skills.field_mode").into(),
+                    match row {
+                        SkillRow::Ok(skill) if skill.disable_model_invocation => {
+                            t!("settings_providers_usage.skills.status_manual_only").into()
+                        }
+                        SkillRow::Ok(_) => t!("settings_providers_usage.skills.mode_auto").into(),
+                        SkillRow::Shadowed(entry) => t!(
+                            "settings_providers_usage.skills.status_shadowed",
+                            root = root_label(entry.shadowed_by)
+                        )
+                        .into(),
+                        SkillRow::Invalid(_) => {
+                            t!("settings_providers_usage.skills.status_invalid").into()
+                        }
+                    },
+                    "skill-detail-mode",
+                    theme,
+                ))
+                .child(info_row(
+                    t!("settings_providers_usage.skills.field_path").into(),
+                    SharedString::from(display_path(&file)),
+                    "skill-detail-path",
+                    theme,
+                )),
+        );
+        match row {
+            SkillRow::Ok(skill) => {
+                pane = pane.child(
+                    div()
+                        .debug_selector(|| "skill-detail-description".into())
+                        .text_size(crate::typography::ui_rems(13.5))
+                        .line_height(px(21.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(skill.description.clone())),
+                );
+                if !skill.content.trim().is_empty() {
+                    let tree = crate::markdown::parse_full(&skill.content);
+                    let opts = crate::markdown::render::RenderOptions::settled(SharedString::from(
+                        format!("skill-detail-{file}"),
+                    ));
+                    pane = pane.child(
+                        div()
+                            .debug_selector(|| "skill-detail-content".into())
+                            .child(crate::markdown::render::render_tree(
+                                &tree,
+                                &opts,
+                                theme,
+                                window,
+                                &|_| None,
+                                &|_, _| None,
+                            )),
+                    );
+                }
+            }
+            SkillRow::Shadowed(entry) => {
+                pane = pane.child(
+                    div()
+                        .text_size(crate::typography::ui_rems(13.0))
+                        .line_height(px(20.0))
+                        .text_color(theme.warning_muted)
+                        .child(t!(
+                            "settings_providers_usage.skills.shadowed_detail",
+                            root = root_label(entry.shadowed_by)
+                        )),
+                );
+            }
+            SkillRow::Invalid(entry) => {
+                pane = pane.child(
+                    div()
+                        .text_size(crate::typography::ui_rems(13.0))
+                        .line_height(px(20.0))
+                        .text_color(theme.danger_muted)
+                        .child(SharedString::from(entry.message.clone())),
+                );
+            }
+        }
+        pane.into_any_element()
+    }
+}
+
+/// A path as the detail pane prints it: the home prefix folds to `~`.
+fn display_path(path: &str) -> String {
+    if let Some(home) = std::env::var_os("HOME").and_then(|home| home.to_str().map(str::to_owned))
+        && let Some(rest) = path.strip_prefix(&home)
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return format!("~{rest}");
+    }
+    path.to_string()
 }
 
 impl Render for SkillsPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         let body = match &self.listing {
             Loadable::Idle | Loadable::Loading => {
@@ -178,199 +618,238 @@ impl Render for SkillsPage {
                         .child(t!("settings_providers_usage.skills.empty"))
                         .into_any_element()
                 } else {
+                    let filtered = filter_rows(rows.clone(), &self.query);
                     let disabled = settings::current(cx).disabled_skills;
-                    let list = rows.iter().fold(
-                        div().mt(px(16.0)).flex().flex_col().gap(px(2.0)),
-                        |list, row| {
-                            let name = row.name();
-                            // Only invocable rows get the enable switch;
-                            // shadowed/invalid entries never enter the menu.
-                            let enabled = match row {
-                                SkillRow::Ok(_) => !disabled.iter().any(|n| n == &name),
-                                _ => true,
-                            };
-                            let status: Option<(gpui::SharedString, gpui::Hsla)> = match row {
-                                SkillRow::Ok(skill) if skill.disable_model_invocation => Some((
-                                    t!("settings_providers_usage.skills.status_manual_only").into(),
-                                    theme.text_muted.opacity(0.7),
-                                )),
-                                SkillRow::Ok(_) => None,
-                                SkillRow::Shadowed(entry) => Some((
-                                    t!(
-                                        "settings_providers_usage.skills.status_shadowed",
-                                        root = root_label(entry.shadowed_by)
-                                    )
-                                    .into(),
-                                    theme.warning_muted.opacity(0.9),
-                                )),
-                                SkillRow::Invalid(_) => Some((
-                                    t!("settings_providers_usage.skills.status_invalid").into(),
-                                    theme.danger_muted.opacity(0.9),
-                                )),
-                            };
-                            let secondary: gpui::SharedString = match row {
-                                SkillRow::Ok(skill) => {
-                                    SharedString::from(skill.description.clone())
-                                }
-                                SkillRow::Shadowed(entry) => SharedString::from(entry.file.clone()),
-                                SkillRow::Invalid(entry) => {
-                                    SharedString::from(entry.message.clone())
-                                }
-                            };
-                            let row_theme = theme.clone();
-                            let secondary_color = match row {
-                                SkillRow::Invalid(_) => row_theme.danger_muted.opacity(0.9),
-                                _ if !enabled => row_theme.text_muted.opacity(0.5),
-                                _ => row_theme.text_muted,
-                            };
-                            let title_color = if enabled {
-                                row_theme.text
-                            } else {
-                                row_theme.text_muted
-                            };
-                            let mut side = div()
-                                .flex_none()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .text_size(crate::typography::ui_rems(10.5))
-                                        .text_color(row_theme.text_muted.opacity(0.7))
-                                        .child(root_label(row.root())),
-                                )
-                                .when_some(status, |side, (label, color)| {
-                                    side.child(
-                                        div()
-                                            .text_size(crate::typography::ui_rems(10.5))
-                                            .text_color(color)
-                                            .child(label),
-                                    )
-                                });
-                            if let SkillRow::Ok(_) = row {
-                                let toggle_name = name.clone();
-                                let toggle_file = row.file().to_string();
-                                let animating =
-                                    self.toggle_flip.as_ref().is_some_and(|(file, at)| {
-                                        file == row.file()
-                                            && at.elapsed() < std::time::Duration::from_millis(400)
-                                    });
-                                let switch = if animating {
-                                    // The state in the key restarts gpui's
-                                    // element-id-keyed clock, so the flip
-                                    // plays exactly once as the transition.
-                                    widgets::animated_toggle_switch(
-                                        &row_theme,
-                                        enabled,
-                                        format!("skill-switch-{}-{}", row.file(), enabled),
-                                    )
-                                } else {
-                                    widgets::toggle_switch(&row_theme, enabled)
-                                };
-                                side = side.child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "skill-toggle-{}",
-                                            row.file()
-                                        )))
-                                        .flex_none()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |page, _, _, cx| {
-                                            let name = toggle_name.clone();
-                                            settings::update(
-                                                SavePolicy::Immediate,
-                                                cx,
-                                                |settings| {
-                                                    if enabled {
-                                                        if !settings.disabled_skills.contains(&name)
-                                                        {
-                                                            settings
-                                                                .disabled_skills
-                                                                .push(name.clone());
-                                                            settings.disabled_skills.sort();
-                                                        }
-                                                    } else {
-                                                        settings
-                                                            .disabled_skills
-                                                            .retain(|n| n != &name);
-                                                    }
-                                                },
-                                            );
-                                            page.toggle_flip = Some((
-                                                toggle_file.clone(),
-                                                std::time::Instant::now(),
-                                            ));
-                                            cx.notify();
-                                        }))
-                                        .child(switch),
-                                );
+                    let enabled_total = listing
+                        .skills
+                        .iter()
+                        .filter(|skill| !disabled.iter().any(|name| name == &skill.name))
+                        .count();
+                    let total = listing.skills.len();
+                    let selected = self
+                        .selected
+                        .as_ref()
+                        .and_then(|file| rows.iter().find(|row| row.file() == file));
+                    // Wide page margins at rest; once the detail column
+                    // joins, both columns give that air back to the content.
+                    let pane_pad = if selected.is_some() { 40.0 } else { 120.0 };
+                    let left = {
+                        let mut list = div()
+                            .id("skills-list")
+                            .debug_selector(|| "skills-list".into())
+                            .track_scroll(&self.list_scroll)
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .pt(px(10.0))
+                            .pb(px(10.0));
+                        for root in [SkillRoot::Personal, SkillRoot::Project, SkillRoot::Holt] {
+                            let mut group: Vec<&SkillRow> =
+                                filtered.iter().filter(|row| row.root() == root).collect();
+                            group.sort_by_key(|row| row.name());
+                            if group.is_empty() {
+                                continue;
                             }
-                            list.child(
+                            list = list.child(
                                 div()
-                                    .id(SharedString::from(format!("skill-row-{}", row.file())))
-                                    .w_full()
+                                    .mt(px(14.0))
+                                    .mb(px(4.0))
                                     .px(px(12.0))
-                                    .py(px(12.0))
-                                    .rounded(px(8.0))
-                                    .hover(|s| s.bg(ink(0.03)))
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(14.0))
                                     .child(
                                         div()
                                             .flex_1()
-                                            .min_w_0()
+                                            .text_size(crate::typography::ui_rems(10.5))
+                                            .text_color(theme.text_muted.opacity(0.7))
+                                            .child(SharedString::from(
+                                                root_label(root).to_uppercase(),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(crate::typography::ui_rems(11.0))
+                                            .text_color(theme.text_faint)
+                                            .child(SharedString::from(group.len().to_string())),
+                                    ),
+                            );
+                            for row in group {
+                                let name = row.name();
+                                let enabled = match row {
+                                    SkillRow::Ok(_) => !disabled.iter().any(|n| n == &name),
+                                    _ => true,
+                                };
+                                let is_selected = self
+                                    .selected
+                                    .as_deref()
+                                    .is_some_and(|file| file == row.file());
+                                list = list.child(self.render_row(
+                                    row,
+                                    enabled,
+                                    is_selected,
+                                    &theme,
+                                    cx,
+                                ));
+                            }
+                        }
+                        if filtered.is_empty() {
+                            list = list.child(
+                                div()
+                                    .px(px(12.0))
+                                    .py(px(16.0))
+                                    .text_size(crate::typography::ui_rems(12.5))
+                                    .text_color(theme.text_faint)
+                                    .child(t!("settings_providers_usage.skills.no_matches")),
+                            );
+                        }
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .px(px(pane_pad))
+                            .pt(px(24.0))
+                            .debug_selector(|| "skills-left".into())
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .text_size(crate::typography::ui_rems(22.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.text)
+                                            .child(t!(
+                                                "settings_providers_usage.skills.page_title"
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(crate::typography::ui_rems(14.0))
+                                            .text_color(theme.text_muted.opacity(0.7))
+                                            .child(SharedString::from(total.to_string())),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        div()
+                                            .debug_selector(|| "skills-filter".into())
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .max_w(px(360.0))
+                                            .h(px(36.0))
+                                            .px(px(10.0))
                                             .flex()
-                                            .flex_col()
-                                            .gap(px(3.0))
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .rounded(px(9.0))
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .bg(theme.input_glass_bg())
                                             .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(crate::typography::ui_rems(
-                                                        widgets::ROW_TITLE_SIZE,
-                                                    ))
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(title_color)
-                                                    .child(name),
+                                                crate::icons::icon(crate::icons::MAGNIFER)
+                                                    .size(px(14.0))
+                                                    .flex_none()
+                                                    .text_color(theme.text_muted.opacity(0.7)),
                                             )
                                             .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(crate::typography::ui_rems(12.0))
-                                                    .line_height(px(18.0))
-                                                    .text_color(secondary_color)
-                                                    .child(secondary),
+                                                div().flex_1().min_w_0().child(self.filter.clone()),
                                             ),
-                                    )
-                                    .child(side),
+                                    ),
                             )
-                        },
-                    );
-                    list.into_any_element()
+                            .child(list)
+                            .child(
+                                div()
+                                    .debug_selector(|| "skills-footer".into())
+                                    .flex_none()
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .py(px(12.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(crate::typography::ui_rems(11.5))
+                                    .text_color(theme.text_faint)
+                                    .child(t!(
+                                        "settings_providers_usage.skills.enabled_count",
+                                        enabled = enabled_total,
+                                        total = total
+                                    )),
+                            )
+                            .into_any_element()
+                    };
+                    let mut split = div().size_full().flex().flex_row().child(left);
+                    // No pick, no detail column at all: the list owns the
+                    // full width until a row is selected.
+                    if selected.is_some() {
+                        split =
+                            split.child(
+                                // The width lives on this plain div: a relative
+                                // width inside an animated wrapper has no parent
+                                // track to resolve against.
+                                div()
+                                    .debug_selector(|| "skills-detail-pane".into())
+                                    .flex_none()
+                                    .w(gpui::relative(0.42))
+                                    .min_w(px(360.0))
+                                    .h_full()
+                                    .border_l_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        div()
+                                            .id("skills-detail")
+                                            .size_full()
+                                            .overflow_y_scroll()
+                                            .child(
+                                                div()
+                                                    .px(px(28.0))
+                                                    .py(px(24.0))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(self.render_detail(
+                                                        selected, window, &theme, cx,
+                                                    ))
+                                                    // Keyed by the picked file:
+                                                    // every new selection replays
+                                                    // the entrance, while a
+                                                    // re-render of the same pick
+                                                    // does not.
+                                                    .with_animation(
+                                                        SharedString::from(format!(
+                                                            "skills-detail-in-{}",
+                                                            selected
+                                                                .map(SkillRow::file)
+                                                                .unwrap_or_default()
+                                                        )),
+                                                        DETAIL_IN.animation(),
+                                                        |el, t| {
+                                                            el.relative()
+                                                                .opacity(t)
+                                                                .left(px(8.0 * (1.0 - t)))
+                                                        },
+                                                    ),
+                                            ),
+                                    ),
+                            );
+                    }
+                    split.into_any_element()
                 }
             }
         };
         div()
             .id("skills-page")
+            .debug_selector(|| "skills-page".into())
             .size_full()
-            .overflow_y_scroll()
-            .child(
-                widgets::page_column()
-                    .child(widgets::page_header(
-                        &theme,
-                        &t!("settings_providers_usage.skills.page_title"),
-                        self.listing.ready().map(|listing| listing.skills.len()),
-                    ))
-                    .child(widgets::page_subtitle(
-                        &theme,
-                        t!("settings_providers_usage.skills.page_subtitle"),
-                    ))
-                    .child(body),
-            )
+            .overflow_hidden()
+            .child(body)
     }
 }
 
@@ -385,7 +864,339 @@ mod tests {
             file: format!("/roots/{name}/SKILL.md"),
             root,
             disable_model_invocation: false,
+            content: String::new(),
         }
+    }
+
+    /// A fake `ListSkills` engine and a mounted page — the master-detail
+    /// flow needs a real window to measure and click.
+    struct FakeSkillsEngine(serde_json::Value);
+
+    #[async_trait::async_trait]
+    impl holt_rpc::RpcService for FakeSkillsEngine {
+        async fn handle(
+            &self,
+            method: &str,
+            _params: serde_json::Value,
+        ) -> Result<holt_rpc::RpcReply, holt_rpc::RpcError> {
+            if method == methods::LIST_SKILLS {
+                return holt_rpc::RpcReply::value(&self.0);
+            }
+            Err(holt_rpc::RpcError::UnknownMethod(method.to_string()))
+        }
+    }
+
+    fn skills_harness(
+        cx: &mut gpui::TestAppContext,
+        listing: serde_json::Value,
+    ) -> (
+        Entity<SkillsPage>,
+        &mut gpui::VisualTestContext,
+        std::sync::Arc<FakeSkillsEngine>,
+        tokio::runtime::Runtime,
+        tempfile::TempDir,
+    ) {
+        let engine = std::sync::Arc::new(FakeSkillsEngine(listing));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            crate::settings::init(crate::settings::UiSettings::default(), dir.path(), cx);
+        });
+        let state = cx.new(|_| AppState::new());
+        let client = {
+            let _guard = runtime.enter();
+            holt_rpc::memory_client(engine.clone())
+        };
+        state.update(cx, |state, cx| state.attach_test_engine(client, cx));
+        let (page, visual) = cx.add_window_view(|_window, cx| SkillsPage::new(state, cx));
+        (page, visual, engine, runtime, dir)
+    }
+
+    fn pump(visual: &mut gpui::VisualTestContext, runtime: &tokio::runtime::Runtime) {
+        for _ in 0..6 {
+            runtime.block_on(async { tokio::task::yield_now().await });
+            visual.run_until_parked();
+        }
+    }
+
+    fn listing_json() -> serde_json::Value {
+        serde_json::json!({
+            "skills": [
+                {
+                    "name": "alpha",
+                    "description": "First skill.",
+                    "file": "/roots/alpha/SKILL.md",
+                    "root": "personal",
+                    "disableModelInvocation": false,
+                    "content": "# Alpha\n\nAlpha body."
+                },
+                {
+                    "name": "beta",
+                    "description": "Second skill.",
+                    "file": "/roots/beta/SKILL.md",
+                    "root": "project",
+                    "disableModelInvocation": false,
+                    "content": "# Beta\n\nBeta body."
+                }
+            ],
+            "shadowed": [],
+            "invalid": []
+        })
+    }
+
+    #[gpui::test]
+    fn the_list_opens_empty_and_a_click_toggles_the_detail(cx: &mut gpui::TestAppContext) {
+        let (page, visual, _engine, runtime, _dir) = skills_harness(cx, listing_json());
+        pump(visual, &runtime);
+
+        assert!(visual.debug_bounds("skills-page").is_some());
+        assert!(
+            visual
+                .debug_bounds("skill-row-/roots/alpha/SKILL.md")
+                .is_some()
+        );
+        assert!(
+            visual
+                .debug_bounds("skill-row-/roots/beta/SKILL.md")
+                .is_some()
+        );
+        // A first open picks nothing and shows no detail column.
+        let selected = visual.read(|cx| page.read(cx).selected.clone());
+        assert_eq!(selected, None, "no row is picked on open");
+        assert!(visual.debug_bounds("skill-detail-pane").is_none());
+
+        // One click selects, and the detail follows.
+        let alpha = visual
+            .debug_bounds("skill-row-/roots/alpha/SKILL.md")
+            .unwrap();
+        visual.simulate_click(alpha.center(), Default::default());
+        visual.run_until_parked();
+        let selected = visual.read(|cx| page.read(cx).selected.clone());
+        assert_eq!(selected.as_deref(), Some("/roots/alpha/SKILL.md"));
+        assert!(visual.debug_bounds("skill-detail-name").is_some());
+        assert!(visual.debug_bounds("skill-detail-description").is_some());
+        assert!(
+            visual.debug_bounds("skill-detail-content").is_some(),
+            "the instructions body renders on the right"
+        );
+        // Master-detail geometry: the pane sits right of the list, at the
+        // 42% split, and its fact values have width.
+        let left = visual.debug_bounds("skills-left").unwrap();
+        let detail = visual.debug_bounds("skills-detail-pane").unwrap();
+        let page_bounds = visual.debug_bounds("skills-page").unwrap();
+        assert!(detail.left() >= left.right());
+        let ratio = f32::from(detail.size.width) / f32::from(page_bounds.size.width);
+        assert!(
+            (ratio - 0.42).abs() < 0.06,
+            "the detail pane keeps its 42% track, got {ratio}"
+        );
+        assert!(
+            visual.debug_bounds("skill-detail-root").unwrap().size.width > px(10.0),
+            "the Root value renders"
+        );
+        assert!(
+            visual.debug_bounds("skill-detail-path").unwrap().size.width > px(10.0),
+            "the Path value renders"
+        );
+
+        // A second click on the same row clears it again — and the detail
+        // column retires with the selection.
+        let alpha = visual
+            .debug_bounds("skill-row-/roots/alpha/SKILL.md")
+            .unwrap();
+        visual.simulate_click(alpha.center(), Default::default());
+        visual.run_until_parked();
+        let selected = visual.read(|cx| page.read(cx).selected.clone());
+        assert_eq!(selected, None, "the same row toggles off");
+        assert!(visual.debug_bounds("skill-detail-pane").is_none());
+
+        // Another row moves the pane.
+        let beta = visual
+            .debug_bounds("skill-row-/roots/beta/SKILL.md")
+            .unwrap();
+        visual.simulate_click(beta.center(), Default::default());
+        visual.run_until_parked();
+        let selected = visual.read(|cx| page.read(cx).selected.clone());
+        assert_eq!(selected.as_deref(), Some("/roots/beta/SKILL.md"));
+
+        // The filter narrows the list.
+        let filter = visual.read(|cx| page.read(cx).filter.clone());
+        filter.update(visual, |input, cx| input.set_text("alpha".to_string(), cx));
+        pump(visual, &runtime);
+        assert!(
+            visual
+                .debug_bounds("skill-row-/roots/alpha/SKILL.md")
+                .is_some()
+        );
+        assert!(
+            visual
+                .debug_bounds("skill-row-/roots/beta/SKILL.md")
+                .is_none(),
+            "the filter drops the non-matching row"
+        );
+
+        // The row switch writes the disabled set.
+        filter.update(visual, |input, cx| input.set_text(String::new(), cx));
+        pump(visual, &runtime);
+        let toggle = visual
+            .debug_bounds("skill-toggle-/roots/beta/SKILL.md")
+            .unwrap();
+        visual.simulate_click(toggle.center(), Default::default());
+        pump(visual, &runtime);
+        let disabled = visual.read(|cx| crate::settings::current(cx).disabled_skills.clone());
+        assert!(disabled.iter().any(|name| name == "beta"), "{disabled:?}");
+    }
+
+    /// With the detail pane open on a narrow window the header's filter
+    /// shrinks inside the list column instead of forcing the page wider.
+    #[gpui::test]
+    fn the_header_shrinks_with_the_split_pane(cx: &mut gpui::TestAppContext) {
+        let (page, visual, _engine, runtime, _dir) = skills_harness(cx, listing_json());
+        pump(visual, &runtime);
+
+        let alpha = visual
+            .debug_bounds("skill-row-/roots/alpha/SKILL.md")
+            .unwrap();
+        visual.simulate_click(alpha.center(), Default::default());
+        visual.run_until_parked();
+        visual.simulate_resize(gpui::size(px(820.0), px(620.0)));
+        visual.run_until_parked();
+
+        let filter = visual.debug_bounds("skills-filter").unwrap();
+        let left = visual.debug_bounds("skills-left").unwrap();
+        assert!(
+            filter.right() <= left.right(),
+            "the filter stays inside the list column: {filter:?} vs {left:?}"
+        );
+        assert!(
+            filter.size.width < px(360.0),
+            "the filter gives up its fixed track, got {:?}",
+            filter.size.width
+        );
+        let list = visual.debug_bounds("skills-list").unwrap();
+        let footer = visual.debug_bounds("skills-footer").unwrap();
+        assert!(
+            list.bottom() <= footer.top(),
+            "the list still ends above the footer"
+        );
+        let _ = page;
+    }
+
+    #[gpui::test]
+    fn the_list_scrolls_above_the_footer(cx: &mut gpui::TestAppContext) {
+        // Thirty rows: the list must clip at the footer, never paint under it.
+        let skills: Vec<serde_json::Value> = (0..30)
+            .map(|index| {
+                serde_json::json!({
+                    "name": if index == 3 {
+                        "a-very-long-unbroken-skill-name-that-must-truncate-instead-of-widening-the-row".to_string()
+                    } else {
+                        format!("skill-{index:02}")
+                    },
+                    "description": "A skill with a description that is long enough to truncate cleanly in the row.",
+                    "file": format!("/roots/skill-{index:02}/SKILL.md"),
+                    "root": "personal",
+                    "disableModelInvocation": false,
+                    "content": "Body."
+                })
+            })
+            .collect();
+        let listing = serde_json::json!({
+            "skills": skills,
+            "shadowed": [],
+            "invalid": []
+        });
+        let (page, visual, _engine, runtime, _dir) = skills_harness(cx, listing);
+        pump(visual, &runtime);
+
+        // A laptop-sized window, the reference's real proportions.
+        visual.simulate_resize(gpui::size(px(1000.0), px(620.0)));
+        visual.run_until_parked();
+        let page_bounds = visual.debug_bounds("skills-page").unwrap();
+        let max_offset = visual.read(|cx| page.read(cx).list_scroll.max_offset());
+        assert_eq!(max_offset.x, px(0.0), "the list never scrolls sideways");
+
+        // Scrolled to the last row, the footer still sits below the list.
+        visual.read(|cx| page.read(cx).list_scroll.scroll_to_item(29));
+        visual.run_until_parked();
+        let list = visual.debug_bounds("skills-list").unwrap();
+        let footer = visual.debug_bounds("skills-footer").unwrap();
+        assert!(
+            list.bottom() <= footer.top(),
+            "scrolled: list={list:?} footer={footer:?}"
+        );
+        // And hovering the last row keeps it that way.
+        let last = visual
+            .debug_bounds("skill-row-/roots/skill-29/SKILL.md")
+            .unwrap();
+        visual.simulate_mouse_move(last.center(), None, Default::default());
+        visual.run_until_parked();
+        let footer = visual.debug_bounds("skills-footer").unwrap();
+        let list = visual.debug_bounds("skills-list").unwrap();
+        assert!(
+            list.bottom() <= footer.top(),
+            "hovered: list={list:?} footer={footer:?}"
+        );
+        assert!(
+            list.bottom() <= footer.top(),
+            "the list ends above the footer: list={list:?} footer={footer:?}"
+        );
+        assert!(
+            footer.bottom() <= page_bounds.bottom(),
+            "the footer stays inside the page"
+        );
+        // The list is the scroll region, not the page.
+        assert!(
+            list.size.height < page_bounds.size.height,
+            "the list is shorter than the page"
+        );
+        let _ = page;
+    }
+
+    #[test]
+    fn the_filter_searches_names_descriptions_and_files() {
+        let listing = SkillListing {
+            skills: vec![
+                SkillEntry {
+                    description: "Grill a plan.".into(),
+                    ..entry("grill", SkillRoot::Project)
+                },
+                SkillEntry {
+                    description: "Deploy the app.".into(),
+                    ..entry("deploy", SkillRoot::Personal)
+                },
+            ],
+            ..Default::default()
+        };
+        let rows = skill_rows(&listing);
+        assert_eq!(filter_rows(rows.clone(), "grill").len(), 1);
+        assert_eq!(filter_rows(rows.clone(), "DEPLOY").len(), 1);
+        assert_eq!(
+            filter_rows(rows.clone(), "roots/deploy").len(),
+            1,
+            "the file path is searched too"
+        );
+        assert_eq!(filter_rows(rows.clone(), "nothing").len(), 0);
+        assert_eq!(filter_rows(rows.clone(), "  ").len(), rows.len());
+    }
+
+    #[test]
+    fn the_detail_path_folds_home() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        if !home.is_empty() {
+            assert_eq!(
+                display_path(&format!("{home}/.agents/skills/x/SKILL.md")),
+                "~/.agents/skills/x/SKILL.md"
+            );
+        }
+        assert_eq!(
+            display_path("/opt/skills/x/SKILL.md"),
+            "/opt/skills/x/SKILL.md"
+        );
     }
 
     #[test]

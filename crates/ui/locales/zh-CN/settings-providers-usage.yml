@@ -433,8 +433,6 @@ settings_providers_usage:
   skills:
     page_title:
       zh-CN: 技能
-    page_subtitle:
-      zh-CN: "在你的项目、个人与 Holt 根目录中发现的所有技能 — 就地引用，从不复制。同名冲突时最近的根目录优先；损坏的条目会在这里说明原因。"
     version_skew:
       zh-CN: 技能不可用 — 引擎尚不支持该功能
     empty:
@@ -451,6 +449,24 @@ settings_providers_usage:
       zh-CN: "被 %{root} 遮蔽"
     status_invalid:
       zh-CN: 无效
+    status_shadowed_short:
+      zh-CN: 已遮蔽
+    filter_placeholder:
+      zh-CN: 过滤技能…
+    mode_auto:
+      zh-CN: 自动
+    field_root:
+      zh-CN: 根目录
+    field_mode:
+      zh-CN: 模式
+    field_path:
+      zh-CN: 路径
+    enabled_count:
+      zh-CN: "已启用 %{enabled} / %{total}"
+    no_matches:
+      zh-CN: 没有匹配的技能。
+    shadowed_detail:
+      zh-CN: 该条目被 %{root} 根目录遮蔽 — 更近的同名技能优先。
   usage:
     page_title:
       zh-CN: 用量
