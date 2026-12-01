@@ -466,19 +466,21 @@ pub(super) fn provider_configure_dialog(
         }))
         .child(div().flex_1())
         .child(
-            popover::btn_ghost(
-                theme,
-                &t!("settings_providers_usage.providers.cancel"),
-                "configure-cancel",
-            )
-            .id("configure-cancel")
-            .debug_selector(|| "configure-cancel".into())
-            .h(px(44.0))
-            .px(px(16.0))
-            .py(px(0.0))
-            .flex()
-            .items_center()
-            .on_click(cx.listener(|page, _, _, cx| page.close_configure(cx))),
+            // Same pill as Save, ghost at rest: one footer rhythm.
+            div()
+                .id("configure-cancel")
+                .debug_selector(|| "configure-cancel".into())
+                .h(px(44.0))
+                .px(px(26.0))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .text_size(crate::typography::ui_rems(13.0))
+                .text_color(theme.text_muted)
+                .cursor_pointer()
+                .hover(|el| el.bg(crate::theme::ink(0.06)).text_color(theme.text))
+                .on_click(cx.listener(|page, _, _, cx| page.close_configure(cx)))
+                .child(t!("settings_providers_usage.providers.cancel")),
         )
         .child(
             div()
