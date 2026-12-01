@@ -899,7 +899,7 @@ pub fn key_hint_text(theme: &Theme, cap: &'static str, label: &'static str) -> g
         .gap(px(5.0))
         .child(
             key_cap(theme)
-                .text_size(px(11.0))
+                .text_size(crate::typography::ui_rems(11.0))
                 .font_family(theme.font_mono.clone())
                 .text_color(theme.text_muted.opacity(0.7))
                 .child(SharedString::from(cap)),
@@ -1072,7 +1072,9 @@ pub fn btn_primary(theme: &Theme, label: &str) -> gpui::Div {
         .child(SharedString::from(label.to_string()))
 }
 
-/// Destructive button (`btnDestructive`): the muted red fill.
+/// Destructive button (`btnDestructive`): the muted red fill, carrying the
+/// plate's own [`Theme::on_danger`] label (the accent's `on` color is decoupled
+/// from danger and can invert against it).
 pub fn btn_danger(theme: &Theme, label: &str) -> gpui::Div {
     div()
         .px(px(12.0))
@@ -1081,7 +1083,7 @@ pub fn btn_danger(theme: &Theme, label: &str) -> gpui::Div {
         .bg(theme.danger_strong)
         .text_size(crate::typography::ui_rems(13.0))
         .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(gpui::white())
+        .text_color(theme.on_danger)
         .cursor_pointer()
         .hover(|s| s.opacity(0.9))
         .child(SharedString::from(label.to_string()))
@@ -1161,8 +1163,7 @@ pub fn skeleton_menu_rows(
         .into_any_element()
 }
 
-/// Inline error row + Retry affordance (the caller attaches the listener to the
-/// returned id).
+/// Inline error row paired with [`retry_button`] for failed-load states.
 pub fn error_row(theme: &Theme, message: &str) -> gpui::Div {
     div()
         .flex()
@@ -1172,6 +1173,26 @@ pub fn error_row(theme: &Theme, message: &str) -> gpui::Div {
         .text_size(crate::typography::ui_rems(12.0))
         .text_color(theme.danger)
         .child(gpui::SharedString::from(message.to_string()))
+}
+
+/// Compact outlined retry button paired with [`error_row`] for inline
+/// popover error states. Centered failed/empty surfaces use
+/// `crate::settings::widgets::state_action_button` instead. Caller attaches
+/// `.id(...)`, accessibility attributes if needed, and `.on_click(...)`, and
+/// must not add another `.hover(...)` (gpui panics on a second hover).
+pub fn retry_button(theme: &Theme, label: impl Into<SharedString>) -> gpui::Div {
+    let hover_bg = theme.element_hover;
+    div()
+        .px(px(Theme::SPACE_SM))
+        .py(px(3.0))
+        .rounded(px(Theme::CONTROL_RADIUS))
+        .border_1()
+        .border_color(theme.border)
+        .text_size(crate::typography::ui_rems(12.0))
+        .text_color(theme.text)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .child(label.into())
 }
 
 // ---------------------------------------------------------------------------

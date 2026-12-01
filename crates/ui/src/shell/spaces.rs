@@ -363,7 +363,7 @@ fn palette_key_hint_text(
         .gap(px(5.0))
         .child(
             popover::key_cap(theme)
-                .text_size(px(11.0))
+                .text_size(crate::typography::ui_rems(11.0))
                 .font_family(theme.font_mono.clone())
                 .text_color(theme.text_muted.opacity(0.7))
                 .child(cap),
@@ -2404,21 +2404,12 @@ impl Shell {
                 .px(px(14.0))
                 .py(px(10.0))
                 .child(
-                    div()
+                    popover::retry_button(&theme, t!("sidebar_spaces.add_space.retry"))
                         .id("add-space-retry")
-                        .px(px(Theme::SPACE_SM))
-                        .py(px(3.0))
-                        .rounded(px(Theme::CONTROL_RADIUS))
-                        .border_1()
-                        .border_color(theme.border)
-                        .text_color(theme.text)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.element_hover))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let path = this.add_space.as_ref().and_then(|f| f.browser_path.clone());
                             this.load_space_folders(path, cx);
-                        }))
-                        .child(t!("sidebar_spaces.add_space.retry")),
+                        })),
                 )
                 .into_any_element()
         } else if rows.is_empty() {

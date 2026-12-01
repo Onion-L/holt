@@ -690,8 +690,10 @@ pub struct Theme {
     pub cursor: Hsla,
     /// Composer text caret in the selected accent family.
     pub caret: Hsla,
-    /// Destructive-action button fill (danger plate, carries [`Self::on_accent`]).
+    /// Destructive-action button fill (danger plate, carries [`Self::on_danger`]).
     pub danger_strong: Hsla,
+    /// Label/icon color on top of [`Self::danger_strong`].
+    pub on_danger: Hsla,
 
     // ---- paint: code & diff ----
     /// Inline-code text in the selected accent family.
@@ -1048,6 +1050,7 @@ impl Theme {
             cursor: hsla(0.0, 0.0, 1.0, 0.35),
             caret: accent.caret,
             danger_strong: oklch(0.58, 0.16, 25.0),
+            on_danger: grey(0xff), // white clears AA on this plate (4.6:1)
             code_text: accent.code_text,
             code_wash: accent.code_wash,
             syntax: SyntaxPalette::for_appearance(
@@ -1144,6 +1147,7 @@ impl Theme {
             cursor: hsla(0.0, 0.0, 0.0, 0.55),
             caret: accent.caret,
             danger_strong: oklch(0.51, 0.20, 25.0),
+            on_danger: grey(0xff), // white clears AA on this plate (6.4:1)
             code_text: accent.code_text,
             code_wash: accent.code_wash,
             syntax: SyntaxPalette::for_appearance(
@@ -1286,6 +1290,11 @@ impl Theme {
         theme.cursor = model_color(colors.cursor);
         theme.caret = model_color(accent.caret);
         theme.danger_strong = model_color(colors.danger);
+        // The plate's own polarity decides its label: the accent's `on` color is
+        // decoupled from danger and can invert against it (a dark-red plate under
+        // a light accent preset would get dark text). `best_on_color` is the same
+        // pick `builtins.rs` uses for `on_solid`.
+        theme.on_danger = model_color(colors.danger.best_on_color());
         theme.code_text = model_color(accent.primary);
         theme.code_wash = model_color(accent.wash);
         theme.syntax = SyntaxPalette::from_variant(variant, theme.syntax);
@@ -2287,6 +2296,40 @@ mod tests {
             assert!(r >= 7.0, "{:?} solid button {r:.2}:1", t.appearance);
             let a = contrast_ratio(t.on_accent, t.accent_strong);
             assert!(a >= 4.0, "{:?} accent button {a:.2}:1", t.appearance);
+        }
+    }
+
+    /// The danger plate carries its own label (`on_danger`), picked from the
+    /// plate's polarity — the accent's `on` color is decoupled from danger and
+    /// several builtin plates fail AA under it. Both the legacy constructors'
+    /// white and the runtime's per-theme pick must clear AA on every builtin
+    /// variant under every accent selection.
+    #[test]
+    fn danger_button_label_is_legible_in_both_appearances() {
+        for t in [Theme::dark(), Theme::light()] {
+            let r = contrast_ratio(t.on_danger, t.danger_strong);
+            assert!(r >= 4.5, "{:?} danger button {r:.2}:1", t.appearance);
+        }
+        let selections = std::iter::once(AccentSelection::ThemeDefault).chain(
+            AccentPreset::ALL
+                .iter()
+                .map(|preset| AccentSelection::Preset(*preset)),
+        );
+        for variant in ThemeRegistry::builtin()
+            .families
+            .iter()
+            .flat_map(|family| &family.variants)
+        {
+            for selection in selections.clone() {
+                let theme = Theme::from_variant(variant, selection, SurfacePreference::Opaque);
+                let r = contrast_ratio(theme.on_danger, theme.danger_strong);
+                assert!(
+                    r >= 4.5,
+                    "{} {:?} danger button {r:.2}:1",
+                    variant.id,
+                    selection
+                );
+            }
         }
     }
 
