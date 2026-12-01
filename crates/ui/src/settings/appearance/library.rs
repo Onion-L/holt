@@ -238,20 +238,20 @@ impl AppearancePage {
                             })),
                         )
                     })
-                    .child(
-                        compact_action(
-                            theme,
-                            &t!("settings_general_appearance.appearance.library.remove"),
-                            format!("theme-remove-{id}"),
-                        )
-                        .text_color(theme.danger)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Err(error) = theme_library::remove(&id, cx) {
-                                this.library_error = Some(error.to_string().into());
-                            }
-                            cx.notify();
-                        })),
-                    ),
+                    .child({
+                        let danger = theme.danger;
+                        widgets::outlined_action(theme)
+                            .id(SharedString::from(format!("theme-remove-{id}")))
+                            .text_color(danger)
+                            .hover(move |s| s.bg(danger.opacity(0.08)).text_color(danger))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(error) = theme_library::remove(&id, cx) {
+                                    this.library_error = Some(error.to_string().into());
+                                }
+                                cx.notify();
+                            }))
+                            .child(t!("settings_general_appearance.appearance.library.remove"))
+                    }),
             )
             .into_any_element()
     }

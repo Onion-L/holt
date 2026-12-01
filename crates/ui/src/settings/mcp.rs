@@ -20,7 +20,7 @@ use crate::{
     popover::{self, Loadable},
     settings::widgets,
     state::AppState,
-    theme::{Theme, ink},
+    theme::Theme,
 };
 
 /// One server as the Get reply shapes it — the flat, hand-editable entry
@@ -252,7 +252,7 @@ enum ProbeView {
         at: std::time::Instant,
     },
     Failed {
-        reason: String,
+        reason: Option<String>,
     },
 }
 
@@ -488,10 +488,7 @@ impl McpPage {
                     }
                 } else {
                     ProbeView::Failed {
-                        reason: value["reason"]
-                            .as_str()
-                            .unwrap_or("the probe failed")
-                            .to_string(),
+                        reason: value["reason"].as_str().map(str::to_string),
                     }
                 };
                 let succeeded = matches!(view, ProbeView::Ok { .. });
@@ -756,35 +753,19 @@ impl McpPage {
             .gap(px(8.0))
             .pb(px(4.0))
             .child(
-                div()
+                widgets::outlined_action(theme)
                     .id("mcp-open-add")
-                    .h(px(30.0))
-                    .px(px(12.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .rounded(px(Theme::CONTROL_RADIUS))
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_size(crate::typography::ui_rems(12.0))
                     .text_color(theme.text)
-                    .cursor_pointer()
                     .hover(move |style| widgets::ghost_hover(&add_theme, style))
                     .on_click(cx.listener(|page, _, _, cx| {
                         page.open_editor(None, cx);
                     }))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                crate::icons::icon(crate::icons::PLUS)
-                                    .size(px(13.0))
-                                    .text_color(theme.text_muted),
-                            )
-                            .child(t!("settings_providers_usage.mcp.add_server")),
-                    ),
+                        crate::icons::icon(crate::icons::PLUS)
+                            .size(px(13.0))
+                            .text_color(theme.text_muted),
+                    )
+                    .child(t!("settings_providers_usage.mcp.add_server")),
             )
             .into_any_element()
     }
@@ -815,14 +796,7 @@ impl McpPage {
         };
         // The row: name + transport summary, the enabled toggle, and three
         // quiet text actions.
-        let mut row = div()
-            .w_full()
-            .px(px(12.0))
-            .py(px(10.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(12.0))
+        let mut row = widgets::list_row()
             .child(
                 div()
                     .flex_1()
@@ -1014,12 +988,13 @@ impl McpPage {
         // Only a failure earns a line — the reason is the one thing the
         // compact slot cannot carry.
         if let Some(ProbeView::Failed { reason }) = self.probe.get(&server.name) {
+            // The fallback stays a render-time read, so a language switch
+            // re-translates a reasonless failure with everything else.
+            let fallback = t!("settings_providers_usage.mcp.test_failed_default");
+            let reason = reason.as_deref().unwrap_or(fallback.as_ref());
             column = column.child(widgets::error_strip(
                 theme,
-                t!(
-                    "settings_providers_usage.mcp.test_failed",
-                    reason = reason.as_str()
-                ),
+                t!("settings_providers_usage.mcp.test_failed", reason = reason),
             ));
         }
         column.into_any_element()
@@ -1090,15 +1065,16 @@ impl McpPage {
                         )))
                         .rounded(px(8.0))
                         .border_1()
-                        .border_color(if selected {
-                            theme.border_strong
-                        } else {
-                            theme.border
-                        })
+                        .border_color(if selected { theme.accent } else { theme.border })
                         .when(selected, |button| {
-                            button.bg(ink(0.06)).text_color(theme.text)
+                            button
+                                .bg(theme.accent_wash)
+                                .text_color(theme.accent)
+                                .font_weight(gpui::FontWeight::MEDIUM)
                         })
-                        .hover(move |style| widgets::ghost_hover(&button_theme, style))
+                        .when(!selected, |button| {
+                            button.hover(move |style| widgets::ghost_hover(&button_theme, style))
+                        })
                         .on_click(cx.listener(move |page, _, _, cx| {
                             if let Some(editor) = page.editor.as_mut() {
                                 editor.mode = option;
@@ -1157,15 +1133,16 @@ impl McpPage {
                         )))
                         .rounded(px(8.0))
                         .border_1()
-                        .border_color(if selected {
-                            theme.border_strong
-                        } else {
-                            theme.border
-                        })
+                        .border_color(if selected { theme.accent } else { theme.border })
                         .when(selected, |button| {
-                            button.bg(ink(0.06)).text_color(theme.text)
+                            button
+                                .bg(theme.accent_wash)
+                                .text_color(theme.accent)
+                                .font_weight(gpui::FontWeight::MEDIUM)
                         })
-                        .hover(move |style| widgets::ghost_hover(&button_theme, style))
+                        .when(!selected, |button| {
+                            button.hover(move |style| widgets::ghost_hover(&button_theme, style))
+                        })
                         .on_click(cx.listener(move |page, _, _, cx| {
                             if let Some(editor) = page.editor.as_mut() {
                                 editor.transport = option;

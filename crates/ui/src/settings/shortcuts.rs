@@ -14,7 +14,7 @@ use gpui::{
 use crate::i18n::t;
 use crate::settings::{
     KeymapConfig, ShortcutId, combo_from_keystroke, display_combo, display_combo_with_typed_key,
-    typed_key_char,
+    typed_key_char, widgets,
 };
 use crate::state::AppState;
 use crate::theme::Theme;
@@ -157,20 +157,9 @@ impl ShortcutsPage {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .text_size(crate::typography::ui_rems(13.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text)
-                            .child(SharedString::from(id.label())),
-                    )
-                    .child(
-                        div()
-                            .mt(px(2.0))
-                            .text_size(crate::typography::ui_rems(12.0))
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(description(id))),
-                    ),
+                    .gap(px(2.0))
+                    .child(widgets::row_title(theme, id.label()))
+                    .child(widgets::row_description(theme, description(id))),
             )
             .when(non_default && !is_recording, |el| {
                 el.child(
@@ -356,7 +345,6 @@ fn description(id: ShortcutId) -> Cow<'static, str> {
 
 impl Render for ShortcutsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::settings::widgets;
         let theme = Theme::of(cx).clone();
         let recording = self.recording;
         let customized = self.keymap != KeymapConfig::default();
@@ -376,7 +364,7 @@ impl Render for ShortcutsPage {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .child(widgets::field_label(&theme, group_heading(name)))
+                    .child(widgets::section_label(&theme, group_heading(name)))
                     .child(rows)
                     .into_any_element(),
             );
@@ -436,10 +424,7 @@ impl Render for ShortcutsPage {
                                     .flex_none()
                                     .when(disabled, |el| el.opacity(0.35))
                                     .when(!disabled, |el| {
-                                        el.hover(|s| {
-                                            s.bg(crate::theme::ink(0.04)).text_color(theme.text)
-                                        })
-                                        .on_click(
+                                        el.hover(|s| widgets::ghost_hover(&theme, s)).on_click(
                                             cx.listener(|this, _, _, cx| {
                                                 this.keymap = KeymapConfig::default();
                                                 this.typed_keys.clear();

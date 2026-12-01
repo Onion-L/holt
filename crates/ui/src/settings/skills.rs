@@ -339,20 +339,12 @@ impl SkillsPage {
                     .child(self.skill_switch(&file, enabled, theme)),
             );
         }
-        div()
+        widgets::list_row()
             .id(SharedString::from(format!("skill-row-{file}")))
             .debug_selector(move || format!("skill-row-{file}"))
-            .w_full()
-            .px(px(12.0))
-            .py(px(10.0))
-            .rounded(px(10.0))
             .cursor_pointer()
             .when(selected, |row| row.bg(ink(0.05)))
             .when(!selected, |row| row.hover(|s| s.bg(ink(0.03))))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(14.0))
             .on_click(cx.listener(move |page, _, _, cx| {
                 // Click selects; a second click on the same row clears it.
                 page.selected = if page.selected.as_deref() == Some(select_file.as_str()) {
@@ -717,6 +709,11 @@ impl Render for SkillsPage {
                             .pt(px(24.0))
                             .debug_selector(|| "skills-left".into())
                             .child(
+                                // Deliberate master-detail masthead exception
+                                // over `widgets::page_header` (16px): this
+                                // header sits beside the 36px search input and
+                                // must outrank the right detail pane's 18px
+                                // `skill-detail-name` heading.
                                 div()
                                     .flex_none()
                                     .flex()

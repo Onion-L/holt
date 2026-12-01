@@ -241,25 +241,8 @@ impl AppearancePage {
             .children(font_rows)
             .into_any_element();
 
-        let font_trigger = div()
+        let font_trigger = widgets::dropdown_trigger(theme, 220.0, self.font_menu.is_open())
             .id("interface-font-dropdown")
-            .relative()
-            .w(px(220.0))
-            .h(px(36.0))
-            .px(px(11.0))
-            .rounded(px(9.0))
-            .border_1()
-            .border_color(if self.font_menu.is_open() {
-                theme.border_strong
-            } else {
-                theme.border
-            })
-            .bg(crate::theme::ink(0.025))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .cursor_pointer()
             .track_focus(&self.font_focus)
             .on_key_down(
                 cx.listener(|this, event: &KeyDownEvent, _, cx| this.on_font_key_down(event, cx)),
@@ -330,25 +313,8 @@ impl AppearancePage {
             .children(size_rows)
             .into_any_element();
 
-        let size_trigger = div()
+        let size_trigger = widgets::dropdown_trigger(theme, 128.0, self.size_menu.is_open())
             .id("interface-font-size-dropdown")
-            .relative()
-            .w(px(128.0))
-            .h(px(36.0))
-            .px(px(11.0))
-            .rounded(px(9.0))
-            .border_1()
-            .border_color(if self.size_menu.is_open() {
-                theme.border_strong
-            } else {
-                theme.border
-            })
-            .bg(crate::theme::ink(0.025))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .cursor_pointer()
             .track_focus(&self.size_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.on_size_key_down(event, window, cx)

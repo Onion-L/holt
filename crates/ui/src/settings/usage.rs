@@ -49,6 +49,9 @@ pub(crate) const DEFAULT_RANGE: u32 = 30;
 /// Tall enough that a day reads as a column, not a splinter — the
 /// reference chart's proportions.
 const CHART_HEIGHT: f32 = 260.0;
+/// Vertical rhythm between the page's top-level sections (Daily usage,
+/// Activity, Breakdown).
+const SECTION_GAP: f32 = 32.0;
 /// Day tooltips appear faster than the 350ms hover cards: scanning across
 /// thirty columns should read each day without slowing to a crawl.
 const DAY_TOOLTIP_DELAY: Duration = Duration::from_millis(150);
@@ -72,6 +75,11 @@ fn header_count_text(chat_count: u64, days: u32) -> String {
         days = days
     )
     .into_owned()
+}
+
+/// A range switch's label: the compact day unit, per the catalog.
+fn range_days_text(days: u32) -> String {
+    t!("settings_providers_usage.usage.range_days", days = days).into_owned()
 }
 
 /// The Y scale's rung step: the smallest of 1/2/2.5/5 × 10^k that clears
@@ -111,69 +119,6 @@ fn label_stride(days: usize) -> usize {
     } else {
         (days as f32 / 12.0).ceil() as usize
     }
-}
-
-/// The title row: the page name at headline size — the reference design's
-/// masthead.
-fn title_row(theme: &Theme) -> gpui::Div {
-    div().flex().flex_row().items_center().gap(px(10.0)).child(
-        div()
-            .text_size(crate::typography::ui_rems(20.0))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(theme.text)
-            .child(t!("settings_providers_usage.usage.page_title")),
-    )
-}
-
-/// A bordered pill holding switch segments — the range switcher and the
-/// Breakdown tabs share this one shape.
-fn segmented_control(children: Vec<AnyElement>, theme: &Theme) -> gpui::Div {
-    div()
-        .flex_none()
-        .h(px(26.0))
-        .px(px(3.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(2.0))
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.ink(0.03))
-        .children(children)
-}
-
-/// One segment inside a [`segmented_control`]: the active option carries
-/// a wash fill and full-weight text, the rest are quiet switches. The
-/// caller attaches `.on_click` to the inactive ones.
-fn segment(
-    id: SharedString,
-    selector: String,
-    label: SharedString,
-    active: bool,
-    theme: &Theme,
-) -> gpui::Stateful<gpui::Div> {
-    let hover_text = theme.text;
-    let mut chip = div()
-        .id(id)
-        .debug_selector(move || selector)
-        .flex_none()
-        .h(px(20.0))
-        .px(px(8.0))
-        .flex()
-        .items_center()
-        .rounded(px(5.0))
-        .text_size(crate::typography::ui_rems(11.5))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(if active { theme.text } else { theme.text_muted });
-    if active {
-        chip = chip.bg(theme.ink(0.12));
-    } else {
-        chip = chip
-            .cursor_pointer()
-            .hover(move |state| state.text_color(hover_text));
-    }
-    chip.child(label)
 }
 
 // ---------------------------------------------------------------------------
@@ -689,12 +634,12 @@ impl UsagePage {
                         self.loaded_days,
                     ))),
             )
-            .child(segmented_control(
+            .child(widgets::segmented_control(
+                &theme,
                 RANGES
                     .map(|days| self.range_chip(&theme, days, cx))
                     .into_iter()
                     .collect(),
-                &theme,
             ))
             .child(
                 div()
@@ -737,13 +682,13 @@ impl UsagePage {
     /// carries the fill; the others are quiet switches.
     fn range_chip(&self, theme: &Theme, days: u32, cx: &Context<Self>) -> gpui::AnyElement {
         let active = self.days == days;
-        let mut chip = segment(
-            SharedString::from(format!("usage-range-{days}")),
-            format!("usage-range-{days}"),
-            SharedString::from(format!("{days}d")),
-            active,
+        let mut chip = widgets::segment(
             theme,
-        );
+            format!("usage-range-{days}"),
+            range_days_text(days),
+            active,
+        )
+        .debug_selector(move || format!("usage-range-{days}"));
         if !active {
             chip = chip.on_click(cx.listener(move |page, _, _, cx| page.set_days(days, cx)));
         }
@@ -773,12 +718,8 @@ impl UsagePage {
                     .child(SharedString::from(error.to_string())),
             )
             .child(
-                widgets::ghost_action(&theme)
-                    .id("usage-retry")
+                widgets::state_action_button("usage-retry", &theme)
                     .debug_selector(|| "usage-retry".into())
-                    .border_1()
-                    .border_color(theme.border)
-                    .hover(|style| widgets::ghost_hover(&theme, style))
                     .on_click(cx.listener(|page, _, _, cx| page.refresh(cx)))
                     .child(t!("settings_providers_usage.usage.retry")),
             )
@@ -822,7 +763,7 @@ impl UsagePage {
         div()
             .id("usage-summary")
             .debug_selector(|| "usage-summary".into())
-            .mt(px(32.0))
+            .mt(px(SECTION_GAP))
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -1203,7 +1144,7 @@ impl UsagePage {
         div()
             .id("usage-heatmap")
             .debug_selector(|| "usage-heatmap".into())
-            .mt(px(28.0))
+            .mt(px(SECTION_GAP))
             .flex()
             .flex_col()
             .gap(px(6.0))
@@ -1374,7 +1315,7 @@ impl UsagePage {
         div()
             .id("usage-breakdown")
             .debug_selector(|| "usage-breakdown".into())
-            .mt(px(36.0))
+            .mt(px(SECTION_GAP))
             .flex()
             .flex_col()
             .child(
@@ -1390,12 +1331,12 @@ impl UsagePage {
                         .flex_1()
                         .min_w_0(),
                     )
-                    .child(segmented_control(
+                    .child(widgets::segmented_control(
+                        &theme,
                         vec![
                             self.breakdown_chip(BreakdownTab::Models, &theme, cx),
                             self.breakdown_chip(BreakdownTab::Projects, &theme, cx),
                         ],
-                        &theme,
                     )),
             )
             .child(body)
@@ -1565,13 +1506,8 @@ impl UsagePage {
             BreakdownTab::Projects => ("project", t!("settings_providers_usage.usage.by_project")),
         };
         let active = self.breakdown_tab == tab;
-        let mut chip = segment(
-            SharedString::from(format!("usage-bd-tab-{tag}")),
-            format!("usage-bd-tab-{tag}"),
-            SharedString::from(label),
-            active,
-            theme,
-        );
+        let mut chip = widgets::segment(theme, format!("usage-bd-tab-{tag}"), label, active)
+            .debug_selector(move || format!("usage-bd-tab-{tag}"));
         if !active {
             chip =
                 chip.on_click(cx.listener(move |page, _, _, cx| page.set_breakdown_tab(tab, cx)));
@@ -1688,7 +1624,15 @@ impl Render for UsagePage {
             .id("usage-page")
             .size_full()
             .overflow_y_scroll()
-            .child(widgets::page_column().child(title_row(&theme)).child(body))
+            .child(
+                widgets::page_column()
+                    .child(widgets::page_header(
+                        &theme,
+                        &t!("settings_providers_usage.usage.page_title"),
+                        None,
+                    ))
+                    .child(body),
+            )
     }
 }
 
@@ -1979,6 +1923,9 @@ mod tests {
         assert_eq!(header_count_text(3, 30), "3 chats · last 30 days");
         assert_eq!(header_count_text(12, 7), "12 chats · last 7 days");
         assert_eq!(header_count_text(1, 90), "1 chats · last 90 days");
+        assert_eq!(range_days_text(7), "7d");
+        assert_eq!(range_days_text(30), "30d");
+        assert_eq!(range_days_text(90), "90d");
         assert_eq!(
             t!("settings_providers_usage.usage.page_title").as_ref(),
             "Usage"

@@ -223,19 +223,11 @@ fn compact_action(
     label: &str,
     id: impl Into<SharedString>,
 ) -> gpui::Stateful<gpui::Div> {
-    let id = id.into();
-    popover::btn_ghost(theme, label, id.clone())
-        .id(id)
-        .h(px(28.0))
-        .px(px(9.0))
-        .py(px(0.0))
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.surface_raised.opacity(0.34))
-        .flex()
-        .items_center()
-        .text_size(crate::typography::ui_rems(11.5))
+    let hover_theme = theme.clone();
+    widgets::outlined_action(theme)
+        .id(id.into())
+        .hover(move |style| widgets::ghost_hover(&hover_theme, style))
+        .child(SharedString::from(label.to_string()))
 }
 
 impl Render for AppearancePage {
@@ -878,13 +870,7 @@ impl Render for AppearancePage {
             }),
                     )
                     .when_some(library_warning, |page, warning| {
-                        page.child(
-                            div()
-                                .mt(px(8.0))
-                                .text_size(crate::typography::ui_rems(11.5))
-                                .text_color(theme.warning)
-                                .child(warning),
-                        )
+                        page.child(widgets::warning_strip(&theme, warning))
                     }),
             )
             .children(modal)
