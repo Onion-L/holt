@@ -470,7 +470,7 @@ impl Composer {
                                 .child(
                                     div()
                                         .flex_none()
-                                        .text_size(px(13.0))
+                                        .text_size(crate::typography::ui_rems(12.5))
                                         .text_color(theme.text)
                                         .child(name),
                                 )
@@ -481,7 +481,7 @@ impl Composer {
                                             .flex_1()
                                             .overflow_hidden()
                                             .truncate()
-                                            .text_size(px(12.5))
+                                            .text_size(crate::typography::ui_rems(12.5))
                                             .text_color(theme.text_muted)
                                             .child(directory),
                                     )

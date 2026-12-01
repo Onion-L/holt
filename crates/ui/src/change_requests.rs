@@ -98,7 +98,7 @@ impl Render for ChangeRequestTooltip {
             .shadow_md()
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(crate::typography::ui_rems(11.0))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(self.model.tone.color(theme))
                     .child(t!(
@@ -112,7 +112,7 @@ impl Render for ChangeRequestTooltip {
                     .min_w_0()
                     .truncate()
                     .whitespace_nowrap()
-                    .text_size(px(11.0))
+                    .text_size(crate::typography::ui_rems(11.0))
                     .text_color(theme.text_muted)
                     .child(self.model.title.clone()),
             );
@@ -149,7 +149,11 @@ pub(crate) fn pull_request_badge(
         .px(px(if composer { 7.0 } else { 4.0 }))
         .rounded(px(if composer { 6.0 } else { 4.0 }))
         .bg(color.opacity(0.08))
-        .text_size(px(if composer { 11.0 } else { 10.0 }))
+        .text_size(crate::typography::ui_rems(if composer {
+            11.0
+        } else {
+            10.0
+        }))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(color.opacity(0.85))
         .cursor_pointer()

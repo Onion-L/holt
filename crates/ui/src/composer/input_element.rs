@@ -47,7 +47,7 @@ impl Render for MentionPathTooltip {
                 .border_color(theme.border_strong)
                 .bg(theme.surface_raised)
                 .font_family(theme.font_mono.clone())
-                .text_size(px(11.0))
+                .text_size(crate::typography::ui_rems(11.0))
                 .text_color(theme.text_muted)
                 .child(self.path.clone()),
         )

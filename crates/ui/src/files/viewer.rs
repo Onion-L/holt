@@ -9,7 +9,6 @@
 //! `ReadWorkspaceImage`; unsupported content (oversized, non-UTF-8, binary)
 //! stays read-only with an external-open action.
 
-use std::borrow::Cow;
 use std::ops::Range;
 
 use gpui::prelude::*;
@@ -931,31 +930,29 @@ impl FileViewer {
         }
         let theme = Theme::of(cx).clone();
         let source_active = !self.preview_active();
+        let source_chip = crate::settings::widgets::segment(
+            &theme,
+            "file-md-source",
+            t!("files_sidebar.viewer.mode_source"),
+            source_active,
+        )
+        .when(!source_active, |el| {
+            el.on_click(cx.listener(|this, _, _, cx| this.select_source_mode(cx)))
+        })
+        .into_any_element();
+        let preview_chip = crate::settings::widgets::segment(
+            &theme,
+            "file-md-preview-toggle",
+            t!("files_sidebar.viewer.mode_preview"),
+            !source_active,
+        )
+        .when(source_active, |el| {
+            el.on_click(cx.listener(|this, _, _, cx| this.select_preview_mode(cx)))
+        })
+        .into_any_element();
         Some(
-            div()
+            crate::settings::widgets::segmented_control(&theme, vec![source_chip, preview_chip])
                 .id("file-md-mode")
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(2.0))
-                .p(px(2.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(theme.border)
-                .child(mode_chip(
-                    &theme,
-                    "file-md-source",
-                    t!("files_sidebar.viewer.mode_source"),
-                    source_active,
-                    cx.listener(|this, _, _, cx| this.select_source_mode(cx)),
-                ))
-                .child(mode_chip(
-                    &theme,
-                    "file-md-preview-toggle",
-                    t!("files_sidebar.viewer.mode_preview"),
-                    !source_active,
-                    cx.listener(|this, _, _, cx| this.select_preview_mode(cx)),
-                ))
                 .into_any_element(),
         )
     }
@@ -1551,36 +1548,6 @@ fn conflict_action(
         )
 }
 
-/// One half of the Source | Preview segmented control (ticket 08): the
-/// active half reads as selected (washed fill, brighter text); both halves
-/// stay clickable so the mode is one click away in either direction.
-fn mode_chip(
-    theme: &Theme,
-    id: &'static str,
-    label: Cow<'static, str>,
-    active: bool,
-    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex_none()
-        .h(px(22.0))
-        .px(px(8.0))
-        .rounded(px(5.0))
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .when(active, |el| el.bg(crate::theme::wash(0.10)))
-        .hover(|state| state.bg(crate::theme::wash(0.06)))
-        .on_click(handler)
-        .child(
-            div()
-                .text_size(crate::typography::ui_rems(11.0))
-                .text_color(if active { theme.text } else { theme.text_muted })
-                .child(label),
-        )
-}
-
 /// Minimal honest compare: common prefix/suffix lines are context; the
 /// middle block lists every disk line as removed and every draft line as
 /// added. No merge, no fine-grained hunking — a review, not an edit.
@@ -1689,18 +1656,7 @@ fn unsupported_state(
                         .child(reason),
                 )
                 .child(
-                    div()
-                        .id("file-open-external")
-                        .h(px(28.0))
-                        .px(px(10.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(theme.border)
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .cursor_pointer()
-                        .hover(|state| state.bg(crate::theme::wash(0.06)))
+                    crate::settings::widgets::state_action_button("file-open-external", theme)
                         .on_click(cx.listener(move |_, _, _, cx| {
                             super::tree::open_externally(&path, cx);
                         }))
@@ -1709,12 +1665,7 @@ fn unsupported_state(
                                 .size(px(12.0))
                                 .text_color(theme.text_muted),
                         )
-                        .child(
-                            div()
-                                .text_size(crate::typography::ui_rems(12.0))
-                                .text_color(theme.text)
-                                .child(t!("files_sidebar.common.open_externally")),
-                        ),
+                        .child(t!("files_sidebar.common.open_externally")),
                 ),
         )
         .into_any_element()

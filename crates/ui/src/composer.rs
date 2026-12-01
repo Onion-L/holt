@@ -964,7 +964,7 @@ impl Render for Composer {
                         .px(px(12.0))
                         .py(px(8.0))
                         .text_size(crate::typography::ui_rems(12.0))
-                        .line_height(px(16.0))
+                        .line_height(crate::typography::ui_rems(16.0))
                         .text_color(text_c)
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1034,8 +1034,8 @@ impl Render for Composer {
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
+                        .text_size(crate::typography::ui_rems(11.0))
+                        .line_height(crate::typography::ui_rems(14.0))
                         .text_color(theme.text_faint)
                         .child(div().size(px(5.0)).rounded_full().bg(dot))
                         .child(div().min_w_0().truncate().child(notice)),
@@ -1070,8 +1070,8 @@ impl Render for Composer {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
+                            .text_size(crate::typography::ui_rems(11.0))
+                            .line_height(crate::typography::ui_rems(14.0))
                             .text_color(theme.text_faint)
                             // The model case's whole row opens the model
                             // menu; the provider case's button deep-links.
@@ -1381,7 +1381,7 @@ impl Render for Composer {
                 div()
                     .px(px(16.0))
                     .py(px(6.0))
-                    .text_size(px(12.0))
+                    .text_size(crate::typography::ui_rems(12.0))
                     .text_color(theme.text_muted)
                     .child(text)
             }))

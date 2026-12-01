@@ -352,10 +352,13 @@ pub(crate) fn render_workflow_graph(
                 .absolute()
                 .left(px(12.0))
                 .top(px(12.0))
-                .text_size(px(10.0))
+                .text_size(crate::typography::ui_rems(10.0))
                 .font_family(theme.font_mono.clone())
                 .text_color(theme.text_faint)
-                .child(format!("DRAG TO PAN / {:.0}%", zoom * 100.0)),
+                .child(SharedString::from(t!(
+                    "conversation_transcript.workflow.drag_hint",
+                    zoom = format!("{:.0}", zoom * 100.0)
+                ))),
         )
         .child(controls)
         .into_any_element()
@@ -554,25 +557,8 @@ fn canvas_controls(
 ) -> gpui::Div {
     let button = |name: &'static str, path: &'static str, hint: SharedString| {
         let group = SharedString::from(format!("workflow-graph-{name}-{id}"));
-        let hover_fg = theme.text;
-        div()
-            .id(group.clone())
-            .group(group.clone())
+        crate::settings::widgets::small_icon_button(group, path, hint, theme)
             .debug_selector(move || format!("workflow-{name}"))
-            .size(px(26.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(5.0))
-            .cursor_pointer()
-            .hover(|style| style.bg(crate::theme::ink(0.08)))
-            .tooltip(move |_, cx| cx.new(|_| crate::popover::TextTooltip(hint.clone())).into())
-            .child(
-                crate::icons::icon(path)
-                    .size(px(14.0))
-                    .text_color(theme.text_muted)
-                    .group_hover(group, move |style| style.text_color(hover_fg)),
-            )
     };
     let zoom_in = on_zoom.clone();
     let zoom_out = on_zoom.clone();

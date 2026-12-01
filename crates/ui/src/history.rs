@@ -308,7 +308,7 @@ impl Render for HistoryRefTooltip {
             .unwrap_or_default();
         let width = (longest as f32 * 6.4 + 16.0).clamp(72.0, 360.0);
         div()
-            .w(px(width))
+            .w(crate::typography::ui_rems(width))
             .px(px(8.0))
             .py(px(6.0))
             .flex()
@@ -319,7 +319,7 @@ impl Render for HistoryRefTooltip {
             .border_color(theme.border_strong)
             .bg(theme.surface_raised)
             .shadow_md()
-            .text_size(px(11.0))
+            .text_size(crate::typography::ui_rems(11.0))
             .text_color(theme.text_muted)
             .children(self.descriptions.iter().cloned().map(|description| {
                 div()
@@ -403,8 +403,8 @@ impl Render for GitHistoryFetchButton {
             } else {
                 crate::motion::hover_blend(
                     "history-fetch-all",
-                    crate::theme::wash(0.0),
-                    crate::theme::wash(0.14),
+                    theme.element_hover.opacity(0.0),
+                    theme.element_hover,
                 )
             })
             .occlude()
@@ -438,7 +438,7 @@ impl Render for GitHistoryFetchButton {
             .child(
                 div()
                     .whitespace_nowrap()
-                    .text_size(px(11.0))
+                    .text_size(crate::typography::ui_rems(11.0))
                     .text_color(if fetching {
                         theme.text_faint
                     } else {
@@ -480,7 +480,7 @@ impl Render for GitHistoryCount {
                     div()
                         .flex_none()
                         .whitespace_nowrap()
-                        .text_size(px(11.0))
+                        .text_size(crate::typography::ui_rems(11.0))
                         .text_color(theme.text_muted)
                         .child(if count == 1 {
                             t!("conversation_transcript.history.commits.one", count = count)
@@ -500,7 +500,7 @@ impl Render for GitHistoryCount {
                         .min_w_0()
                         .truncate()
                         .font_family(theme.font_mono.clone())
-                        .text_size(px(11.5))
+                        .text_size(crate::typography::ui_rems(11.5))
                         .text_color(theme.text_dim)
                         .child(SharedString::from(branch)),
                 )
@@ -1236,7 +1236,7 @@ impl Render for GitHistory {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.0))
+                .text_size(crate::typography::ui_rems(12.0))
                 .text_color(theme.text_faint)
                 .child(t!("conversation_transcript.history.no_repo"))
                 .into_any_element()
@@ -1257,7 +1257,7 @@ impl Render for GitHistory {
                 ))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(crate::typography::ui_rems(12.0))
                         .text_color(theme.text_faint)
                         .child(t!("conversation_transcript.history.loading_history")),
                 )
@@ -1276,7 +1276,7 @@ impl Render for GitHistory {
                 .items_center()
                 .justify_center()
                 .px(px(20.0))
-                .text_size(px(12.0))
+                .text_size(crate::typography::ui_rems(12.0))
                 .text_color(if self.error.is_some() {
                     theme.warning
                 } else {
@@ -1314,7 +1314,7 @@ impl Render for GitHistory {
                         .border_color(theme.danger.opacity(0.16))
                         .bg(theme.danger.opacity(0.05))
                         .truncate()
-                        .text_size(px(11.0))
+                        .text_size(crate::typography::ui_rems(11.0))
                         .text_color(theme.danger_muted)
                         .child(SharedString::from(
                             t!(
@@ -1339,7 +1339,7 @@ impl Render for GitHistory {
                             .border_color(theme.danger.opacity(0.16))
                             .bg(theme.danger.opacity(0.05))
                             .truncate()
-                            .text_size(px(11.0))
+                            .text_size(crate::typography::ui_rems(11.0))
                             .text_color(theme.danger_muted)
                             .child(error),
                     )
@@ -1354,7 +1354,7 @@ impl Render for GitHistory {
                         .items_center()
                         .border_b_1()
                         .border_color(crate::theme::hairline(0.06))
-                        .text_size(px(9.5))
+                        .text_size(crate::typography::ui_rems(9.5))
                         .text_color(theme.text_faint)
                         .child(div().w(px(graph_column)).flex_none())
                         .child(

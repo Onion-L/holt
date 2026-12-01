@@ -732,25 +732,17 @@ impl Changes {
         active: bool,
         theme: &Theme,
     ) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(id)
-            .size(px(24.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .cursor_pointer()
+        crate::settings::widgets::small_icon_button_frame(id)
             // Latched: the blend is neither read nor driven, and its listener
             // would dirty the whole window on every enter/leave for nothing.
             .map(|el| {
                 if active {
-                    el.bg(crate::theme::wash(0.14))
+                    el.bg(theme.element_hover)
                 } else {
                     el.bg(motion::hover_blend(
                         id,
-                        crate::theme::wash(0.0),
-                        crate::theme::wash(0.14),
+                        theme.element_hover.opacity(0.0),
+                        theme.element_hover,
                     ))
                     .on_hover(motion::hover_listener(id))
                 }
@@ -815,7 +807,7 @@ impl Changes {
                         .items_center()
                         .bg(crate::theme::ink(0.05))
                         .font_family(theme.font_mono.clone())
-                        .text_size(px(10.5))
+                        .text_size(crate::typography::ui_rems(10.5))
                         .text_color(theme.text_muted)
                         .child(SharedString::from(short)),
                 )
@@ -824,7 +816,7 @@ impl Changes {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(12.0))
+                        .text_size(crate::typography::ui_rems(12.0))
                         .text_color(theme.text)
                         .child(SharedString::from(commit.subject.clone())),
                 )
@@ -856,7 +848,7 @@ impl Changes {
             .bg(motion::hover_blend(
                 "changes-scope-trigger",
                 crate::theme::wash(0.05),
-                crate::theme::wash(0.14),
+                theme.element_hover,
             ))
             .on_hover(motion::hover_listener("changes-scope-trigger"))
             .occlude()
@@ -878,7 +870,7 @@ impl Changes {
             }))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(crate::typography::ui_rems(12.0))
                     .text_color(theme.text)
                     .child(SharedString::from(scope.label())),
             )
@@ -1020,8 +1012,8 @@ impl Changes {
             .cursor_pointer()
             .bg(motion::hover_blend(
                 "changes-ref-trigger",
-                crate::theme::wash(0.0),
-                crate::theme::wash(0.12),
+                theme.element_hover.opacity(0.0),
+                theme.element_hover,
             ))
             .on_hover(motion::hover_listener("changes-ref-trigger"))
             .occlude()
@@ -1046,7 +1038,7 @@ impl Changes {
                     .min_w_0()
                     .truncate()
                     .font_family(theme.font_mono.clone())
-                    .text_size(px(11.5))
+                    .text_size(crate::typography::ui_rems(11.5))
                     .text_color(theme.text)
                     .child(SharedString::from(base)),
             )
@@ -1084,7 +1076,7 @@ impl Changes {
                         .flex_shrink(branch_weight)
                         .truncate()
                         .font_family(theme.font_mono.clone())
-                        .text_size(px(11.5))
+                        .text_size(crate::typography::ui_rems(11.5))
                         .text_color(theme.text_dim)
                         .child(SharedString::from(branch)),
                 )
@@ -1119,7 +1111,7 @@ impl Changes {
             div()
                 .px(px(8.0))
                 .py(px(6.0))
-                .text_size(px(12.0))
+                .text_size(crate::typography::ui_rems(12.0))
                 .text_color(theme.text_faint)
                 .child(if branches.is_empty() {
                     t!("changes_git.ref_menu.no_branches")
@@ -1157,7 +1149,7 @@ impl Changes {
                             .min_w_0()
                             .truncate()
                             .font_family(theme.font_mono.clone())
-                            .text_size(px(12.0))
+                            .text_size(crate::typography::ui_rems(12.0))
                             .child(SharedString::from(label)),
                     )
                 }))
@@ -1198,7 +1190,7 @@ impl Changes {
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(12.0))
+                        .text_size(crate::typography::ui_rems(12.0))
                         .text_color(theme.text_muted)
                         .child(SharedString::from(scope_label(
                             self.scope,
@@ -1209,14 +1201,14 @@ impl Changes {
                 .child(
                     div()
                         .font_family(theme.font_mono.clone())
-                        .text_size(px(11.0))
+                        .text_size(crate::typography::ui_rems(11.0))
                         .text_color(add_color(theme))
                         .child(SharedString::from(format!("+{}", parsed.additions))),
                 )
                 .child(
                     div()
                         .font_family(theme.font_mono.clone())
-                        .text_size(px(11.0))
+                        .text_size(crate::typography::ui_rems(11.0))
                         .text_color(del_color(theme))
                         .child(SharedString::from(format!("−{}", parsed.deletions))),
                 )
@@ -1225,7 +1217,7 @@ impl Changes {
                     el.child(
                         div()
                             .flex_none()
-                            .text_size(px(10.0))
+                            .text_size(crate::typography::ui_rems(10.0))
                             .px(px(6.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
@@ -1876,7 +1868,7 @@ fn comment_action(
         .flex()
         .items_center()
         .rounded(px(6.0))
-        .text_size(px(11.0))
+        .text_size(crate::typography::ui_rems(11.0))
         .font_weight(gpui::FontWeight::MEDIUM)
         .cursor_pointer()
         .when(primary, |el| el.bg(theme.solid).text_color(theme.on_solid))
@@ -2103,7 +2095,7 @@ impl Render for Changes {
                 .items_center()
                 .justify_center()
                 .px(px(Theme::SPACE_LG))
-                .text_size(px(12.0))
+                .text_size(crate::typography::ui_rems(12.0))
                 .text_color(if warn {
                     theme.warning.opacity(0.85)
                 } else {
@@ -2129,7 +2121,7 @@ impl Render for Changes {
                     ))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(crate::typography::ui_rems(12.0))
                             .text_color(theme.text_faint)
                             .child(t!("changes_git.state.preparing")),
                     )
@@ -2139,7 +2131,7 @@ impl Render for Changes {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(12.0))
+                    .text_size(crate::typography::ui_rems(12.0))
                     .text_color(theme.text_faint)
                     .child(SharedString::from(clean_message(scope, base.as_deref())))
                     .into_any_element(),
@@ -2214,7 +2206,7 @@ impl Render for Changes {
                         .py(px(4.0))
                         .border_b_1()
                         .border_color(theme.border)
-                        .text_size(px(11.0))
+                        .text_size(crate::typography::ui_rems(11.0))
                         .text_color(theme.warning)
                         .child(message),
                 )

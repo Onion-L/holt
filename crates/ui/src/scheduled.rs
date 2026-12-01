@@ -2659,20 +2659,12 @@ fn icon_button(
     let (wash, hover_fg) = if danger {
         (theme.danger.opacity(0.12), theme.danger)
     } else {
-        (ink(0.08), theme.text)
+        (theme.element_hover, theme.text)
     };
     let selector = name.to_string();
-    div()
-        .id(name.clone())
+    widgets::small_icon_button_frame(name.clone())
         .debug_selector(move || selector)
         .group(name.clone())
-        .flex_none()
-        .size(px(26.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .cursor_pointer()
         .hover(move |s| s.bg(wash))
         .child(
             icon(path)
