@@ -190,8 +190,6 @@ settings_providers_usage:
       en-US: Test
     api_key_label:
       en-US: API key
-    remove_key:
-      en-US: Remove key
     models_label:
       en-US: Models
     fetch_models:
@@ -223,10 +221,10 @@ settings_providers_usage:
         en-US: The endpoint rejected this key — replace it and save
       unverifiable:
         en-US: "Could not verify — %{error}"
-    reset_to_catalog:
-      en-US: Reset to catalog
-    reset_confirm:
-      en-US: "Confirm reset — drops this provider's user-written entries"
+    reset:
+      en-US: Reset
+    reset_armed:
+      en-US: Confirm Reset
     remove_provider:
       en-US: Remove provider
     remove_dialog_title:

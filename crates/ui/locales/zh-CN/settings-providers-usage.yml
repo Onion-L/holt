@@ -190,8 +190,6 @@ settings_providers_usage:
       zh-CN: 测试
     api_key_label:
       zh-CN: API 密钥
-    remove_key:
-      zh-CN: 移除密钥
     models_label:
       zh-CN: 模型
     fetch_models:
@@ -223,10 +221,10 @@ settings_providers_usage:
         zh-CN: 端点拒绝了此密钥 — 请更换后保存
       unverifiable:
         zh-CN: "无法验证 — %{error}"
-    reset_to_catalog:
-      zh-CN: 重置为目录
-    reset_confirm:
-      zh-CN: "确认重置 — 将丢弃你为此提供商手动添加的条目"
+    reset:
+      zh-CN: 重置
+    reset_armed:
+      zh-CN: 确认重置
     remove_provider:
       zh-CN: 移除提供商
     remove_dialog_title:

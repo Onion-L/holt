@@ -14,8 +14,8 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, Focusable, IntoElement, Render, SharedString, Task,
-    Window, div, prelude::*, px,
+    AnyElement, Context, Entity, EventEmitter, Focusable, IntoElement, Render, SharedString,
+    Subscription, Task, Window, div, prelude::*, px,
 };
 use holt_proto::{Model, Provider};
 use holt_rpc::methods;
@@ -220,13 +220,17 @@ pub struct ProvidersPage {
     configure_focus_pending: bool,
     /// The Models multi-select menu.
     configure_models_menu: Popup<()>,
-    /// The Advanced disclosure.
-    configure_advanced_open: bool,
     /// A custom provider's definition draft: the dialect pick and the Base
     /// URL input (builtin rows show both read-only and draft nothing).
     configure_api: String,
     configure_api_menu: Popup<()>,
     configure_base_url: Option<Entity<ComposerInput>>,
+    /// The Base URL row's inline editor is open: the pencil flips the row
+    /// into its input, the check (or Enter) flips it back to the value.
+    configure_base_url_editing: bool,
+    /// Focus the inline editor once, right after it is created.
+    configure_base_url_focus_pending: bool,
+    configure_base_url_sub: Option<Subscription>,
     selected_variant: HashMap<String, String>,
     inputs: HashMap<String, Entity<ComposerInput>>,
     models: HashMap<String, Loadable<Vec<Model>>>,
@@ -704,6 +708,12 @@ impl Render for ProvidersPage {
             if std::mem::take(&mut self.configure_focus_pending) {
                 window.focus(&self.configure_focus, cx);
             }
+            if std::mem::take(&mut self.configure_base_url_focus_pending)
+                && let Some(input) = self.configure_base_url.as_ref()
+            {
+                let handle = input.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            }
             let card = popover::dialog_card(&theme)
                 .track_focus(&self.configure_focus)
                 .w(px(720.0))
@@ -896,10 +906,12 @@ impl ProvidersPage {
             configure_focus: cx.focus_handle(),
             configure_focus_pending: false,
             configure_models_menu: Popup::default(),
-            configure_advanced_open: false,
             configure_api: String::new(),
             configure_api_menu: Popup::default(),
             configure_base_url: None,
+            configure_base_url_editing: false,
+            configure_base_url_focus_pending: false,
+            configure_base_url_sub: None,
             selected_variant: HashMap::new(),
             inputs: HashMap::new(),
             models: HashMap::new(),
@@ -1029,6 +1041,79 @@ mod tests {
                 .is_some_and(|handle| handle == input_focus)
         });
         assert!(focused, "the key field stays focused across a re-render");
+    }
+
+    /// The Models row names its picks as chips (provider qualifier
+    /// stripped), with a +N chip only past the first two.
+    #[gpui::test]
+    fn the_models_row_shows_the_picked_models_as_chips(cx: &mut gpui::TestAppContext) {
+        let mut harness = providers_harness(cx);
+        harness.click("configure-provider-0");
+        assert!(
+            harness.visual.debug_bounds("model-chip-acme-1").is_some(),
+            "the first pick renders"
+        );
+        assert!(
+            harness
+                .visual
+                .debug_bounds("model-chip-acme-custom")
+                .is_some(),
+            "the second pick renders"
+        );
+        assert!(
+            harness.visual.debug_bounds("model-chip-+1").is_none(),
+            "two picks need no counter"
+        );
+    }
+
+    /// The Base URL row flips into an inline editor; the check button (or
+    /// Enter) ends the edit and keeps the draft for Save.
+    #[gpui::test]
+    fn the_base_url_edit_confirms_and_saves_its_draft(cx: &mut gpui::TestAppContext) {
+        let mut harness = providers_harness(cx);
+        harness
+            .visual
+            .update(|_window, cx| cx.set_reduce_motion(true));
+        harness.click("configure-provider-0");
+
+        harness.click("edit-base-url");
+        let editing = harness.page.update(&mut *harness.visual, |page, _| {
+            page.configure_base_url_editing
+        });
+        assert!(editing, "the pencil opens the inline editor");
+        let (base_input, key_input) = harness.page.update(&mut *harness.visual, |page, _cx| {
+            let org = page.selected.clone().unwrap();
+            let variant = page.active_variant_id(&org).unwrap();
+            (
+                page.configure_base_url.clone().expect("base draft"),
+                page.inputs.get(&variant).unwrap().clone(),
+            )
+        });
+        base_input.update(&mut *harness.visual, |input, cx| {
+            input.set_text("https://example.test".to_string(), cx)
+        });
+        key_input.update(&mut *harness.visual, |input, cx| {
+            input.set_text("sk-test".to_string(), cx)
+        });
+
+        // The same control is the check while editing.
+        harness.click("edit-base-url");
+        let (editing, draft) = harness.page.update(&mut *harness.visual, |page, cx| {
+            (
+                page.configure_base_url_editing,
+                page.configure_base_url
+                    .as_ref()
+                    .map(|input| input.read(cx).text().to_string()),
+            )
+        });
+        assert!(!editing, "the check ends the edit");
+        assert_eq!(draft.as_deref(), Some("https://example.test"));
+
+        harness.click("configure-save");
+        harness.pump();
+        let saved = harness.engine.custom_saves.lock().unwrap().clone();
+        assert_eq!(saved.len(), 1, "the edited endpoint rode the save");
+        assert_eq!(saved[0]["baseUrl"], "https://example.test");
     }
 
     /// A save with no error retires the dialog and reports success to the

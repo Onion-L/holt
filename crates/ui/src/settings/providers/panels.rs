@@ -174,25 +174,41 @@ pub(super) fn provider_configure_dialog(
     let probe_id = variant_id.clone();
     let save_variant = variant_id.clone();
     let save_org = org_id.clone();
+    // The header's Reset: this provider's catalog overrides go back to the
+    // compiled row. Two-step, like the old Advanced link.
+    let armed = page.armed_reset.as_deref() == Some(variant_id.as_str());
+    let reset_id = variant_id.clone();
+    let reset = reset_catalog_link(index, &reset_id, armed, theme, cx);
     let header = div()
         .w_full()
         .px(px(24.0))
         .pt(px(24.0))
         .pb(px(16.0))
         .flex()
-        .flex_col()
-        .gap(px(4.0))
+        .flex_row()
+        .items_start()
+        .justify_between()
+        .gap(px(24.0))
         .child(
             div()
-                .text_size(crate::typography::ui_rems(17.0))
-                .text_color(theme.text)
-                .child(SharedString::from(provider.name.clone())),
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(crate::typography::ui_rems(17.0))
+                        .text_color(theme.text)
+                        .child(SharedString::from(provider.name.clone())),
+                )
+                .child(popover::dialog_body(
+                    theme,
+                    t!("settings_providers_usage.providers.configure_subtitle"),
+                ))
+                .children(variant_selector(provider, &variant_id, theme, cx)),
         )
-        .child(popover::dialog_body(
-            theme,
-            t!("settings_providers_usage.providers.configure_subtitle"),
-        ))
-        .children(variant_selector(provider, &variant_id, theme, cx));
+        .child(div().flex_none().child(reset));
 
     // The grouped form card: label left, the value (or its control) right.
     let form_row = |label: AnyElement, value: AnyElement, first: bool, theme: &Theme| {
@@ -296,6 +312,87 @@ pub(super) fn provider_configure_dialog(
         theme,
     );
 
+    // Base URL: the endpoint as a row of the same card, with the pencil
+    // flipping it into the draft input.
+    let draft = page
+        .configure_base_url
+        .as_ref()
+        .map(|input| input.read(cx).text().to_string());
+    let base_value: AnyElement = if page.configure_base_url_editing {
+        page.configure_base_url
+            .clone()
+            .map(|input| bordered_input(theme, input).w(px(320.0)).into_any_element())
+            .unwrap_or_else(|| div().into_any_element())
+    } else {
+        div()
+            .min_w_0()
+            .max_w(px(360.0))
+            .truncate()
+            .text_size(crate::typography::ui_rems(13.0))
+            .text_color(theme.text)
+            .child(SharedString::from(
+                draft
+                    .filter(|draft| !draft.trim().is_empty())
+                    .or(endpoint.clone())
+                    .unwrap_or_else(|| "—".into()),
+            ))
+            .into_any_element()
+    };
+    let edit_base_id = variant_id.clone();
+    let base_editing = page.configure_base_url_editing;
+    let base_row = form_row(
+        widgets::field_label(
+            theme,
+            t!("settings_providers_usage.providers.base_url_label"),
+        )
+        .into_any_element(),
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(base_value)
+            .child({
+                let id = ("edit-base-url", index);
+                let mut button = div()
+                    .id(id)
+                    .debug_selector(|| "edit-base-url".into())
+                    .size(px(24.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .text_color(theme.text_muted)
+                    .hover(|el| el.bg(crate::theme::ink(0.06)).text_color(theme.text));
+                if base_editing {
+                    button = button
+                        .on_click(cx.listener(|page, _, _, cx| page.commit_configure_base_url(cx)))
+                } else {
+                    button = button.on_click(cx.listener(move |page, _, _, cx| {
+                        page.edit_configure_base_url(&edit_base_id, cx)
+                    }))
+                }
+                button.child(
+                    crate::icons::icon(if base_editing {
+                        crate::icons::CHECK
+                    } else {
+                        crate::icons::PEN
+                    })
+                    .size(px(13.0))
+                    .text_color(if base_editing {
+                        theme.success
+                    } else {
+                        theme.text_muted
+                    }),
+                )
+            })
+            .into_any_element(),
+        false,
+        theme,
+    );
+
     let form_card = div()
         .mx(px(24.0))
         .flex()
@@ -308,147 +405,15 @@ pub(super) fn provider_configure_dialog(
         .child(name_row)
         .child(key_row)
         .child(dialect_row)
-        .child(models_row);
+        .child(models_row)
+        .child(base_row);
 
-    // Advanced is a disclosure: the endpoint, then the maintenance actions.
-    // It is not a select whose current value is the base URL.
-    let remove_key_id = variant_id.clone();
-    let reset_provider = variant_id.clone();
-    let armed = page.armed_reset.as_deref() == Some(variant_id.as_str());
-    let logo_provider = provider.clone();
-    let (danger, danger_muted) = (theme.danger, theme.danger_muted);
-    let base_url = if let Some(input) = page.configure_base_url.clone() {
-        bordered_input(theme, input).w_full().into_any_element()
-    } else {
-        div()
-            .text_size(crate::typography::ui_rems(13.0))
-            .text_color(theme.text)
-            .child(SharedString::from(
-                endpoint.clone().unwrap_or_else(|| "—".into()),
-            ))
-            .into_any_element()
-    };
-    let advanced_summary = endpoint
-        .clone()
-        .or_else(|| dialect.clone())
-        .unwrap_or_default();
-    let advanced = div()
-        .mx(px(24.0))
-        .mt(px(8.0))
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .id(("configure-advanced-toggle", index))
-                .debug_selector(|| "configure-advanced-toggle".into())
-                .w_full()
-                .min_h(px(56.0))
-                .py(px(12.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .cursor_pointer()
-                .on_click(cx.listener(|page, _, _, cx| {
-                    page.configure_advanced_open = !page.configure_advanced_open;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(crate::typography::ui_rems(13.0))
-                        .text_color(theme.text)
-                        .child(t!("settings_providers_usage.providers.advanced_label")),
-                )
-                .child(
-                    // The current endpoint at a glance — the disclosure's own
-                    // summary, like the reference row.
-                    div()
-                        .flex_none()
-                        .max_w(px(360.0))
-                        .truncate()
-                        .text_size(crate::typography::ui_rems(12.5))
-                        .text_color(theme.text_muted)
-                        .child(SharedString::from(advanced_summary)),
-                )
-                .child(
-                    crate::icons::icon(if page.configure_advanced_open {
-                        crate::icons::ALT_ARROW_UP
-                    } else {
-                        crate::icons::ALT_ARROW_DOWN
-                    })
-                    .size(px(13.0))
-                    .flex_none()
-                    .text_color(theme.text_muted),
-                ),
-        )
-        .when(page.configure_advanced_open, |panel| {
-            panel
-                .child(div().w_full().h(px(1.0)).bg(theme.border))
-                .child(
-                    div()
-                        .w_full()
-                        .pt(px(12.0))
-                        .pb(px(4.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(widgets::field_label(
-                                    theme,
-                                    t!("settings_providers_usage.providers.base_url_label"),
-                                ))
-                                .child(base_url),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .children(custom.then(|| {
-                                    widgets::ghost_action(theme)
-                                        .id(("provider-logo", index))
-                                        .debug_selector(|| "provider-logo".into())
-                                        .flex_none()
-                                        .on_click(cx.listener(move |page, _, _, cx| {
-                                            page.open_logo_dialog(&logo_provider.clone(), cx)
-                                        }))
-                                        .child(t!("settings_providers_usage.providers.logo_label"))
-                                        .into_any_element()
-                                }))
-                                .child(
-                                    widgets::ghost_action(theme)
-                                        .id(("remove-provider", index))
-                                        .flex_none()
-                                        .text_color(danger_muted)
-                                        .hover(move |style| {
-                                            style.bg(danger.opacity(0.10)).text_color(danger_muted)
-                                        })
-                                        .on_click(cx.listener(move |page, _, _, cx| {
-                                            page.remove(remove_key_id.clone(), cx)
-                                        }))
-                                        .child(t!("settings_providers_usage.providers.remove_key")),
-                                )
-                                .child(reset_catalog_link(
-                                    index,
-                                    &reset_provider,
-                                    armed,
-                                    theme,
-                                    cx,
-                                )),
-                        ),
-                )
-        });
-
-    // The footer: Delete rides left for a user-added provider; Cancel and
-    // Save close out the right.
+    // The footer: Logo and Delete ride left for a user-added provider;
+    // Cancel and Save close out the right.
     let remove_id = org_id.clone();
     let remove_name = provider.name.clone();
+    let (danger, danger_muted) = (theme.danger, theme.danger_muted);
+    let logo_provider = provider.clone();
 
     let footer = div()
         .w_full()
@@ -462,6 +427,16 @@ pub(super) fn provider_configure_dialog(
         .flex_row()
         .items_center()
         .gap(px(10.0))
+        .children(custom.then(|| {
+            widgets::ghost_action(theme)
+                .id(("provider-logo", index))
+                .debug_selector(|| "provider-logo".into())
+                .on_click(cx.listener(move |page, _, _, cx| {
+                    page.open_logo_dialog(&logo_provider.clone(), cx)
+                }))
+                .child(t!("settings_providers_usage.providers.logo_label"))
+                .into_any_element()
+        }))
         .children(custom.then(|| {
             widgets::ghost_action(theme)
                 .id(("configure-delete", index))
@@ -532,7 +507,6 @@ pub(super) fn provider_configure_dialog(
         .flex_col()
         .child(header)
         .child(form_card)
-        .child(advanced)
         .children(
             probe_status_line(index, probe, theme)
                 .map(|line| div().px(px(24.0)).pt(px(8.0)).child(line)),
@@ -737,6 +711,24 @@ fn models_dropdown(
         )
         .into_owned(),
     );
+    // The row shows the picked models themselves — two chips, then a count
+    // for the rest (reference layout). An empty picker keeps the count line.
+    let picked: Vec<String> = models
+        .ready()
+        .map(|rows| {
+            rows.iter()
+                .map(|model| {
+                    // The chip names the model itself, not its provider
+                    // qualifier (`deepseek-chat`, not `deepseek/deepseek-chat`).
+                    model
+                        .id
+                        .split_once('/')
+                        .map(|(_, bare)| bare.to_string())
+                        .unwrap_or_else(|| model.id.clone())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let menu = page.configure_models_menu.get().is_some().then(|| {
         let fetch_id = variant_id.to_string();
         let add_id = fetch_id.clone();
@@ -821,12 +813,22 @@ fn models_dropdown(
             cx.listener(|page, _, _, _| page.configure_models_menu.note_trigger_press()),
         )
         .on_click(cx.listener(|page, _, _, cx| page.toggle_configure_models_menu(cx)))
-        .child(
+        .child(if picked.is_empty() {
             div()
                 .text_size(crate::typography::ui_rems(13.0))
                 .text_color(theme.text)
-                .child(summary),
-        )
+                .child(summary)
+                .into_any_element()
+        } else {
+            let mut chips = div().flex().flex_row().items_center().gap(px(6.0));
+            for id in picked.iter().take(2) {
+                chips = chips.child(model_chip(id.clone(), theme));
+            }
+            if picked.len() > 2 {
+                chips = chips.child(model_chip(format!("+{}", picked.len() - 2), theme));
+            }
+            chips.into_any_element()
+        })
         .child(
             crate::icons::icon(if page.configure_models_menu.get().is_some() {
                 crate::icons::ALT_ARROW_UP
@@ -848,6 +850,25 @@ fn models_dropdown(
         .into_any_element()
 }
 
+/// One picked model on the Models row: a quiet pill, truncated so a long
+/// custom id never widens the dialog.
+fn model_chip(label: String, theme: &Theme) -> gpui::Div {
+    let selector = label.clone();
+    div()
+        .flex_none()
+        .debug_selector(move || format!("model-chip-{selector}"))
+        .h(px(24.0))
+        .max_w(px(170.0))
+        .px(px(10.0))
+        .rounded_full()
+        .bg(crate::theme::ink(0.06))
+        .flex()
+        .items_center()
+        .text_size(crate::typography::ui_rems(12.0))
+        .text_color(theme.text)
+        .child(div().min_w_0().truncate().child(SharedString::from(label)))
+}
+
 /// A pending custom-provider removal, awaiting its confirm dialog.
 pub(super) struct RemoveConfirm {
     pub(super) provider: String,
@@ -855,7 +876,8 @@ pub(super) struct RemoveConfirm {
     pub(super) name: String,
 }
 
-/// The two-step "Reset to catalog", a text button beside Remove key.
+/// The two-step Reset: the header's quiet icon button. The first click
+/// arms it, the second drops this provider's user-written entries.
 pub(super) fn reset_catalog_link(
     index: usize,
     provider_id: &str,
@@ -863,19 +885,39 @@ pub(super) fn reset_catalog_link(
     theme: &Theme,
     cx: &mut Context<ProvidersPage>,
 ) -> AnyElement {
-    let danger = theme.danger;
-    let danger_muted = theme.danger_muted;
     let reset_provider = provider_id.to_string();
-    widgets::ghost_action(theme)
+    let label = if armed {
+        t!("settings_providers_usage.providers.reset_armed")
+    } else {
+        t!("settings_providers_usage.providers.reset")
+    };
+    let tone = if armed {
+        theme.warning
+    } else {
+        theme.text_muted
+    };
+    div()
         .id(("reset-provider", index))
+        .debug_selector(move || format!("reset-provider-{index}"))
         .flex_none()
-        .hover(move |style| style.bg(danger.opacity(0.10)).text_color(danger_muted))
+        .h(px(28.0))
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .text_size(crate::typography::ui_rems(12.5))
+        .text_color(tone)
+        .hover(|style| style.bg(crate::theme::ink(0.06)))
         .on_click(cx.listener(move |page, _, _, cx| page.arm_or_reset(reset_provider.clone(), cx)))
-        .child(if armed {
-            t!("settings_providers_usage.providers.reset_confirm")
-        } else {
-            t!("settings_providers_usage.providers.reset_to_catalog")
-        })
+        .child(
+            crate::icons::icon(crate::icons::RESTART)
+                .size(px(13.0))
+                .flex_none()
+                .text_color(tone),
+        )
+        .child(label)
         .into_any_element()
 }
 
@@ -1143,9 +1185,11 @@ impl ProvidersPage {
         self.configure_open = true;
         self.configure_focus_pending = true;
         self.configure_models_menu = Popup::default();
-        self.configure_advanced_open = false;
         self.configure_api_menu = Popup::default();
         self.configure_base_url = None;
+        self.configure_base_url_editing = false;
+        self.configure_base_url_focus_pending = false;
+        self.configure_base_url_sub = None;
         let Some(rows) = self.providers.ready() else {
             return;
         };
@@ -1159,18 +1203,6 @@ impl ProvidersPage {
             return;
         };
         self.configure_api = variant.api.clone().unwrap_or_default();
-        if let Some(base_url) = variant.base_url.clone() {
-            self.configure_base_url = Some(cx.new(|cx| {
-                let mut input = ComposerInput::new(
-                    t!("settings_providers_usage.providers.add_dialog.field_base_url"),
-                    cx,
-                );
-                if !base_url.is_empty() {
-                    input.set_text(base_url, cx);
-                }
-                input
-            }));
-        }
         cx.notify();
     }
 
@@ -1180,11 +1212,59 @@ impl ProvidersPage {
         self.configure_open = false;
         self.configure_focus_pending = false;
         self.configure_models_menu = Popup::default();
-        self.configure_advanced_open = false;
         self.configure_api_menu = Popup::default();
         self.configure_base_url = None;
+        self.configure_base_url_editing = false;
+        self.configure_base_url_focus_pending = false;
+        self.configure_base_url_sub = None;
         self.conceal_keys(cx);
         self.close_panel_forms();
+        cx.notify();
+    }
+
+    /// The Base URL row's pencil: seed an editable draft from the served
+    /// endpoint. Save writes it back through the custom-provider definition.
+    pub(super) fn edit_configure_base_url(&mut self, variant_id: &str, cx: &mut Context<Self>) {
+        self.configure_base_url_editing = true;
+        self.configure_base_url_focus_pending = true;
+        if self.configure_base_url.is_some() {
+            cx.notify();
+            return;
+        }
+        let endpoint = self
+            .providers
+            .ready()
+            .and_then(|rows| {
+                rows.iter()
+                    .flat_map(|provider| provider.variants.iter())
+                    .find(|variant| variant.id.as_str() == variant_id)
+                    .and_then(|variant| variant.base_url.clone())
+            })
+            .unwrap_or_default();
+        let input = cx.new(|cx| {
+            let mut input = ComposerInput::new(
+                t!("settings_providers_usage.providers.add_dialog.field_base_url"),
+                cx,
+            );
+            if !endpoint.is_empty() {
+                input.set_text(endpoint, cx);
+            }
+            input
+        });
+        // Enter commits the edit the same way the check button does.
+        self.configure_base_url_sub = Some(cx.subscribe(&input, |page, _, event, cx| {
+            if matches!(event, crate::composer::ComposerInputEvent::Submitted) {
+                page.configure_base_url_editing = false;
+                cx.notify();
+            }
+        }));
+        self.configure_base_url = Some(input);
+        cx.notify();
+    }
+
+    /// The check beside the inline editor: keep the draft, leave edit mode.
+    pub(super) fn commit_configure_base_url(&mut self, cx: &mut Context<Self>) {
+        self.configure_base_url_editing = false;
         cx.notify();
     }
 
@@ -1253,10 +1333,29 @@ impl ProvidersPage {
             );
             return;
         }
-        let base_url = self
+        let draft = self
             .configure_base_url
             .as_ref()
             .map(|input| input.read(cx).text().trim().to_string());
+        // A custom provider always re-sends its definition (the dialect is
+        // edited here too); a builtin only when the pencil drafted an
+        // endpoint override. Without a draft the served endpoint is carried
+        // through, never blanked.
+        let custom = self.providers.ready().is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row.id.as_str() == org_id.as_str() && row.custom)
+        });
+        let served_endpoint = self.providers.ready().and_then(|rows| {
+            rows.iter()
+                .flat_map(|row| row.variants.iter())
+                .find(|variant| variant.id.as_str() == variant_id.as_str())
+                .and_then(|variant| variant.base_url.clone())
+        });
+        let base_url = if custom {
+            Some(draft.or(served_endpoint).unwrap_or_default())
+        } else {
+            draft
+        };
         let dialect = self.configure_api.clone();
         self.task = Some(cx.spawn(async move |this, cx| {
             let definition = if base_url.is_some() {
@@ -1643,36 +1742,6 @@ impl ProvidersPage {
                         page.probes.remove(&provider);
                         page.fail(error, cx);
                     }
-                }
-                cx.notify();
-            })
-            .ok();
-        }));
-    }
-
-    pub(super) fn remove(&mut self, provider: String, cx: &mut Context<Self>) {
-        let Some(engine) = self.state.read(cx).engine().cloned() else {
-            return;
-        };
-        self.task = Some(cx.spawn(async move |this, cx| {
-            let result = engine
-                .client()
-                .call(
-                    methods::REMOVE_PROVIDER_KEY,
-                    serde_json::json!({"providerId": provider}),
-                )
-                .await;
-            this.update(cx, |page, cx| {
-                match result {
-                    Ok(_) => {
-                        page.conceal_keys(cx);
-                        if let Some(input) = page.inputs.get(&provider) {
-                            input.update(cx, |input, cx| input.set_text("", cx));
-                        }
-                        crate::pickers::bump_provider_catalog(cx);
-                        page.load(cx);
-                    }
-                    Err(error) => page.fail(error.to_string(), cx),
                 }
                 cx.notify();
             })
