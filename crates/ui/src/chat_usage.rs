@@ -26,7 +26,7 @@ use crate::{
     motion,
     pickers::Pickers,
     state::{AppState, EngineHandle},
-    theme::Theme,
+    theme::{AccentColor, Theme},
     token_display::compact_tokens,
     watch_coordinator::WatchCoordinator,
 };
@@ -85,6 +85,12 @@ pub(crate) fn occupancy_of(usage: &ChatUsage) -> Occupancy {
 pub(crate) fn percent(fraction: f64) -> String {
     let value = format!("{:.1}", fraction * 100.0);
     format!("{}%", value.trim_end_matches(".0"))
+}
+
+/// Prefix marking an estimated occupancy count; measured provider reports print
+/// bare.
+fn estimated_mark(estimated: bool) -> &'static str {
+    if estimated { "≈" } else { "" }
 }
 
 /// The ring beside the branch chip. A click pins the card above the composer;
@@ -182,7 +188,7 @@ fn occupancy_ring(fraction: f32, theme: &Theme) -> AnyElement {
 /// a multi-segment stacked bar, followed by one row per context category.
 pub(crate) fn card_content(usage: &ChatUsage, theme: &Theme) -> Div {
     let occupancy = occupancy_of(usage);
-    let categories = context_categories(usage);
+    let categories = context_categories(usage, theme);
     div()
         .debug_selector(|| "chat-usage-card".into())
         .flex()
@@ -202,19 +208,6 @@ pub(crate) fn card_content(usage: &ChatUsage, theme: &Theme) -> Div {
                     .map(|category| category_row(category, theme)),
             ),
         )
-}
-
-/// Format an integer token count with thousands commas (`1,729`, `4,262`).
-pub(crate) fn comma_tokens(tokens: u64) -> String {
-    let digits = tokens.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, ch) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 fn estimate_utf16_tokens(text: &str) -> u64 {
@@ -307,35 +300,24 @@ pub(crate) struct ContextCategoryShare {
     pub(crate) color: Hsla,
 }
 
-pub(crate) fn category_color(key: &str) -> Hsla {
+/// Semantic hue for each context category — shared by the card's stacked bar
+/// and legend dots, the report's bar chart, and the report's section icons.
+/// Fixed hues come from [`AccentColor::primary`] and semantic tokens so the six
+/// categories stay distinct across light and dark appearances without bypassing
+/// [`Theme`].
+pub(crate) fn category_color(key: &str, theme: &Theme) -> Hsla {
     match key {
-        "system" => gpui::rgb(0x8b8b8b).into(),
-        "tools" => gpui::rgb(0xa78bfa).into(),
-        "rules" => gpui::rgb(0x34d399).into(),
-        "skills" => gpui::rgb(0xf5a524).into(),
-        "mcp" => gpui::rgb(0xf0427a).into(),
-        "conversation" => gpui::rgb(0xfb7a54).into(),
-        _ => gpui::rgb(0x9ca3af).into(),
+        "system" => theme.text_muted,
+        "tools" => AccentColor::Holt.primary(theme.appearance),
+        "rules" => theme.success,
+        "skills" => theme.warning,
+        "mcp" => AccentColor::Pink.primary(theme.appearance),
+        "conversation" => AccentColor::Orange.primary(theme.appearance),
+        _ => theme.text_faint,
     }
 }
 
-/// A token count in the card's own voice: the shared compact form with its
-/// scale suffix capitalized and one decimal kept (`1.9K`, `5.0K`,
-/// `186.0K`), matching the reference card.
-fn card_tokens(tokens: u64) -> String {
-    let compact = compact_tokens(tokens);
-    if tokens < 1_000 {
-        return compact;
-    }
-    let (number, suffix) = compact.split_at(compact.len() - 1);
-    format!(
-        "{number}{}{}",
-        if number.contains('.') { "" } else { ".0" },
-        suffix.to_uppercase()
-    )
-}
-
-pub(crate) fn context_categories(usage: &ChatUsage) -> Vec<ContextCategoryShare> {
+pub(crate) fn context_categories(usage: &ChatUsage, theme: &Theme) -> Vec<ContextCategoryShare> {
     use holt_proto::ChatContextEntryKind as Kind;
 
     let mut system_tokens = 0u64;
@@ -388,37 +370,37 @@ pub(crate) fn context_categories(usage: &ChatUsage) -> Vec<ContextCategoryShare>
             key: "system",
             label: t!("conversation_transcript.usage.category.system_prompt").into_owned(),
             tokens: system_tokens,
-            color: category_color("system"),
+            color: category_color("system", theme),
         },
         ContextCategoryShare {
             key: "tools",
             label: t!("conversation_transcript.usage.category.tool_definitions").into_owned(),
             tokens: tools_tokens,
-            color: category_color("tools"),
+            color: category_color("tools", theme),
         },
         ContextCategoryShare {
             key: "rules",
             label: t!("conversation_transcript.usage.category.rules").into_owned(),
             tokens: rules_tokens,
-            color: category_color("rules"),
+            color: category_color("rules", theme),
         },
         ContextCategoryShare {
             key: "skills",
             label: t!("conversation_transcript.usage.category.skills").into_owned(),
             tokens: skills_tokens,
-            color: category_color("skills"),
+            color: category_color("skills", theme),
         },
         ContextCategoryShare {
             key: "mcp",
             label: t!("conversation_transcript.usage.category.mcp").into_owned(),
             tokens: mcp_tokens,
-            color: category_color("mcp"),
+            color: category_color("mcp", theme),
         },
         ContextCategoryShare {
             key: "conversation",
             label: t!("conversation_transcript.usage.category.conversation").into_owned(),
             tokens: conversation_tokens,
-            color: category_color("conversation"),
+            color: category_color("conversation", theme),
         },
     ]
 }
@@ -435,17 +417,17 @@ fn card_occupancy_header(occupancy: &Occupancy, theme: &Theme) -> Div {
     };
     // The `≈` mark follows the frame's `estimated` flag exactly as the report
     // summary's does — a measured occupancy prints bare numbers.
-    let mark = if occupancy.estimated { "~" } else { "" };
+    let mark = estimated_mark(occupancy.estimated);
     let right = match occupancy.window.filter(|window| *window > 0) {
         Some(window) => t!(
             "conversation_transcript.usage.tokens_of_window",
-            tokens = format!("{mark}{}", card_tokens(occupancy.tokens)),
-            window = compact_tokens(window).to_uppercase()
+            tokens = format!("{mark}{}", compact_tokens(occupancy.tokens)),
+            window = compact_tokens(window)
         )
         .into_owned(),
         None => t!(
             "conversation_transcript.usage.tokens_only",
-            tokens = format!("{mark}{}", card_tokens(occupancy.tokens))
+            tokens = format!("{mark}{}", compact_tokens(occupancy.tokens))
         )
         .into_owned(),
     };
@@ -560,7 +542,7 @@ fn category_row(category: &ContextCategoryShare, theme: &Theme) -> gpui::Statefu
             div()
                 .flex_none()
                 .text_color(theme.text_muted)
-                .child(SharedString::from(card_tokens(category.tokens))),
+                .child(SharedString::from(compact_tokens(category.tokens))),
         )
 }
 
@@ -610,8 +592,8 @@ fn context_value(occupancy: &Occupancy) -> String {
 }
 
 fn used_value(occupancy: &Occupancy) -> String {
-    let tokens = comma_tokens(occupancy.tokens);
-    let mark = if occupancy.estimated { "≈" } else { "" };
+    let tokens = compact_tokens(occupancy.tokens);
+    let mark = estimated_mark(occupancy.estimated);
     match occupancy.window.filter(|window| *window > 0) {
         Some(window) => {
             let share = percent(occupancy.tokens as f64 / window as f64);
@@ -824,6 +806,22 @@ struct ReportSection {
     children: Vec<ReportItem>,
 }
 
+/// Shared layout parameters for expandable report row headers (top-level
+/// sections and nested items): both share height, radius, and slot geometry
+/// while keeping fill, icon treatment, and title weight distinct for hierarchy.
+struct ContextRowHeader<'a> {
+    id: &'a str,
+    expanded: bool,
+    icon: &'static str,
+    icon_color: Hsla,
+    icon_size: f32,
+    title: &'a str,
+    title_medium: bool,
+    count: Option<usize>,
+    tokens: &'a str,
+    section: bool,
+}
+
 /// The right-pane report. It owns only view state; the engine snapshot stays
 /// immutable between model requests, so streaming transcript notifications do
 /// not re-render kilobytes of expanded prompt and tool text. Occupancy and
@@ -1032,7 +1030,7 @@ impl ContextUsagePanel {
                     sections.push(ReportSection {
                         id: entry.id.clone(),
                         icon: crate::icons::SYSTEM_PROMPT,
-                        icon_color: theme.text_muted,
+                        icon_color: category_color("system", theme),
                         title: t!("conversation_transcript.usage.report.system_prompt")
                             .into_owned(),
                         count: None,
@@ -1066,7 +1064,7 @@ impl ContextUsagePanel {
                     sections.push(ReportSection {
                         id: entry.id.clone(),
                         icon: crate::icons::WRENCH,
-                        icon_color: category_color("tools"),
+                        icon_color: category_color("tools", theme),
                         title: t!("conversation_transcript.usage.report.tool_definitions_label")
                             .into_owned(),
                         count: Some(entry.children.len()),
@@ -1102,7 +1100,7 @@ impl ContextUsagePanel {
                     sections.push(ReportSection {
                         id: entry.id.clone(),
                         icon: crate::icons::CUBE,
-                        icon_color: category_color("skills"),
+                        icon_color: category_color("skills", theme),
                         title: t!("conversation_transcript.usage.report.skills_label").into_owned(),
                         count: Some(entry.children.len()),
                         estimated_tokens: entry.estimated_tokens,
@@ -1145,7 +1143,7 @@ impl ContextUsagePanel {
                     sections.push(ReportSection {
                         id: entry.id.clone(),
                         icon: crate::icons::WIDGET,
-                        icon_color: category_color("mcp"),
+                        icon_color: category_color("mcp", theme),
                         title: Self::entry_title(entry),
                         count: Some(entry.children.len()),
                         estimated_tokens: entry.estimated_tokens,
@@ -1241,7 +1239,7 @@ impl ContextUsagePanel {
             let rules_section = ReportSection {
                 id: "rules".into(),
                 icon: crate::icons::LIST,
-                icon_color: category_color("rules"),
+                icon_color: category_color("rules", theme),
                 title: t!("conversation_transcript.usage.report.rules_label").into_owned(),
                 count: Some(total_rule_files),
                 estimated_tokens: rules_tokens,
@@ -1325,7 +1323,7 @@ impl ContextUsagePanel {
             sections.push(ReportSection {
                 id: "conversation".into(),
                 icon: crate::icons::CHAT_ROUND_LINE,
-                icon_color: category_color("conversation"),
+                icon_color: category_color("conversation", theme),
                 title: t!("conversation_transcript.usage.report.conversation_label").into_owned(),
                 count: Some(total_records),
                 estimated_tokens: conversation_tokens,
@@ -1361,31 +1359,38 @@ impl ContextUsagePanel {
         }
     }
 
-    fn render_item(&self, item: &ReportItem, theme: &Theme, cx: &mut Context<Self>) -> Div {
-        let expanded = self.expanded.contains(&item.id);
-        let id = item.id.clone();
-        let selector_id = item.id.clone();
-        let title = item.title.clone();
-        let count = item.count;
-        let tokens = format!("~{}", comma_tokens(item.estimated_tokens));
-        let caret = if expanded {
+    fn context_row_header(
+        row: ContextRowHeader<'_>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let id = row.id.to_string();
+        let selector_id = id.clone();
+        let caret = if row.expanded {
             crate::icons::CARET_DOWN
         } else {
             crate::icons::CARET_RIGHT
         };
-        let header = div()
-            .id(SharedString::from(format!("context-entry-{}", item.id)))
+        let mut header = div()
+            .id(SharedString::from(format!("context-entry-{id}")))
             .debug_selector(move || format!("context-entry-{selector_id}"))
-            .h(px(34.0))
+            .h(px(36.0))
             .w_full()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(8.0))
             .px(px(10.0))
-            .rounded(px(5.0))
-            .cursor_pointer()
-            .hover(|style| style.bg(theme.ink(0.045)))
+            .rounded(px(Theme::CONTROL_RADIUS))
+            .cursor_pointer();
+        if row.section {
+            header = header
+                .bg(theme.ink(0.055))
+                .hover(|style| style.bg(theme.ink(0.085)));
+        } else {
+            header = header.hover(|style| style.bg(theme.ink(0.045)));
+        }
+        header
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.expanded.insert(id.clone()) {
                     this.expanded.remove(&id);
@@ -1413,9 +1418,9 @@ impl ContextUsagePanel {
                     .items_center()
                     .justify_center()
                     .child(
-                        crate::icons::icon(item.icon)
-                            .size(px(13.5))
-                            .text_color(theme.text_muted),
+                        crate::icons::icon(row.icon)
+                            .size(px(row.icon_size))
+                            .text_color(row.icon_color),
                     ),
             )
             .child(
@@ -1431,10 +1436,13 @@ impl ContextUsagePanel {
                             .min_w_0()
                             .truncate()
                             .text_size(crate::typography::ui_rems(14.0))
+                            .when(row.title_medium, |el| {
+                                el.font_weight(gpui::FontWeight::MEDIUM)
+                            })
                             .text_color(theme.text)
-                            .child(SharedString::from(title)),
+                            .child(SharedString::from(row.title.to_string())),
                     )
-                    .children(count.map(|count| {
+                    .children(row.count.map(|count| {
                         div()
                             .flex_none()
                             .text_size(crate::typography::ui_rems(14.0))
@@ -1447,8 +1455,29 @@ impl ContextUsagePanel {
                     .flex_none()
                     .text_size(crate::typography::ui_rems(14.0))
                     .text_color(theme.text_muted)
-                    .child(SharedString::from(tokens)),
-            );
+                    .child(SharedString::from(row.tokens.to_string())),
+            )
+    }
+
+    fn render_item(&self, item: &ReportItem, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let expanded = self.expanded.contains(&item.id);
+        let tokens = format!("~{}", compact_tokens(item.estimated_tokens));
+        let header = Self::context_row_header(
+            ContextRowHeader {
+                id: &item.id,
+                expanded,
+                icon: item.icon,
+                icon_color: theme.text_muted,
+                icon_size: 13.5,
+                title: &item.title,
+                title_medium: false,
+                count: item.count,
+                tokens: &tokens,
+                section: false,
+            },
+            theme,
+            cx,
+        );
         let mut row = div().w_full().flex().flex_col().child(header);
         if expanded && !item.content.is_empty() {
             let content_id = item.id.clone();
@@ -1460,7 +1489,7 @@ impl ContextUsagePanel {
                     .mb(px(6.0))
                     .px(px(12.0))
                     .py(px(10.0))
-                    .rounded(px(6.0))
+                    .rounded(px(Theme::CONTROL_RADIUS))
                     .bg(theme.ink(0.035))
                     .border_1()
                     .border_color(theme.border)
@@ -1497,94 +1526,23 @@ impl ContextUsagePanel {
         cx: &mut Context<Self>,
     ) -> Div {
         let expanded = self.expanded.contains(&section.id);
-        let id = section.id.clone();
-        let selector_id = section.id.clone();
-        let title = section.title.clone();
-        let count = section.count;
-        let tokens = format!("~{}", comma_tokens(section.estimated_tokens));
-        let caret = if expanded {
-            crate::icons::CARET_DOWN
-        } else {
-            crate::icons::CARET_RIGHT
-        };
-        let header = div()
-            .id(SharedString::from(format!("context-entry-{}", section.id)))
-            .debug_selector(move || format!("context-entry-{selector_id}"))
-            .h(px(36.0))
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(10.0))
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .bg(theme.ink(0.055))
-            .hover(|style| style.bg(theme.ink(0.085)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.expanded.insert(id.clone()) {
-                    this.expanded.remove(&id);
-                }
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(12.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        crate::icons::icon(caret)
-                            .size(px(8.5))
-                            .text_color(theme.text_muted),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(16.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        crate::icons::icon(section.icon)
-                            .size(px(14.0))
-                            .text_color(section.icon_color),
-                    ),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .flex_row()
-                    .items_baseline()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(crate::typography::ui_rems(14.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text)
-                            .child(SharedString::from(title)),
-                    )
-                    .children(count.map(|count| {
-                        div()
-                            .flex_none()
-                            .text_size(crate::typography::ui_rems(14.0))
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(count.to_string()))
-                    })),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(crate::typography::ui_rems(14.0))
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(tokens)),
-            );
+        let tokens = format!("~{}", compact_tokens(section.estimated_tokens));
+        let header = Self::context_row_header(
+            ContextRowHeader {
+                id: &section.id,
+                expanded,
+                icon: section.icon,
+                icon_color: section.icon_color,
+                icon_size: 14.0,
+                title: &section.title,
+                title_medium: true,
+                count: section.count,
+                tokens: &tokens,
+                section: true,
+            },
+            theme,
+            cx,
+        );
 
         let mut block = div().w_full().flex().flex_col().child(header);
         if expanded {
@@ -1610,7 +1568,7 @@ impl ContextUsagePanel {
                     .mb(px(6.0))
                     .px(px(12.0))
                     .py(px(10.0))
-                    .rounded(px(6.0))
+                    .rounded(px(Theme::CONTROL_RADIUS))
                     .bg(theme.ink(0.035))
                     .border_1()
                     .border_color(theme.border)
@@ -1648,15 +1606,18 @@ impl ContextUsagePanel {
         snapshot: &Arc<holt_proto::ChatContextSnapshot>,
         theme: &Theme,
     ) -> impl IntoElement {
-        let categories = context_categories(&ChatUsage {
-            context: Some(Arc::clone(snapshot)),
-            occupancy: holt_proto::ChatOccupancy {
-                tokens: self.occupancy.tokens,
-                context_window: self.occupancy.window,
-                estimated: self.occupancy.estimated,
+        let categories = context_categories(
+            &ChatUsage {
+                context: Some(Arc::clone(snapshot)),
+                occupancy: holt_proto::ChatOccupancy {
+                    tokens: self.occupancy.tokens,
+                    context_window: self.occupancy.window,
+                    estimated: self.occupancy.estimated,
+                },
+                ..ChatUsage::default()
             },
-            ..ChatUsage::default()
-        });
+            theme,
+        );
         let bars = category_bars(&categories);
         let model = if snapshot.model.is_empty() {
             "—".to_string()
@@ -2052,13 +2013,27 @@ mod tests {
     }
 
     #[test]
-    fn card_counts_keep_one_decimal_and_an_uppercase_suffix() {
-        assert_eq!(card_tokens(0), "0");
-        assert_eq!(card_tokens(999), "999");
-        assert_eq!(card_tokens(1_900), "1.9K");
-        assert_eq!(card_tokens(5_000), "5.0K");
-        assert_eq!(card_tokens(186_000), "186.0K");
-        assert_eq!(card_tokens(1_500_000), "1.5M");
+    fn estimated_mark_prefixes_estimated_occupancy_only() {
+        assert_eq!(estimated_mark(true), "≈");
+        assert_eq!(estimated_mark(false), "");
+    }
+
+    #[test]
+    fn category_colors_stay_distinct_and_follow_appearance() {
+        let keys = ["system", "tools", "rules", "skills", "mcp", "conversation"];
+        for theme in [Theme::dark(), Theme::light()] {
+            let colors: Vec<Hsla> = keys.iter().map(|key| category_color(key, &theme)).collect();
+            for (i, left) in colors.iter().enumerate() {
+                for right in &colors[i + 1..] {
+                    assert_ne!(left, right);
+                }
+            }
+            assert_eq!(category_color("other", &theme), theme.text_faint);
+        }
+        assert_ne!(
+            category_color("tools", &Theme::dark()),
+            category_color("tools", &Theme::light())
+        );
     }
 
     /// The ring and the card both paint, at the geometry the bars claim:
@@ -2400,12 +2375,12 @@ mod tests {
             estimated: false,
         };
         assert_eq!(context_value(&measured), compact_tokens(272_000));
-        assert_eq!(used_value(&measured), "18,164 · 6.7%");
+        assert_eq!(used_value(&measured), "18.2k · 6.7%");
         let estimated = Occupancy {
             estimated: true,
             ..measured
         };
-        assert_eq!(used_value(&estimated), "≈18,164 · ≈6.7%");
+        assert_eq!(used_value(&estimated), "≈18.2k · ≈6.7%");
         let unknown = Occupancy {
             window: None,
             ..measured
@@ -2416,11 +2391,12 @@ mod tests {
                 .trim_start_matches('·')
                 .trim()
         );
-        assert_eq!(used_value(&unknown), "18,164");
+        assert_eq!(used_value(&unknown), "18.2k");
     }
 
     #[test]
     fn the_bars_share_a_rounded_token_axis() {
+        let theme = Theme::default();
         let categories = [
             ("system", "System prompt", 25),
             ("tools", "Tool definitions", 0),
@@ -2430,7 +2406,7 @@ mod tests {
             key,
             label: label.into(),
             tokens,
-            color: category_color(key),
+            color: category_color(key, &theme),
         });
         let bars = category_bars(&categories);
         assert_eq!(bars.len(), 2);
@@ -2442,16 +2418,6 @@ mod tests {
         assert_eq!(chart_ceiling(93_000), 100_000);
         assert_eq!(chart_ceiling(18_000), 20_000);
         assert_eq!(chart_ceiling(0), 1);
-    }
-
-    #[test]
-    fn comma_tokens_inserts_thousands_separators() {
-        assert_eq!(comma_tokens(0), "0");
-        assert_eq!(comma_tokens(71), "71");
-        assert_eq!(comma_tokens(564), "564");
-        assert_eq!(comma_tokens(1_729), "1,729");
-        assert_eq!(comma_tokens(80_312), "80,312");
-        assert_eq!(comma_tokens(1_234_567), "1,234,567");
     }
 
     #[test]
