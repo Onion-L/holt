@@ -548,7 +548,7 @@ pub(super) fn record_form_dialog(
                                         .rounded(px(Theme::CONTROL_RADIUS))
                                         .border_1()
                                         .border_color(theme.border)
-                                        .bg(theme.surface_dialog)
+                                        .bg(theme.input_glass_bg())
                                         .overflow_y_scroll()
                                         .occlude()
                                         .child(input)
@@ -557,12 +557,11 @@ pub(super) fn record_form_dialog(
                         )
                 }),
         )
-        .children(form.error.clone().map(|message| {
-            div()
-                .text_size(crate::typography::ui_rems(11.0))
-                .text_color(theme.danger_muted.opacity(0.9))
-                .child(SharedString::from(message))
-        }))
+        .children(
+            form.error
+                .clone()
+                .map(|message| widgets::error_strip(theme, message).mt(px(0.0))),
+        )
         .child(
             div()
                 .flex()
@@ -802,12 +801,12 @@ pub(super) fn fetch_models_dialog(
         card = card.child(fetch_bulk_bar(theme, dialog, cx));
     }
     card = card
-        .children(dialog.error.clone().map(|message| {
-            div()
-                .text_size(crate::typography::ui_rems(11.0))
-                .text_color(theme.danger_muted.opacity(0.9))
-                .child(SharedString::from(message))
-        }))
+        .children(
+            dialog
+                .error
+                .clone()
+                .map(|message| widgets::error_strip(theme, message).mt(px(0.0))),
+        )
         .child(
             div()
                 .flex()
@@ -921,7 +920,7 @@ fn cell_input(theme: &Theme, input: Entity<ComposerInput>) -> gpui::Div {
         .px(px(6.0))
         .flex()
         .items_center()
-        .rounded(px(6.0))
+        .rounded(px(Theme::CONTROL_RADIUS))
         .border_1()
         .border_color(theme.border)
         .bg(theme.input_glass_bg())
@@ -946,7 +945,7 @@ fn level_chip(
         .px(px(4.0))
         .flex()
         .items_center()
-        .rounded(px(5.0))
+        .rounded(px(Theme::CONTROL_RADIUS))
         .border_1()
         .text_size(crate::typography::ui_rems(10.0))
         .child(SharedString::from(label.to_string()));
@@ -1006,7 +1005,7 @@ fn fetch_tag(theme: &Theme, text: Cow<'static, str>, kind: FetchTag) -> AnyEleme
         .px(px(5.0))
         .flex()
         .items_center()
-        .rounded(px(5.0))
+        .rounded(px(Theme::CONTROL_RADIUS))
         .border_1()
         .text_size(crate::typography::ui_rems(10.0))
         .child(SharedString::from(text));
@@ -2198,10 +2197,8 @@ impl ProvidersPage {
         inputs.insert(
             "advanced".to_string(),
             cx.new(|cx| {
-                let mut input = ComposerInput::new(
-                    "{ \"thinkingLevelMap\": …, \"compat\": … } — optional JSON",
-                    cx,
-                );
+                let mut input =
+                    ComposerInput::new("{ \"thinkingLevelMap\": …, \"compat\": … }", cx);
                 if !advanced.is_empty() {
                     let text = serde_json::to_string_pretty(&advanced).unwrap_or_default();
                     input.set_text(text, cx);
@@ -2401,6 +2398,8 @@ impl ProvidersPage {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::settings::providers::test_support::*;
 

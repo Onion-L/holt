@@ -103,9 +103,10 @@ pub(super) fn variant_selector(
             .text_size(crate::typography::ui_rems(11.5))
             .child(SharedString::from(variant.name.clone()));
         pill = if selected {
-            pill.border_color(theme.border_strong)
-                .bg(crate::theme::ink(0.05))
-                .text_color(theme.text)
+            pill.border_color(theme.accent)
+                .bg(theme.accent_wash)
+                .text_color(theme.accent)
+                .font_weight(gpui::FontWeight::MEDIUM)
         } else {
             pill.border_color(theme.border)
                 .text_color(theme.text_muted)
@@ -196,12 +197,7 @@ pub(super) fn provider_configure_dialog(
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .child(
-                    div()
-                        .text_size(crate::typography::ui_rems(17.0))
-                        .text_color(theme.text)
-                        .child(SharedString::from(provider.name.clone())),
-                )
+                .child(popover::dialog_title(theme, &provider.name))
                 .child(popover::dialog_body(
                     theme,
                     t!("settings_providers_usage.providers.configure_subtitle"),
@@ -212,17 +208,7 @@ pub(super) fn provider_configure_dialog(
 
     // The grouped form card: label left, the value (or its control) right.
     let form_row = |label: AnyElement, value: AnyElement, first: bool, theme: &Theme| {
-        div()
-            .w_full()
-            .min_h(px(60.0))
-            .px(px(24.0))
-            .py(px(12.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(16.0))
-            .when(!first, |row| row.border_t_1())
-            .border_color(theme.border)
+        grouped_form_row(theme, first)
             .child(label)
             .child(div().flex_1())
             .child(value)
@@ -260,17 +246,9 @@ pub(super) fn provider_configure_dialog(
                     .into_any_element()
             }))
             .child(
-                div()
+                widgets::quiet_text_button(theme)
                     .id(("test-provider", index))
                     .debug_selector(|| "test-provider".into())
-                    .h(px(28.0))
-                    .px(px(10.0))
-                    .flex()
-                    .items_center()
-                    .rounded(px(Theme::CONTROL_RADIUS))
-                    .cursor_pointer()
-                    .text_size(crate::typography::ui_rems(12.5))
-                    .text_color(theme.text_muted)
                     .hover(|el| el.bg(crate::theme::ink(0.06)).text_color(theme.text))
                     .on_click(cx.listener(move |page, _, _, cx| page.probe(probe_id.clone(), cx)))
                     .child(t!("settings_providers_usage.providers.test")),
@@ -362,7 +340,7 @@ pub(super) fn provider_configure_dialog(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(5.0))
+                    .rounded(px(Theme::CONTROL_RADIUS))
                     .cursor_pointer()
                     .text_color(theme.text_muted)
                     .hover(|el| el.bg(crate::theme::ink(0.06)).text_color(theme.text));
@@ -517,20 +495,36 @@ pub(super) fn provider_configure_dialog(
         .into_any_element()
 }
 
-/// One row of the Models menu: a checkbox, the label, and — for a
-/// user-owned row — edit and delete. Checking hides or unhides; the menu
-/// stays open.
-fn model_check_row(
+/// One Models-menu row's inputs: the slot and ids the element ids key off,
+/// the display label, whether the model is in the picker (`checked`) or
+/// hidden, and whether it is user-owned (edit and delete show).
+struct ModelCheckRow<'a> {
     index: usize,
-    raw_id: &str,
-    label: &str,
+    raw_id: &'a str,
+    label: &'a str,
     checked: bool,
     provider: String,
     model_id: String,
     custom: bool,
+}
+
+/// One row of the Models menu: a checkbox, the label, and — for a
+/// user-owned row — edit and delete. Checking hides or unhides; the menu
+/// stays open.
+fn model_check_row(
+    row: ModelCheckRow,
     theme: &Theme,
     cx: &mut Context<ProvidersPage>,
 ) -> AnyElement {
+    let ModelCheckRow {
+        index,
+        raw_id,
+        label,
+        checked,
+        provider,
+        model_id,
+        custom,
+    } = row;
     let state = if checked {
         widgets::CheckboxState::Checked
     } else {
@@ -634,13 +628,15 @@ fn models_menu_rows(
             for model in list {
                 let raw = model.id.strip_prefix(&prefix).unwrap_or(&model.id);
                 rows.push(model_check_row(
-                    index,
-                    raw,
-                    &model.label,
-                    true,
-                    variant_id.to_string(),
-                    model.id.clone(),
-                    model.custom,
+                    ModelCheckRow {
+                        index,
+                        raw_id: raw,
+                        label: &model.label,
+                        checked: true,
+                        provider: variant_id.to_string(),
+                        model_id: model.id.clone(),
+                        custom: model.custom,
+                    },
                     theme,
                     cx,
                 ));
@@ -665,13 +661,15 @@ fn models_menu_rows(
             let raw = model.id.strip_prefix(&prefix).unwrap_or(&model.id);
             let label = model.label.clone().unwrap_or_else(|| raw.to_string());
             rows.push(model_check_row(
-                index,
-                raw,
-                &label,
-                false,
-                variant_id.to_string(),
-                model.id.clone(),
-                false,
+                ModelCheckRow {
+                    index,
+                    raw_id: raw,
+                    label: &label,
+                    checked: false,
+                    provider: variant_id.to_string(),
+                    model_id: model.id.clone(),
+                    custom: false,
+                },
                 theme,
                 cx,
             ));
@@ -898,18 +896,11 @@ pub(super) fn reset_catalog_link(
     } else {
         theme.text_muted
     };
-    div()
+    widgets::quiet_text_button(theme)
         .id(("reset-provider", index))
         .debug_selector(move || format!("reset-provider-{index}"))
         .flex_none()
-        .h(px(28.0))
-        .px(px(8.0))
-        .flex()
-        .items_center()
         .gap(px(6.0))
-        .rounded(px(6.0))
-        .cursor_pointer()
-        .text_size(crate::typography::ui_rems(12.5))
         .text_color(tone)
         .hover(|style| style.bg(crate::theme::ink(0.06)))
         .on_click(cx.listener(move |page, _, _, cx| page.arm_or_reset(reset_provider.clone(), cx)))

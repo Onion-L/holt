@@ -264,24 +264,13 @@ pub(super) fn manual_tab(
             .clone();
         bordered_input(theme, input).w_full().into_any_element()
     };
-    let row = |key: &'static str, label: Cow<'static, str>, control: AnyElement| {
-        div()
-            .w_full()
-            .min_h(px(56.0))
-            .px(px(14.0))
-            .py(px(10.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(16.0))
-            .border_b_1()
-            .border_color(theme.border)
+    let row = |key: &'static str, label: Cow<'static, str>, control: AnyElement, first: bool| {
+        grouped_form_row(theme, first)
             .child(
                 widgets::field_label(theme, label)
                     .debug_selector(move || format!("new-provider-{key}-label"))
                     .w(px(138.0))
-                    .flex_none()
-                    .text_color(theme.text_muted),
+                    .flex_none(),
             )
             .child(
                 div()
@@ -291,6 +280,47 @@ pub(super) fn manual_tab(
                     .child(control),
             )
     };
+    let logo_control = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .child(
+            action_button(theme)
+                .flex_none()
+                .id("choose-new-provider-logo")
+                .debug_selector(|| "choose-new-provider-logo".into())
+                .hover(move |style| widgets::ghost_hover(theme, style))
+                .on_click(cx.listener(|page, _, _, cx| page.pick_new_provider_logo(cx)))
+                .child(t!(
+                    "settings_providers_usage.providers.add_dialog.choose_image"
+                )),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(crate::typography::ui_rems(widgets::ROW_DESCRIPTION_SIZE))
+                .text_color(theme.text_muted)
+                .child(logo_name.clone().unwrap_or_else(|| {
+                    t!("settings_providers_usage.providers.add_dialog.logo_hint").into()
+                })),
+        )
+        .children(logo_name.map(|_| {
+            widgets::ghost_action(theme)
+                .flex_none()
+                .id("clear-new-provider-logo")
+                .debug_selector(|| "clear-new-provider-logo".into())
+                .hover(move |style| widgets::ghost_hover(theme, style))
+                .on_click(cx.listener(|page, _, _, cx| {
+                    page.new_provider_logo = None;
+                    cx.notify();
+                }))
+                .child(t!("settings_providers_usage.providers.add_dialog.clear"))
+        }))
+        .into_any_element();
     let group = div()
         .id("add-provider-details")
         .debug_selector(|| "add-provider-details".into())
@@ -306,97 +336,38 @@ pub(super) fn manual_tab(
             "id",
             t!("settings_providers_usage.providers.add_dialog.field_provider_id"),
             input_control("id"),
+            true,
         ))
         .child(row(
             "name",
             t!("settings_providers_usage.providers.add_dialog.field_display_name"),
             input_control("name"),
+            false,
         ))
         .child(row(
             "baseUrl",
             t!("settings_providers_usage.providers.add_dialog.field_base_url"),
             input_control("baseUrl"),
+            false,
         ))
         .child(row(
             "defaultApi",
             t!("settings_providers_usage.providers.add_dialog.field_default_api"),
             api_dropdown,
+            false,
         ))
         .child(row(
             "apiKey",
             t!("settings_providers_usage.providers.add_dialog.field_api_key"),
             input_control("apiKey"),
+            false,
         ))
-        .child(
-            div()
-                .w_full()
-                .min_h(px(62.0))
-                .px(px(14.0))
-                .py(px(10.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(16.0))
-                .child(
-                    widgets::field_label(
-                        theme,
-                        t!("settings_providers_usage.providers.add_dialog.logo_optional"),
-                    )
-                    .debug_selector(|| "new-provider-logo-label".into())
-                    .w(px(138.0))
-                    .flex_none()
-                    .text_color(theme.text_muted),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "new-provider-logo-control".into())
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(
-                            action_button(theme)
-                                .flex_none()
-                                .id("choose-new-provider-logo")
-                                .debug_selector(|| "choose-new-provider-logo".into())
-                                .hover(move |style| widgets::ghost_hover(theme, style))
-                                .on_click(
-                                    cx.listener(|page, _, _, cx| page.pick_new_provider_logo(cx)),
-                                )
-                                .child(t!(
-                                    "settings_providers_usage.providers.add_dialog.choose_image"
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(crate::typography::ui_rems(
-                                    widgets::ROW_DESCRIPTION_SIZE,
-                                ))
-                                .text_color(theme.text_muted)
-                                .child(logo_name.clone().unwrap_or_else(|| {
-                                    t!("settings_providers_usage.providers.add_dialog.logo_hint")
-                                        .into()
-                                })),
-                        )
-                        .children(logo_name.map(|_| {
-                            widgets::ghost_action(theme)
-                                .flex_none()
-                                .id("clear-new-provider-logo")
-                                .debug_selector(|| "clear-new-provider-logo".into())
-                                .hover(move |style| widgets::ghost_hover(theme, style))
-                                .on_click(cx.listener(|page, _, _, cx| {
-                                    page.new_provider_logo = None;
-                                    cx.notify();
-                                }))
-                                .child(t!("settings_providers_usage.providers.add_dialog.clear"))
-                        })),
-                ),
-        );
+        .child(row(
+            "logo",
+            t!("settings_providers_usage.providers.add_dialog.logo_optional"),
+            logo_control,
+            false,
+        ));
     div()
         .w_full()
         .flex()

@@ -10,7 +10,6 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    sync::Arc,
 };
 
 use gpui::{
@@ -391,17 +390,9 @@ fn provider_row(
                 // Configure: a quiet text button that opens the dialog.
                 .child({
                     let configure_id = configure_id.clone();
-                    div()
+                    widgets::quiet_text_button(theme)
                         .id(("configure-provider", index))
                         .debug_selector(move || format!("configure-provider-{index}"))
-                        .h(px(26.0))
-                        .px(px(8.0))
-                        .flex()
-                        .items_center()
-                        .rounded(px(Theme::CONTROL_RADIUS))
-                        .cursor_pointer()
-                        .text_size(crate::typography::ui_rems(12.5))
-                        .text_color(theme.text_muted)
                         .hover(|el| el.bg(crate::theme::ink(0.06)).text_color(theme.text))
                         .on_click(
                             cx.listener(move |page, _, _, cx| page.configure(&configure_id, cx)),
@@ -416,7 +407,7 @@ fn provider_row(
                     div()
                         .id(("delete-provider", index))
                         .debug_selector(move || format!("delete-provider-{index}"))
-                        .size(px(26.0))
+                        .size(px(28.0))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -722,7 +713,6 @@ impl Render for ProvidersPage {
                 // footer rule runs edge to edge (reference layout).
                 .p(px(0.0))
                 .gap(px(0.0))
-                .rounded(px(18.0))
                 .bg(theme.surface_overlay)
                 .on_mouse_down_out(cx.listener(|page, _, _, cx| {
                     // A press inside a dialog stacked ABOVE this card, or on
@@ -888,6 +878,23 @@ fn action_button(theme: &Theme) -> gpui::Div {
         .text_size(crate::typography::ui_rems(12.0))
         .text_color(theme.text)
         .cursor_pointer()
+}
+
+/// One row inside a provider dialog's grouped form card (`min-h-[60px] px-6
+/// py-3`), separated from the row above by a top hairline on every row after
+/// the first. Callers lay out their own label/control columns inside it.
+fn grouped_form_row(theme: &Theme, first: bool) -> gpui::Div {
+    div()
+        .w_full()
+        .min_h(px(60.0))
+        .px(px(24.0))
+        .py(px(12.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(16.0))
+        .when(!first, |row| row.border_t_1())
+        .border_color(theme.border)
 }
 
 impl Drop for ProvidersPage {
