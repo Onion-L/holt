@@ -3,7 +3,6 @@
 //! the card is a Turn result with its own fold geometry (see `row_outer_pads`).
 
 use super::*;
-use crate::file_icons::FileIcon;
 
 /// Files a Turn card lists before "Show more".
 const TURN_CARD_VISIBLE_FILES: usize = 8;
@@ -18,7 +17,8 @@ impl Transcript {
     /// default), which is capped at [`TURN_CARD_VISIBLE_FILES`] rows until
     /// "Show more". A row
     /// click opens the read-only review for that file; hovering a live
-    /// file reveals Open — deleted files offer Review only.
+    /// file reveals Open — deleted files offer Review only. The row shows
+    /// the file-type icon and the file name; the full path is the tooltip.
     pub(super) fn render_turn_change_card(
         &mut self,
         row_id: &SharedString,
@@ -67,7 +67,7 @@ impl Transcript {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .when(change_set.additions > 0, |el| {
                 el.child(turn_change_count(change_set.additions, true, undone, theme))
             })
@@ -102,14 +102,14 @@ impl Transcript {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .child(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_size(crate::typography::ui_rems(15.0))
+                    .text_size(crate::typography::ui_rems(13.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .line_height(px(20.0))
+                    .line_height(px(18.0))
                     .text_color(theme.text)
                     .child(if count == 1 {
                         t!(
@@ -140,11 +140,11 @@ impl Transcript {
             .id("turn-change-restore")
             .debug_selector(|| "turn-card-restore".to_string())
             .flex_none()
-            .h(px(30.0))
-            .px(px(10.0))
+            .h(px(26.0))
+            .px(px(8.0))
             .flex()
             .items_center()
-            .rounded(px(8.0))
+            .rounded(px(6.0))
             .text_size(crate::typography::ui_rems(12.5))
             .text_color(theme.text_muted)
             .cursor_pointer()
@@ -163,15 +163,14 @@ impl Transcript {
             .id("turn-change-review")
             .debug_selector(|| "turn-card-review".to_string())
             .flex_none()
-            .h(px(30.0))
-            .px(px(12.0))
+            .h(px(26.0))
+            .px(px(10.0))
             .flex()
             .items_center()
-            .rounded(px(8.0))
+            .rounded(px(6.0))
             .border_1()
-            .border_color(theme.hairline(0.14))
+            .border_color(theme.border_strong)
             .text_size(crate::typography::ui_rems(12.5))
-            .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(theme.text)
             .cursor_pointer()
             .hover(|el| el.bg(crate::theme::wash(0.06)))
@@ -197,9 +196,9 @@ impl Transcript {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.0))
-            .px(px(16.0))
-            .py(px(14.0))
+            .gap(px(8.0))
+            .px(px(12.0))
+            .h(px(36.0))
             .child(
                 crate::icons::icon(if open {
                     crate::icons::ALT_ARROW_DOWN
@@ -207,8 +206,8 @@ impl Transcript {
                     crate::icons::ALT_ARROW_RIGHT
                 })
                 .flex_none()
-                .size(px(12.0))
-                .text_color(theme.text_faint),
+                .size(px(10.0))
+                .text_color(theme.text_muted),
             )
             .child(title)
             .when(can_undo, |el| el.child(undo))
@@ -226,8 +225,8 @@ impl Transcript {
             let review_message = message_id.clone();
             let review_path = file.path.clone();
             let row_selector = review_path.clone();
+            let (file_label, path_tip) = turn_change_file_label(file);
             let group = SharedString::from(format!("turn-change-row-{}", file.path));
-            let icon = crate::file_icons::file_icon(&file.path);
             let open = (file.status != TurnFileChangeStatus::Deleted).then(|| {
                 let open_path = file.path.clone();
                 let open_selector = file.path.clone();
@@ -237,12 +236,16 @@ impl Transcript {
                         file.path
                     )))
                     .debug_selector(move || format!("turn-card-open-{open_selector}"))
-                    .flex_none()
+                    .absolute()
+                    .top(px(0.0))
+                    .right(gpui::relative(1.0))
+                    .mr(px(8.0))
                     .h(px(20.0))
                     .px(px(7.0))
                     .flex()
                     .items_center()
                     .rounded(px(5.0))
+                    .bg(theme.surface_raised)
                     .text_size(crate::typography::ui_rems(11.5))
                     .text_color(theme.text_muted)
                     .opacity(0.0)
@@ -265,15 +268,13 @@ impl Transcript {
                 .debug_selector(move || format!("turn-card-file-{row_selector}"))
                 .group(group)
                 .w_full()
-                .h(px(40.0))
-                .px(px(16.0))
+                .h(px(30.0))
+                .px(px(12.0))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .min_w_0()
-                .border_t_1()
-                .border_color(theme.hairline(0.08))
                 .cursor_pointer()
                 .hover(|el| el.bg(crate::theme::wash(0.04)))
                 .on_click(cx.listener(move |_, _, _, cx| {
@@ -283,10 +284,23 @@ impl Transcript {
                         path: Some(review_path.clone()),
                     });
                 }))
-                .child(turn_change_file_icon(icon, undone))
-                .child(turn_change_file_path(file, undone, theme))
-                .children(open)
-                .child(turn_change_file_counts(file, undone, theme))
+                .when_some(path_tip, |el, tip| {
+                    el.tooltip(move |_, cx| {
+                        cx.new(|_| crate::popover::TextTooltip(tip.clone())).into()
+                    })
+                })
+                .child(turn_change_file_icon(&file.path, undone))
+                .child(turn_change_file_name(&file_label, undone, theme))
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .h(px(20.0))
+                        .flex()
+                        .items_center()
+                        .child(turn_change_file_counts(file, undone, theme))
+                        .children(open),
+                )
         });
         let hidden = count - visible;
         let more = (open && count > TURN_CARD_VISIBLE_FILES).then(|| {
@@ -298,8 +312,6 @@ impl Transcript {
                 .px(px(12.0))
                 .flex()
                 .items_center()
-                .border_t_1()
-                .border_color(theme.hairline(0.08))
                 .text_size(crate::typography::ui_rems(12.0))
                 .text_color(theme.text_faint)
                 .cursor_pointer()
@@ -326,68 +338,58 @@ impl Transcript {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded(px(12.0))
+            .rounded(px(8.0))
+            .bg(theme.surface_raised)
             .border_1()
-            .border_color(theme.hairline(0.12))
+            .border_color(theme.border)
             .child(header)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .bg(theme.ink(0.02))
-                    .children(rows)
-                    .children(more),
-            );
+            .when(open, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children(rows)
+                        .children(more),
+                )
+            });
         div().py(px(4.0)).w_full().child(card).into_any_element()
     }
 }
 
-/// A row's file-type icon (`crate::file_icons`), drawn in its own colours
-/// through `img` at its 16px intrinsic size — faded once the Turn is undone,
-/// like the rest of the row. The icon says what the file is; what happened to
-/// it reads from the counts and the row (a deleted file offers no Open).
-fn turn_change_file_icon(icon: FileIcon, undone: bool) -> gpui::Img {
-    gpui::img(icon.asset)
+/// The file-type icon (`crate::file_icons`), at its 16px size. Faded once
+/// the Turn is undone.
+fn turn_change_file_icon(path: &str, undone: bool) -> gpui::Img {
+    gpui::img(crate::file_icons::file_icon(path).asset)
         .flex_none()
         .size(px(16.0))
         .when(undone, |el| el.opacity(0.45))
 }
 
-/// A Turn card row's path: a faint directory and the brighter file name
-/// (a rename leads with `old → `). The directory gives way first, so a
-/// long path keeps its file name readable.
-fn turn_change_file_path(file: &TurnFileChange, undone: bool, theme: &Theme) -> gpui::Div {
-    let (dir, name) = split_turn_path(&file.path);
-    let lead = match &file.old_path {
-        Some(old) => format!("{old} → {dir}"),
-        None => dir.to_string(),
+/// File name shown on the row, plus the full path when the name hides it
+/// (a directory, or a rename whose directories differ). A rename leads with
+/// `old → `.
+fn turn_change_file_label(file: &TurnFileChange) -> (SharedString, Option<SharedString>) {
+    let name = split_turn_path(&file.path).1;
+    let full = match &file.old_path {
+        Some(old) => format!("{old} → {}", file.path),
+        None => file.path.clone(),
     };
+    let label = match file.old_path.as_deref() {
+        Some(old) => format!("{} → {name}", split_turn_path(old).1),
+        None => name.to_string(),
+    };
+    let tip = (label != full).then(|| SharedString::from(full));
+    (SharedString::from(label), tip)
+}
+
+fn turn_change_file_name(label: &SharedString, undone: bool, theme: &Theme) -> gpui::Div {
     div()
         .min_w_0()
         .flex_1()
-        .flex()
-        .flex_row()
-        .overflow_hidden()
-        .font_family(theme.font_mono.clone())
-        .text_size(crate::typography::ui_rems(12.5))
-        .when(!lead.is_empty(), |el| {
-            el.child(
-                div()
-                    .min_w_0()
-                    .flex_shrink(1.0)
-                    .truncate()
-                    .text_color(theme.text_faint)
-                    .child(SharedString::from(lead)),
-            )
-        })
-        .child(
-            div()
-                .min_w_0()
-                .flex_shrink(0.01)
-                .truncate()
-                .text_color(if undone { theme.text_faint } else { theme.text })
-                .child(SharedString::from(name.to_string())),
-        )
+        .truncate()
+        .text_size(crate::typography::ui_rems(13.0))
+        .text_color(if undone { theme.text_faint } else { theme.text })
+        .child(label.clone())
 }
 
 /// A row's `+n −n`, right-aligned together. A binary entry shows `BIN` —
@@ -453,5 +455,41 @@ mod tests {
     fn turn_paths_split_into_directory_and_file_name() {
         assert_eq!(split_turn_path("src/ui/app.rs"), ("src/ui/", "app.rs"));
         assert_eq!(split_turn_path("Cargo.toml"), ("", "Cargo.toml"));
+    }
+
+    #[test]
+    fn turn_card_label_keeps_the_file_name_and_tips_the_full_path() {
+        let named = holt_proto::TurnFileChange {
+            path: "crates/ui/src/render.rs".into(),
+            old_path: None,
+            status: holt_proto::TurnFileChangeStatus::Modified,
+            additions: 1,
+            deletions: 0,
+            binary: false,
+        };
+        let (label, tip) = turn_change_file_label(&named);
+        assert_eq!(label.as_ref(), "render.rs");
+        assert_eq!(tip.as_deref(), Some("crates/ui/src/render.rs"));
+
+        let root = holt_proto::TurnFileChange {
+            path: "mod.rs".into(),
+            ..named.clone()
+        };
+        let (label, tip) = turn_change_file_label(&root);
+        assert_eq!(label.as_ref(), "mod.rs");
+        assert_eq!(tip, None);
+
+        let renamed = holt_proto::TurnFileChange {
+            path: "crates/ui/src/render.rs".into(),
+            old_path: Some("crates/ui/src/paint.rs".into()),
+            status: holt_proto::TurnFileChangeStatus::Renamed,
+            ..named
+        };
+        let (label, tip) = turn_change_file_label(&renamed);
+        assert_eq!(label.as_ref(), "paint.rs → render.rs");
+        assert_eq!(
+            tip.as_deref(),
+            Some("crates/ui/src/paint.rs → crates/ui/src/render.rs")
+        );
     }
 }
