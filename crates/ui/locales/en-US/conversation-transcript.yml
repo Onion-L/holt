@@ -153,8 +153,6 @@ conversation_transcript:
         en-US: "%{count} files changed"
     undo:
       en-US: Undo
-    review_changes:
-      en-US: Review changes
     show_more:
       en-US: "Show %{count} more"
     show_less:

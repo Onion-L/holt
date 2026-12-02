@@ -408,10 +408,9 @@ pub enum TranscriptEvent {
         title: String,
         frozen: bool,
     },
-    /// A Turn change card's Review affordance (ADR-turn-change-sets-and-review ticket 04): open —
-    /// or re-aim — the read-only review surface for that Turn. `path`
-    /// targets one file when a specific row was clicked; `None` (the card
-    /// header's Review) selects the Turn's first file.
+    /// A Turn change card row's Review affordance (ADR-turn-change-sets-and-review ticket 04):
+    /// open — or re-aim — the read-only review surface for that Turn. `path`
+    /// targets one file; `None` selects the Turn's first file.
     ReviewTurnChanges {
         chat_id: String,
         message_id: String,
@@ -2711,11 +2710,10 @@ mod tests {
         assert!(!Transcript::should_restick(50.0, 50.0));
     }
 
-    /// The card's Review/Open affordances (ticket 04): a file row emits the
-    /// review event for ITS path, the row's Open button emits the open event
-    /// without also firing the row's review (stop-propagation), the header's
-    /// Review picks no specific path, and a deleted file offers Review only —
-    /// no Open affordance exists to click.
+    /// The card's row affordances (ticket 04): a file row emits the review
+    /// event for ITS path, the row's Open button emits the open event without
+    /// also firing the row's review (stop-propagation), and a deleted file
+    /// offers Review only — no Open affordance exists to click.
     #[gpui::test]
     fn change_card_affordances_emit_review_and_open(cx: &mut gpui::TestAppContext) {
         use std::{cell::RefCell, rc::Rc};
@@ -2814,18 +2812,8 @@ mod tests {
             events.borrow()
         );
 
-        // The header's Review targets the Turn, not a specific file.
-        let header = cx.debug_bounds("turn-card-review").expect("header drawn");
-        cx.simulate_click(header.center(), Default::default());
-        assert!(
-            matches!(
-                events.borrow().last(),
-                Some(TranscriptEvent::ReviewTurnChanges { chat_id, message_id, path })
-                    if chat_id == "chat-1" && message_id == "m-1" && path.is_none()
-            ),
-            "{:?}",
-            events.borrow()
-        );
+        // The header has no separate Review button; file rows open the review.
+        assert!(cx.debug_bounds("turn-card-review").is_none());
     }
 
     /// The retry banner keeps the raw provider error behind Details and its
@@ -3210,10 +3198,7 @@ mod tests {
         cx.simulate_click(less.center(), Default::default());
         assert!(cx.debug_bounds("turn-card-file-f8.rs").is_none());
 
-        // The header folds the whole list; Review inside it does not.
-        let review = cx.debug_bounds("turn-card-review").expect("review drawn");
-        cx.simulate_click(review.center(), Default::default());
-        assert!(cx.debug_bounds("turn-card-file-f0.rs").is_some());
+        // The header folds the whole list.
         let toggle = cx.debug_bounds("turn-card-toggle").expect("toggle drawn");
         cx.simulate_click(toggle.center(), Default::default());
         assert!(cx.debug_bounds("turn-card-file-f0.rs").is_none());

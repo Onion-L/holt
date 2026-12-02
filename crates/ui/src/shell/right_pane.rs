@@ -558,8 +558,9 @@ impl Shell {
                     cx,
                 );
             }
-            // The Turn change card's Review affordance (ADR-turn-change-sets-and-review ticket 04):
-            // open (or re-aim) the read-only review surface for that Turn.
+            // A Turn change card's file-row Review affordance
+            // (ADR-turn-change-sets-and-review ticket 04): open (or re-aim)
+            // the read-only review surface for that file.
             TranscriptEvent::ReviewTurnChanges {
                 chat_id,
                 message_id,

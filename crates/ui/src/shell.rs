@@ -3388,8 +3388,8 @@ mod tests {
         assert!(cx.debug_bounds("chat-usage-card").is_some());
     }
 
-    /// The Turn review companion (ADR-turn-change-sets-and-review ticket 04): a card's Review opens
-    /// ONE read-only surface in the right pane and aims it at the Turn's
+    /// The Turn review companion (ADR-turn-change-sets-and-review ticket 04): a card's file row
+    /// opens ONE read-only surface in the right pane and aims it at the Turn's
     /// file; a second selection re-aims that same surface rather than
     /// stacking tabs; a closed review is recreated by the next selection.
     #[gpui::test]
@@ -3471,7 +3471,7 @@ mod tests {
                 assert_eq!(
                     aimed_path(shell, first, cx).as_deref(),
                     Some("a.rs"),
-                    "the header's Review aims the Turn's first file"
+                    "an unscoped review aims the Turn's first file"
                 );
 
                 // A row's Review re-aims the SAME companion: one surface,

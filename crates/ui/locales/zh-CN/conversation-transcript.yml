@@ -153,8 +153,6 @@ conversation_transcript:
         zh-CN: "%{count} 个文件变更"
     undo:
       zh-CN: 撤销
-    review_changes:
-      zh-CN: 查看变更
     show_more:
       zh-CN: 再显示 %{count} 个
     show_less:

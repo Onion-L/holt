@@ -1,5 +1,5 @@
-//! The Turn file-change card (ADR-turn-change-sets-and-review): one Turn's totals with Undo and
-//! Review over a foldable file list. Separate from the generic row renderers —
+//! The Turn file-change card (ADR-turn-change-sets-and-review): one Turn's totals with Undo over
+//! a foldable file list. Separate from the generic row renderers —
 //! the card is a Turn result with its own fold geometry (see `row_outer_pads`).
 
 use super::*;
@@ -13,7 +13,7 @@ impl Transcript {
     /// it only exists once the engine's Final frame settles the Turn — live
     /// frames never draw (user request), and a failed or interrupted settle
     /// is also a Final, so those Turns keep their cards. The header carries
-    /// the totals with Undo and Review and folds the file list (open by
+    /// the totals with Undo and folds the file list (open by
     /// default), which is capped at [`TURN_CARD_VISIBLE_FILES`] rows until
     /// "Show more". A row
     /// click opens the read-only review for that file; hovering a live
@@ -157,32 +157,6 @@ impl Transcript {
                     message_id: restore_message.clone(),
                 });
             }));
-        let review_chat = chat_id.clone();
-        let review_message = message_id.clone();
-        let review = div()
-            .id("turn-change-review")
-            .debug_selector(|| "turn-card-review".to_string())
-            .flex_none()
-            .h(px(26.0))
-            .px(px(10.0))
-            .flex()
-            .items_center()
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(theme.border_strong)
-            .text_size(crate::typography::ui_rems(12.5))
-            .text_color(theme.text)
-            .cursor_pointer()
-            .hover(|el| el.bg(crate::theme::wash(0.06)))
-            .child(t!("conversation_transcript.turn_card.review_changes"))
-            .on_click(cx.listener(move |_, _, _, cx| {
-                cx.stop_propagation();
-                cx.emit(super::TranscriptEvent::ReviewTurnChanges {
-                    chat_id: review_chat.clone(),
-                    message_id: review_message.clone(),
-                    path: None,
-                });
-            }));
         let toggle_id = row_id.clone();
         let header = div()
             .id("turn-change-toggle")
@@ -210,8 +184,7 @@ impl Transcript {
                 .text_color(theme.text_muted),
             )
             .child(title)
-            .when(can_undo, |el| el.child(undo))
-            .child(review);
+            .when(can_undo, |el| el.child(undo));
 
         let visible = if !open {
             0
@@ -245,7 +218,6 @@ impl Transcript {
                     .flex()
                     .items_center()
                     .rounded(px(5.0))
-                    .bg(theme.surface_raised)
                     .text_size(crate::typography::ui_rems(11.5))
                     .text_color(theme.text_muted)
                     .opacity(0.0)
@@ -275,6 +247,8 @@ impl Transcript {
                 .items_center()
                 .gap(px(8.0))
                 .min_w_0()
+                .border_t_1()
+                .border_color(theme.hairline(0.08))
                 .cursor_pointer()
                 .hover(|el| el.bg(crate::theme::wash(0.04)))
                 .on_click(cx.listener(move |_, _, _, cx| {
@@ -312,6 +286,8 @@ impl Transcript {
                 .px(px(12.0))
                 .flex()
                 .items_center()
+                .border_t_1()
+                .border_color(theme.hairline(0.08))
                 .text_size(crate::typography::ui_rems(12.0))
                 .text_color(theme.text_faint)
                 .cursor_pointer()
@@ -338,16 +314,16 @@ impl Transcript {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded(px(8.0))
-            .bg(theme.surface_raised)
+            .rounded(px(12.0))
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.hairline(0.12))
             .child(header)
             .when(open, |el| {
                 el.child(
                     div()
                         .flex()
                         .flex_col()
+                        .bg(theme.ink(0.02))
                         .children(rows)
                         .children(more),
                 )
@@ -387,8 +363,13 @@ fn turn_change_file_name(label: &SharedString, undone: bool, theme: &Theme) -> g
         .min_w_0()
         .flex_1()
         .truncate()
+        .font_family(theme.font_mono.clone())
         .text_size(crate::typography::ui_rems(13.0))
-        .text_color(if undone { theme.text_faint } else { theme.text })
+        .text_color(if undone {
+            theme.text_faint
+        } else {
+            theme.text_dim
+        })
         .child(label.clone())
 }
 
