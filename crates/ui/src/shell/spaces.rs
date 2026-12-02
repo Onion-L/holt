@@ -452,6 +452,19 @@ pub(super) enum SpacesMenuRow {
     AddSpace,
 }
 
+/// The sidebar filter bar and its "All projects" option use the 2x2 grid glyph
+/// instead of a folder so the filter trigger stays distinct from the project
+/// group headers directly beneath it.
+const SPACES_FILTER_ICON: &str = icons::WIDGET;
+
+fn spaces_menu_row_icon(row: &SpacesMenuRow) -> &'static str {
+    match row {
+        SpacesMenuRow::All => SPACES_FILTER_ICON,
+        SpacesMenuRow::Space(_) => icons::FOLDER,
+        SpacesMenuRow::AddSpace => icons::PLUS,
+    }
+}
+
 /// The add-space palette (a command-K surface, summoned by ⌘K): search bar
 /// across the top, folder browser on the left, a Locations rail on the right,
 /// kbd-hint footer. One surface — picking a drive in the rail rebrowses in
@@ -1011,7 +1024,7 @@ impl Shell {
                 }
             }))
             .child(
-                icon(icons::FOLDER)
+                icon(SPACES_FILTER_ICON)
                     .size(px(16.0))
                     .flex_none()
                     .text_color(theme.text_muted),
@@ -1147,10 +1160,7 @@ impl Shell {
                     SpacesMenuRow::Space(id) => filter.as_deref() == Some(id.as_str()),
                     SpacesMenuRow::AddSpace => false,
                 };
-                let leading = match &row {
-                    SpacesMenuRow::AddSpace => icons::PLUS,
-                    _ => icons::FOLDER,
-                };
+                let leading = spaces_menu_row_icon(&row);
                 let menu_space = match &row {
                     SpacesMenuRow::Space(id) if id != holt_proto::HOME_SPACE_ID => Some(id.clone()),
                     _ => None,
@@ -3831,5 +3841,24 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("chat-run-3").is_some());
         assert!(cx.debug_bounds("chat-runs-run-3").is_none());
+    }
+
+    #[test]
+    fn spaces_filter_icon_distinguishes_filter_from_project_folders() {
+        use gpui::AssetSource as _;
+
+        assert_ne!(SPACES_FILTER_ICON, icons::FOLDER);
+        assert_eq!(spaces_menu_row_icon(&SpacesMenuRow::All), icons::WIDGET);
+        assert_eq!(
+            spaces_menu_row_icon(&SpacesMenuRow::Space("space-1".into())),
+            icons::FOLDER
+        );
+        assert_eq!(spaces_menu_row_icon(&SpacesMenuRow::AddSpace), icons::PLUS);
+        assert!(
+            icons::Assets
+                .load(SPACES_FILTER_ICON)
+                .expect("asset lookup")
+                .is_some()
+        );
     }
 }
