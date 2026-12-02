@@ -486,6 +486,8 @@ pub enum ChatContextEntryKind {
     Skills,
     /// One skill's metadata block, still present verbatim in System Prompt.
     Skill,
+    /// One AGENTS.md file from the workspace hierarchy.
+    ProjectInstructions,
     UserMessage,
     AssistantMessage,
     ToolResult,

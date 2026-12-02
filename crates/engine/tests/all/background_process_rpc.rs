@@ -1,7 +1,7 @@
 //! Background processes end to end (ADR-background-processes-are-chat-owned):
 //! a Turn spawns one through the `spawn_background` tool, the RPC surface
 //! lists and watches it, the user kills it over the RPC, the exit notice
-//! rides the next Turn's system prompt, and clearing drops the row.
+//! rides the next Turn's user message, and clearing drops the row.
 
 use crate::common;
 use common::{Fixture, ScriptedProvider, ScriptedReply};
@@ -19,6 +19,17 @@ async fn list_processes(engine: &holt_engine::LocalEngine) -> Vec<Value> {
         panic!("ListBackgroundProcesses did not return a value");
     };
     value.as_array().cloned().unwrap_or_default()
+}
+
+fn user_prompts(requests: &[common::RecordedRequest]) -> Vec<String> {
+    requests
+        .iter()
+        .flat_map(|request| &request.messages)
+        .filter_map(|message| match message {
+            holt_core::ai::types::Message::User(user) => Some(user.content.text()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Poll the list until `expected` holds for one row, or the deadline
@@ -51,7 +62,7 @@ async fn a_turn_spawns_watches_kills_and_notifies_a_background_process() {
         ),
         // The round after the tool result.
         ScriptedReply::text("started"),
-        // The next Turn — its system prompt carries the exit notice.
+        // The next Turn — its user message carries the exit notice.
         ScriptedReply::text("noted"),
     ]);
     let engine = fixture.engine(&provider);
@@ -97,15 +108,11 @@ async fn a_turn_spawns_watches_kills_and_notifies_a_background_process() {
         "the killed process never showed exited"
     );
 
-    // The next Turn's system prompt carries the exit notice (main-chat
+    // The next Turn's user message carries the exit notice (main-chat
     // Turns drain the queue; the block only exists when a notice waits).
-    let prompts_before: Vec<String> = provider
-        .requests()
-        .iter()
-        .filter_map(|request| request.system_prompt.clone())
-        .collect();
+    let requests_before = provider.requests();
     assert!(
-        prompts_before
+        user_prompts(&requests_before)
             .iter()
             .all(|prompt| !prompt.contains("Background process exits")),
         "a notice appeared before any exit"
@@ -115,17 +122,23 @@ async fn a_turn_spawns_watches_kills_and_notifies_a_background_process() {
     // stale the moment turn two starts (the 2026-10-23 RETROS rule). Wait
     // on the provider's request count instead: two rounds already ran.
     common::wait_for_requests(&provider, 3).await;
-    // Any request of this second Turn (the title task records its own
-    // prompt too) — one of them carries the notice.
-    let noticed = provider
-        .requests()
-        .iter()
-        .filter_map(|request| request.system_prompt.as_deref())
-        .any(|prompt| {
-            prompt.contains("Background process exits since your last turn")
-                && prompt.contains("exited with code")
-        });
-    assert!(noticed, "the exit notice never reached a prompt");
+    let requests = provider.requests();
+    let noticed = user_prompts(&requests).iter().any(|prompt| {
+        prompt.contains("what happened")
+            && prompt.contains("Background process exits since your last turn")
+            && prompt.contains("exited with code")
+    });
+    assert!(
+        noticed,
+        "the exit notice never reached the next Turn's user message"
+    );
+    assert!(
+        requests
+            .iter()
+            .filter_map(|request| request.system_prompt.as_deref())
+            .all(|prompt| !prompt.contains("Background process exits")),
+        "the exit notice changed the system prompt"
+    );
 
     // Clearing the exited rows empties the list.
     engine

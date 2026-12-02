@@ -231,6 +231,28 @@ async fn worker_approval_is_visible_in_parent_and_grants_are_shared() {
             .contains(&"read_chat".into())
     );
     assert!(!provider.requests()[1].tool_names.contains(&"Agent".into()));
+    // Background processes are chat-scoped: the parent mounts the tools, its
+    // child never does.
+    for name in [
+        "spawn_background",
+        "process_status",
+        "kill_background_process",
+    ] {
+        assert!(
+            provider.requests()[0]
+                .tool_names
+                .iter()
+                .any(|tool| tool == name),
+            "the parent Turn must mount {name}"
+        );
+        assert!(
+            !provider.requests()[1]
+                .tool_names
+                .iter()
+                .any(|tool| tool == name),
+            "the child Turn must not mount {name}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -367,15 +367,16 @@ fn context_snapshot(
     use holt_proto::{ChatContextEntry as Entry, ChatContextEntryKind as Kind};
 
     let mut entries = Vec::new();
+    // The prompt-side rows broken out of the System prompt: rules files and
+    // advertised skills. They are built before the System prompt row because
+    // that row reports only the tokens left after their share.
+    let prompt_children = context
+        .system_prompt
+        .as_deref()
+        .map(prompt_children_entries)
+        .unwrap_or_default();
     if let Some(prompt) = &context.system_prompt {
-        entries.push(Entry {
-            id: "system".into(),
-            kind: Kind::SystemPrompt,
-            name: None,
-            estimated_tokens: holt_core::ai::utils::estimate::estimate_text_tokens(prompt),
-            content: prompt.clone(),
-            children: Vec::new(),
-        });
+        entries.push(system_prompt_entry(prompt, &prompt_children));
     }
     // Grouping changes only the report's presentation. Neither the provider
     // tools nor the System Prompt string is rewritten here.
@@ -414,9 +415,7 @@ fn context_snapshot(
             children,
         });
     }
-    if let Some(prompt) = &context.system_prompt {
-        entries.extend(skill_entries(prompt));
-    }
+    entries.extend(prompt_children);
     entries.extend(context.messages.iter().enumerate().map(|(index, message)| {
         let (kind, name) = match message {
             Message::User(_) => (Kind::UserMessage, None),
@@ -516,6 +515,87 @@ fn skill_entries(prompt: &str) -> Vec<holt_proto::ChatContextEntry> {
         estimated_tokens,
         children: entries,
     }]
+}
+
+/// The prompt-side rows the System prompt row is split into: each AGENTS.md
+/// file on the walk and the advertised skills group. Their tokens are a
+/// subset of the prompt's, so [`system_prompt_entry`] subtracts them.
+fn prompt_children_entries(prompt: &str) -> Vec<holt_proto::ChatContextEntry> {
+    let mut entries = project_instructions_entries(prompt);
+    entries.extend(skill_entries(prompt));
+    entries
+}
+
+/// The System prompt row: the full text the request sends, with only the
+/// tokens no child row accounts for. The Context report's categories must
+/// partition the context, never count the rules and skills twice.
+fn system_prompt_entry(
+    prompt: &str,
+    children: &[holt_proto::ChatContextEntry],
+) -> holt_proto::ChatContextEntry {
+    let child_tokens: u64 = children.iter().map(|entry| entry.estimated_tokens).sum();
+    holt_proto::ChatContextEntry {
+        id: "system".into(),
+        kind: holt_proto::ChatContextEntryKind::SystemPrompt,
+        name: None,
+        estimated_tokens: holt_core::ai::utils::estimate::estimate_text_tokens(prompt)
+            .saturating_sub(child_tokens),
+        content: prompt.to_string(),
+        children: Vec::new(),
+    }
+}
+
+/// Extract ProjectInstructions entries from the system prompt by looking for
+/// "Project instructions from <path>:" markers. Each extracted instruction is
+/// returned as a separate entry with ProjectInstructions kind. Trailing skills
+/// and mode sections are not part of the last file's block.
+fn project_instructions_entries(prompt: &str) -> Vec<holt_proto::ChatContextEntry> {
+    use holt_proto::{ChatContextEntry as Entry, ChatContextEntryKind as Kind};
+
+    const MARKER: &str = "\n\nProject instructions from ";
+    const TRAILING_SECTION_MARKERS: [&str; 3] = [
+        "\n\nThe following skills provide specialized instructions",
+        "\n\n<available_skills>",
+        "\n## Plan Mode (active)",
+    ];
+
+    let instructions_end = TRAILING_SECTION_MARKERS
+        .iter()
+        .filter_map(|marker| prompt.find(marker))
+        .min()
+        .unwrap_or(prompt.len());
+    let region = &prompt[..instructions_end];
+
+    let mut entries = Vec::new();
+    let mut search_from = 0;
+    while let Some(offset) = region[search_from..].find(MARKER) {
+        let start = search_from + offset;
+        let after_marker = &region[start + MARKER.len()..];
+        let Some(colon) = after_marker.find(":\n") else {
+            break;
+        };
+        let path = after_marker[..colon].trim();
+        let content_start = start + MARKER.len() + colon + 2; // +2 for ":\n"
+        let content_end = region[content_start..]
+            .find(MARKER)
+            .map(|pos| content_start + pos)
+            .unwrap_or(region.len());
+
+        entries.push(Entry {
+            id: format!("project-instructions-{}", entries.len()),
+            kind: Kind::ProjectInstructions,
+            name: Some(path.to_string()),
+            estimated_tokens: holt_core::ai::utils::estimate::estimate_text_tokens(
+                &region[start..content_end],
+            ),
+            content: region[content_start..content_end].trim_end().to_string(),
+            children: Vec::new(),
+        });
+
+        search_from = content_end;
+    }
+
+    entries
 }
 
 /// Only model-facing fields belong here: provider bookkeeping on
@@ -1739,5 +1819,107 @@ mod tests {
         assert!(fresh.usage_last_report.lock().unwrap().is_none());
         let frame = watch_snapshot(&fresh);
         assert!(frame.occupancy.estimated);
+    }
+
+    fn prompt_with(rules: &[(&str, &str)], skills: bool) -> String {
+        let mut prompt = String::from("Base instructions.");
+        for (path, body) in rules {
+            prompt.push_str(&format!("\n\nProject instructions from {path}:\n{body}"));
+        }
+        if skills {
+            prompt.push_str(
+                "\n\nThe following skills provide specialized instructions for specific tasks.\n\
+                 <available_skills>\n  <skill>\n    <name>demo</name>\n  </skill>\n\
+                 </available_skills>",
+            );
+        }
+        prompt
+    }
+
+    /// Every file on the walk is its own row with its own text — the second
+    /// and later files must not be sliced against the first file's offsets.
+    #[test]
+    fn project_instructions_extract_each_file_whole() {
+        let prompt = prompt_with(
+            &[
+                ("/repo/AGENTS.md", "Root rules."),
+                ("/repo/crate/AGENTS.md", "Leaf rules."),
+            ],
+            true,
+        );
+        let entries = project_instructions_entries(&prompt);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name.as_deref(), Some("/repo/AGENTS.md"));
+        assert_eq!(entries[0].content, "Root rules.");
+        assert_eq!(entries[1].name.as_deref(), Some("/repo/crate/AGENTS.md"));
+        assert_eq!(entries[1].content, "Leaf rules.");
+        // The skills advertisement follows the rules: it belongs to the
+        // skills row, not to the last AGENTS.md row.
+        for entry in &entries {
+            assert!(!entry.content.contains("<available_skills>"));
+        }
+        assert!(
+            entries
+                .iter()
+                .map(|entry| entry.estimated_tokens)
+                .sum::<u64>()
+                < holt_core::ai::utils::estimate::estimate_text_tokens(&prompt)
+        );
+    }
+
+    #[test]
+    fn project_instructions_absent_and_empty_prompts_yield_no_rows() {
+        assert!(project_instructions_entries("").is_empty());
+        assert!(project_instructions_entries("Base only.").is_empty());
+        let entries = project_instructions_entries(&prompt_with(&[("/repo/AGENTS.md", "")], false));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].content, "");
+    }
+
+    #[test]
+    fn project_instructions_stop_before_plan_mode_without_skills() {
+        for body in ["Leaf rules.", "Leaf rules.\n"] {
+            let mut prompt = prompt_with(&[("/repo/AGENTS.md", body)], false);
+            prompt.push('\n');
+            prompt.push_str(&crate::plan_mode::planning_system_block());
+
+            let entries = project_instructions_entries(&prompt);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].content, "Leaf rules.");
+        }
+    }
+
+    /// The category rows partition the prompt: the System prompt row plus its
+    /// children add up to the prompt's own estimate, never more.
+    #[test]
+    fn prompt_children_partition_the_system_prompt_tokens() {
+        let prompt = prompt_with(
+            &[
+                (
+                    "/repo/AGENTS.md",
+                    "Root rules that are long enough to matter.",
+                ),
+                ("/repo/crate/AGENTS.md", "Leaf rules."),
+            ],
+            true,
+        );
+        let children = prompt_children_entries(&prompt);
+        let kinds: Vec<_> = children.iter().map(|entry| entry.kind).collect();
+        assert_eq!(
+            kinds[0],
+            holt_proto::ChatContextEntryKind::ProjectInstructions
+        );
+        assert_eq!(
+            kinds.last(),
+            Some(&holt_proto::ChatContextEntryKind::Skills)
+        );
+        let child_tokens: u64 = children.iter().map(|entry| entry.estimated_tokens).sum();
+        let system = system_prompt_entry(&prompt, &children);
+        assert_eq!(system.content, prompt);
+        assert_eq!(
+            system.estimated_tokens + child_tokens,
+            holt_core::ai::utils::estimate::estimate_text_tokens(&prompt)
+        );
+        assert!(system.estimated_tokens > 0);
     }
 }
