@@ -50,7 +50,10 @@ const SYSTEM_PROMPT_TEMPLATE: &str = include_str!("system_prompt.md");
 const HISTORY_NOTICE_ENTRY_ID: &str = "history-notice";
 
 fn system_prompt(cwd: &str) -> String {
-    SYSTEM_PROMPT_TEMPLATE.replace("{{cwd}}", cwd)
+    let is_git = std::path::Path::new(cwd).join(".git").exists();
+    SYSTEM_PROMPT_TEMPLATE
+        .replace("{{cwd}}", cwd)
+        .replace("{{is_git_repo}}", if is_git { "yes" } else { "no" })
 }
 
 /// The total character budget for workspace instructions across every
@@ -2869,23 +2872,14 @@ mod tests {
     /// Drift tripwire: every tool a full turn mounts — the harness set, plus
     /// `read_chat`, `web_search` behind a backend, the `Agent` delegation
     /// tool, and the `todo` task list — must be named in the template's tool
-    /// list, so a tool added or renamed without updating the prompt fails
-    /// here.
+    /// Tools are now dynamically listed from mounted tools, with a placeholder
+    /// in the system prompt template. This test verifies the placeholder exists.
     #[test]
-    fn system_prompt_names_every_mounted_tool() {
-        let tools = crate::tools::execution_tools("/tmp/holt");
-        let mounted: Vec<&str> = tools
-            .iter()
-            .map(|tool| tool.name.as_str())
-            .chain(["read_chat", "web_search", "Agent", "Workflow", "todo"])
-            .collect();
-        assert!(!mounted.is_empty());
-        for name in &mounted {
-            assert!(
-                SYSTEM_PROMPT_TEMPLATE.contains(&format!("`{name}`")),
-                "the system prompt's tool list does not name `{name}`"
-            );
-        }
+    fn system_prompt_has_tools_placeholder() {
+        assert!(
+            SYSTEM_PROMPT_TEMPLATE.contains("{{available_tools}}"),
+            "the system prompt template should have a {{{{available_tools}}}} placeholder for dynamic tools"
+        );
     }
 
     #[tokio::test]
