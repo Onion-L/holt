@@ -541,7 +541,9 @@ fn project_instructions_entries(prompt: &str) -> Vec<holt_proto::ChatContextEntr
         let content_start = start + MARKER.len() + colon_pos + 2; // +2 for ":\n"
 
         // Find the next marker or end of string
-        let next_marker = remaining[content_start..].find(MARKER).map(|pos| content_start + pos);
+        let next_marker = remaining[content_start..]
+            .find(MARKER)
+            .map(|pos| content_start + pos);
         let content_end = next_marker.unwrap_or(prompt.len());
 
         let full_content = &prompt[start..content_end];

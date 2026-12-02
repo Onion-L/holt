@@ -1,6 +1,6 @@
 # Prompts and skills
 
-What the model is told before it acts: the system prompt (a universal template plus every `AGENTS.md` on the walk from the filesystem root down to the chat's cwd) and the skills catalog — three standard roots scanned fresh on every use, advertised metadata-only, and invoked as inline mentions whose linked form is path-authoritative.
+What the model is told before it acts: the ordinary main-chat system prompt (a universal template plus every `AGENTS.md` on the walk from the filesystem root down to the chat's cwd) and the skills catalog — three standard roots scanned fresh on every use, advertised metadata-only, and invoked as inline mentions whose linked form is path-authoritative.
 
 Not here: the tools a Turn mounts (see toolset-mechanics — skills change what the model *knows*, not what it can *do*); the mode-specific prompt blocks (see modes); compaction, which rewrites the History, not the prompt (see conversation-policy).
 
@@ -17,7 +17,7 @@ Not here: the tools a Turn mounts (see toolset-mechanics — skills change what 
 
 ## Runtime path
 
-1. **Turn admission** builds the system prompt: template + cwd, then the `AGENTS.md` walk under its budget, then the skills block when the catalog is non-empty.
+1. **Ordinary main-chat Turn admission** builds the system prompt: template + cwd, then the `AGENTS.md` walk under its budget, then the skills block when the catalog is non-empty.
 2. **The catalog** is scanned fresh: the three roots in precedence order; winners are invocable, losers are listed as shadowed with their load diagnostics.
 3. **The user's prompt** is rewritten for the model: each resolved mention's `<skill>` block is prepended (blocks joined, the text kept verbatim after), and the chips ride the transcript entry so the transcript shows exactly what was injected.
 4. **The model self-serves**: it reads a `SKILL.md` through the ordinary read tool when it wants the full instructions; the decode path collapses that read into a chip.

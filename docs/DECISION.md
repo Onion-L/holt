@@ -32,7 +32,7 @@ in the same commit.
 | [goals-routines](subsystems/goals-routines.md) | [routines-fire-in-process-and-coalesce-missed-fires](#routines-fire-in-process-and-coalesce-missed-fires) · [agent-schedules-routines-through-a-tool](#agent-schedules-routines-through-a-tool) · [goal-mode-verified-loop-at-turn-settle](#goal-mode-verified-loop-at-turn-settle) · [goal-card-drops-the-steps-checklist](#goal-card-drops-the-steps-checklist) |
 | [conversation-policy](subsystems/conversation-policy.md) | [attended-sends-run-through-a-paused-queue](#attended-sends-run-through-a-paused-queue) · [steer-starts-a-new-turn](#steer-starts-a-new-turn) · [last-message-edit-restarts-a-turn](#last-message-edit-restarts-a-turn) · [compaction-is-not-a-turn](#compaction-is-not-a-turn) · [automatic-titles-run-outside-pi-hooks](#automatic-titles-run-outside-pi-hooks) · [ask-user-is-a-question-card](#ask-user-is-a-question-card) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [rewind-confirmation-is-bound-and-recovery-is-fenced](#rewind-confirmation-is-bound-and-recovery-is-fenced) |
 | [terminals](subsystems/terminals.md) | [terminals-belong-to-chats-and-end-with-the-app](#terminals-belong-to-chats-and-end-with-the-app) |
-| [background-processes](subsystems/background-processes.md) | [background-processes-are-chat-owned](#background-processes-are-chat-owned) · [workflow-runs-ride-the-background-list](#workflow-runs-ride-the-background-list) |
+| [background-processes](subsystems/background-processes.md) | [background-processes-are-chat-owned](#background-processes-are-chat-owned) · [background-exit-notices-ride-the-user-message](#background-exit-notices-ride-the-user-message) · [workflow-runs-ride-the-background-list](#workflow-runs-ride-the-background-list) |
 | [workspace-git](subsystems/workspace-git.md) | [git2-as-the-git-backend](#git2-as-the-git-backend) · [git-hangs-off-spaces-no-repo-registry](#git-hangs-off-spaces-no-repo-registry) · [branch-is-live-working-tree-state](#branch-is-live-working-tree-state) · [ui-driven-git-writes-agent-surface-stays-read-only](#ui-driven-git-writes-agent-surface-stays-read-only) · [turn-diff-net-change-baseline](#turn-diff-net-change-baseline) · [turn-change-sets-and-review](#turn-change-sets-and-review) · [turn-restore-from-change-records](#turn-restore-from-change-records) · [session-worktrees-are-chat-owned-isolation](#session-worktrees-are-chat-owned-isolation) · [session-worktree-branches-use-readable-stable-names](#session-worktree-branches-use-readable-stable-names) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [step-checkpoints-are-bounded-per-chat](#step-checkpoints-are-bounded-per-chat) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
 | [workspace-files](subsystems/workspace-files.md) | [file-editing-state-belongs-to-spaces](#file-editing-state-belongs-to-spaces) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
 | [shell-registry](subsystems/shell-registry.md) | [home-space-for-project-less-chats](#home-space-for-project-less-chats) · [self-update-trust-is-per-platform](#self-update-trust-is-per-platform) · [self-update-swaps-the-install-in-place-from-a-release-manifest](#self-update-swaps-the-install-in-place-from-a-release-manifest) |
@@ -955,6 +955,9 @@ it rewrites `bash` semantics rather than teaching the model the explicit
 tool); stdin interaction (interactive processes belong in the terminal
 panel — a background process is pipes by construction).
 
+Superseded for exit-notice placement by
+[background-exit-notices-ride-the-user-message](#background-exit-notices-ride-the-user-message).
+
 Exit notices ride the next main-chat Turn's system prompt, and only
 when the queue is non-empty, for the prefix-cache reason
 `model-facing-time-is-pulled-not-embedded` records: an uneventful Turn
@@ -1344,3 +1347,12 @@ whole record (it stops resolving the day the catalog retires its source);
 copying the facts with no digest (the next refresh stands behind a
 snapshot again, the thing the overlay entry removed); taking any
 same-dialect record whole (a gateway's `compat` is its own protocol).
+
+## background-exit-notices-ride-the-user-message
+
+Exit notices append to the next non-resume main-chat Turn's user message
+before that message joins History. The system prompt stays byte-stable, and
+resumed and subagent Turns leave the queue untouched. Rejected: the former
+system-prompt block, which re-keyed the provider's cached prefix with
+transient process output and did not persist the notice with the user
+message.

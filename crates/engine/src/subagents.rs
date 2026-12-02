@@ -74,10 +74,8 @@ The run ends on that call; a plain-text summary is not accepted.",
         );
     }
     crate::agent::append_workspace_instructions(&mut prompt, cwd).await;
-    let skills_block = crate::skills::skills_block_for_context_window(
-        &catalog.winners,
-        context_window,
-    );
+    let skills_block =
+        crate::skills::skills_block_for_context_window(&catalog.winners, context_window);
     if !skills_block.is_empty() {
         prompt.push_str("\n\n");
         prompt.push_str(&skills_block);

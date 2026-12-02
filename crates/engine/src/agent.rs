@@ -111,9 +111,12 @@ pub(crate) async fn append_workspace_instructions(prompt: &mut String, cwd: &str
     // Allocate from nearest (end) to farthest (start).
     for i in (0..entries.len()).rev() {
         let content_len = entries[i].1.chars().count();
-        let header_len = format!("\n\nProject instructions from {}:\n", entries[i].0.display())
-            .chars()
-            .count();
+        let header_len = format!(
+            "\n\nProject instructions from {}:\n",
+            entries[i].0.display()
+        )
+        .chars()
+        .count();
         let total_needed = header_len + content_len;
 
         if remaining >= total_needed {
@@ -1345,9 +1348,9 @@ pub(crate) struct AgentRun {
     /// Turn like the permission snapshot beside it.
     pub(crate) plan_mode: bool,
     /// The Turn's Provider Mode snapshot (ADR-provider-mode-is-a-chat-mode), taken at admission:
-    /// the Turn runs the provider-catalog workflow — the workspace prompt
-    /// plus the mode block, a file-free toolset, no delegation, no apply
-    /// tool. The write path is the card's RPC, never the agent.
+    /// the Turn runs the provider-catalog workflow — an independent catalog
+    /// prompt, a file-free toolset, no delegation, no apply tool. The write
+    /// path is the card's RPC, never the agent.
     pub(crate) provider_mode: bool,
     /// The Turn's web-search backend snapshot (ADR-web-tools-full-text-ungated-pluggable-search), resolved once at
     /// admission from the engine's settings state. `None` — nothing
@@ -2038,13 +2041,6 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
             Some(model.context_window),
         )
         .await;
-    } else if let Some(background) = runtime.background.get() {
-        // Background process exits: will be incorporated into the prompt message
-        // only when there is one, so an uneventful Turn never changes either
-        // the system prompt or the message (and never re-keys the provider's cached prefix).
-        // Child Turns never consume notices — only the main-chat Turn start drains them.
-        let _notices = background.take_exit_notices(&chat_id);
-        // Notices will be added to prompt_message below when !resume && chat.child.is_none()
     }
     let skill_files: HashMap<String, String> = catalog
         .winners

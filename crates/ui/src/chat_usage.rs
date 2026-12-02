@@ -232,8 +232,6 @@ pub(crate) fn comma_tokens(tokens: u64) -> String {
     out
 }
 
-
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExtractedRule {
     pub(crate) path: String,
@@ -1013,7 +1011,12 @@ impl ContextUsagePanel {
                         title: entry
                             .name
                             .clone()
-                            .map(|path| path.split('/').next_back().unwrap_or("AGENTS.md").to_string())
+                            .map(|path| {
+                                path.split('/')
+                                    .next_back()
+                                    .unwrap_or("AGENTS.md")
+                                    .to_string()
+                            })
                             .unwrap_or_else(|| "Project instructions".to_string()),
                         count: None,
                         estimated_tokens: entry.estimated_tokens,
