@@ -22,6 +22,8 @@ sidebar_spaces:
         en-US: Project
       timeline:
         en-US: Timeline
+      attention:
+        en-US: Attention
       sort:
         en-US: Sort
       last_updated:
@@ -94,6 +96,14 @@ sidebar_spaces:
       en-US: This week
     timeline_earlier:
       en-US: Earlier
+    attention_needs:
+      en-US: Needs attention
+    attention_finished:
+      en-US: Recently finished
+    attention_idle:
+      en-US: Idle
+    attention_time_ago:
+      en-US: "%{time} ago"
     settings:
       en-US: Settings
     back:
@@ -112,7 +122,7 @@ sidebar_spaces:
       working:
         en-US: Working
       input:
-        en-US: Input
+        en-US: Waiting for input
       done:
         en-US: Done
   settings_nav:

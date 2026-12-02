@@ -169,8 +169,8 @@ pub(super) const CHAT_ROW_CLUSTER_HEIGHT: f32 = 18.0;
 /// the renderer's metrics prevents drift between the two.
 pub(super) const CHAT_ROW_HEIGHT: f32 = CHAT_ROW_CLUSTER_HEIGHT + 16.0;
 
-/// Timeline rows add the project line and use a tighter vertical inset.
-pub(super) const TIMELINE_CHAT_ROW_HEIGHT: f32 = CHAT_ROW_CLUSTER_HEIGHT + 14.0 + 10.0;
+/// Detailed rows add a project/status line and use a tighter vertical inset.
+pub(super) const DETAILED_CHAT_ROW_HEIGHT: f32 = CHAT_ROW_CLUSTER_HEIGHT + 14.0 + 10.0;
 
 /// The hover card behind a session row: the title and space name again, then
 /// the folder path and branch.
@@ -836,19 +836,22 @@ impl Shell {
     }
 
     pub(super) fn sidebar_row_height(&self) -> f32 {
-        if self.settings.sidebar_organization == SidebarOrganization::ByTimeline {
-            TIMELINE_CHAT_ROW_HEIGHT
+        if matches!(
+            self.settings.sidebar_organization,
+            SidebarOrganization::ByTimeline | SidebarOrganization::ByAttention
+        ) {
+            DETAILED_CHAT_ROW_HEIGHT
         } else {
             CHAT_ROW_HEIGHT
         }
     }
 
     /// One session row: provider mark, title, then routine marker, PR badge,
-    /// pin/archive quick actions, and time. Timeline rows replace the provider
-    /// mark with a small project line above the title, but keep the working
-    /// spinner. Hover reveals the quick actions and, after a delay, the identity
-    /// card anchored to the row's right edge. Click selects; right-click opens
-    /// the context menu.
+    /// pin/archive quick actions, and time. Timeline and Attention rows add a
+    /// project or status line above the title. Attention rows use colored status
+    /// dots; the other views keep the working spinner. Hover reveals the quick
+    /// actions and, after a delay, the identity card anchored to the row's right
+    /// edge. Click selects; right-click opens the context menu.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn render_chat_row(
         &self,
@@ -875,6 +878,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let timeline = organization == SidebarOrganization::ByTimeline;
+        let attention = organization == SidebarOrganization::ByAttention;
+        let detailed = timeline || attention;
         // Activity, not position: the leading slot's mark animates while the
         // session runs. Send-truth overrides: a send unadopted past the
         // grace window is FAILED (explicit, with the transcript's retry
@@ -890,10 +895,44 @@ impl Shell {
         };
         let queued = queued && !undelivered;
         let working = status == holt_proto::ChatIndicator::Working && !queued && !undelivered;
+        let attention_status: Option<(SharedString, gpui::Hsla)> = if attention
+            && super::spaces::AttentionBucket::of(status)
+                == super::spaces::AttentionBucket::NeedsAttention
+        {
+            if undelivered {
+                Some((
+                    t!("sidebar_spaces.sidebar.status.failed").into(),
+                    theme.danger,
+                ))
+            } else if queued {
+                Some((
+                    t!("sidebar_spaces.sidebar.status.queued").into(),
+                    theme.warning,
+                ))
+            } else {
+                match status {
+                    holt_proto::ChatIndicator::Working => Some((
+                        t!("sidebar_spaces.sidebar.status.working").into(),
+                        theme.busy,
+                    )),
+                    holt_proto::ChatIndicator::AwaitingInput => Some((
+                        t!("sidebar_spaces.sidebar.status.input").into(),
+                        theme.warning,
+                    )),
+                    holt_proto::ChatIndicator::Errored => Some((
+                        t!("sidebar_spaces.sidebar.status.failed").into(),
+                        theme.danger,
+                    )),
+                    _ => None,
+                }
+            }
+        } else {
+            None
+        };
+        let needs_attention = attention_status.is_some();
         // The leading slot: the provider's brand mark rides with the title
         // (the same mark the session tab wears); Working swaps it for the
-        // composer-strip pixel loader. The row carries no status dot (user
-        // request).
+        // composer-strip pixel loader. Needs-attention rows use a status dot.
         //
         // The slot is a fixed column AND clips: a raster brand logo keeps its
         // own aspect ratio, so a wide mark centred in a 13px box would paint
@@ -907,7 +946,11 @@ impl Shell {
             .flex()
             .items_center()
             .justify_center()
-            .when(working, |el| {
+            .when(needs_attention, |el| {
+                let color = attention_status.as_ref().unwrap().1;
+                el.child(div().size(px(8.0)).rounded_full().bg(color))
+            })
+            .when(!needs_attention && working, |el| {
                 el.child(loaders::mini_glyph_spinner(
                     format!("chat-working-{id}"),
                     2.0,
@@ -916,7 +959,7 @@ impl Shell {
                     cx,
                 ))
             })
-            .when(!working, |el| {
+            .when(!needs_attention && !working, |el| {
                 el.when_some(
                     provider
                         .as_ref()
@@ -932,6 +975,10 @@ impl Shell {
         let (hover, text) = (theme.glass_hover(), theme.text);
         let selected_wash = crate::theme::glass_selected_bg();
         let subline = theme.text_muted.opacity(0.5);
+        let (detail_label, detail_color) = attention_status
+            .as_ref()
+            .map(|(label, color)| (label.clone(), *color))
+            .unwrap_or_else(|| (space_name.clone(), subline));
         let select_id = id.clone();
         let menu_id = id.clone();
         let row_selector = id.clone();
@@ -1113,7 +1160,7 @@ impl Shell {
                 // the title column never reflows between the two.
                 .child({
                     let slot = div()
-                        .w(px(if timeline { 68.0 } else { 22.0 }))
+                        .w(px(if detailed { 68.0 } else { 22.0 }))
                         .flex_none()
                         .flex()
                         .justify_end();
@@ -1185,8 +1232,8 @@ impl Shell {
             .h(px(self.sidebar_row_height()))
             .rounded(px(8.0))
             // Project rows indent past their group header's folder glyph;
-            // timeline rows align directly with their recency heading.
-            .pl(px(if timeline {
+            // detailed rows align directly with their group heading.
+            .pl(px(if detailed {
                 Theme::SPACE_SM
             } else {
                 Theme::SPACE_SM + SIDEBAR_ROW_GROUP_INDENT
@@ -1232,7 +1279,10 @@ impl Shell {
                     .flex_row()
                     .items_center()
                     .gap(px(SIDEBAR_ACTIVE_HARNESS_TITLE_GAP))
-                    .when(!timeline || working, |el| el.child(leading))
+                    .when(
+                        !detailed || (timeline && working) || needs_attention,
+                        |el| el.child(leading),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -1240,19 +1290,25 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .justify_center()
-                            .when(timeline, |el| {
+                            .when(detailed, |el| {
                                 el.child(
                                     div()
                                         .debug_selector({
                                             let selector = title_selector.clone();
-                                            move || format!("chat-space-{selector}")
+                                            move || {
+                                                if needs_attention {
+                                                    format!("chat-status-{selector}")
+                                                } else {
+                                                    format!("chat-space-{selector}")
+                                                }
+                                            }
                                         })
                                         .w_full()
                                         .truncate()
                                         .text_size(crate::typography::ui_rems(11.0))
                                         .line_height(px(14.0))
-                                        .text_color(subline)
-                                        .child(space_name.clone()),
+                                        .text_color(detail_color)
+                                        .child(detail_label),
                                 )
                             })
                             .child(
@@ -1955,8 +2011,107 @@ mod tests {
         let title = cx.debug_bounds("chat-title-c-today").expect("title line");
         assert!(project.bottom() <= title.top());
         assert!(title.bottom() <= row.bottom());
-        assert_eq!(f32::from(row.size.height), TIMELINE_CHAT_ROW_HEIGHT);
+        assert_eq!(f32::from(row.size.height), DETAILED_CHAT_ROW_HEIGHT);
         assert!(cx.debug_bounds("sidebar-group-list:space-a").is_none());
+    }
+
+    #[gpui::test]
+    fn attention_groups_render_status_lines_and_idle(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let now = Utc::now();
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.spaces = vec![holt_proto::Space {
+                id: "space-a".into(),
+                device_id: "d".into(),
+                path: "/tmp/alpha".into(),
+                name: Some("Alpha".into()),
+                git_detected: false,
+                git_checked_at: None,
+                checkout_id: None,
+                created_at: now,
+            }];
+            state.chats = [
+                ("c-working", 2),
+                ("c-awaiting", 5),
+                ("c-errored", 18),
+                ("c-completed", 12),
+                ("c-idle", 60),
+            ]
+            .into_iter()
+            .map(|(id, minutes)| {
+                let mut chat = chat_list_test_chat(id);
+                chat.space_id = Some("space-a".into());
+                chat.title = Some(id.into());
+                chat.created_at = now - chrono::Duration::days(1);
+                chat.last_message_at = Some(now - chrono::Duration::minutes(minutes));
+                if id == "c-idle" {
+                    chat.last_seen_at = Some(now);
+                }
+                chat
+            })
+            .collect();
+            state.sessions = [
+                ("c-working", holt_proto::SessionStatus::Working),
+                ("c-awaiting", holt_proto::SessionStatus::AwaitingInput),
+                ("c-errored", holt_proto::SessionStatus::Errored),
+            ]
+            .into_iter()
+            .map(|(chat_id, status)| holt_proto::Session {
+                chat_id: chat_id.into(),
+                device_id: "d".into(),
+                status,
+                started_at: Some(now),
+                updated_at: now,
+            })
+            .collect();
+            state
+        });
+        let shell = cx.new(|cx| {
+            Shell::new(
+                state.clone(),
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            )
+        });
+        shell.update(cx, |shell, cx| {
+            shell.settings.sidebar_organization = SidebarOrganization::ByAttention;
+            cx.notify();
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            GroupedSidebarHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.run_until_parked();
+
+        let needs = cx
+            .debug_bounds("sidebar-group-list:attention:needs-attention")
+            .expect("needs-attention group");
+        let finished = cx
+            .debug_bounds("sidebar-group-list:attention:recently-finished")
+            .expect("recently-finished group");
+        let idle = cx
+            .debug_bounds("sidebar-group-list:attention:idle")
+            .expect("idle group");
+        assert!(needs.top() < finished.top());
+        assert!(finished.top() < idle.top());
+        for selector in [
+            "chat-status-c-working",
+            "chat-status-c-awaiting",
+            "chat-status-c-errored",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some());
+        }
+        assert!(cx.debug_bounds("chat-space-c-completed").is_some());
+        assert!(cx.debug_bounds("chat-space-c-idle").is_some());
+        let row = cx.debug_bounds("chat-c-working").expect("attention row");
+        assert_eq!(f32::from(row.size.height), DETAILED_CHAT_ROW_HEIGHT);
     }
 
     fn chat_list_test_chat(id: &str) -> holt_proto::Chat {

@@ -519,8 +519,8 @@ pub struct Shell {
     add_space: Option<AddSpaceFlow>,
     /// The sidebar's space-filter dropdown.
     spaces_menu: popover::Popup<spaces::SpacesMenu>,
-    /// The sidebar's view-options dropdown (project/timeline grouping and
-    /// session sort order).
+    /// The sidebar's view-options dropdown (project/timeline/attention grouping
+    /// and session sort order).
     sidebar_view_menu: popover::Popup<spaces::SidebarViewMenu>,
     /// Natural-tab-order focus target for the icon-only view-options button.
     sidebar_view_trigger_focus: gpui::FocusHandle,

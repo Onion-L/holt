@@ -22,6 +22,8 @@ sidebar_spaces:
         zh-CN: 项目
       timeline:
         zh-CN: 时间线
+      attention:
+        zh-CN: 关注状态
       sort:
         zh-CN: 排序
       last_updated:
@@ -94,6 +96,14 @@ sidebar_spaces:
       zh-CN: 本周
     timeline_earlier:
       zh-CN: 更早
+    attention_needs:
+      zh-CN: 需要关注
+    attention_finished:
+      zh-CN: 最近完成
+    attention_idle:
+      zh-CN: 空闲
+    attention_time_ago:
+      zh-CN: "%{time}前"
     settings:
       zh-CN: 设置
     back:
@@ -106,13 +116,13 @@ sidebar_spaces:
       zh-CN: 正在重新连接…
     status:
       failed:
-        zh-CN: 失败
+        zh-CN: 已失败
       queued:
         zh-CN: 排队中
       working:
-        zh-CN: 进行中
+        zh-CN: 运行中
       input:
-        zh-CN: 待输入
+        zh-CN: 等待确认
       done:
         zh-CN: 完成
   settings_nav:

@@ -194,6 +194,8 @@ pub enum SidebarOrganization {
     ByProject,
     /// Sessions file under local-calendar recency buckets.
     ByTimeline,
+    /// Sessions file under their attention state.
+    ByAttention,
     /// Legacy persisted value. Device scope went away with multi-device and
     /// is normalized to [`Self::ByProject`] on load.
     ByDevice,
@@ -1209,6 +1211,20 @@ mod tests {
         assert_eq!(
             UiSettings::load(dir.path()).sidebar_organization,
             SidebarOrganization::ByProject
+        );
+    }
+
+    #[test]
+    fn attention_organization_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = UiSettings {
+            sidebar_organization: SidebarOrganization::ByAttention,
+            ..UiSettings::default()
+        };
+        settings.save(dir.path()).unwrap();
+        assert_eq!(
+            UiSettings::load(dir.path()).sidebar_organization,
+            SidebarOrganization::ByAttention
         );
     }
 

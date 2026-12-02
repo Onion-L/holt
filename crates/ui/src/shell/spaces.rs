@@ -111,10 +111,52 @@ impl TimelineBucket {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AttentionBucket {
+    NeedsAttention,
+    RecentlyFinished,
+    Idle,
+}
+
+impl AttentionBucket {
+    const ALL: [Self; 3] = [Self::NeedsAttention, Self::RecentlyFinished, Self::Idle];
+
+    pub(super) fn of(status: ChatIndicator) -> Self {
+        match status {
+            ChatIndicator::Working | ChatIndicator::AwaitingInput | ChatIndicator::Errored => {
+                Self::NeedsAttention
+            }
+            ChatIndicator::Completed => Self::RecentlyFinished,
+            ChatIndicator::Idle => Self::Idle,
+        }
+    }
+
+    fn rank(self) -> usize {
+        Self::ALL.iter().position(|bucket| *bucket == self).unwrap()
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::NeedsAttention => "needs-attention",
+            Self::RecentlyFinished => "recently-finished",
+            Self::Idle => "idle",
+        }
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::NeedsAttention => t!("sidebar_spaces.sidebar.attention_needs").into(),
+            Self::RecentlyFinished => t!("sidebar_spaces.sidebar.attention_finished").into(),
+            Self::Idle => t!("sidebar_spaces.sidebar.attention_idle").into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SidebarGroup {
     Project(String),
     Timeline(TimelineBucket),
+    Attention(AttentionBucket),
 }
 
 impl SidebarGroup {
@@ -122,6 +164,7 @@ impl SidebarGroup {
         match self {
             Self::Project(id) => format!("list:{id}"),
             Self::Timeline(bucket) => format!("list:timeline:{}", bucket.key()),
+            Self::Attention(bucket) => format!("list:attention:{}", bucket.key()),
         }
     }
 }
@@ -142,12 +185,25 @@ where
     }
 }
 
+fn format_attention_timestamp(
+    at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    status: ChatIndicator,
+) -> String {
+    let time = format_time_ago(at, now);
+    if time == "now" || AttentionBucket::of(status) == AttentionBucket::NeedsAttention {
+        time
+    } else {
+        t!("sidebar_spaces.sidebar.attention_time_ago", time = time).into_owned()
+    }
+}
+
 type SidebarChatRows = Vec<(ChatIndicator, holt_proto::Chat)>;
 type ChatGroups = Vec<(Option<SidebarGroup>, SidebarChatRows)>;
 
 /// Group one already-sorted list. Pinned chats keep their flat leading section;
-/// project groups retain first-row order, while timeline buckets always run
-/// newest to oldest regardless of the row sort within them.
+/// project groups retain first-row order, while timeline and attention buckets
+/// always use their defined order regardless of the row sort within them.
 fn group_sidebar_chats(
     rows: SidebarChatRows,
     organization: SidebarOrganization,
@@ -160,15 +216,18 @@ fn group_sidebar_chats(
         groups.push((None, pinned));
     }
     let timeline = organization == SidebarOrganization::ByTimeline;
+    let attention = organization == SidebarOrganization::ByAttention;
     let mut grouped: ChatGroups = Vec::new();
     for row in rest {
         let group = {
-            let chat = &row.1;
+            let (status, chat) = &row;
             if timeline {
                 SidebarGroup::Timeline(TimelineBucket::of(
                     sidebar_recency(chat).with_timezone(&Local).date_naive(),
                     today,
                 ))
+            } else if attention {
+                SidebarGroup::Attention(AttentionBucket::of(*status))
             } else {
                 SidebarGroup::Project(chat.space_id.clone().unwrap_or_else(|| "unknown".into()))
             }
@@ -182,9 +241,10 @@ fn group_sidebar_chats(
             grouped.push((Some(group), vec![row]));
         }
     }
-    if timeline {
+    if timeline || attention {
         grouped.sort_by_key(|(group, _)| match group {
             Some(SidebarGroup::Timeline(bucket)) => bucket.rank(),
+            Some(SidebarGroup::Attention(bucket)) => bucket.rank(),
             _ => 0,
         });
     }
@@ -262,19 +322,20 @@ enum SidebarViewRow {
     Sort(SidebarSort),
 }
 
-const SIDEBAR_VIEW_ROWS: [SidebarViewRow; 5] = [
+const SIDEBAR_VIEW_ROWS: [SidebarViewRow; 6] = [
     SidebarViewRow::Organization(SidebarOrganization::ByProject),
     SidebarViewRow::Organization(SidebarOrganization::ByTimeline),
+    SidebarViewRow::Organization(SidebarOrganization::ByAttention),
     SidebarViewRow::Sort(SidebarSort::LastUpdated),
     SidebarViewRow::Sort(SidebarSort::Created),
     SidebarViewRow::Sort(SidebarSort::Manual),
 ];
 
 /// Index into [`SIDEBAR_VIEW_ROWS`] where the Sort section starts.
-const SIDEBAR_VIEW_SORT_START: usize = 2;
+const SIDEBAR_VIEW_SORT_START: usize = 3;
 
-/// The sidebar view-options dropdown (project/timeline grouping and session
-/// sort order), `Some` while open.
+/// The sidebar view-options dropdown (project/timeline/attention grouping and
+/// session sort order), `Some` while open.
 pub(super) struct SidebarViewMenu {
     /// Keyboard highlight within [`SIDEBAR_VIEW_ROWS`].
     active: usize,
@@ -1314,6 +1375,9 @@ impl Shell {
                 SidebarViewRow::Organization(SidebarOrganization::ByTimeline) => {
                     t!("sidebar_spaces.spaces.view.timeline").into()
                 }
+                SidebarViewRow::Organization(SidebarOrganization::ByAttention) => {
+                    t!("sidebar_spaces.spaces.view.attention").into()
+                }
                 SidebarViewRow::Organization(_) => {
                     unreachable!("legacy organizations normalize on load")
                 }
@@ -1484,14 +1548,16 @@ impl Shell {
                     change_request,
                 } = row;
                 let recency = sidebar_recency(&chat);
-                let time_label: SharedString = if organization == SidebarOrganization::ByTimeline {
-                    format_timeline_timestamp(
+                let time_label: SharedString = match organization {
+                    SidebarOrganization::ByTimeline => format_timeline_timestamp(
                         recency.with_timezone(&Local),
                         now.with_timezone(&Local).date_naive(),
                     )
-                    .into()
-                } else {
-                    format_time_ago(recency, now).into()
+                    .into(),
+                    SidebarOrganization::ByAttention => {
+                        format_attention_timestamp(recency, now, status).into()
+                    }
+                    _ => format_time_ago(recency, now).into(),
                 };
                 let is_selected = selected.as_deref() == Some(chat.id.as_str());
                 let provider = chat.config.as_ref().map(|c| c.provider.clone());
@@ -1561,7 +1627,7 @@ impl Shell {
                 .gap(px(SIDEBAR_LIST_GAP))
                 .children(rendered_rows.into_iter().map(|(_, _, row)| row));
             // Project headers lead with a folder and offer a new-session
-            // button; timeline headers are just the recency label and count.
+            // button; timeline and attention headers are just label and count.
             let (label, project_id): (SharedString, Option<String>) = match &group {
                 SidebarGroup::Project(id) => {
                     let state = self.state.read(cx);
@@ -1578,6 +1644,7 @@ impl Shell {
                     (label.into(), (id != "unknown").then(|| id.clone()))
                 }
                 SidebarGroup::Timeline(bucket) => (bucket.label(), None),
+                SidebarGroup::Attention(bucket) => (bucket.label(), None),
             };
             let leading = matches!(group, SidebarGroup::Project(_)).then(|| {
                 div()
@@ -1635,33 +1702,27 @@ impl Shell {
                     )
                     .into_any_element()
             });
-            let header = sidebar_disclosure_header(
-                theme,
-                label,
-                row_count,
-                leading,
-                hover_group,
-                plus,
-            )
-            .id(SharedString::from(format!("sidebar-group-{collapse_key}")))
-            .debug_selector({
-                let selector_key = collapse_key.clone();
-                move || format!("sidebar-group-{selector_key}")
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                let was_open = !this.sidebar_collapsed_groups.contains(&toggle_key);
-                this.begin_sidebar_disclosure_motion(
-                    &toggle_motion_key,
-                    if was_open { body_height } else { 0.0 },
-                    if was_open { 0.0 } else { body_height },
-                );
-                if was_open {
-                    this.sidebar_collapsed_groups.insert(toggle_key.clone());
-                } else {
-                    this.sidebar_collapsed_groups.remove(&toggle_key);
-                }
-                cx.notify();
-            }));
+            let header =
+                sidebar_disclosure_header(theme, label, row_count, leading, hover_group, plus)
+                    .id(SharedString::from(format!("sidebar-group-{collapse_key}")))
+                    .debug_selector({
+                        let selector_key = collapse_key.clone();
+                        move || format!("sidebar-group-{selector_key}")
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let was_open = !this.sidebar_collapsed_groups.contains(&toggle_key);
+                        this.begin_sidebar_disclosure_motion(
+                            &toggle_motion_key,
+                            if was_open { body_height } else { 0.0 },
+                            if was_open { 0.0 } else { body_height },
+                        );
+                        if was_open {
+                            this.sidebar_collapsed_groups.insert(toggle_key.clone());
+                        } else {
+                            this.sidebar_collapsed_groups.remove(&toggle_key);
+                        }
+                        cx.notify();
+                    }));
             let body = self.render_sidebar_disclosure_body(
                 &motion_key,
                 !collapsed,
@@ -3179,6 +3240,59 @@ mod tests {
     }
 
     #[test]
+    fn attention_timestamps_only_suffix_finished_and_idle_rows() {
+        let _guard = crate::i18n::tests::locale_lock();
+        let now = Utc.with_ymd_and_hms(2026, 10, 1, 12, 0, 0).unwrap();
+        let earlier = now - chrono::Duration::minutes(12);
+        assert_eq!(
+            format_attention_timestamp(earlier, now, ChatIndicator::Working),
+            "12m"
+        );
+        assert_eq!(
+            format_attention_timestamp(earlier, now, ChatIndicator::Completed),
+            "12m ago"
+        );
+        assert_eq!(
+            format_attention_timestamp(earlier, now, ChatIndicator::Idle),
+            "12m ago"
+        );
+        assert_eq!(
+            format_attention_timestamp(now, now, ChatIndicator::Idle),
+            "now"
+        );
+    }
+
+    #[test]
+    fn attention_groups_keep_every_status_in_a_fixed_order() {
+        let rows = vec![
+            (ChatIndicator::Working, chat("working")),
+            (ChatIndicator::Completed, chat("completed")),
+            (ChatIndicator::Idle, chat("idle")),
+            (ChatIndicator::AwaitingInput, chat("awaiting")),
+            (ChatIndicator::Errored, chat("errored")),
+        ];
+        let groups = group_sidebar_chats(rows, SidebarOrganization::ByAttention, Utc::now());
+        let keys: Vec<String> = groups
+            .iter()
+            .map(|(group, _)| group.as_ref().unwrap().collapse_key())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "list:attention:needs-attention",
+                "list:attention:recently-finished",
+                "list:attention:idle"
+            ]
+        );
+        let ids: Vec<&str> = groups
+            .iter()
+            .flat_map(|(_, rows)| rows)
+            .map(|(_, chat)| chat.id.as_str())
+            .collect();
+        assert_eq!(ids, ["working", "awaiting", "errored", "completed", "idle"]);
+    }
+
+    #[test]
     fn sidebar_disclosure_motion_lands_exactly_on_its_target() {
         let mut tween = SidebarDisclosureMotion::new(1, 240.0, 0.0);
         tween.started = std::time::Instant::now() - motion::COLLAPSE.total().mul_f32(2.0);
@@ -3285,7 +3399,7 @@ mod tests {
         });
 
         let created = cx
-            .debug_bounds("sidebar-view-row-3")
+            .debug_bounds("sidebar-view-row-4")
             .expect("the card is up")
             .center();
         cx.simulate_click(created, Default::default());
@@ -3343,6 +3457,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn view_menu_switches_to_attention_and_persists(cx: &mut gpui::TestAppContext) {
+        let (_, shell, _dir) = view_menu_shell(cx);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            shell.update(cx, |shell, cx| shell.open_sidebar_view_menu(window, cx));
+            ViewMenuHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.run_until_parked();
+
+        let attention = cx
+            .debug_bounds("sidebar-view-row-2")
+            .expect("the attention row is rendered")
+            .center();
+        cx.simulate_click(attention, Default::default());
+        cx.run_until_parked();
+
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(
+                shell.settings.sidebar_organization,
+                SidebarOrganization::ByAttention
+            );
+            assert!(shell.sidebar_view_menu.closing_since().is_some());
+        });
+        cx.update(|_, cx| {
+            assert_eq!(
+                crate::settings::current(cx).sidebar_organization,
+                SidebarOrganization::ByAttention
+            );
+        });
+    }
+
+    #[gpui::test]
     fn view_menu_has_only_grouping_and_sort_rows(cx: &mut gpui::TestAppContext) {
         let (_, shell, _dir) = view_menu_shell(cx);
         let (_, cx) = cx.add_window_view(|window, cx| {
@@ -3356,8 +3505,8 @@ mod tests {
         cx.run_until_parked();
 
         assert!(cx.debug_bounds("sidebar-view-row-0").is_some());
-        assert!(cx.debug_bounds("sidebar-view-row-4").is_some());
-        assert!(cx.debug_bounds("sidebar-view-row-5").is_none());
+        assert!(cx.debug_bounds("sidebar-view-row-5").is_some());
+        assert!(cx.debug_bounds("sidebar-view-row-6").is_none());
 
         cx.simulate_keystrokes("escape");
         shell.read_with(cx, |shell, _| {
