@@ -185,8 +185,6 @@ pub(crate) fn provider_mode_block_text() -> &'static str {
 
 /// The Provider Mode system-prompt block, appended to the chat's ordinary
 /// prompt: the fixed research → resolve → propose → stop workflow.
-
-
 /// The card a settled catalog tool call leaves in the transcript
 /// (ADR-provider-mode-is-a-chat-mode), built from its result details: a proposal card for a stored
 /// proposal, a key card for a shown Key request. Inquiries, no-ops, and

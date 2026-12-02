@@ -119,7 +119,7 @@ pub(crate) async fn append_workspace_instructions(prompt: &mut String, cwd: &str
         if remaining >= total_needed {
             allocations[i] = Some(content_len);
             remaining -= total_needed;
-        } else if remaining >= header_len + 1 {
+        } else if remaining > header_len {
             // Allocate what remains for content, will truncate.
             allocations[i] = Some(remaining.saturating_sub(header_len));
             // Skip farther files.
@@ -2190,6 +2190,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
     // Drain background process exit notices and append to the prompt message
     // only on the main Turn (not resume, not subagent). This ensures notices
     // are persisted with the message and survive restore without loss.
+    #[allow(clippy::collapsible_if)]
     if !resume && chat.child.is_none() {
         if let Some(background) = runtime.background.get() {
             let notices = background.take_exit_notices(&chat_id);
