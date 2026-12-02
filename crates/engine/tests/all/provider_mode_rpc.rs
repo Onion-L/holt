@@ -150,6 +150,25 @@ async fn a_mode_turn_uses_an_independent_prompt_and_only_the_catalog_surface() {
     );
     assert!(mode_prompt.contains("## Provider Mode Workflow"));
     assert!(!ordinary_prompt.contains("Provider Mode"));
+    // The template's tool block is filled from the tools the Turn mounts —
+    // both modes, never the raw placeholder.
+    for (label, request) in [("ordinary", ordinary), ("provider mode", mode)] {
+        let prompt = request.system_prompt.as_deref().unwrap();
+        assert!(
+            !prompt.contains("{{available_tools}}"),
+            "the {label} prompt still carries the tool placeholder"
+        );
+        for name in request
+            .tool_names
+            .iter()
+            .filter(|name| !name.starts_with("mcp__"))
+        {
+            assert!(
+                prompt.contains(&format!("`{name}`")),
+                "the {label} prompt does not name mounted tool `{name}`"
+            );
+        }
+    }
 }
 
 #[tokio::test]

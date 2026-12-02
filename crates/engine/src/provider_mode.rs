@@ -152,7 +152,8 @@ pub(crate) fn provider_mode_tool_allowed(name: &str) -> bool {
 
 /// The Provider Mode workflow instructions (extracted from the full block).
 pub(crate) fn provider_mode_block_text() -> &'static str {
-    "1. Research: use `web_search`/`web_fetch` to read the provider's official docs — base \
+    "1. Research: use `web_fetch` (and `web_search` when this session mounts it) to read the \
+     provider's official docs — base \
      URL, API style, model IDs, context window, max output tokens, input modalities, \
      reasoning levels, pricing.\n\
      2. Resolve: call `model_proposal` with no `providerId` to list every organization \

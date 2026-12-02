@@ -15,7 +15,9 @@ use holt_core::agent::harness::messages::convert_to_llm as harness_convert_to_ll
 use holt_core::{
     agent::{
         agent_loop::{AgentEventSink, run_agent_loop, run_agent_loop_continue},
-        types::{AgentContext, AgentEvent, AgentLoopConfig, AgentMessage, AgentToolResult},
+        types::{
+            AgentContext, AgentEvent, AgentLoopConfig, AgentMessage, AgentTool, AgentToolResult,
+        },
     },
     ai::types::{
         CacheRetention, Model as PiModel, RoleUser, SimpleStreamOptions,
@@ -49,20 +51,29 @@ const SYSTEM_PROMPT_TEMPLATE: &str = include_str!("system_prompt.md");
 /// and the guard that keeps it from being written twice.
 const HISTORY_NOTICE_ENTRY_ID: &str = "history-notice";
 
+/// Whether `cwd` belongs to a git work tree: `.git` at `cwd` or at any
+/// ancestor, so a subfolder of a checkout still answers yes.
+fn is_git_workdir(cwd: &str) -> bool {
+    !cwd.trim().is_empty()
+        && Path::new(cwd)
+            .ancestors()
+            .any(|dir| dir.join(".git").exists())
+}
+
 fn system_prompt(cwd: &str) -> String {
-    let is_git = std::path::Path::new(cwd).join(".git").exists();
-    SYSTEM_PROMPT_TEMPLATE
-        .replace("{{cwd}}", cwd)
-        .replace("{{is_git_repo}}", if is_git { "yes" } else { "no" })
+    SYSTEM_PROMPT_TEMPLATE.replace("{{cwd}}", cwd).replace(
+        "{{is_git_repo}}",
+        if is_git_workdir(cwd) { "yes" } else { "no" },
+    )
 }
 
 /// Provider Mode system prompt: independent minimalist base focusing on catalog research
 /// and proposal workflow. No file access, no delegation, no developer workflow rules.
 fn provider_mode_system_prompt(cwd: &str) -> String {
-    let is_git = std::path::Path::new(cwd).join(".git").exists();
     format!(
         "You are Holt, a Provider Mode agent. Your job is to research and propose provider \
-         and model catalog changes.\n\n\
+         and model catalog changes. You have no file access and cannot write the catalog — \
+         the user writes a proposal with the Write button on its card.\n\n\
          ## Tools\n\n\
          {{{{available_tools}}}}\n\n\
          ## Environment\n\n\
@@ -70,9 +81,34 @@ fn provider_mode_system_prompt(cwd: &str) -> String {
          (This is a git repository: {})\n\n\
          ## Provider Mode Workflow\n\n\
          {}",
-        if is_git { "yes" } else { "no" },
+        if is_git_workdir(cwd) { "yes" } else { "no" },
         crate::provider_mode::provider_mode_block_text()
     )
+}
+
+/// Render the mounted built-in tool names into the template's
+/// `{{available_tools}}` placeholder. MCP surfaces stay behind the template's
+/// generic `mcp__` paragraph: the deferred loader wakes after the prompt is
+/// built and a server catalog can be large, so naming each one would rewrite
+/// the cached prefix (and make the preview's prompt change once MCP lands).
+/// The tool schemas and descriptions remain the source of truth for
+/// arguments and behavior; this block only names what the Turn offers, so it
+/// cannot drift from the filtered toolset.
+fn available_tools_block(tools: &[AgentTool]) -> String {
+    let mut names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .filter(|name| !name.starts_with("mcp__") && *name != crate::mcp::LOADER_TOOL_NAME)
+        .collect();
+    names.sort_unstable();
+    if names.is_empty() {
+        return "No execution tools are mounted in this Turn.".to_string();
+    }
+    names
+        .iter()
+        .map(|name| format!("- `{name}`"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The total character budget for workspace instructions across every
@@ -1877,8 +1913,12 @@ pub(crate) async fn assemble_main_context(
         .as_ref()
         .map(|child| child.parent.chat_id.clone())
         .unwrap_or_else(|| chat_id.clone());
-    // Background tools attribute to the owning chat, even for child runs.
-    if let Some(background) = runtime.background.get() {
+    // Background processes are chat-scoped: only the main chat mounts the
+    // tools that spawn and manage them. A child's work never outlives the
+    // child, so its shell never needs the chat's process registry.
+    if chat.child.is_none()
+        && let Some(background) = runtime.background.get()
+    {
         tools.extend(crate::tools::background::create_background_tools(
             background.clone(),
             current_chat_id.clone(),
@@ -1893,13 +1933,7 @@ pub(crate) async fn assemble_main_context(
     ));
     if let Some(child) = &chat.child {
         // Children never ask the user; explorers retain only read-only tools.
-        // Background processes are chat-scoped; children cannot spawn or manage them.
-        tools.retain(|tool| {
-            tool.name != "ask_user"
-                && tool.name != "spawn_background"
-                && tool.name != "process_status"
-                && tool.name != "kill_background_process"
-        });
+        tools.retain(|tool| tool.name != "ask_user");
         if child.role == "explorer" {
             tools.retain(|tool| explorer_tool_allowed(&tool.name));
         }
@@ -1979,6 +2013,9 @@ pub(crate) async fn assemble_main_context(
         tools.retain(|tool| crate::plan_mode::read_only_tool_allowed(&tool.name));
         tools.push(crate::tools::submit_plan::create_submit_plan_tool());
     }
+    // Every filter above has run: the prompt names exactly the set this
+    // request mounts, never a hand-maintained list that can drift.
+    system_prompt = system_prompt.replace("{{available_tools}}", &available_tools_block(&tools));
     AssembledMainContext {
         system_prompt,
         tools,
@@ -2880,19 +2917,30 @@ mod tests {
         let prompt = system_prompt("/tmp/holt");
         assert!(prompt.contains("/tmp/holt"));
         assert!(!prompt.contains("{{cwd}}"));
+        assert!(!prompt.contains("{{is_git_repo}}"));
         assert!(prompt.contains("call `read_chat` immediately"));
     }
 
-    /// Drift tripwire: every tool a full turn mounts — the harness set, plus
-    /// `read_chat`, `web_search` behind a backend, the `Agent` delegation
-    /// tool, and the `todo` task list — must be named in the template's tool
-    /// Tools are now dynamically listed from mounted tools, with a placeholder
-    /// in the system prompt template. This test verifies the placeholder exists.
+    /// Drift tripwire: the rendered tool block names every tool the Turn
+    /// actually mounts, and the template carries the placeholder the assembly
+    /// fills (never a hand-written list that can drift).
     #[test]
-    fn system_prompt_has_tools_placeholder() {
-        assert!(
-            SYSTEM_PROMPT_TEMPLATE.contains("{{available_tools}}"),
-            "the system prompt template should have a {{{{available_tools}}}} placeholder for dynamic tools"
+    fn the_tools_block_names_every_mounted_tool() {
+        let tools = crate::tools::execution_tools("/tmp/holt");
+        assert!(!tools.is_empty());
+        let block = available_tools_block(&tools);
+        for tool in &tools {
+            assert!(
+                block.contains(&format!("`{}`", tool.name)),
+                "the tool block does not name `{}`",
+                tool.name
+            );
+        }
+        assert!(!block.contains("{{available_tools}}"));
+        assert!(SYSTEM_PROMPT_TEMPLATE.contains("{{available_tools}}"));
+        assert_eq!(
+            available_tools_block(&[]),
+            "No execution tools are mounted in this Turn."
         );
     }
 
@@ -2928,6 +2976,43 @@ mod tests {
         assert!(capped.contains("[instructions truncated]"));
         assert!(
             capped.chars().count() <= template.chars().count() + AGENTS_INSTRUCTIONS_BUDGET + 64
+        );
+    }
+
+    #[tokio::test]
+    async fn the_nearest_agents_file_survives_a_scarce_budget() {
+        let base = tempfile::tempdir().unwrap();
+        let personal = base.path().join("personal");
+        std::fs::create_dir_all(&personal).unwrap();
+        let cwd = base.path().join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        // The outer file is far past the budget; the nearest one must still
+        // arrive whole because allocation runs nearest-first.
+        std::fs::write(
+            base.path().join("AGENTS.md"),
+            "far rules ".repeat(AGENTS_INSTRUCTIONS_BUDGET),
+        )
+        .unwrap();
+        std::fs::write(cwd.join("AGENTS.md"), "Nearest rules survive.").unwrap();
+        let skills = crate::skills::Skills::new(&base.path().join("data"), Some(&personal));
+
+        let (prompt, _) = run_system_prompt(&skills, &cwd.to_string_lossy(), None).await;
+        assert!(prompt.contains("Nearest rules survive."));
+        assert!(
+            prompt.contains("[instructions truncated]"),
+            "the outer file is the one that pays for the budget"
+        );
+        let truncated_at = prompt.find("[instructions truncated]").unwrap();
+        let nearest_at = prompt.find("Nearest rules survive.").unwrap();
+        assert!(
+            truncated_at < nearest_at,
+            "the truncated outer file still renders before the nearest one"
+        );
+        assert!(
+            prompt.chars().count()
+                <= system_prompt(&cwd.to_string_lossy()).chars().count()
+                    + AGENTS_INSTRUCTIONS_BUDGET
+                    + 64
         );
     }
 
