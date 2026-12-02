@@ -419,6 +419,12 @@ async fn context_report_groups_skills_without_changing_the_system_prompt() {
         .iter()
         .find(|entry| entry["kind"] == json!("skills"))
         .unwrap();
+    // The rows partition the prompt: the System prompt row reports the tokens
+    // no child row accounts for, so the report never counts skills twice.
+    assert_eq!(
+        system["estimatedTokens"].as_u64().unwrap() + skills["estimatedTokens"].as_u64().unwrap(),
+        holt_core::ai::utils::estimate::estimate_text_tokens(&system_prompt)
+    );
     assert!(entries.iter().all(|entry| entry["kind"] != json!("skill")));
     let skill = &skills["children"][0];
     assert_eq!(skill["name"], json!("demo"));

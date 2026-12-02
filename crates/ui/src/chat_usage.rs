@@ -2455,6 +2455,26 @@ mod tests {
         assert_eq!(comma_tokens(1_234_567), "1,234,567");
     }
 
+    /// The classification compares engine-side strings only: a rule off the
+    /// cwd's ancestor chain is user-level even when the UI machine's `HOME`
+    /// says nothing about the engine's paths (a remote engine's `/home/...`
+    /// must not be judged by the local `$HOME`).
+    #[test]
+    fn rules_off_the_cwd_chain_are_user_rules_regardless_of_the_local_home() {
+        assert!(is_user_rule_path(
+            "/remote/home/dev/.claude/CLAUDE.md",
+            Some("/remote/work/project")
+        ));
+        // The same path ON the chain (an AGENTS.md the walk picked up above
+        // the chat's folder) stays a project rule.
+        assert!(!is_user_rule_path(
+            "/remote/home/AGENTS.md",
+            Some("/remote/home/work/project")
+        ));
+        // A walk-less chat keeps the project grouping.
+        assert!(!is_user_rule_path("/repo/AGENTS.md", None));
+    }
+
     #[gpui::test]
     fn the_context_report_expands_prompt_tools_and_history(cx: &mut TestAppContext) {
         let _locale = crate::i18n::tests::locale_lock();
