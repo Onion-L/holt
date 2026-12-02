@@ -59,6 +59,8 @@ settings_providers_usage:
       zh-CN: 移除
     remove_confirm_title:
       zh-CN: "移除 %{name}？"
+    remove_confirm_body:
+      zh-CN: 将从 mcp.json 中移除此服务器并断开其连接。之后的对话轮次将不再加载它的工具。此操作无法撤销。
     test_failed:
       zh-CN: "测试失败：%{reason}"
     test_failed_default:

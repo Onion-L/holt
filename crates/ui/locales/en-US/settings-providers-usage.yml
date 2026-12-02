@@ -59,6 +59,8 @@ settings_providers_usage:
       en-US: Remove
     remove_confirm_title:
       en-US: "Remove %{name}?"
+    remove_confirm_body:
+      en-US: "Removes this server from mcp.json and closes its connection. Future turns won't see its tools. This can't be undone."
     test_failed:
       en-US: "Test failed: %{reason}"
     test_failed_default:
