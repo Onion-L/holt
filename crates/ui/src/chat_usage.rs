@@ -906,7 +906,7 @@ impl ContextUsagePanel {
                 .clone()
                 .map(|path| {
                     path.split('/')
-                        .last()
+                        .next_back()
                         .unwrap_or("AGENTS.md")
                         .to_string()
                 })
@@ -1013,7 +1013,7 @@ impl ContextUsagePanel {
                         title: entry
                             .name
                             .clone()
-                            .map(|path| path.split('/').last().unwrap_or("AGENTS.md").to_string())
+                            .map(|path| path.split('/').next_back().unwrap_or("AGENTS.md").to_string())
                             .unwrap_or_else(|| "Project instructions".to_string()),
                         count: None,
                         estimated_tokens: entry.estimated_tokens,
