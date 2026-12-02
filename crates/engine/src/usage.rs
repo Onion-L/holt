@@ -415,6 +415,7 @@ fn context_snapshot(
         });
     }
     if let Some(prompt) = &context.system_prompt {
+        entries.extend(project_instructions_entries(prompt));
         entries.extend(skill_entries(prompt));
     }
     entries.extend(context.messages.iter().enumerate().map(|(index, message)| {
@@ -516,6 +517,53 @@ fn skill_entries(prompt: &str) -> Vec<holt_proto::ChatContextEntry> {
         estimated_tokens,
         children: entries,
     }]
+}
+
+/// Extract ProjectInstructions entries from the system prompt by looking for
+/// "Project instructions from <path>:" markers. Each extracted instruction is
+/// returned as a separate entry with ProjectInstructions kind.
+fn project_instructions_entries(prompt: &str) -> Vec<holt_proto::ChatContextEntry> {
+    use holt_proto::{ChatContextEntry as Entry, ChatContextEntryKind as Kind};
+
+    const MARKER: &str = "\n\nProject instructions from ";
+    let mut entries = Vec::new();
+    let mut remaining = prompt;
+
+    while let Some(start) = remaining.find(MARKER) {
+        let after_marker = &remaining[start + MARKER.len()..];
+
+        // Find the end of the path and the colon
+        let Some(colon_pos) = after_marker.find(":\n") else {
+            break;
+        };
+
+        let path = after_marker[..colon_pos].trim();
+        let content_start = start + MARKER.len() + colon_pos + 2; // +2 for ":\n"
+
+        // Find the next marker or end of string
+        let next_marker = remaining[content_start..].find(MARKER).map(|pos| content_start + pos);
+        let content_end = next_marker.unwrap_or(prompt.len());
+
+        let full_content = &prompt[start..content_end];
+        let body = &prompt[content_start..content_end].trim_end();
+
+        entries.push(Entry {
+            id: format!("project-instructions-{}", entries.len()),
+            kind: Kind::ProjectInstructions,
+            name: Some(path.to_string()),
+            estimated_tokens: holt_core::ai::utils::estimate::estimate_text_tokens(full_content),
+            content: body.to_string(),
+            children: Vec::new(),
+        });
+
+        remaining = if let Some(next_start) = next_marker {
+            &prompt[next_start..]
+        } else {
+            break;
+        };
+    }
+
+    entries
 }
 
 /// Only model-facing fields belong here: provider bookkeeping on

@@ -269,51 +269,6 @@ fn is_user_rule_path(path: &str, cwd: Option<&str>) -> bool {
     true
 }
 
-/// Split the composite System Prompt into its base instructions, any
-/// `Project instructions from <path>:` rule sections (`AGENTS.md`), and the
-/// trailing `<available_skills>` catalog block so the UI does not double-count
-/// rules or skills inside the System prompt row. `cwd` classifies each rule
-/// as project (on the walk) or user-level (see [`is_user_rule_path`]).
-pub(crate) fn split_system_prompt(
-    prompt: &str,
-    fallback_tokens: u64,
-    cwd: Option<&str>,
-) -> (u64, Vec<ExtractedRule>) {
-    const SKILLS_MARKER: &str = "\n\nThe following skills provide specialized instructions";
-    const SKILLS_TAG_MARKER: &str = "\n\n<available_skills>";
-    const RULE_MARKER: &str = "\n\nProject instructions from ";
-
-    let without_skills = prompt
-        .find(SKILLS_MARKER)
-        .or_else(|| prompt.find(SKILLS_TAG_MARKER))
-        .or_else(|| prompt.find("<available_skills>"))
-        .map_or(prompt, |index| &prompt[..index]);
-
-    let has_skills = without_skills.len() < prompt.len();
-    let mut parts = without_skills.split(RULE_MARKER);
-    let base = parts.next().unwrap_or(without_skills);
-    let mut rules = Vec::new();
-    for segment in parts {
-        let (path, body) = segment
-            .split_once(":\n")
-            .map_or(("", segment), |(path, body)| (path.trim(), body.trim()));
-        let full_chunk = format!("{RULE_MARKER}{segment}");
-        rules.push(ExtractedRule {
-            is_user_rule: is_user_rule_path(path, cwd),
-            path: path.to_string(),
-            content: body.to_string(),
-            estimated_tokens: estimate_utf16_tokens(&full_chunk),
-        });
-    }
-
-    let base_tokens = if rules.is_empty() && !has_skills {
-        fallback_tokens
-    } else {
-        estimate_utf16_tokens(base)
-    };
-    (base_tokens, rules)
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ContextCategoryShare {
     pub(crate) key: &'static str,
@@ -348,16 +303,10 @@ pub(crate) fn context_categories(usage: &ChatUsage) -> Vec<ContextCategoryShare>
         for entry in &snapshot.entries {
             match entry.kind {
                 Kind::SystemPrompt => {
-                    // The category split only sums rule tokens — the
-                    // user/project classification is the report's concern,
-                    // not the bar's.
-                    let (base, rules) = split_system_prompt(
-                        &entry.content,
-                        entry.estimated_tokens,
-                        snapshot.cwd.as_deref(),
-                    );
-                    system_tokens += base;
-                    rules_tokens += rules.iter().map(|rule| rule.estimated_tokens).sum::<u64>();
+                    system_tokens += entry.estimated_tokens;
+                }
+                Kind::ProjectInstructions => {
+                    rules_tokens += entry.estimated_tokens;
                 }
                 Kind::ToolDefinitions | Kind::Tool => {
                     tools_tokens += entry.estimated_tokens;
@@ -954,6 +903,16 @@ impl ContextUsagePanel {
                 count = entry.children.len()
             )
             .into(),
+            Kind::ProjectInstructions => entry
+                .name
+                .clone()
+                .map(|path| {
+                    path.split('/')
+                        .last()
+                        .unwrap_or("AGENTS.md")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "Project instructions".to_string()),
             Kind::UserMessage => {
                 t!("conversation_transcript.usage.report.user", index = index).into()
             }
@@ -988,6 +947,7 @@ impl ContextUsagePanel {
             Kind::ToolDefinitions | Kind::Tool | Kind::ToolResult => crate::icons::WRENCH,
             Kind::McpServer => crate::icons::WIDGET,
             Kind::Skills | Kind::Skill => crate::icons::CUBE,
+            Kind::ProjectInstructions => crate::icons::DOCUMENT,
             Kind::UserMessage => crate::icons::CHAT_ROUND_LINE,
             Kind::AssistantMessage => crate::icons::BOT,
             Kind::Unknown => crate::icons::WIDGET,
@@ -1024,15 +984,6 @@ impl ContextUsagePanel {
         for entry in &snapshot.entries {
             match entry.kind {
                 Kind::SystemPrompt => {
-                    // The engine records the request's own working directory
-                    // on the snapshot — the rule classification walks against
-                    // it, not the chat row's possibly-stale folder.
-                    let (base_tokens, rules) = split_system_prompt(
-                        &entry.content,
-                        entry.estimated_tokens,
-                        snapshot.cwd.as_deref(),
-                    );
-                    extracted_rules.extend(rules);
                     sections.push(ReportSection {
                         id: entry.id.clone(),
                         icon: crate::icons::SYSTEM_PROMPT,
@@ -1040,8 +991,35 @@ impl ContextUsagePanel {
                         title: t!("conversation_transcript.usage.report.system_prompt")
                             .into_owned(),
                         count: None,
-                        estimated_tokens: base_tokens,
+                        estimated_tokens: entry.estimated_tokens,
                         description: t!("conversation_transcript.usage.report.desc.system_prompt")
+                            .into_owned(),
+                        content: entry.content.clone(),
+                        content_selector: Some(format!("context-content-{}", entry.id)),
+                        children: Vec::new(),
+                    });
+                }
+                Kind::ProjectInstructions => {
+                    let path = entry.name.clone().unwrap_or_default();
+                    let is_user = is_user_rule_path(&path, snapshot.cwd.as_deref());
+                    extracted_rules.push(ExtractedRule {
+                        is_user_rule: is_user,
+                        path,
+                        content: entry.content.clone(),
+                        estimated_tokens: entry.estimated_tokens,
+                    });
+                    sections.push(ReportSection {
+                        id: entry.id.clone(),
+                        icon: crate::icons::DOCUMENT,
+                        icon_color: category_color("rules"),
+                        title: entry
+                            .name
+                            .clone()
+                            .map(|path| path.split('/').last().unwrap_or("AGENTS.md").to_string())
+                            .unwrap_or_else(|| "Project instructions".to_string()),
+                        count: None,
+                        estimated_tokens: entry.estimated_tokens,
+                        description: t!("conversation_transcript.usage.report.desc.rules")
                             .into_owned(),
                         content: entry.content.clone(),
                         content_selector: Some(format!("context-content-{}", entry.id)),
@@ -2476,41 +2454,6 @@ mod tests {
         assert_eq!(comma_tokens(1_234_567), "1,234,567");
     }
 
-    #[test]
-    fn split_system_prompt_extracts_rules_and_excludes_skills_from_base_tokens() {
-        let prompt = "Base instructions here.\n\nProject instructions from /repo/AGENTS.md:\nAlways run tests.\n\nThe following skills provide specialized instructions\n<available_skills>\n<skill><name>demo</name></skill>\n</available_skills>";
-        let (base_tokens, rules) = split_system_prompt(prompt, 999, Some("/repo/project"));
-        assert_eq!(
-            base_tokens,
-            estimate_utf16_tokens("Base instructions here.")
-        );
-        assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].path, "/repo/AGENTS.md");
-        assert_eq!(rules[0].content, "Always run tests.");
-        assert!(rules[0].estimated_tokens > 0);
-        // A walked AGENTS.md above the chat's folder is a project rule.
-        assert!(!rules[0].is_user_rule);
-    }
-
-    /// The classification compares engine-side strings only: a rule off the
-    /// cwd's ancestor chain is user-level even when the UI machine's `HOME`
-    /// says nothing about the engine's paths (a remote engine's `/home/...`
-    /// must not be judged by the local `$HOME`).
-    #[test]
-    fn rules_off_the_cwd_chain_are_user_rules_regardless_of_the_local_home() {
-        let prompt =
-            "Base.\n\nProject instructions from /remote/home/dev/.claude/CLAUDE.md:\nBe terse.";
-        let (_, rules) = split_system_prompt(prompt, 1, Some("/remote/work/project"));
-        assert_eq!(rules.len(), 1);
-        assert!(rules[0].is_user_rule, "the personal rule is off the chain");
-
-        // The same path ON the chain (an AGENTS.md the walk picked up above
-        // the chat's folder) stays a project rule.
-        let prompt = "Base.\n\nProject instructions from /remote/home/AGENTS.md:\nBe terse.";
-        let (_, rules) = split_system_prompt(prompt, 1, Some("/remote/home/work/project"));
-        assert!(!rules[0].is_user_rule);
-    }
-
     #[gpui::test]
     fn the_context_report_expands_prompt_tools_and_history(cx: &mut TestAppContext) {
         let _locale = crate::i18n::tests::locale_lock();
@@ -2528,8 +2471,16 @@ mod tests {
                             id: "system".into(),
                             kind: holt_proto::ChatContextEntryKind::SystemPrompt,
                             name: None,
-                            content: "actual system text\n\nProject instructions from /workspace/AGENTS.md:\nproject rules body".into(),
+                            content: "actual system text".into(),
                             estimated_tokens: 20,
+                            children: Vec::new(),
+                        },
+                        holt_proto::ChatContextEntry {
+                            id: "project-instructions-0".into(),
+                            kind: holt_proto::ChatContextEntryKind::ProjectInstructions,
+                            name: Some("/workspace/AGENTS.md".into()),
+                            content: "project rules body".into(),
+                            estimated_tokens: 5,
                             children: Vec::new(),
                         },
                         holt_proto::ChatContextEntry {
