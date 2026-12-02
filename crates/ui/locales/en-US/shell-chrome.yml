@@ -225,8 +225,6 @@ shell_chrome:
     scroll_to_bottom:
       en-US: Scroll to bottom
   status_strip:
-    run_failed:
-      en-US: Run failed
     sending:
       en-US: Sending…
   gate:

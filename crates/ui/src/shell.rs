@@ -2436,9 +2436,9 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Working indicator strip: gradient spinner + rotating flavour word (7s,
-    /// seeded per chat) + elapsed, staleness-gated via [`Indicator`]; falls back
-    /// to a "Sending…" bridge and then the engine mode line.
+    /// Status strip above the composer: shows the "Sending…" bridge while a
+    /// send is in flight, and otherwise reserves its height so the composer
+    /// never shifts.
     fn render_status_strip(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).clone();
         let now = Utc::now();
@@ -2447,6 +2447,7 @@ impl Shell {
         // Aligned with the composer column: centered, same max width, small
         // inner gutter (holt's `mx-auto h-6 max-w-3xl px-2`).
         let strip = div()
+            .debug_selector(|| "status-strip".into())
             .h(px(Theme::STATUS_STRIP_HEIGHT))
             .flex_none()
             .w_full()
@@ -2462,36 +2463,15 @@ impl Shell {
             return strip.into_any_element();
         };
         let indicator = state.indicator_for(&chat_id, now);
-        // Timer base: the freshest of the session row's turn start and the
-        // in-flight send. During the send→ack window the row (if any) still
-        // carries the PREVIOUS turn's start, and using it opened the timer at
-        // the old turn's elapsed instead of 0:00.
-        let started = state
-            .session_for(&chat_id)
-            .and_then(|s| s.started_at)
-            .into_iter()
-            .chain(state.pending_send_started(&chat_id, now))
-            .max();
-        let elapsed_secs = started
-            .map(|t| now.signed_duration_since(t).num_seconds().max(0))
-            .unwrap_or(0);
         let sending = self.composer.read(cx).is_sending();
 
-        // Unused here since the Working loader moved into the transcript
-        // (its trailer computes its own elapsed).
-        let _ = elapsed_secs;
         match indicator {
-            // The working loader lives in the TRANSCRIPT now, under the
-            // streaming reply (user request) — the strip stays empty (its
+            // Working, awaiting-input, and errored states live in the
+            // transcript and sidebar status — the strip stays empty (its
             // reserved height still steadies the composer).
-            Indicator::Working => strip.into_any_element(),
-            // No label: the QuestionPanel right below IS the awaiting-input
-            // surface — a strip caption above it was redundant (user request).
-            Indicator::AwaitingInput => strip.into_any_element(),
-            Indicator::Errored => strip
-                .text_color(theme.danger)
-                .child(t!("shell_chrome.status_strip.run_failed"))
-                .into_any_element(),
+            Indicator::Working | Indicator::AwaitingInput | Indicator::Errored => {
+                strip.into_any_element()
+            }
             Indicator::None if sending => strip
                 .child(loaders::gradient_spinner(
                     "sending-indicator",
@@ -2502,6 +2482,7 @@ impl Shell {
                 ))
                 .child(
                     div()
+                        .debug_selector(|| "status-strip-sending".into())
                         .text_size(crate::typography::ui_rems(12.0))
                         .text_color(theme.text_muted)
                         .child(t!("shell_chrome.status_strip.sending")),
@@ -3982,5 +3963,71 @@ mod tests {
             composer.top() > column.top() + px(40.0),
             "composer sits below the titlebar, not against it"
         );
+    }
+
+    #[gpui::test]
+    fn errored_session_keeps_the_status_strip_empty(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let now = Utc::now();
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.selected_chat = Some("c-errored".into());
+            state.chats.push(holt_proto::Chat {
+                id: "c-errored".into(),
+                device_id: "d".into(),
+                title: Some("Broken run".into()),
+                title_source: Default::default(),
+                title_task_started: false,
+                archived: false,
+                pinned: false,
+                cwd: None,
+                branch: None,
+                checkout_id: None,
+                source_context: None,
+                config: None,
+                last_message_preview: None,
+                last_message_at: Some(now),
+                created_at: now,
+                space_id: None,
+                last_seen_at: None,
+                room_gen: None,
+                compact_before_next_turn: false,
+                plan_mode: None,
+                worktree: None,
+                provider_mode: false,
+                routine_run: None,
+                goal: None,
+            });
+            state.sessions.push(holt_proto::Session {
+                chat_id: "c-errored".into(),
+                device_id: "d".into(),
+                status: holt_proto::SessionStatus::Errored,
+                started_at: Some(now),
+                updated_at: now,
+            });
+            state
+        });
+        let (_shell, cx) = cx.add_window_view(|_, cx| {
+            let mut shell = Shell::new(
+                state.clone(),
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            );
+            shell.debug_gate = Some(GatePhase::Ready);
+            shell
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            state.read_with(cx, |s, _| s.indicator_for("c-errored", now)),
+            Indicator::Errored
+        );
+        let strip = cx
+            .debug_bounds("status-strip")
+            .expect("reserved status strip");
+        assert_eq!(f32::from(strip.size.height), Theme::STATUS_STRIP_HEIGHT);
+        assert!(cx.debug_bounds("status-strip-sending").is_none());
     }
 }

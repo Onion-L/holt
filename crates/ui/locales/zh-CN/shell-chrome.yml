@@ -225,8 +225,6 @@ shell_chrome:
     scroll_to_bottom:
       zh-CN: 滚动到底部
   status_strip:
-    run_failed:
-      zh-CN: 运行失败
     sending:
       zh-CN: 发送中…
   gate:
