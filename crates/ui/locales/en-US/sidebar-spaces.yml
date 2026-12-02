@@ -16,18 +16,20 @@ sidebar_spaces:
     view:
       aria_label:
         en-US: Sidebar view options
+      group_by:
+        en-US: Group by
+      project:
+        en-US: Project
+      timeline:
+        en-US: Timeline
       sort:
         en-US: Sort
-      show:
-        en-US: Show
       last_updated:
         en-US: Last updated
       created:
         en-US: Created
       manual:
         en-US: Manual
-      pull_request:
-        en-US: Pull request
     rows:
       new_session:
         en-US: New session
@@ -84,6 +86,14 @@ sidebar_spaces:
       en-US: New chat
     home_group:
       en-US: Home
+    timeline_today:
+      en-US: Today
+    timeline_yesterday:
+      en-US: Yesterday
+    timeline_this_week:
+      en-US: This week
+    timeline_earlier:
+      en-US: Earlier
     settings:
       en-US: Settings
     back:

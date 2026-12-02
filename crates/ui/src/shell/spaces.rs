@@ -10,6 +10,7 @@
 use super::*;
 use crate::i18n::t;
 use crate::pickers::{breadcrumbs, browser_rows, completion_prefix_len, parent_path};
+use chrono::{DateTime, Datelike as _, Local, NaiveDate};
 use gpui::FocusHandle;
 use holt_proto::{ChatIndicator, DriveEntry, DriveListing, FolderListing, Space};
 
@@ -54,15 +55,142 @@ struct ActiveChatRow {
     chat: holt_proto::Chat,
     folder: String,
     /// The space's absolute folder path — the hover card shows it under the
-    /// space name now that the row is a single line.
+    /// space name.
     space_path: Option<String>,
     branch: Option<String>,
     change_request: Option<holt_proto::ChangeRequestSummary>,
-    group: Option<(String, String)>,
 }
 
-/// Sidebar session groups: optional group key + its rows.
-type ChatGroups = Vec<(Option<(String, String)>, Vec<ActiveChatRow>)>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimelineBucket {
+    Today,
+    Yesterday,
+    ThisWeek,
+    Earlier,
+}
+
+impl TimelineBucket {
+    const ALL: [Self; 4] = [Self::Today, Self::Yesterday, Self::ThisWeek, Self::Earlier];
+
+    fn of(day: NaiveDate, today: NaiveDate) -> Self {
+        if day >= today {
+            return Self::Today;
+        }
+        if today - day == chrono::Duration::days(1) {
+            return Self::Yesterday;
+        }
+        let week_start =
+            today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
+        if day >= week_start {
+            Self::ThisWeek
+        } else {
+            Self::Earlier
+        }
+    }
+
+    fn rank(self) -> usize {
+        Self::ALL.iter().position(|bucket| *bucket == self).unwrap()
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Today => "today",
+            Self::Yesterday => "yesterday",
+            Self::ThisWeek => "this-week",
+            Self::Earlier => "earlier",
+        }
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::Today => t!("sidebar_spaces.sidebar.timeline_today").into(),
+            Self::Yesterday => t!("sidebar_spaces.sidebar.timeline_yesterday").into(),
+            Self::ThisWeek => t!("sidebar_spaces.sidebar.timeline_this_week").into(),
+            Self::Earlier => t!("sidebar_spaces.sidebar.timeline_earlier").into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SidebarGroup {
+    Project(String),
+    Timeline(TimelineBucket),
+}
+
+impl SidebarGroup {
+    fn collapse_key(&self) -> String {
+        match self {
+            Self::Project(id) => format!("list:{id}"),
+            Self::Timeline(bucket) => format!("list:timeline:{}", bucket.key()),
+        }
+    }
+}
+
+fn sidebar_recency(chat: &holt_proto::Chat) -> DateTime<Utc> {
+    chat.last_message_at.unwrap_or(chat.created_at)
+}
+
+fn format_timeline_timestamp<Tz: chrono::TimeZone>(at: DateTime<Tz>, today: NaiveDate) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    match TimelineBucket::of(at.date_naive(), today) {
+        TimelineBucket::Today | TimelineBucket::Yesterday => at.format("%H:%M").to_string(),
+        TimelineBucket::ThisWeek => at.format("%a %H:%M").to_string(),
+        TimelineBucket::Earlier if at.year() == today.year() => at.format("%b %-d").to_string(),
+        TimelineBucket::Earlier => at.format("%b %-d, %Y").to_string(),
+    }
+}
+
+type SidebarChatRows = Vec<(ChatIndicator, holt_proto::Chat)>;
+type ChatGroups = Vec<(Option<SidebarGroup>, SidebarChatRows)>;
+
+/// Group one already-sorted list. Pinned chats keep their flat leading section;
+/// project groups retain first-row order, while timeline buckets always run
+/// newest to oldest regardless of the row sort within them.
+fn group_sidebar_chats(
+    rows: SidebarChatRows,
+    organization: SidebarOrganization,
+    now: DateTime<Utc>,
+) -> ChatGroups {
+    let (pinned, rest): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(_, chat)| chat.pinned);
+    let today = now.with_timezone(&Local).date_naive();
+    let mut groups: ChatGroups = Vec::new();
+    if !pinned.is_empty() {
+        groups.push((None, pinned));
+    }
+    let timeline = organization == SidebarOrganization::ByTimeline;
+    let mut grouped: ChatGroups = Vec::new();
+    for row in rest {
+        let group = {
+            let chat = &row.1;
+            if timeline {
+                SidebarGroup::Timeline(TimelineBucket::of(
+                    sidebar_recency(chat).with_timezone(&Local).date_naive(),
+                    today,
+                ))
+            } else {
+                SidebarGroup::Project(chat.space_id.clone().unwrap_or_else(|| "unknown".into()))
+            }
+        };
+        if let Some((_, existing)) = grouped
+            .iter_mut()
+            .find(|(existing, _)| existing.as_ref() == Some(&group))
+        {
+            existing.push(row);
+        } else {
+            grouped.push((Some(group), vec![row]));
+        }
+    }
+    if timeline {
+        grouped.sort_by_key(|(group, _)| match group {
+            Some(SidebarGroup::Timeline(bucket)) => bucket.rank(),
+            _ => 0,
+        });
+    }
+    groups.extend(grouped);
+    groups
+}
 
 /// `manual` ranks chat ids by [`UiSettings::sidebar_order`]; only
 /// [`SidebarSort::Manual`] reads it. Chats it has not ranked yet (new
@@ -89,10 +217,7 @@ fn compare_sidebar_chats(
     let by_created = || right.created_at.cmp(&left.created_at);
     let primary = match sort {
         SidebarSort::Created => by_created(),
-        SidebarSort::LastUpdated => right
-            .last_message_at
-            .unwrap_or(right.created_at)
-            .cmp(&left.last_message_at.unwrap_or(left.created_at)),
+        SidebarSort::LastUpdated => sidebar_recency(right).cmp(&sidebar_recency(left)),
         SidebarSort::Manual => {
             match (manual.get(left.id.as_str()), manual.get(right.id.as_str())) {
                 (Some(l), Some(r)) => l.cmp(r),
@@ -133,22 +258,23 @@ pub(super) struct SpacesMenu {
 /// than living in it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SidebarViewRow {
+    Organization(SidebarOrganization),
     Sort(SidebarSort),
-    ShowPullRequest,
 }
 
-const SIDEBAR_VIEW_ROWS: [SidebarViewRow; 4] = [
+const SIDEBAR_VIEW_ROWS: [SidebarViewRow; 5] = [
+    SidebarViewRow::Organization(SidebarOrganization::ByProject),
+    SidebarViewRow::Organization(SidebarOrganization::ByTimeline),
     SidebarViewRow::Sort(SidebarSort::LastUpdated),
     SidebarViewRow::Sort(SidebarSort::Created),
     SidebarViewRow::Sort(SidebarSort::Manual),
-    SidebarViewRow::ShowPullRequest,
 ];
 
-/// Index into [`SIDEBAR_VIEW_ROWS`] where the Show section starts.
-const SIDEBAR_VIEW_SHOW_START: usize = 3;
+/// Index into [`SIDEBAR_VIEW_ROWS`] where the Sort section starts.
+const SIDEBAR_VIEW_SORT_START: usize = 2;
 
-/// The sidebar view-options dropdown (session sort order and which metadata a
-/// session row carries), `Some` while open.
+/// The sidebar view-options dropdown (project/timeline grouping and session
+/// sort order), `Some` while open.
 pub(super) struct SidebarViewMenu {
     /// Keyboard highlight within [`SIDEBAR_VIEW_ROWS`].
     active: usize,
@@ -193,15 +319,15 @@ const SIDEBAR_DISCLOSURE_SECTION_HEIGHT: f32 =
 pub(super) const SIDEBAR_DISCLOSURE_TWEEN_GRACE: std::time::Duration =
     std::time::Duration::from_millis(120);
 
-/// A group's disclosure header: folder glyph, name, and — swapped in on
-/// hover — the count gives way to the new-session plus. `group_key` scopes
-/// the hover group so only this header's swap reacts; the header carries the
-/// row's quiet hover wash.
+/// A group's disclosure header: optional leading glyph, name, and count.
+/// Project groups swap the count for a new-session plus on hover. `group_key`
+/// scopes that swap so only this header reacts; the header carries the row's
+/// quiet hover wash.
 fn sidebar_disclosure_header(
     theme: &Theme,
     label: SharedString,
     count: usize,
-    leading: AnyElement,
+    leading: Option<AnyElement>,
     group_key: SharedString,
     plus: Option<AnyElement>,
 ) -> gpui::Div {
@@ -218,7 +344,7 @@ fn sidebar_disclosure_header(
         .rounded(px(Theme::CONTROL_RADIUS))
         .cursor_pointer()
         .hover(move |el| el.bg(wash))
-        .child(leading)
+        .when_some(leading, |el, leading| el.child(leading))
         .child(
             div()
                 .flex_1()
@@ -1058,14 +1184,14 @@ impl Shell {
     // ---- sidebar view options ----
 
     /// Open the view-options card, parking the keyboard cursor on the standing
-    /// sort row.
+    /// grouping row.
     fn open_sidebar_view_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The trigger row hosts two cards — only one may float beneath it.
         self.close_spaces_menu(cx);
         let active = SIDEBAR_VIEW_ROWS
             .iter()
             .position(|row| {
-                matches!(row, SidebarViewRow::Sort(sort) if *sort == self.settings.sidebar_sort)
+                matches!(row, SidebarViewRow::Organization(organization) if *organization == self.settings.sidebar_organization)
             })
             .unwrap_or(0);
         let focus = cx.focus_handle();
@@ -1086,20 +1212,26 @@ impl Shell {
         }
     }
 
-    /// Whether a row reads as chosen: the standing sort, or the shown PR
-    /// badge.
+    /// Whether a row reads as chosen: the standing grouping or sort.
     fn sidebar_view_row_selected(&self, row: SidebarViewRow) -> bool {
         match row {
+            SidebarViewRow::Organization(organization) => {
+                organization == self.settings.sidebar_organization
+            }
             SidebarViewRow::Sort(sort) => sort == self.settings.sidebar_sort,
-            SidebarViewRow::ShowPullRequest => self.settings.sidebar_show_pull_request,
         }
     }
 
-    /// Apply a row. A sort pick is a single choice, so the card closes onto the
-    /// reordered list; a Show row is a toggle, so the card stays up for the
-    /// next one.
+    /// Apply a single-choice grouping or sort row, closing onto the rearranged
+    /// list.
     fn activate_sidebar_view_menu_row(&mut self, row: SidebarViewRow, cx: &mut Context<Self>) {
         match row {
+            SidebarViewRow::Organization(organization) => {
+                self.settings.sidebar_organization = organization;
+                self.sidebar_drag = None;
+                self.schedule_save(cx);
+                self.close_sidebar_view_menu(cx);
+            }
             SidebarViewRow::Sort(sort) => {
                 // A first Manual pick starts from the list as it stands, so
                 // switching to it never jumps rows around.
@@ -1109,16 +1241,6 @@ impl Shell {
                 self.settings.sidebar_sort = sort;
                 self.schedule_save(cx);
                 self.close_sidebar_view_menu(cx);
-            }
-            SidebarViewRow::ShowPullRequest => {
-                let visible = !self.settings.sidebar_show_pull_request;
-                self.settings.sidebar_show_pull_request = visible;
-                // The coupling boot applies, kept live: hidden badges mean no
-                // watch, instead of fetching what the sidebar never paints.
-                self.state.update(cx, |state, cx| {
-                    state.set_change_requests_visible(visible, cx)
-                });
-                self.schedule_save(cx);
             }
         }
         cx.notify();
@@ -1160,8 +1282,7 @@ impl Shell {
         }
     }
 
-    /// The view-options card: Sort (single choice) over Show (toggles), each
-    /// section under a menu heading.
+    /// The view-options card: Group by and Sort, each under a menu heading.
     fn render_sidebar_view_menu(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some((active, focus)) = self
             .sidebar_view_menu
@@ -1171,22 +1292,31 @@ impl Shell {
             return div().into_any_element();
         };
 
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(SIDEBAR_VIEW_ROWS.len() + 2);
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(SIDEBAR_VIEW_ROWS.len() + 3);
         for (ix, row) in SIDEBAR_VIEW_ROWS.into_iter().enumerate() {
             if ix == 0 {
                 rows.push(
-                    popover::menu_heading(theme, &t!("sidebar_spaces.spaces.view.sort"))
+                    popover::menu_heading(theme, &t!("sidebar_spaces.spaces.view.group_by"))
                         .into_any_element(),
                 );
-            } else if ix == SIDEBAR_VIEW_SHOW_START {
+            } else if ix == SIDEBAR_VIEW_SORT_START {
                 rows.push(popover::menu_separator().into_any_element());
                 rows.push(
-                    popover::menu_heading(theme, &t!("sidebar_spaces.spaces.view.show"))
+                    popover::menu_heading(theme, &t!("sidebar_spaces.spaces.view.sort"))
                         .into_any_element(),
                 );
             }
             let selected = self.sidebar_view_row_selected(row);
             let label: SharedString = match row {
+                SidebarViewRow::Organization(SidebarOrganization::ByProject) => {
+                    t!("sidebar_spaces.spaces.view.project").into()
+                }
+                SidebarViewRow::Organization(SidebarOrganization::ByTimeline) => {
+                    t!("sidebar_spaces.spaces.view.timeline").into()
+                }
+                SidebarViewRow::Organization(_) => {
+                    unreachable!("legacy organizations normalize on load")
+                }
                 SidebarViewRow::Sort(SidebarSort::LastUpdated) => {
                     t!("sidebar_spaces.spaces.view.last_updated").into()
                 }
@@ -1195,9 +1325,6 @@ impl Shell {
                 }
                 SidebarViewRow::Sort(SidebarSort::Manual) => {
                     t!("sidebar_spaces.spaces.view.manual").into()
-                }
-                SidebarViewRow::ShowPullRequest => {
-                    t!("sidebar_spaces.spaces.view.pull_request").into()
                 }
             };
             rows.push(
@@ -1248,26 +1375,27 @@ impl Shell {
     /// [`Self::sidebar_visible_order`] under an explicit space filter —
     /// `None` is every space, the list a manual reorder is stored against.
     pub(super) fn sidebar_order_for(&self, filter: Option<&str>, cx: &App) -> Vec<String> {
+        let now = Utc::now();
         let state = self.state.read(cx);
-        let mut chats: Vec<holt_proto::Chat> = state
-            .sidebar_chats(Utc::now(), filter)
+        let mut chats: SidebarChatRows = state
+            .sidebar_chats(now, filter)
             .into_iter()
-            .map(|(_, chat)| chat.clone())
+            .map(|(status, chat)| (status, chat.clone()))
             .collect();
         let manual = manual_ranks(&self.settings.sidebar_order);
         chats.sort_by(|left, right| {
-            compare_sidebar_chats(self.settings.sidebar_sort, &manual, left, right)
+            compare_sidebar_chats(self.settings.sidebar_sort, &manual, &left.1, &right.1)
         });
-        // The pinned section leads the list (glossary "Pinned (a chat)") —
-        // the user's sort applies inside each partition, so jump chips and
-        // ⌘-cycling read the exact on-screen order.
-        let (pinned, rest): (Vec<_>, Vec<_>) = chats.into_iter().partition(|chat| chat.pinned);
-        pinned.into_iter().chain(rest).map(|chat| chat.id).collect()
+        group_sidebar_chats(chats, self.settings.sidebar_organization, now)
+            .into_iter()
+            .flat_map(|(_, rows)| rows)
+            .map(|(_, chat)| chat.id)
+            .collect()
     }
 
     /// The sidebar's Sessions list: every session (idle included) of the
-    /// filter space — or all spaces under "All" — attention-sorted. Rows are
-    /// keyed for the FLIP resort glide.
+    /// filter space — or all spaces under "All" — sorted and grouped by the
+    /// selected view. Rows are keyed for the FLIP resort glide.
     pub(super) fn render_active_rows(
         &mut self,
         theme: &Theme,
@@ -1275,9 +1403,9 @@ impl Shell {
     ) -> Vec<(String, f32, AnyElement)> {
         let now = Utc::now();
         let filter = self.settings.space_filter.clone();
-        let mut rows: Vec<ActiveChatRow> = {
+        let groups = {
             let state = self.state.read(cx);
-            let mut chats: Vec<_> = state
+            let mut chats: SidebarChatRows = state
                 .sidebar_chats(now, filter.as_deref())
                 .into_iter()
                 .map(|(status, chat)| (status, chat.clone()))
@@ -1286,73 +1414,10 @@ impl Shell {
             chats.sort_by(|left, right| {
                 compare_sidebar_chats(self.settings.sidebar_sort, &manual, &left.1, &right.1)
             });
-            chats
-                .into_iter()
-                .map(|(status, chat)| {
-                    // The space identity — the group the row files under
-                    // (the group header carries the name now; the hover
-                    // card keeps the absolute folder under it).
-                    let (folder, space_path, group) = match state.space_for_chat(&chat) {
-                        Some(space) => (
-                            space.display_name().to_string(),
-                            Some(space.path.clone()),
-                            Some((
-                                space.id.clone(),
-                                if space.id == holt_proto::HOME_SPACE_ID {
-                                    t!("sidebar_spaces.sidebar.home_group").into_owned()
-                                } else {
-                                    space.display_name().to_string()
-                                },
-                            )),
-                        ),
-                        None => (
-                            "?".to_string(),
-                            None,
-                            Some((
-                                "unknown".to_string(),
-                                t!("sidebar_spaces.sidebar.home_group").into_owned(),
-                            )),
-                        ),
-                    };
-                    // The branch shows whenever the engine has stamped one —
-                    // main-checkout sessions included, not just worktrees.
-                    let branch = crate::change_requests::conversation_branch(&chat, &state.spaces)
-                        .map(str::trim)
-                        .filter(|b| !b.is_empty())
-                        .map(str::to_string);
-                    let change_request = state.change_request_for_chat(&chat).cloned();
-                    ActiveChatRow {
-                        status,
-                        chat: chat.clone(),
-                        folder,
-                        space_path,
-                        branch,
-                        change_request,
-                        group,
-                    }
-                })
-                .collect()
+            group_sidebar_chats(chats, self.settings.sidebar_organization, now)
         };
-        if !self.settings.sidebar_show_pull_request {
-            for row in &mut rows {
-                row.change_request = None;
-            }
-        }
-
-        // Pinned chats simply lead the list (glossary "Pinned (a chat)") —
-        // no section header; the user's sort applies inside the partition.
-        let (pinned, rest): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.chat.pinned);
-        let mut groups: ChatGroups = Vec::new();
-        if !pinned.is_empty() {
-            groups.push((None, pinned));
-        }
-        for row in rest {
-            if let Some((_, existing)) = groups.iter_mut().find(|(group, _)| group == &row.group) {
-                existing.push(row);
-            } else {
-                groups.push((row.group.clone(), vec![row]));
-            }
-        }
+        let organization = self.settings.sidebar_organization;
+        let row_height = self.sidebar_row_height();
 
         let selected = self.state.read(cx).selected_chat.clone();
         // Re-checked at render so the chips drop the FRAME a popover opens,
@@ -1369,7 +1434,44 @@ impl Shell {
         // of assuming a flat list, since group chrome offsets the rows.
         let mut drag_cursor = SIDEBAR_LIST_TOP_INSET;
         let mut drag_geometry: Vec<(String, f32, bool, Option<String>)> = Vec::new();
-        for (group, rows) in groups {
+        for (group, chats) in groups {
+            let rows: Vec<ActiveChatRow> = {
+                let state = self.state.read(cx);
+                chats
+                    .into_iter()
+                    .map(|(status, chat)| {
+                        let (folder, space_path) = match state.space_for_chat(&chat) {
+                            Some(space) => (
+                                if space.id == holt_proto::HOME_SPACE_ID {
+                                    t!("sidebar_spaces.sidebar.home_group").into_owned()
+                                } else {
+                                    space.display_name().to_string()
+                                },
+                                Some(space.path.clone()),
+                            ),
+                            None => ("?".to_string(), None),
+                        };
+                        let branch =
+                            crate::change_requests::conversation_branch(&chat, &state.spaces)
+                                .map(str::trim)
+                                .filter(|branch| !branch.is_empty())
+                                .map(str::to_string);
+                        let change_request = if self.settings.sidebar_show_pull_request {
+                            state.change_request_for_chat(&chat).cloned()
+                        } else {
+                            None
+                        };
+                        ActiveChatRow {
+                            status,
+                            chat,
+                            folder,
+                            space_path,
+                            branch,
+                            change_request,
+                        }
+                    })
+                    .collect()
+            };
             let mut rendered_rows = Vec::with_capacity(rows.len());
             let mut row_ids: Vec<(String, bool)> = Vec::with_capacity(rows.len());
             for row in rows {
@@ -1380,13 +1482,20 @@ impl Shell {
                     space_path,
                     branch,
                     change_request,
-                    group: _,
                 } = row;
-                let time_ago: SharedString =
-                    format_time_ago(chat.last_message_at.unwrap_or(chat.created_at), now).into();
+                let recency = sidebar_recency(&chat);
+                let time_label: SharedString = if organization == SidebarOrganization::ByTimeline {
+                    format_timeline_timestamp(
+                        recency.with_timezone(&Local),
+                        now.with_timezone(&Local).date_naive(),
+                    )
+                    .into()
+                } else {
+                    format_time_ago(recency, now).into()
+                };
                 let is_selected = selected.as_deref() == Some(chat.id.as_str());
                 let provider = chat.config.as_ref().map(|c| c.provider.clone());
-                let height = super::CHAT_ROW_HEIGHT;
+                let height = row_height;
                 // Only rows a jump slot can reach wear a chip; row 10 onward
                 // keeps its time-ago.
                 let jump_label: Option<SharedString> = if jump_hints {
@@ -1407,7 +1516,7 @@ impl Shell {
                             t!("sidebar_spaces.spaces.rows.new_session").into()
                         }))
                         .into(),
-                        time_ago,
+                        time_label,
                         folder.into(),
                         space_path,
                         branch.map(SharedString::from),
@@ -1418,6 +1527,7 @@ impl Shell {
                         chat.pinned,
                         jump_label,
                         routine_runs,
+                        organization,
                         theme,
                         cx,
                     );
@@ -1425,15 +1535,15 @@ impl Shell {
                 row_ids.push((chat.id.clone(), chat.pinned));
             }
 
-            let Some((key, label)) = group else {
+            let Some(group) = group else {
                 for (id, pinned) in &row_ids {
                     drag_geometry.push((id.clone(), drag_cursor, *pinned, None));
-                    drag_cursor += CHAT_ROW_HEIGHT + SIDEBAR_LIST_GAP;
+                    drag_cursor += row_height + SIDEBAR_LIST_GAP;
                 }
                 rendered.extend(rendered_rows);
                 continue;
             };
-            let collapse_key = format!("list:{key}");
+            let collapse_key = group.collapse_key();
             let motion_key = format!("group:{collapse_key}");
             let collapsed = self.sidebar_collapsed_groups.contains(&collapse_key);
             let row_count = rendered_rows.len();
@@ -1450,30 +1560,47 @@ impl Shell {
                 .pt(px(SIDEBAR_DISCLOSURE_BODY_INSET))
                 .gap(px(SIDEBAR_LIST_GAP))
                 .children(rendered_rows.into_iter().map(|(_, _, row)| row));
-            // The reference's group header: a folder glyph, no chevron —
-            // collapse still toggles on the header click, the motion key
-            // stays for the body's height tween.
-            let folder = div()
-                .flex_none()
-                .size(px(16.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    icon(icons::FOLDER)
-                        .size(px(16.0))
-                        .text_color(theme.text_muted),
-                )
-                .into_any_element();
+            // Project headers lead with a folder and offer a new-session
+            // button; timeline headers are just the recency label and count.
+            let (label, project_id): (SharedString, Option<String>) = match &group {
+                SidebarGroup::Project(id) => {
+                    let state = self.state.read(cx);
+                    let label = state
+                        .space_row(id)
+                        .map(|space| {
+                            if space.id == holt_proto::HOME_SPACE_ID {
+                                t!("sidebar_spaces.sidebar.home_group").into_owned()
+                            } else {
+                                space.display_name().to_string()
+                            }
+                        })
+                        .unwrap_or_else(|| t!("sidebar_spaces.sidebar.home_group").into_owned());
+                    (label.into(), (id != "unknown").then(|| id.clone()))
+                }
+                SidebarGroup::Timeline(bucket) => (bucket.label(), None),
+            };
+            let leading = matches!(group, SidebarGroup::Project(_)).then(|| {
+                div()
+                    .flex_none()
+                    .size(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        icon(icons::FOLDER)
+                            .size(px(16.0))
+                            .text_color(theme.text_muted),
+                    )
+                    .into_any_element()
+            });
             let toggle_key = collapse_key.clone();
             let toggle_motion_key = motion_key.clone();
             // The header's hover swap is scoped to this group; the plus
             // replaces the count and starts a session in the space. The
             // dangling-id fallback ("unknown") has no space to target.
             let hover_group = SharedString::from(format!("group-header-{collapse_key}"));
-            let plus = (key != "unknown").then(|| {
-                let space_id = key.clone();
-                let selector_key = key.clone();
+            let plus = project_id.map(|space_id| {
+                let selector_key = space_id.clone();
                 div()
                     .id(SharedString::from(format!(
                         "group-new-session-{collapse_key}"
@@ -1510,9 +1637,9 @@ impl Shell {
             });
             let header = sidebar_disclosure_header(
                 theme,
-                label.into(),
+                label,
                 row_count,
-                folder,
+                leading,
                 hover_group,
                 plus,
             )
@@ -1550,8 +1677,8 @@ impl Shell {
                     + SIDEBAR_DISCLOSURE_HEADER_HEIGHT
                     + SIDEBAR_DISCLOSURE_BODY_INSET;
                 for (id, pinned) in &row_ids {
-                    drag_geometry.push((id.clone(), row_y, *pinned, Some(key.clone())));
-                    row_y += CHAT_ROW_HEIGHT + SIDEBAR_LIST_GAP;
+                    drag_geometry.push((id.clone(), row_y, *pinned, Some(collapse_key.clone())));
+                    row_y += row_height + SIDEBAR_LIST_GAP;
                 }
             }
             drag_cursor += height + SIDEBAR_LIST_GAP;
@@ -2916,7 +3043,7 @@ mod tests {
     use chrono::{TimeZone as _, Utc};
 
     use super::*;
-    use crate::settings::SidebarSort;
+    use crate::settings::{SidebarOrganization, SidebarSort};
 
     fn chat(id: &str) -> holt_proto::Chat {
         holt_proto::Chat {
@@ -2965,6 +3092,90 @@ mod tests {
         chats.sort_by(|l, r| compare_sidebar_chats(SidebarSort::Manual, &manual, l, r));
         let ids: Vec<&str> = chats.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["fresh", "b", "a"]);
+    }
+
+    #[test]
+    fn timeline_buckets_follow_local_calendar_weeks() {
+        let today = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap(); // Thursday
+        let day = |days: i64| today - chrono::Duration::days(days);
+        assert_eq!(TimelineBucket::of(day(-1), today), TimelineBucket::Today);
+        assert_eq!(TimelineBucket::of(today, today), TimelineBucket::Today);
+        assert_eq!(TimelineBucket::of(day(1), today), TimelineBucket::Yesterday);
+        assert_eq!(TimelineBucket::of(day(3), today), TimelineBucket::ThisWeek);
+        assert_eq!(TimelineBucket::of(day(4), today), TimelineBucket::Earlier);
+
+        // On Monday there is no earlier day in the current week: Saturday
+        // belongs to Earlier, not This week.
+        let monday = NaiveDate::from_ymd_opt(2026, 10, 5).unwrap();
+        assert_eq!(
+            TimelineBucket::of(monday - chrono::Duration::days(2), monday),
+            TimelineBucket::Earlier
+        );
+    }
+
+    #[test]
+    fn timeline_timestamps_match_their_bucket() {
+        let today = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+        let at = |year, month, day, hour, minute| {
+            Utc.with_ymd_and_hms(year, month, day, hour, minute, 0)
+                .unwrap()
+        };
+        assert_eq!(
+            format_timeline_timestamp(at(2026, 10, 1, 9, 24), today),
+            "09:24"
+        );
+        assert_eq!(
+            format_timeline_timestamp(at(2026, 9, 30, 21, 30), today),
+            "21:30"
+        );
+        assert_eq!(
+            format_timeline_timestamp(at(2026, 9, 28, 14, 20), today),
+            "Mon 14:20"
+        );
+        assert_eq!(
+            format_timeline_timestamp(at(2026, 6, 12, 8, 0), today),
+            "Jun 12"
+        );
+        assert_eq!(
+            format_timeline_timestamp(at(2025, 12, 31, 8, 0), today),
+            "Dec 31, 2025"
+        );
+    }
+
+    #[test]
+    fn timeline_groups_stay_chronological_under_creation_sort() {
+        let now = Utc::now();
+        let recent = chat_at("recent", now.timestamp(), now.timestamp());
+        let yesterday = now - chrono::Duration::days(1);
+        let older = chat_at("older", yesterday.timestamp(), now.timestamp());
+        let earlier = now - chrono::Duration::days(40);
+        let earliest = chat_at("earliest", earlier.timestamp(), earlier.timestamp());
+        // Creation order is the reverse of the timeline order. The grouping
+        // function preserves that row order within a bucket, not across buckets.
+        let rows = vec![
+            (ChatIndicator::Idle, earliest),
+            (ChatIndicator::Idle, older),
+            (ChatIndicator::Idle, recent),
+        ];
+        let groups = group_sidebar_chats(rows, SidebarOrganization::ByTimeline, now);
+        let keys: Vec<String> = groups
+            .iter()
+            .map(|(group, _)| group.as_ref().unwrap().collapse_key())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "list:timeline:today",
+                "list:timeline:yesterday",
+                "list:timeline:earlier"
+            ]
+        );
+        let ids: Vec<&str> = groups
+            .iter()
+            .flat_map(|(_, rows)| rows)
+            .map(|(_, chat)| chat.id.as_str())
+            .collect();
+        assert_eq!(ids, ["recent", "older", "earliest"]);
     }
 
     #[test]
@@ -3074,7 +3285,7 @@ mod tests {
         });
 
         let created = cx
-            .debug_bounds("sidebar-view-row-1")
+            .debug_bounds("sidebar-view-row-3")
             .expect("the card is up")
             .center();
         cx.simulate_click(created, Default::default());
@@ -3096,10 +3307,8 @@ mod tests {
         });
     }
 
-    /// Show rows are toggles: keyboard and mouse both flip one, the card stays
-    /// up, and each flip reaches the persisted record.
     #[gpui::test]
-    fn view_menu_show_rows_toggle_and_stay_open(cx: &mut gpui::TestAppContext) {
+    fn view_menu_switches_to_timeline_and_persists(cx: &mut gpui::TestAppContext) {
         let (_, shell, _dir) = view_menu_shell(cx);
         let (_, cx) = cx.add_window_view(|window, cx| {
             let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
@@ -3111,35 +3320,45 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // ↓↓↓ from the cursor's start (the sort row) lands on "Pull request".
-        cx.simulate_keystrokes("down down down enter");
-        cx.run_until_parked();
-        shell.read_with(cx, |shell, _| {
-            assert!(!shell.settings.sidebar_show_pull_request);
-            assert!(shell.sidebar_view_menu.closing_since().is_none());
-        });
-
-        let pull_request = cx
-            .debug_bounds("sidebar-view-row-3")
-            .expect("the card is up")
+        let timeline = cx
+            .debug_bounds("sidebar-view-row-1")
+            .expect("the timeline row is rendered")
             .center();
-        cx.simulate_click(pull_request, Default::default());
+        cx.simulate_click(timeline, Default::default());
         cx.run_until_parked();
+
         shell.read_with(cx, |shell, _| {
-            assert!(shell.settings.sidebar_show_pull_request);
-            assert!(shell.sidebar_view_menu.closing_since().is_none());
+            assert_eq!(
+                shell.settings.sidebar_organization,
+                SidebarOrganization::ByTimeline
+            );
+            assert!(shell.sidebar_view_menu.closing_since().is_some());
         });
         cx.update(|_, cx| {
-            let current = crate::settings::current(cx);
-            assert!(current.sidebar_show_pull_request);
+            assert_eq!(
+                crate::settings::current(cx).sidebar_organization,
+                SidebarOrganization::ByTimeline
+            );
         });
+    }
 
-        // Esc closes — re-opened first, since a mouse pick does not re-focus
-        // the card.
-        cx.update(|window, cx| {
-            shell.update(cx, |shell, cx| shell.open_sidebar_view_menu(window, cx))
+    #[gpui::test]
+    fn view_menu_has_only_grouping_and_sort_rows(cx: &mut gpui::TestAppContext) {
+        let (_, shell, _dir) = view_menu_shell(cx);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            shell.update(cx, |shell, cx| shell.open_sidebar_view_menu(window, cx));
+            ViewMenuHarness {
+                shell: shell.clone(),
+                _observe,
+            }
         });
         cx.run_until_parked();
+
+        assert!(cx.debug_bounds("sidebar-view-row-0").is_some());
+        assert!(cx.debug_bounds("sidebar-view-row-4").is_some());
+        assert!(cx.debug_bounds("sidebar-view-row-5").is_none());
+
         cx.simulate_keystrokes("escape");
         shell.read_with(cx, |shell, _| {
             assert!(shell.sidebar_view_menu.closing_since().is_some())

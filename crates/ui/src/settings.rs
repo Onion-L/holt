@@ -189,13 +189,16 @@ fn flush_latest(cx: &mut App) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum SidebarOrganization {
-    /// Legacy persisted value. Project scope now belongs exclusively to the
-    /// project selector and is normalized to [`Self::InOneList`] on load.
-    ByProject,
-    /// Legacy persisted value. Device scope went away with multi-device and
-    /// is normalized to [`Self::InOneList`] on load.
-    ByDevice,
+    /// Sessions file under their project.
     #[default]
+    ByProject,
+    /// Sessions file under local-calendar recency buckets.
+    ByTimeline,
+    /// Legacy persisted value. Device scope went away with multi-device and
+    /// is normalized to [`Self::ByProject`] on load.
+    ByDevice,
+    /// Legacy persisted value. The flat list predates grouped views and is
+    /// normalized to [`Self::ByProject`] on load.
     InOneList,
 }
 
@@ -256,7 +259,7 @@ pub struct UiSettings {
     /// Legacy: the grouped-by-project toggle predates spaces (which group by
     /// folder inherently). Kept for file compatibility; no longer read.
     pub sidebar_grouped: bool,
-    /// How active sessions are partitioned in the sidebar.
+    /// How active sessions are grouped in the sidebar.
     pub sidebar_organization: SidebarOrganization,
     /// Timestamp used to order active sessions (newest first), or the
     /// user's drag order.
@@ -372,7 +375,7 @@ impl Default for UiSettings {
             sidebar_width: SIDEBAR_DEFAULT,
             sidebar_collapsed: false,
             sidebar_grouped: false,
-            sidebar_organization: SidebarOrganization::InOneList,
+            sidebar_organization: SidebarOrganization::ByProject,
             sidebar_sort: SidebarSort::LastUpdated,
             sidebar_order: Vec::new(),
             sidebar_show_pull_request: true,
@@ -848,9 +851,9 @@ impl UiSettings {
     pub fn clamped(mut self) -> Self {
         if matches!(
             self.sidebar_organization,
-            SidebarOrganization::ByProject | SidebarOrganization::ByDevice
+            SidebarOrganization::ByDevice | SidebarOrganization::InOneList
         ) {
-            self.sidebar_organization = SidebarOrganization::InOneList;
+            self.sidebar_organization = SidebarOrganization::ByProject;
         }
         self.sidebar_width = clamp_or(
             self.sidebar_width,
@@ -1078,7 +1081,7 @@ mod tests {
             sidebar_width: 300.0,
             sidebar_collapsed: true,
             sidebar_grouped: true,
-            sidebar_organization: SidebarOrganization::InOneList,
+            sidebar_organization: SidebarOrganization::ByTimeline,
             sidebar_sort: SidebarSort::Manual,
             sidebar_order: vec!["b".to_string(), "a".to_string()],
             sidebar_show_pull_request: false,
@@ -1195,7 +1198,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_project_organization_normalizes_to_one_list() {
+    fn project_organization_survives_loading() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             UiSettings::path(dir.path()),
@@ -1205,12 +1208,12 @@ mod tests {
 
         assert_eq!(
             UiSettings::load(dir.path()).sidebar_organization,
-            SidebarOrganization::InOneList
+            SidebarOrganization::ByProject
         );
     }
 
     #[test]
-    fn legacy_device_organization_normalizes_to_one_list() {
+    fn legacy_device_organization_normalizes_to_projects() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             UiSettings::path(dir.path()),
@@ -1220,7 +1223,7 @@ mod tests {
 
         assert_eq!(
             UiSettings::load(dir.path()).sidebar_organization,
-            SidebarOrganization::InOneList
+            SidebarOrganization::ByProject
         );
     }
 

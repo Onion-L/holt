@@ -163,12 +163,14 @@ fn sidebar_key_order_changed(old: &[(String, f32)], new: &[(String, f32)]) -> bo
 /// the rows.
 pub(super) const CHAT_ROW_CLUSTER_HEIGHT: f32 = 18.0;
 
-/// Exact active-session row height: one centered single-line row — the 18px
-/// identity/action cluster bounds it, with 8px of air above and below (the
-/// space identity lives in the group header now, not a second line). The
+/// Exact project-row height: one centered single-line row — the 18px
+/// identity/action cluster bounds it, with 8px of air above and below. The
 /// FLIP resort and drop math measure from this constant; keeping it beside
 /// the renderer's metrics prevents drift between the two.
 pub(super) const CHAT_ROW_HEIGHT: f32 = CHAT_ROW_CLUSTER_HEIGHT + 16.0;
+
+/// Timeline rows add the project line and use a tighter vertical inset.
+pub(super) const TIMELINE_CHAT_ROW_HEIGHT: f32 = CHAT_ROW_CLUSTER_HEIGHT + 14.0 + 10.0;
 
 /// The hover card behind a session row: the title and space name again, then
 /// the folder path and branch.
@@ -833,11 +835,19 @@ impl Shell {
             .into_any_element()
     }
 
-    /// One session row: the project name over the identity line — provider
-    /// mark, title, then routine marker, PR badge, pin/archive quick actions,
-    /// and relative time. Working swaps the mark for the pixel loader. Hover
-    /// reveals the quick actions and, after a delay, the identity card
-    /// anchored to the row's right edge. Click selects; right-click opens
+    pub(super) fn sidebar_row_height(&self) -> f32 {
+        if self.settings.sidebar_organization == SidebarOrganization::ByTimeline {
+            TIMELINE_CHAT_ROW_HEIGHT
+        } else {
+            CHAT_ROW_HEIGHT
+        }
+    }
+
+    /// One session row: provider mark, title, then routine marker, PR badge,
+    /// pin/archive quick actions, and time. Timeline rows replace the provider
+    /// mark with a small project line above the title, but keep the working
+    /// spinner. Hover reveals the quick actions and, after a delay, the identity
+    /// card anchored to the row's right edge. Click selects; right-click opens
     /// the context menu.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn render_chat_row(
@@ -860,9 +870,11 @@ impl Shell {
         jump_label: Option<SharedString>,
         // A Routine's folded run row: its run count (the row is the latest).
         routine_runs: Option<usize>,
+        organization: SidebarOrganization,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let timeline = organization == SidebarOrganization::ByTimeline;
         // Activity, not position: the leading slot's mark animates while the
         // session runs. Send-truth overrides: a send unadopted past the
         // grace window is FAILED (explicit, with the transcript's retry
@@ -1100,7 +1112,11 @@ impl Shell {
                 // trigger under the pointer. Both live in one fixed slot so
                 // the title column never reflows between the two.
                 .child({
-                    let slot = div().w(px(22.0)).flex_none().flex().justify_end();
+                    let slot = div()
+                        .w(px(if timeline { 68.0 } else { 22.0 }))
+                        .flex_none()
+                        .flex()
+                        .justify_end();
                     if hovered {
                         let menu_open_id = id.clone();
                         let menu_selector = id.clone();
@@ -1142,6 +1158,7 @@ impl Shell {
                             div()
                                 .text_size(crate::typography::ui_rems(11.0))
                                 .text_color(subline)
+                                .whitespace_nowrap()
                                 .child(time_ago),
                         )
                     }
@@ -1165,12 +1182,15 @@ impl Shell {
             .flex()
             .flex_row()
             .items_center()
-            .h(px(CHAT_ROW_HEIGHT))
+            .h(px(self.sidebar_row_height()))
             .rounded(px(8.0))
-            // Session rows sit UNDER their space's header (reference
-            // layout): the content indents one beat past the header's own
-            // folder glyph; the time keeps the shared right inset.
-            .pl(px(Theme::SPACE_SM + SIDEBAR_ROW_GROUP_INDENT))
+            // Project rows indent past their group header's folder glyph;
+            // timeline rows align directly with their recency heading.
+            .pl(px(if timeline {
+                Theme::SPACE_SM
+            } else {
+                Theme::SPACE_SM + SIDEBAR_ROW_GROUP_INDENT
+            }))
             .pr(px(Theme::SPACE_SM))
             .text_color(motion::hover_blend(&fade_key, rest_text, text))
             .bg(motion::hover_blend(&fade_key, rest_bg, hover_bg))
@@ -1212,16 +1232,38 @@ impl Shell {
                     .flex_row()
                     .items_center()
                     .gap(px(SIDEBAR_ACTIVE_HARNESS_TITLE_GAP))
-                    .child(leading)
+                    .when(!timeline || working, |el| el.child(leading))
                     .child(
                         div()
-                            .debug_selector(move || format!("chat-title-{title_selector}"))
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_size(crate::typography::ui_rems(13.0))
-                            .line_height(px(17.0))
-                            .child(title),
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .when(timeline, |el| {
+                                el.child(
+                                    div()
+                                        .debug_selector({
+                                            let selector = title_selector.clone();
+                                            move || format!("chat-space-{selector}")
+                                        })
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(crate::typography::ui_rems(11.0))
+                                        .line_height(px(14.0))
+                                        .text_color(subline)
+                                        .child(space_name.clone()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("chat-title-{title_selector}"))
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(crate::typography::ui_rems(13.0))
+                                    .line_height(px(17.0))
+                                    .child(title),
+                            ),
                     )
                     .child(right),
             )
@@ -1318,6 +1360,7 @@ impl Shell {
             .map(|d| format!("c:{}", d.chat_id));
         // The insertion line's y — inside the dragged row's own group, and
         // hidden on slots that would leave the row where it is.
+        let row_height = self.sidebar_row_height();
         let drop_line_y = self.sidebar_drag.as_ref().and_then(|drag| {
             let slot = drag.slot?;
             let group_rows: Vec<&(String, f32, bool, Option<String>)> = geometry
@@ -1333,7 +1376,7 @@ impl Shell {
             let y = if slot < group_rows.len() {
                 group_rows[slot].1
             } else {
-                group_rows.last()?.1 + CHAT_ROW_HEIGHT
+                group_rows.last()?.1 + row_height
             };
             Some(y - 1.0)
         });
@@ -1830,6 +1873,90 @@ mod tests {
             assert_eq!(state.selected_space.as_deref(), Some("space-a"));
             assert!(state.selected_chat.is_none(), "the canvas is a new session");
         });
+    }
+
+    #[gpui::test]
+    fn timeline_groups_render_project_lines_and_taller_rows(cx: &mut gpui::TestAppContext) {
+        use holt_proto::Space;
+
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let now = Utc::now();
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.spaces = vec![
+                Space {
+                    id: "space-a".into(),
+                    device_id: "d".into(),
+                    path: "/tmp/alpha".into(),
+                    name: Some("Alpha".into()),
+                    git_detected: false,
+                    git_checked_at: None,
+                    checkout_id: None,
+                    created_at: now,
+                },
+                Space {
+                    id: "space-b".into(),
+                    device_id: "d".into(),
+                    path: "/tmp/beta".into(),
+                    name: Some("Beta".into()),
+                    git_detected: false,
+                    git_checked_at: None,
+                    checkout_id: None,
+                    created_at: now,
+                },
+            ];
+            let mut today = chat_list_test_chat("c-today");
+            today.space_id = Some("space-a".into());
+            today.title = Some("Today's session".into());
+            today.created_at = now;
+            today.last_message_at = Some(now);
+            let mut yesterday = chat_list_test_chat("c-yesterday");
+            yesterday.space_id = Some("space-b".into());
+            yesterday.title = Some("Yesterday's session".into());
+            yesterday.created_at = now - chrono::Duration::days(1);
+            yesterday.last_message_at = Some(now - chrono::Duration::days(1));
+            state.chats = vec![yesterday, today];
+            state
+        });
+        let shell = cx.new(|cx| {
+            Shell::new(
+                state.clone(),
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            )
+        });
+        shell.update(cx, |shell, cx| {
+            shell.settings.sidebar_organization = SidebarOrganization::ByTimeline;
+            cx.notify();
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            GroupedSidebarHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.run_until_parked();
+
+        let today = cx
+            .debug_bounds("sidebar-group-list:timeline:today")
+            .expect("today group header");
+        let yesterday = cx
+            .debug_bounds("sidebar-group-list:timeline:yesterday")
+            .expect("yesterday group header");
+        assert!(today.top() < yesterday.top());
+        assert!(cx.debug_bounds("chat-space-c-today").is_some());
+        assert!(cx.debug_bounds("chat-space-c-yesterday").is_some());
+        let row = cx.debug_bounds("chat-c-today").expect("timeline row");
+        let project = cx.debug_bounds("chat-space-c-today").expect("project line");
+        let title = cx.debug_bounds("chat-title-c-today").expect("title line");
+        assert!(project.bottom() <= title.top());
+        assert!(title.bottom() <= row.bottom());
+        assert_eq!(f32::from(row.size.height), TIMELINE_CHAT_ROW_HEIGHT);
+        assert!(cx.debug_bounds("sidebar-group-list:space-a").is_none());
     }
 
     fn chat_list_test_chat(id: &str) -> holt_proto::Chat {

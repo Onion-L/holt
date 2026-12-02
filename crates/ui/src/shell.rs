@@ -49,8 +49,8 @@ use crate::settings::shortcuts::{ShortcutsEvent, ShortcutsPage};
 use crate::settings::{
     self, CHAT_PANEL_MIN, FILE_TREE_DEFAULT, FILE_TREE_MIN, JUMP_SLOTS, KeymapConfig,
     RIGHT_PANE_DEFAULT, RIGHT_PANE_MIN, SIDEBAR_DEFAULT, SIDEBAR_MAX, SIDEBAR_MIN, SavePolicy,
-    ShortcutId, SidebarSort, TERMINAL_DEFAULT_HEIGHT, UiSettings, badge_combo, jump_hints_visible,
-    platform_combo,
+    ShortcutId, SidebarOrganization, SidebarSort, TERMINAL_DEFAULT_HEIGHT, UiSettings, badge_combo,
+    jump_hints_visible, platform_combo,
 };
 use crate::state::{AppState, EngineBootConfig, GatePhase, Indicator, format_time_ago};
 use crate::terminal::panel::{TerminalPanel, ToggleTerminal, clamp_terminal_height};
@@ -519,8 +519,8 @@ pub struct Shell {
     add_space: Option<AddSpaceFlow>,
     /// The sidebar's space-filter dropdown.
     spaces_menu: popover::Popup<spaces::SpacesMenu>,
-    /// The sidebar's view-options dropdown (session sort order + which row
-    /// metadata each session shows).
+    /// The sidebar's view-options dropdown (project/timeline grouping and
+    /// session sort order).
     sidebar_view_menu: popover::Popup<spaces::SidebarViewMenu>,
     /// Natural-tab-order focus target for the icon-only view-options button.
     sidebar_view_trigger_focus: gpui::FocusHandle,
@@ -640,6 +640,7 @@ struct ShellSettingsFields {
     file_tree_width: f32,
     last_space_id: Option<String>,
     space_filter: Option<String>,
+    sidebar_organization: SidebarOrganization,
     sidebar_sort: SidebarSort,
     sidebar_order: Vec<String>,
     sidebar_show_pull_request: bool,
@@ -664,6 +665,7 @@ impl ShellSettingsFields {
             file_tree_width: settings.file_tree_width,
             last_space_id: settings.last_space_id.clone(),
             space_filter: settings.space_filter.clone(),
+            sidebar_organization: settings.sidebar_organization,
             sidebar_sort: settings.sidebar_sort,
             sidebar_order: settings.sidebar_order.clone(),
             sidebar_show_pull_request: settings.sidebar_show_pull_request,
@@ -687,6 +689,7 @@ impl ShellSettingsFields {
         current.file_tree_width = self.file_tree_width;
         current.last_space_id = self.last_space_id;
         current.space_filter = self.space_filter;
+        current.sidebar_organization = self.sidebar_organization;
         current.sidebar_sort = self.sidebar_sort;
         current.sidebar_order = self.sidebar_order;
         current.sidebar_show_pull_request = self.sidebar_show_pull_request;
@@ -3138,6 +3141,7 @@ mod tests {
         });
         shell.update(cx, |shell, cx| {
             shell.settings.sidebar_width = 300.0;
+            shell.settings.sidebar_organization = SidebarOrganization::ByTimeline;
             shell.settings.file_navigation.insert(
                 "space-a".into(),
                 settings::SpaceFileNavigation {
@@ -3154,6 +3158,10 @@ mod tests {
         cx.update(|cx| {
             let current = crate::settings::current(cx);
             assert_eq!(current.sidebar_width, 300.0);
+            assert_eq!(
+                current.sidebar_organization,
+                SidebarOrganization::ByTimeline
+            );
             assert!(!current.completion_notifications);
             assert_eq!(current.disabled_skills, ["grill".to_string()]);
             assert!(current.file_navigation.contains_key("space-a"));
@@ -3161,6 +3169,10 @@ mod tests {
         });
         let reloaded = UiSettings::load(dir.path());
         assert_eq!(reloaded.sidebar_width, 300.0);
+        assert_eq!(
+            reloaded.sidebar_organization,
+            SidebarOrganization::ByTimeline
+        );
         assert!(!reloaded.completion_notifications);
         assert_eq!(reloaded.disabled_skills, ["grill".to_string()]);
         let navigation = &reloaded.file_navigation["space-a"];

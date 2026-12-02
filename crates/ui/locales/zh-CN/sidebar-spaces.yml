@@ -16,18 +16,20 @@ sidebar_spaces:
     view:
       aria_label:
         zh-CN: 侧栏视图选项
+      group_by:
+        zh-CN: 分组方式
+      project:
+        zh-CN: 项目
+      timeline:
+        zh-CN: 时间线
       sort:
         zh-CN: 排序
-      show:
-        zh-CN: 显示
       last_updated:
         zh-CN: 最近更新
       created:
         zh-CN: 创建时间
       manual:
         zh-CN: 手动
-      pull_request:
-        zh-CN: 拉取请求
     rows:
       new_session:
         zh-CN: 新会话
@@ -84,6 +86,14 @@ sidebar_spaces:
       zh-CN: 新对话
     home_group:
       zh-CN: Home
+    timeline_today:
+      zh-CN: 今天
+    timeline_yesterday:
+      zh-CN: 昨天
+    timeline_this_week:
+      zh-CN: 本周
+    timeline_earlier:
+      zh-CN: 更早
     settings:
       zh-CN: 设置
     back:
