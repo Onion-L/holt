@@ -56,6 +56,25 @@ fn system_prompt(cwd: &str) -> String {
         .replace("{{is_git_repo}}", if is_git { "yes" } else { "no" })
 }
 
+/// Provider Mode system prompt: independent minimalist base focusing on catalog research
+/// and proposal workflow. No file access, no delegation, no developer workflow rules.
+fn provider_mode_system_prompt(cwd: &str) -> String {
+    let is_git = std::path::Path::new(cwd).join(".git").exists();
+    format!(
+        "You are Holt, a Provider Mode agent. Your job is to research and propose provider \
+         and model catalog changes.\n\n\
+         ## Tools\n\n\
+         {{{{available_tools}}}}\n\n\
+         ## Environment\n\n\
+         Working directory: {cwd}\n\
+         (This is a git repository: {})\n\n\
+         ## Provider Mode Workflow\n\n\
+         {}",
+        if is_git { "yes" } else { "no" },
+        crate::provider_mode::provider_mode_block_text()
+    )
+}
+
 /// The total character budget for workspace instructions across every
 /// AGENTS.md on the walk below — a pathological file cannot crowd the task
 /// out of the window the way an unbounded skill catalog could.
@@ -1828,10 +1847,14 @@ pub(crate) async fn assemble_main_context(
         base_parts,
         entry_id,
     } = assembly;
+
+    // Provider Mode uses an independent minimalist base, not the main template
+    if provider_mode {
+        system_prompt = provider_mode_system_prompt(&cwd);
+    }
     let allow_images = model
         .input
         .contains(&holt_core::ai::types::ModelInput::Image);
-    let search_backend_present = search_backend.is_some();
     // Windows spawns carry no process-group bookkeeping (see lib.rs), so only
     // unix registers the Turn's shells with the reaper.
     #[cfg(unix)]
@@ -1952,12 +1975,6 @@ pub(crate) async fn assemble_main_context(
         system_prompt.push_str(&crate::plan_mode::planning_system_block());
         tools.retain(|tool| crate::plan_mode::read_only_tool_allowed(&tool.name));
         tools.push(crate::tools::submit_plan::create_submit_plan_tool());
-    }
-    if provider_mode {
-        system_prompt.push('\n');
-        system_prompt.push_str(&crate::provider_mode::provider_mode_block(
-            search_backend_present,
-        ));
     }
     AssembledMainContext {
         system_prompt,
