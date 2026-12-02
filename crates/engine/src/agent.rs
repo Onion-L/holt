@@ -63,31 +63,61 @@ const AGENTS_INSTRUCTIONS_BUDGET: usize = 16 * 1024;
 /// delivery the subagent prompts have always used, now shared with the main
 /// prompt. Workspace knowledge lives in AGENTS.md, never in the universal
 /// template. An empty `cwd` (ephemeral test runtimes) mounts nothing.
+///
+/// Budget is allocated to prioritize files nearest to `cwd`: closer files are
+/// fully included before farther ones are truncated or omitted.
 pub(crate) async fn append_workspace_instructions(prompt: &mut String, cwd: &str) {
     if cwd.trim().is_empty() {
         return;
     }
     let mut ancestors: Vec<_> = Path::new(cwd).ancestors().collect();
     ancestors.reverse();
-    let mut used = 0usize;
-    for ancestor in ancestors {
-        if used >= AGENTS_INSTRUCTIONS_BUDGET {
+
+    // First pass: read all files and determine allocation (nearest first).
+    let mut entries: Vec<(PathBuf, String)> = Vec::new();
+    for ancestor in &ancestors {
+        let path = ancestor.join("AGENTS.md");
+        if let Ok(content) = tokio::fs::read_to_string(&path).await {
+            entries.push((path.clone(), content));
+        }
+    }
+
+    // Allocate budget: nearest files get priority, farthest may be omitted.
+    let mut allocations: Vec<Option<usize>> = vec![None; entries.len()];
+    let mut remaining = AGENTS_INSTRUCTIONS_BUDGET;
+
+    // Allocate from nearest (end) to farthest (start).
+    for i in (0..entries.len()).rev() {
+        let content_len = entries[i].1.chars().count();
+        let header_len = format!("\n\nProject instructions from {}:\n", entries[i].0.display())
+            .chars()
+            .count();
+        let total_needed = header_len + content_len;
+
+        if remaining >= total_needed {
+            allocations[i] = Some(content_len);
+            remaining -= total_needed;
+        } else if remaining >= header_len + 1 {
+            // Allocate what remains for content, will truncate.
+            allocations[i] = Some(remaining.saturating_sub(header_len));
+            // Skip farther files.
             break;
         }
-        let path = ancestor.join("AGENTS.md");
-        let Ok(instructions) = tokio::fs::read_to_string(&path).await else {
-            continue;
-        };
-        let header = format!("\n\nProject instructions from {}:\n", path.display());
-        prompt.push_str(&header);
-        let remaining = AGENTS_INSTRUCTIONS_BUDGET.saturating_sub(used + header.chars().count());
-        let body: String = instructions.chars().take(remaining).collect();
-        let truncated = body.chars().count() < instructions.chars().count();
-        prompt.push_str(&body);
-        if truncated {
-            prompt.push_str("\n[instructions truncated]\n");
+        // else: skip this file (not enough budget even for header).
+    }
+
+    // Second pass: output in original order (outer → inner), respecting allocations.
+    for (i, (path, content)) in entries.iter().enumerate() {
+        if let Some(alloc) = allocations[i] {
+            let header = format!("\n\nProject instructions from {}:\n", path.display());
+            prompt.push_str(&header);
+            let body: String = content.chars().take(alloc).collect();
+            let truncated = body.chars().count() < content.chars().count();
+            prompt.push_str(&body);
+            if truncated {
+                prompt.push_str("\n[instructions truncated]\n");
+            }
         }
-        used += header.chars().count() + body.chars().count();
     }
 }
 
@@ -1834,7 +1864,13 @@ pub(crate) async fn assemble_main_context(
     ));
     if let Some(child) = &chat.child {
         // Children never ask the user; explorers retain only read-only tools.
-        tools.retain(|tool| tool.name != "ask_user");
+        // Background processes are chat-scoped; children cannot spawn or manage them.
+        tools.retain(|tool| {
+            tool.name != "ask_user"
+                && tool.name != "spawn_background"
+                && tool.name != "process_status"
+                && tool.name != "kill_background_process"
+        });
         if child.role == "explorer" {
             tools.retain(|tool| explorer_tool_allowed(&tool.name));
         }
