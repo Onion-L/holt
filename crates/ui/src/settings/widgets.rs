@@ -1,5 +1,5 @@
-//! Shared scaffolding for the settings pages — the original's page rhythm
-//! (`mx-auto max-w-3xl px-6 pb-16 pt-8`), section headings, row layout, badges
+//! Shared scaffolding for the settings pages — consistent 120px page margins
+//! (matching the Skills page at rest), section headings, row layout, badges
 //! and small buttons, so every page reads as the same product surface
 //! (holt settings.agents.tsx / settings.archived.tsx). A few cross-surface
 //! controls (the checkbox, segmented control, small icon buttons) live here
@@ -12,20 +12,36 @@ use crate::{
     theme::{Theme, ink},
 };
 
+/// Shared horizontal margin for Settings pages (matches `SkillsPage` at rest).
+pub const PAGE_SIDE_PADDING: f32 = 120.0;
+/// Tighter left-pane margin once `SkillsPage` opens its split detail column.
+pub const PAGE_SPLIT_SIDE_PADDING: f32 = 40.0;
+
 /// Shared typography for a settings component's title and description. The
 /// Shortcuts page established this compact rhythm; list-style settings reuse
 /// it instead of drifting by page.
 pub const ROW_TITLE_SIZE: f32 = 13.0;
 pub const ROW_DESCRIPTION_SIZE: f32 = 12.0;
 
-/// Centered page column: `mx-auto w-full max-w-[960px] px-6 pb-16 pt-8`.
+/// Full-width settings column sharing the Skills page's 120px horizontal
+/// margins across every Settings section.
 pub fn page_column() -> gpui::Div {
+    div()
+        .w_full()
+        .px(px(PAGE_SIDE_PADDING))
+        .pt(px(12.0))
+        .pb(px(32.0))
+        .flex()
+        .flex_col()
+}
+
+/// Centered wide column (`max-w-[960px] px-6`) for dense data views like Usage
+/// whose 53-week heatmap would clip inside 120px side margins at laptop widths.
+pub fn wide_page_column() -> gpui::Div {
     div()
         .w_full()
         .max_w(px(960.0))
         .mx_auto()
-        // Roomy side margins (user request) — the column read cramped
-        // against the sidebar and window edge at 8px.
         .px(px(24.0))
         .pt(px(12.0))
         .pb(px(32.0))
@@ -621,4 +637,38 @@ pub fn warning_strip(theme: &Theme, message: impl Into<SharedString>) -> gpui::D
             ),
         )
         .child(div().min_w_0().child(message.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ColumnHarness;
+
+    impl gpui::Render for ColumnHarness {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div()
+                .size_full()
+                .debug_selector(|| "settings-outer".into())
+                .child(
+                    page_column().child(div().w_full().debug_selector(|| "settings-inner".into())),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn page_column_keeps_skills_horizontal_margins(cx: &mut gpui::TestAppContext) {
+        let (_, visual) = cx.add_window_view(|_, _| ColumnHarness);
+        visual.simulate_resize(gpui::size(px(1100.0), px(700.0)));
+        visual.run_until_parked();
+
+        let outer = visual.debug_bounds("settings-outer").unwrap();
+        let inner = visual.debug_bounds("settings-inner").unwrap();
+        assert_eq!(inner.left() - outer.left(), px(PAGE_SIDE_PADDING));
+        assert_eq!(outer.right() - inner.right(), px(PAGE_SIDE_PADDING));
+    }
 }

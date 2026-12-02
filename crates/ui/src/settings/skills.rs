@@ -590,25 +590,34 @@ fn display_path(path: &str) -> String {
 impl Render for SkillsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
+        let padded = |child: AnyElement| {
+            div()
+                .px(px(widgets::PAGE_SIDE_PADDING))
+                .pt(px(24.0))
+                .child(child)
+                .into_any_element()
+        };
         let body = match &self.listing {
-            Loadable::Idle | Loadable::Loading => {
+            Loadable::Idle | Loadable::Loading => padded(
                 popover::skeleton_rows("skills-skeleton", &theme, 4, cx.entity_id(), cx)
-                    .into_any_element()
-            }
+                    .into_any_element(),
+            ),
             Loadable::Error(error) => {
-                widgets::error_strip(&theme, error.clone()).into_any_element()
+                padded(widgets::error_strip(&theme, error.clone()).into_any_element())
             }
             Loadable::Ready(listing) => {
                 let rows = skill_rows(listing);
                 if rows.is_empty() {
                     // The fresh-machine case: an empty catalog is normal, not
                     // an error (ADR-skills-referenced-in-place-from-standard-roots).
-                    div()
-                        .mt(px(24.0))
-                        .text_size(crate::typography::ui_rems(12.5))
-                        .text_color(theme.text_muted)
-                        .child(t!("settings_providers_usage.skills.empty"))
-                        .into_any_element()
+                    padded(
+                        div()
+                            .mt(px(24.0))
+                            .text_size(crate::typography::ui_rems(12.5))
+                            .text_color(theme.text_muted)
+                            .child(t!("settings_providers_usage.skills.empty"))
+                            .into_any_element(),
+                    )
                 } else {
                     let filtered = filter_rows(rows.clone(), &self.query);
                     let disabled = settings::current(cx).disabled_skills;
@@ -624,7 +633,11 @@ impl Render for SkillsPage {
                         .and_then(|file| rows.iter().find(|row| row.file() == file));
                     // Wide page margins at rest; once the detail column
                     // joins, both columns give that air back to the content.
-                    let pane_pad = if selected.is_some() { 40.0 } else { 120.0 };
+                    let pane_pad = if selected.is_some() {
+                        widgets::PAGE_SPLIT_SIDE_PADDING
+                    } else {
+                        widgets::PAGE_SIDE_PADDING
+                    };
                     let left = {
                         let mut list = div()
                             .id("skills-list")

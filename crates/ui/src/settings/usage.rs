@@ -1625,7 +1625,7 @@ impl Render for UsagePage {
             .size_full()
             .overflow_y_scroll()
             .child(
-                widgets::page_column()
+                widgets::wide_page_column()
                     .child(widgets::page_header(
                         &theme,
                         &t!("settings_providers_usage.usage.page_title"),
