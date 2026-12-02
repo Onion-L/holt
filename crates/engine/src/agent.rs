@@ -2019,31 +2019,12 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
         )
         .await;
     } else if let Some(background) = runtime.background.get() {
-        // Background process exits since this chat's last Turn
-        // (ADR-background-processes-are-chat-owned): the notice block is
-        // appended only when there is one, so an uneventful Turn never
-        // changes the prompt (and never re-keys the provider's cached
-        // prefix). Subagent Turns never consume notices — only the
-        // main-chat Turn start drains them.
-        let notices = background.take_exit_notices(&chat_id);
-        if !notices.is_empty() {
-            system_prompt.push_str("\n\n## Background process exits since your last turn\n\n");
-            for notice in notices {
-                system_prompt.push_str(&format!(
-                    "- `{}` exited with code {}.\n",
-                    notice.command, notice.exit_code
-                ));
-                if !notice.tail.trim().is_empty() {
-                    let indented = notice
-                        .tail
-                        .lines()
-                        .map(|line| format!("    {line}"))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    system_prompt.push_str(&format!("    Last output:\n{indented}\n"));
-                }
-            }
-        }
+        // Background process exits: will be incorporated into the prompt message
+        // only when there is one, so an uneventful Turn never changes either
+        // the system prompt or the message (and never re-keys the provider's cached prefix).
+        // Child Turns never consume notices — only the main-chat Turn start drains them.
+        let _notices = background.take_exit_notices(&chat_id);
+        // Notices will be added to prompt_message below when !resume && chat.child.is_none()
     }
     let skill_files: HashMap<String, String> = catalog
         .winners
@@ -2184,7 +2165,36 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
         history: history.clone(),
         consumed: 0,
     }));
-    let prompt_message = user_agent_message(prompt.clone(), timestamp);
+    let mut prompt = prompt;
+
+    // Drain background process exit notices and append to the prompt message
+    // only on the main Turn (not resume, not subagent). This ensures notices
+    // are persisted with the message and survive restore without loss.
+    if !resume && chat.child.is_none() {
+        if let Some(background) = runtime.background.get() {
+            let notices = background.take_exit_notices(&chat_id);
+            if !notices.is_empty() {
+                prompt.push_str("\n\n## Background process exits since your last turn\n\n");
+                for notice in notices {
+                    prompt.push_str(&format!(
+                        "- `{}` exited with code {}.\n",
+                        notice.command, notice.exit_code
+                    ));
+                    if !notice.tail.trim().is_empty() {
+                        let indented = notice
+                            .tail
+                            .lines()
+                            .map(|line| format!("    {line}"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        prompt.push_str(&format!("    Last output:\n{indented}\n"));
+                    }
+                }
+            }
+        }
+    }
+
+    let prompt_message = user_agent_message(prompt, timestamp);
     if resume {
         push_resumed_notice(&base_parts);
     }
