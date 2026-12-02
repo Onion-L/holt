@@ -232,9 +232,7 @@ pub(crate) fn comma_tokens(tokens: u64) -> String {
     out
 }
 
-fn estimate_utf16_tokens(text: &str) -> u64 {
-    (text.encode_utf16().count() as f64 / 4.0).ceil() as u64
-}
+
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExtractedRule {
