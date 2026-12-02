@@ -1004,28 +1004,6 @@ impl ContextUsagePanel {
                         content: entry.content.clone(),
                         estimated_tokens: entry.estimated_tokens,
                     });
-                    sections.push(ReportSection {
-                        id: entry.id.clone(),
-                        icon: crate::icons::DOCUMENT,
-                        icon_color: category_color("rules"),
-                        title: entry
-                            .name
-                            .clone()
-                            .map(|path| {
-                                path.split('/')
-                                    .next_back()
-                                    .unwrap_or("AGENTS.md")
-                                    .to_string()
-                            })
-                            .unwrap_or_else(|| "Project instructions".to_string()),
-                        count: None,
-                        estimated_tokens: entry.estimated_tokens,
-                        description: t!("conversation_transcript.usage.report.desc.rules")
-                            .into_owned(),
-                        content: entry.content.clone(),
-                        content_selector: Some(format!("context-content-{}", entry.id)),
-                        children: Vec::new(),
-                    });
                 }
                 Kind::ToolDefinitions => {
                     let mut children: Vec<ReportItem> = entry
@@ -2550,7 +2528,14 @@ mod tests {
         window
             .update(cx, |panel, _, _| {
                 let snapshot = panel.snapshot.as_ref().expect("snapshot");
-                let system = ContextUsagePanel::build_sections(snapshot, &Theme::default())
+                let sections = ContextUsagePanel::build_sections(snapshot, &Theme::default());
+                assert!(
+                    !sections
+                        .iter()
+                        .any(|section| section.id == "project-instructions-0"),
+                    "rules must render only inside their aggregated section"
+                );
+                let system = sections
                     .into_iter()
                     .find(|section| section.id == "system")
                     .expect("system section");

@@ -547,18 +547,19 @@ fn system_prompt_entry(
 
 /// Extract ProjectInstructions entries from the system prompt by looking for
 /// "Project instructions from <path>:" markers. Each extracted instruction is
-/// returned as a separate entry with ProjectInstructions kind. The skills
-/// advertisement follows the rules and is not part of the last file's block.
+/// returned as a separate entry with ProjectInstructions kind. Trailing skills
+/// and mode sections are not part of the last file's block.
 fn project_instructions_entries(prompt: &str) -> Vec<holt_proto::ChatContextEntry> {
     use holt_proto::{ChatContextEntry as Entry, ChatContextEntryKind as Kind};
 
     const MARKER: &str = "\n\nProject instructions from ";
-    const SKILLS_MARKERS: [&str; 2] = [
+    const TRAILING_SECTION_MARKERS: [&str; 3] = [
         "\n\nThe following skills provide specialized instructions",
         "\n\n<available_skills>",
+        "\n## Plan Mode (active)",
     ];
 
-    let instructions_end = SKILLS_MARKERS
+    let instructions_end = TRAILING_SECTION_MARKERS
         .iter()
         .filter_map(|marker| prompt.find(marker))
         .min()
@@ -1873,6 +1874,19 @@ mod tests {
         let entries = project_instructions_entries(&prompt_with(&[("/repo/AGENTS.md", "")], false));
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].content, "");
+    }
+
+    #[test]
+    fn project_instructions_stop_before_plan_mode_without_skills() {
+        for body in ["Leaf rules.", "Leaf rules.\n"] {
+            let mut prompt = prompt_with(&[("/repo/AGENTS.md", body)], false);
+            prompt.push('\n');
+            prompt.push_str(&crate::plan_mode::planning_system_block());
+
+            let entries = project_instructions_entries(&prompt);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].content, "Leaf rules.");
+        }
     }
 
     /// The category rows partition the prompt: the System prompt row plus its
