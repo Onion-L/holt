@@ -45,6 +45,7 @@ impl EngineService {
         space.git_detected = git_dir.is_some();
         space.git_checked_at = Some(Utc::now());
         space.checkout_id = checkout_id;
+        let space = space.clone();
         if let Err(error) = persist_spaces(&self.data_dir, &spaces) {
             tracing::warn!(%error, "failed to persist refreshed Git space state");
             return;
@@ -52,6 +53,34 @@ impl EngineService {
         if let Ok(value) = serde_json::to_value(&*spaces) {
             self.spaces_tx.send_replace(value);
         }
+        drop(spaces);
+        self.inherit_space_checkout_id(&space);
+    }
+
+    /// The chats of a space whose identity just moved take it when they
+    /// carry none: a space that became a repository must not leave its
+    /// older chats unresolved by id until a restart. Persisted and
+    /// published like every chat-row mutate.
+    fn inherit_space_checkout_id(&self, space: &Space) {
+        let mut stamped = false;
+        {
+            let mut chats = self
+                .runtime
+                .chats
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            for row in chats.iter_mut() {
+                stamped |= crate::inherit_checkout_id(row, std::slice::from_ref(space));
+            }
+        }
+        if !stamped {
+            return;
+        }
+        if let Err(error) = self.runtime.persist_chats_locked() {
+            tracing::warn!(%error, "failed to persist chat checkout identities");
+            return;
+        }
+        self.runtime.publish_chats();
     }
 
     pub(super) fn create_space(&self, params: serde_json::Value) -> Result<RpcReply, RpcError> {

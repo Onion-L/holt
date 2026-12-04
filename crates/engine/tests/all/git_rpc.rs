@@ -767,6 +767,157 @@ async fn persisted_spaces_are_backfilled_with_identity_on_load() {
     assert_eq!(backfilled.len(), 64);
 }
 
+/// A chat minted while its space carried no identity — the folder became a
+/// repository later — inherits it on load, as a chat created there today
+/// would.
+#[tokio::test]
+async fn chats_minted_before_their_space_had_an_identity_inherit_it_on_load() {
+    let fixture = Fixture::new();
+    let engine = fixture.engine();
+    register_space(&engine, &fixture, "space-1").await;
+    create_chat(&engine, "chat-1", "space-1").await;
+    drop(engine);
+
+    // The row as a build without identities wrote it.
+    let path = fixture.data_dir.path().join("chats.json");
+    let mut rows: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for row in rows.as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("checkoutId");
+    }
+    std::fs::write(&path, serde_json::to_string(&rows).unwrap()).unwrap();
+
+    let engine = fixture.engine();
+    let identity = first_space(&engine)
+        .await
+        .checkout_id
+        .expect("identity minted");
+    assert_eq!(
+        chat_row(&engine, "chat-1").await.checkout_id.as_deref(),
+        Some(identity.as_str())
+    );
+    let persisted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(persisted[0]["checkoutId"], identity, "and it is on disk");
+}
+
+/// `git init` in a project folder: the status watch's next snapshot flips
+/// the space, and the chats already there take the new identity at once —
+/// not at the next restart.
+#[tokio::test]
+async fn a_space_that_becomes_a_repository_gives_its_chats_its_identity() {
+    let fixture = Fixture::new();
+    let plain = TempDir::new().unwrap();
+    let plain_path = plain.path().display().to_string();
+    let engine = fixture.engine();
+    engine
+        .handle(
+            methods::MUTATE,
+            serde_json::json!({
+                "op": "createSpace",
+                "spaceId": "space-plain",
+                "deviceId": engine.engine_info().device_id,
+                "path": plain_path,
+            }),
+        )
+        .await
+        .unwrap();
+    create_chat(&engine, "chat-plain", "space-plain").await;
+    assert!(
+        chat_row(&engine, "chat-plain").await.checkout_id.is_none(),
+        "premise: no identity before the repository exists"
+    );
+
+    Repository::init(plain.path()).unwrap();
+
+    // Every subscription opens with a fresh snapshot, and every snapshot
+    // refreshes the space's Git state.
+    let RpcReply::Stream(mut items) = engine
+        .handle(
+            methods::WATCH_WORKSPACE_GIT_STATUS,
+            serde_json::json!({ "spaceId": "space-plain" }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("WatchWorkspaceGitStatus did not return a stream");
+    };
+    let opening = common::next_frame(&mut items).await;
+    assert!(
+        opening["workdir"].is_string(),
+        "premise: the watch saw the repository appear: {opening}"
+    );
+
+    let identity = first_space(&engine)
+        .await
+        .checkout_id
+        .expect("identity minted as the space flipped");
+    assert_eq!(
+        chat_row(&engine, "chat-plain").await.checkout_id.as_deref(),
+        Some(identity.as_str())
+    );
+}
+
+/// A project can be a folder INSIDE a repository (`frontend/` of a
+/// monorepo). Its frames carry the workdir root as `cwd`, so neither cwd
+/// key of the Changes resolution can reach them: the checkout identity is
+/// the only key, and it has to be the very id the space minted — off
+/// libgit2's own `Repository::path()` spelling.
+#[tokio::test]
+async fn frames_carry_the_identity_a_subdirectory_space_minted() {
+    let fixture = Fixture::new();
+    let subdir = fixture.repo_dir.path().join("frontend");
+    std::fs::create_dir_all(&subdir).unwrap();
+    std::fs::write(subdir.join("page.tsx"), "export {}\n").unwrap();
+    let subdir = subdir.display().to_string();
+    let engine = fixture.engine();
+    register_space_at(&engine, "space-sub", &subdir).await;
+    create_chat(&engine, "chat-sub", "space-sub").await;
+
+    let identity = first_space(&engine)
+        .await
+        .checkout_id
+        .expect("identity minted");
+    let chat = chat_row(&engine, "chat-sub").await;
+    assert_eq!(
+        chat.cwd.as_deref(),
+        Some(subdir.as_str()),
+        "premise: the chat runs in the project folder"
+    );
+    assert_eq!(chat.checkout_id.as_deref(), Some(identity.as_str()));
+
+    let RpcReply::Stream(mut items) = engine
+        .handle(methods::WATCH_CHECKOUT_DIFFS, serde_json::json!({}))
+        .await
+        .unwrap()
+    else {
+        panic!("WatchCheckoutDiffs did not return a stream");
+    };
+    let list: Vec<CheckoutDiff> =
+        serde_json::from_value(common::next_frame(&mut items).await).unwrap();
+    let frame = list
+        .iter()
+        .find(|diff| diff.checkout_id == identity)
+        .unwrap_or_else(|| {
+            panic!(
+                "no frame carries the space's identity: {:?}",
+                list.iter()
+                    .map(|diff| diff.checkout_id.as_str())
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        canon(&frame.cwd),
+        canon(&fixture.repo_path()),
+        "premise: a frame's cwd is the workdir root, which the chat's cwd is not"
+    );
+    // The Changes pane's one-off capture mints the same identity.
+    assert_eq!(
+        working_tree_diff(&engine, &subdir).await.checkout_id,
+        identity
+    );
+}
+
 #[tokio::test]
 async fn watch_emits_snapshot_then_live_frames_and_rekeys_on_commit() {
     let fixture = Fixture::new();
