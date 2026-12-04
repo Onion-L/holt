@@ -564,6 +564,7 @@ impl Shell {
         .into();
         let mut trigger = div()
             .id("open-with-trigger")
+            .debug_selector(|| "open-with-trigger".into())
             .h(px(28.0))
             .w(px(50.0))
             .flex_none()

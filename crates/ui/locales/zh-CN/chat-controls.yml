@@ -1,0 +1,30 @@
+_version: 2
+chat_controls:
+  title:
+    zh-CN: 会话控制
+  all_cancelled:
+    zh-CN: 全部已取消
+  cancelled_count:
+    zh-CN: "%{count} 项已取消"
+  show_all:
+    zh-CN: 展开全部 %{count} 项
+  show_fewer:
+    zh-CN: 收起列表
+  todo_unknown:
+    zh-CN: 未知
+  background:
+    zh-CN: 后台进程
+  changes:
+    zh-CN: 变更
+  changes_loading:
+    zh-CN: 加载中…
+  changes_not_git:
+    zh-CN: 非 Git 目录
+  changes_unavailable:
+    zh-CN: 目录不可用
+  changes_watch_failed:
+    zh-CN: "变更监视不可用：%{error}"
+  changes_detached:
+    zh-CN: "Detached %{sha}"
+  changes_truncated:
+    zh-CN: 已截断

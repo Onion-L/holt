@@ -880,6 +880,521 @@ async fn get_checkout_diff_working_tree_matches_the_watch_frame() {
 }
 
 #[tokio::test]
+async fn checkout_diff_reports_branch_and_head_sha_on_branch_and_detached() {
+    let fixture = Fixture::new();
+    let engine = fixture.engine();
+    register_space(&engine, &fixture, "space-1").await;
+
+    let repo = fixture.repo();
+    let head_oid = repo.head().unwrap().peel_to_commit().unwrap().id();
+    let head_sha = head_oid.to_string();
+    drop(repo);
+
+    let served = working_tree_diff(&engine, &fixture.repo_path()).await;
+    assert_eq!(served.branch.as_deref(), Some("main"));
+    assert_eq!(served.head_sha.as_deref(), Some(head_sha.as_str()));
+    // The new optional fields survive a serde round trip (decode-as-None is
+    // the wire-compat story, so the wire shape must carry them verbatim).
+    let round: CheckoutDiff =
+        serde_json::from_value(serde_json::to_value(&served).unwrap()).expect("round trip");
+    assert_eq!(round, served);
+
+    // Detach at the same commit: no branch, the sha stays.
+    let repo = fixture.repo();
+    repo.set_head_detached(head_oid).unwrap();
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout.force();
+    repo.checkout_head(Some(&mut checkout)).unwrap();
+    drop(repo);
+
+    let detached = working_tree_diff(&engine, &fixture.repo_path()).await;
+    assert_eq!(detached.branch, None, "detached HEAD has no branch");
+    assert_eq!(detached.head_sha.as_deref(), Some(head_sha.as_str()));
+}
+
+/// The next live `CheckoutDiff` frame on a `WatchCheckoutDiffs` stream
+/// (the opening snapshot is a list, so a caller reads that first).
+async fn live_frame(
+    items: &mut futures::stream::BoxStream<'static, serde_json::Value>,
+) -> CheckoutDiff {
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(15), items.next())
+        .await
+        .expect("live frame within timeout")
+        .expect("frame present");
+    serde_json::from_value(frame).unwrap()
+}
+
+/// A same-commit switch — `git switch -c`, a sibling branch sitting at
+/// HEAD, `git switch --detach HEAD` — rewrites `.git/HEAD` but neither the
+/// patch nor HEAD's sha, so the checksum holds still. The stream must still
+/// frame it: the summary's branch line reads these labels off frames, and
+/// the one-off read above proves nothing about what the watch delivers.
+#[tokio::test]
+async fn watch_frames_a_same_commit_branch_switch_and_detach() {
+    let fixture = Fixture::new();
+    let engine = fixture.engine();
+    register_space(&engine, &fixture, "space-1").await;
+
+    let RpcReply::Stream(mut items) = engine
+        .handle(methods::WATCH_CHECKOUT_DIFFS, serde_json::json!({}))
+        .await
+        .unwrap()
+    else {
+        panic!("WatchCheckoutDiffs did not return a stream");
+    };
+    let first = tokio::time::timeout(std::time::Duration::from_secs(15), items.next())
+        .await
+        .expect("snapshot within timeout")
+        .expect("snapshot present");
+    let list: Vec<CheckoutDiff> = serde_json::from_value(first).unwrap();
+    let on_main = list[0].clone();
+    assert_eq!(on_main.branch.as_deref(), Some("main"));
+
+    // Let the watch loop finish seeding before mutating.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    // `git switch -c topic` — a new branch at HEAD, through the app's own RPC.
+    engine
+        .handle(
+            methods::CREATE_BRANCH,
+            serde_json::json!({
+                "repoPath": fixture.repo_path(),
+                "name": "topic",
+            }),
+        )
+        .await
+        .unwrap();
+    let frame = live_frame(&mut items).await;
+    assert_eq!(frame.branch.as_deref(), Some("topic"));
+    assert_eq!(
+        frame.checksum, on_main.checksum,
+        "the switch moved no content — which is why the checksum cannot gate the frame alone"
+    );
+    assert_eq!(frame.head_sha, on_main.head_sha);
+
+    // Back to `main`, a sibling sitting at the same commit.
+    engine
+        .handle(
+            methods::SWITCH_REF,
+            serde_json::json!({
+                "repoPath": fixture.repo_path(),
+                "refName": "main",
+            }),
+        )
+        .await
+        .unwrap();
+    let frame = live_frame(&mut items).await;
+    assert_eq!(frame.branch.as_deref(), Some("main"));
+    assert_eq!(frame.checksum, on_main.checksum);
+
+    // `git switch --detach HEAD` on a clean tree rewrites `.git/HEAD` only.
+    let repo = fixture.repo();
+    let head_oid = repo.head().unwrap().peel_to_commit().unwrap().id();
+    repo.set_head_detached(head_oid).unwrap();
+    drop(repo);
+    let head_sha = head_oid.to_string();
+    let frame = live_frame(&mut items).await;
+    assert_eq!(frame.branch, None, "detached HEAD has no branch");
+    assert_eq!(frame.head_sha.as_deref(), Some(head_sha.as_str()));
+    assert_eq!(frame.checksum, on_main.checksum);
+}
+
+/// A checkout whose directory moves away must leave the stream, not leave
+/// its last frame standing: an inaccessible folder is a named state with no
+/// clickable entry, and the summary can only learn that from what the watch
+/// delivers. There is no tombstone frame, so the withdrawal is a replace-all
+/// list — and it takes a second failing read, so one bad capture never
+/// blanks a healthy checkout.
+#[tokio::test]
+async fn watch_retires_a_checkout_whose_directory_moved_away() {
+    let fixture = Fixture::new();
+    let engine = fixture.engine();
+    register_space(&engine, &fixture, "space-1").await;
+
+    let RpcReply::Stream(mut items) = engine
+        .handle(methods::WATCH_CHECKOUT_DIFFS, serde_json::json!({}))
+        .await
+        .unwrap()
+    else {
+        panic!("WatchCheckoutDiffs did not return a stream");
+    };
+    let first = tokio::time::timeout(std::time::Duration::from_secs(15), items.next())
+        .await
+        .expect("snapshot within timeout")
+        .expect("snapshot present");
+    let list: Vec<CheckoutDiff> = serde_json::from_value(first).unwrap();
+    assert_eq!(list.len(), 1, "one watched checkout");
+    let retired_id = list[0].checkout_id.clone();
+
+    // Let the watch loop finish seeding before mutating.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    // Move the working directory out from under the watcher.
+    let elsewhere = TempDir::new().unwrap();
+    let moved = elsewhere.path().join("repo");
+    std::fs::rename(fixture.repo_dir.path(), &moved).unwrap();
+
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(15), items.next())
+        .await
+        .expect("the retirement lands within timeout")
+        .expect("frame present");
+    let remaining: Vec<CheckoutDiff> =
+        serde_json::from_value(frame).expect("a replace-all list, not an upsert");
+    assert!(
+        remaining.iter().all(|diff| diff.checkout_id != retired_id),
+        "the stream no longer carries the moved checkout"
+    );
+    assert!(remaining.is_empty(), "it was the only one");
+
+    // Nothing follows for a checkout that stays gone: no repeated lists.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), items.next())
+            .await
+            .is_err()
+    );
+
+    // And back where it was, it returns as a frame.
+    std::fs::rename(&moved, fixture.repo_dir.path()).unwrap();
+    let frame = live_frame(&mut items).await;
+    assert_eq!(frame.checkout_id, retired_id);
+    std::fs::remove_dir_all(elsewhere.path()).ok();
+}
+
+/// A file added past the patch cap leaves the capped patch — and so the
+/// checksum — byte-for-byte the same while the summaries move. The watch
+/// keys on the summaries too, so the second state reaches the stream and
+/// the summary's counts follow instead of sticking at the first frame's.
+#[tokio::test]
+async fn watch_frames_a_file_added_past_the_patch_cap() {
+    let fixture = Fixture::new();
+    let engine = fixture.engine();
+    register_space(&engine, &fixture, "space-1").await;
+
+    let RpcReply::Stream(mut items) = engine
+        .handle(methods::WATCH_CHECKOUT_DIFFS, serde_json::json!({}))
+        .await
+        .unwrap()
+    else {
+        panic!("WatchCheckoutDiffs did not return a stream");
+    };
+    let first = tokio::time::timeout(std::time::Duration::from_secs(15), items.next())
+        .await
+        .expect("snapshot within timeout")
+        .expect("snapshot present");
+    let list: Vec<CheckoutDiff> = serde_json::from_value(first).unwrap();
+    assert_eq!(list.len(), 1, "one watched checkout");
+    assert!(list[0].files.is_empty(), "clean to start");
+
+    // Let the watch loop finish seeding before mutating.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    // One added file whose patch overflows the 3 MiB cap on its own.
+    let big = (0..45_000)
+        .map(|line| format!("line {line:06} {}\n", "x".repeat(60)))
+        .collect::<String>();
+    std::fs::write(fixture.repo_dir.path().join("aaa.txt"), &big).unwrap();
+    let capped = live_frame(&mut items).await;
+    assert_eq!(capped.files.len(), 1);
+    assert_eq!(capped.additions, 45_000);
+    assert!(capped.truncated, "the patch was cut at the cap");
+    let cap = 3 * 1024 * 1024;
+    assert!(
+        capped.patch.len() > cap - 64 * 1024 && capped.patch.len() <= cap,
+        "cut at the cap: {} bytes",
+        capped.patch.len()
+    );
+
+    // A second file, sorting after the cut: the capped patch cannot show it.
+    std::fs::write(fixture.repo_dir.path().join("zzz.txt"), "one\n").unwrap();
+    let served = working_tree_diff(&engine, &fixture.repo_path()).await;
+    assert_eq!(
+        served.checksum, capped.checksum,
+        "the content key did not move"
+    );
+    assert_eq!(served.patch, capped.patch, "nor did the capped patch");
+    assert_eq!(served.files.len(), 2);
+
+    let second = live_frame(&mut items).await;
+    assert_eq!(
+        second.checksum, capped.checksum,
+        "framed on the summaries alone"
+    );
+    assert_eq!(second.files.len(), 2);
+    assert_eq!(second.additions, 45_001);
+    assert_eq!(second.deletions, capped.deletions);
+}
+
+/// The retirement list re-reads every carried checkout and publishes what
+/// it read. A checkout that changed since its own last read is published in
+/// its NEW state, so that read must become what the watch remembers it
+/// sent: when the checkout reverts before its own next read, the revert is a
+/// frame, not a "duplicate" of something the UI never got.
+///
+/// Checkout B is a linked worktree, so the change under test — its HEAD
+/// moving to another branch — rewrites nothing under the watched root and
+/// raises no event: B's own path cannot have read what the list publishes.
+/// Two things could still make it read early, and both are kept out of the
+/// way. The pass after B's fs watcher attaches, and the probe's trailing
+/// events, are flushed first, by probes that answer fast enough to prove the
+/// watcher is attached — a root still waiting for its watcher polls, and a
+/// poll reads the branch move on its own. And A is registered under its
+/// canonical path and retired by losing its `.git`, so its events are
+/// attributed to A alone — an event matching no root arms every root. Should
+/// either guard fail, the premise is gone and the test says so instead of
+/// pretending.
+#[tokio::test]
+async fn watch_retirement_list_records_what_it_publishes() {
+    let checkout_a = Fixture::new();
+    // Only the repository hosting B's linked worktree; never a space.
+    let host = Fixture::new();
+    let worktree_dir = TempDir::new().unwrap();
+    let worktree_path = worktree_dir.path().join("wt");
+    {
+        let repo = host.repo();
+        let feature = repo
+            .find_branch("feature", git2::BranchType::Local)
+            .unwrap()
+            .into_reference();
+        let mut options = git2::WorktreeAddOptions::new();
+        options.reference(Some(&feature));
+        repo.worktree("wt-b", &worktree_path, Some(&options))
+            .unwrap();
+    }
+    let engine = checkout_a.engine();
+    let root_a = common::addressed(&std::fs::canonicalize(checkout_a.repo_dir.path()).unwrap());
+    register_space_at(&engine, "space-a", &root_a).await;
+    register_space_at(&engine, "space-b", &worktree_path.display().to_string()).await;
+
+    let RpcReply::Stream(mut items) = engine
+        .handle(methods::WATCH_CHECKOUT_DIFFS, serde_json::json!({}))
+        .await
+        .unwrap()
+    else {
+        panic!("WatchCheckoutDiffs did not return a stream");
+    };
+    let first = tokio::time::timeout(std::time::Duration::from_secs(15), items.next())
+        .await
+        .expect("snapshot within timeout")
+        .expect("snapshot present");
+    let list: Vec<CheckoutDiff> = serde_json::from_value(first).unwrap();
+    assert_eq!(list.len(), 2, "two watched checkouts");
+    // B's id, found by the canonical folder it was read from.
+    let id_b = {
+        let cwd = common::addressed(&std::fs::canonicalize(&worktree_path).unwrap());
+        list.iter()
+            .find(|diff| diff.cwd == cwd)
+            .expect("the checkout read from this folder")
+            .checkout_id
+            .clone()
+    };
+    let on_feature = list
+        .iter()
+        .find(|diff| diff.checkout_id == id_b)
+        .expect("B's frame");
+    assert_eq!(on_feature.branch.as_deref(), Some("feature"));
+
+    // Let the watch loop finish seeding before mutating.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    // Flush every recompute the watch owes B — and prove the flush. A probe
+    // file appears and goes until three rounds in a row frame within a
+    // second and a half of their write. Only an fs event answers that fast:
+    // under the polling fallback each write lands just after a poll read, so
+    // its frame is a whole 2 s period away at the least. By then B's watcher
+    // is attached and the post-attach pass has already run on a B still on
+    // `feature`. The quiet spell after it lets the last probe's trailing
+    // events lapse.
+    let probe = worktree_path.join("probe.txt");
+    let mut attached = 0;
+    let mut latencies = Vec::new();
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while attached < 3 && std::time::Instant::now() < give_up {
+        let written = std::time::Instant::now();
+        std::fs::write(&probe, "probe\n").unwrap();
+        let frame = live_frame(&mut items).await;
+        assert_eq!(
+            (frame.checkout_id.as_str(), frame.files.len()),
+            (id_b.as_str(), 1)
+        );
+        let latency = written.elapsed();
+        latencies.push(latency);
+        let fast = latency < std::time::Duration::from_millis(1_500);
+        std::fs::remove_file(&probe).unwrap();
+        let frame = live_frame(&mut items).await;
+        assert_eq!(
+            (frame.checkout_id.as_str(), frame.files.len()),
+            (id_b.as_str(), 0)
+        );
+        attached = if fast { attached + 1 } else { 0 };
+    }
+    if attached < 3 {
+        std::fs::remove_dir_all(worktree_dir.path()).ok();
+        eprintln!(
+            "watch_retirement_list_records_what_it_publishes: premise void — B's watcher never answered from events (late or failed attach, so B kept polling); probe latencies: {latencies:?}"
+        );
+        return;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+
+    // B's HEAD moves to a new branch at the same commit. A linked
+    // worktree's HEAD lives in the main repository, outside the watched
+    // root, so the watch hears nothing of it.
+    let repo_b = Repository::open(&worktree_path).unwrap();
+    {
+        let commit = repo_b.head().unwrap().peel_to_commit().unwrap();
+        repo_b.branch("topic", &commit, false).unwrap();
+    }
+    repo_b.set_head("refs/heads/topic").unwrap();
+    drop(repo_b);
+
+    // A stops being readable: its `.git` goes, every event of it under A's
+    // own root. Retiring it re-reads B, and the list publishes B on the
+    // branch its own path has not read.
+    std::fs::remove_dir_all(checkout_a.repo_dir.path().join(".git")).unwrap();
+    let mut premise_holds = true;
+    let published = loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(15), items.next())
+            .await
+            .expect("the retirement list lands within timeout")
+            .expect("frame present");
+        if let Ok(list) = serde_json::from_value::<Vec<CheckoutDiff>>(frame.clone()) {
+            break list;
+        }
+        // An upsert before the list: B's own path read the branch move after
+        // all, so the sequence under test did not come about — this
+        // environment's doing, not the rule's. The rule itself is pinned on
+        // an injected clock by
+        // `a_snapshot_read_becomes_the_last_frame_so_a_revert_still_frames`.
+        premise_holds = false;
+    };
+    if !premise_holds {
+        eprintln!(
+            "watch_retirement_list_records_what_it_publishes: premise void — B's own path read the branch move before the list"
+        );
+        return;
+    }
+    assert_eq!(published.len(), 1, "the list carries B alone");
+    assert_eq!(published[0].checkout_id, id_b);
+    assert_eq!(
+        published[0].branch.as_deref(),
+        Some("topic"),
+        "the list publishes B's new state"
+    );
+
+    // B goes back to `feature` — again unseen — and one ordinary event
+    // under its root (a file rewritten with the same content) makes its own
+    // path read it.
+    let repo_b = Repository::open(&worktree_path).unwrap();
+    repo_b.set_head("refs/heads/feature").unwrap();
+    drop(repo_b);
+    let readme = worktree_path.join("README.md");
+    let content = std::fs::read_to_string(&readme).unwrap();
+    std::fs::write(&readme, content).unwrap();
+
+    let reverted = live_frame(&mut items).await;
+    assert_eq!(reverted.checkout_id, id_b);
+    assert_eq!(
+        reverted.branch.as_deref(),
+        Some("feature"),
+        "the revert is a frame: the UI was last told the other branch"
+    );
+    std::fs::remove_dir_all(worktree_dir.path()).ok();
+}
+
+#[tokio::test]
+async fn empty_repo_diff_reports_no_branch_and_no_head_sha() {
+    // An unborn-HEAD repo: init only, never a commit.
+    let repo_dir = TempDir::new().unwrap();
+    let repo = common::init_repo(repo_dir.path());
+    drop(repo);
+    let data_dir = TempDir::new().unwrap();
+    let engine = LocalEngine::assemble(&EngineConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        personal_skills_dir: None,
+        stream_fn: Some(
+            common::ScriptedProvider::new(
+                (0..8)
+                    .map(|_| common::ScriptedReply::text("done"))
+                    .collect(),
+            )
+            .stream_fn(),
+        ),
+        search_backend_resolver: None,
+        clock: None,
+        exec_shell: None,
+    })
+    .unwrap();
+    // Register the folder as the production path does
+    // (createSpace, git_rpc.rs:602-616 shape).
+    engine
+        .handle(
+            methods::MUTATE,
+            serde_json::json!({
+                "op": "createSpace",
+                "spaceId": "space-empty",
+                "deviceId": engine.engine_info().device_id,
+                "path": repo_dir.path().display().to_string(),
+                "gitDetected": true,
+            }),
+        )
+        .await
+        .unwrap();
+    // An untracked file still captures against the null-oid stand-in.
+    std::fs::write(repo_dir.path().join("draft.txt"), "untracked\n").unwrap();
+
+    let diff = working_tree_diff(&engine, repo_dir.path().display().to_string().as_str()).await;
+    assert_eq!(diff.branch, None, "unborn HEAD has no branch");
+    assert_eq!(diff.head_sha, None, "EMPTY_HEAD maps to None");
+    assert_eq!(diff.files.len(), 1);
+    assert_eq!(diff.files[0].path, "draft.txt");
+    assert_eq!(diff.files[0].status, "added");
+}
+
+#[tokio::test]
+async fn commit_diff_reports_the_checkout_head_not_the_pinned_commit() {
+    let fixture = Fixture::new();
+    let engine = fixture.engine();
+    register_space(&engine, &fixture, "space-1").await;
+
+    let repo = fixture.repo();
+    // HEAD sits on main's tip; the History-row click pins the feature tip
+    // one commit ahead.
+    let head_oid = repo
+        .find_reference("refs/heads/main")
+        .unwrap()
+        .peel_to_commit()
+        .unwrap()
+        .id();
+    let pinned_oid = repo
+        .find_reference("refs/heads/feature")
+        .unwrap()
+        .peel_to_commit()
+        .unwrap()
+        .id();
+    assert_ne!(head_oid, pinned_oid, "fixture: feature is ahead of main");
+    drop(repo);
+
+    let diff = commit_diff(&engine, &fixture.repo_path(), &pinned_oid.to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        diff.head_sha.as_deref(),
+        Some(head_oid.to_string().as_str()),
+        "headSha describes the checkout's HEAD, not the pinned commit"
+    );
+    assert_eq!(diff.branch.as_deref(), Some("main"));
+    // The pinned commit still keys the checksum.
+    let again = commit_diff(&engine, &fixture.repo_path(), &pinned_oid.to_string())
+        .await
+        .unwrap();
+    assert_eq!(again.checksum, diff.checksum);
+    let other = commit_diff(&engine, &fixture.repo_path(), &head_oid.to_string())
+        .await
+        .unwrap();
+    assert_ne!(other.checksum, diff.checksum, "pinned commit re-keys");
+}
+
+#[tokio::test]
 async fn working_tree_diff_reports_renames_binary_and_counts() {
     let fixture = Fixture::new();
     let engine = fixture.engine();

@@ -23,20 +23,20 @@ in the same commit.
 | --- | --- |
 | [run-loop](subsystems/run-loop.md) | [turn-completion-is-an-engine-owned-event](#turn-completion-is-an-engine-owned-event) · [agent-core-is-a-holt-owned-workspace-crate](#agent-core-is-a-holt-owned-workspace-crate) · [foreign-thinking-is-dropped-not-replayed-as-text](#foreign-thinking-is-dropped-not-replayed-as-text) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [context-report-captures-the-main-request](#context-report-captures-the-main-request) · [context-report-falls-back-to-a-next-request-preview](#context-report-falls-back-to-a-next-request-preview) · [context-preview-loads-mcp-independently](#context-preview-loads-mcp-independently) · [context-preview-targets-the-queue-head](#context-preview-targets-the-queue-head) · [mcp-connections-are-per-server-single-flight](#mcp-connections-are-per-server-single-flight) · [retry-now-wakes-only-the-current-backoff](#retry-now-wakes-only-the-current-backoff) |
 | [persistence](subsystems/persistence.md) | [history-is-a-separate-persisted-record](#history-is-a-separate-persisted-record) · [transcript-append-only-log-per-chat-lock](#transcript-append-only-log-per-chat-lock) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) |
-| [toolset-mechanics](subsystems/toolset-mechanics.md) | [in-process-ripgrep-for-content-search](#in-process-ripgrep-for-content-search) · [web-tools-full-text-ungated-pluggable-search](#web-tools-full-text-ungated-pluggable-search) · [agents-read-chats-through-validated-chat-links](#agents-read-chats-through-validated-chat-links) · [mcp-servers-join-as-engine-clients-behind-the-gate](#mcp-servers-join-as-engine-clients-behind-the-gate) · [mcp-tool-schemas-defer-through-a-loader](#mcp-tool-schemas-defer-through-a-loader) · [todo-card-is-the-record](#todo-card-is-the-record) · [agent-commands-run-under-git-bash-on-windows](#agent-commands-run-under-git-bash-on-windows) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
+| [toolset-mechanics](subsystems/toolset-mechanics.md) | [in-process-ripgrep-for-content-search](#in-process-ripgrep-for-content-search) · [web-tools-full-text-ungated-pluggable-search](#web-tools-full-text-ungated-pluggable-search) · [agents-read-chats-through-validated-chat-links](#agents-read-chats-through-validated-chat-links) · [mcp-servers-join-as-engine-clients-behind-the-gate](#mcp-servers-join-as-engine-clients-behind-the-gate) · [mcp-tool-schemas-defer-through-a-loader](#mcp-tool-schemas-defer-through-a-loader) · [todo-card-is-the-record](#todo-card-is-the-record) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [model-facing-time-is-pulled-not-embedded](#model-facing-time-is-pulled-not-embedded) · [agent-commands-run-under-git-bash-on-windows](#agent-commands-run-under-git-bash-on-windows) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
 | [provider-transport](subsystems/provider-transport.md) | [three-layer-provider-catalog](#three-layer-provider-catalog) · [custom-providers-accept-plaintext-http](#custom-providers-accept-plaintext-http) · [fetched-models-carry-the-dialogs-reasoning-flag](#fetched-models-carry-the-dialogs-reasoning-flag) · [compiled-model-catalog-refreshes-from-models-dev](#compiled-model-catalog-refreshes-from-models-dev) · [retired-models-leave-the-compiled-catalog](#retired-models-leave-the-compiled-catalog) · [provider-overlay-carries-overrides-not-a-snapshot](#provider-overlay-carries-overrides-not-a-snapshot) · [released-boot-snapshots-are-pinned-by-content](#released-boot-snapshots-are-pinned-by-content) · [fetched-models-adopt-the-catalogs-record](#fetched-models-adopt-the-catalogs-record) |
 | [subagents](subsystems/subagents.md) | [subagents-use-independent-history-and-foreground-results](#subagents-use-independent-history-and-foreground-results) · [agent-fan-out-is-one-call-with-display-only-item-parts](#agent-fan-out-is-one-call-with-display-only-item-parts) · [subagent-spend-is-visible-not-bounded](#subagent-spend-is-visible-not-bounded) · [workflows-run-scripts-in-the-background-and-report-by-continuation](#workflows-run-scripts-in-the-background-and-report-by-continuation) · [workflow-runs-declare-their-plan-up-front](#workflow-runs-declare-their-plan-up-front) |
 | [prompts-skills](subsystems/prompts-skills.md) | [skills-referenced-in-place-from-standard-roots](#skills-referenced-in-place-from-standard-roots) · [metadata-only-skill-advertising](#metadata-only-skill-advertising) · [skill-invocation-is-an-inline-mention](#skill-invocation-is-an-inline-mention) · [skill-listing-scales-with-context-window](#skill-listing-scales-with-context-window) |
 | [permission-gate](subsystems/permission-gate.md) | [permission-modes-gate-mutations-no-os-sandbox](#permission-modes-gate-mutations-no-os-sandbox) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
-| [modes](subsystems/modes.md) | [plan-mode-is-an-independent-approval-checkpoint](#plan-mode-is-an-independent-approval-checkpoint) · [model-setup-applies-stored-proposals](#model-setup-applies-stored-proposals) · [model-setup-scoped-chat-agent-never-applies](#model-setup-scoped-chat-agent-never-applies) · [api-keys-collected-through-key-requests](#api-keys-collected-through-key-requests) · [provider-mode-is-a-chat-mode](#provider-mode-is-a-chat-mode) |
-| [goals-routines](subsystems/goals-routines.md) | [routines-fire-in-process-and-coalesce-missed-fires](#routines-fire-in-process-and-coalesce-missed-fires) · [agent-schedules-routines-through-a-tool](#agent-schedules-routines-through-a-tool) · [goal-mode-verified-loop-at-turn-settle](#goal-mode-verified-loop-at-turn-settle) · [goal-card-drops-the-steps-checklist](#goal-card-drops-the-steps-checklist) · [goal-state-and-work-share-the-queue-journal](#goal-state-and-work-share-the-queue-journal) |
+| [modes](subsystems/modes.md) | [plan-mode-is-an-independent-approval-checkpoint](#plan-mode-is-an-independent-approval-checkpoint) · [model-setup-applies-stored-proposals](#model-setup-applies-stored-proposals) · [model-setup-scoped-chat-agent-never-applies](#model-setup-scoped-chat-agent-never-applies) · [api-keys-collected-through-key-requests](#api-keys-collected-through-key-requests) · [provider-mode-is-a-chat-mode](#provider-mode-is-a-chat-mode) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) |
+| [goals-routines](subsystems/goals-routines.md) | [routines-fire-in-process-and-coalesce-missed-fires](#routines-fire-in-process-and-coalesce-missed-fires) · [agent-schedules-routines-through-a-tool](#agent-schedules-routines-through-a-tool) · [goal-mode-verified-loop-at-turn-settle](#goal-mode-verified-loop-at-turn-settle) · [goal-card-drops-the-steps-checklist](#goal-card-drops-the-steps-checklist) · [goal-state-and-work-share-the-queue-journal](#goal-state-and-work-share-the-queue-journal) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) |
 | [conversation-policy](subsystems/conversation-policy.md) | [attended-sends-run-through-a-paused-queue](#attended-sends-run-through-a-paused-queue) · [steer-starts-a-new-turn](#steer-starts-a-new-turn) · [last-message-edit-restarts-a-turn](#last-message-edit-restarts-a-turn) · [compaction-is-not-a-turn](#compaction-is-not-a-turn) · [automatic-titles-run-outside-pi-hooks](#automatic-titles-run-outside-pi-hooks) · [ask-user-is-a-question-card](#ask-user-is-a-question-card) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [rewind-confirmation-is-bound-and-recovery-is-fenced](#rewind-confirmation-is-bound-and-recovery-is-fenced) |
 | [terminals](subsystems/terminals.md) | [terminals-belong-to-chats-and-end-with-the-app](#terminals-belong-to-chats-and-end-with-the-app) |
 | [background-processes](subsystems/background-processes.md) | [background-processes-are-chat-owned](#background-processes-are-chat-owned) · [workflow-runs-ride-the-background-list](#workflow-runs-ride-the-background-list) |
-| [workspace-git](subsystems/workspace-git.md) | [git2-as-the-git-backend](#git2-as-the-git-backend) · [git-hangs-off-spaces-no-repo-registry](#git-hangs-off-spaces-no-repo-registry) · [branch-is-live-working-tree-state](#branch-is-live-working-tree-state) · [ui-driven-git-writes-agent-surface-stays-read-only](#ui-driven-git-writes-agent-surface-stays-read-only) · [turn-diff-net-change-baseline](#turn-diff-net-change-baseline) · [turn-change-sets-and-review](#turn-change-sets-and-review) · [turn-restore-from-change-records](#turn-restore-from-change-records) · [session-worktrees-are-chat-owned-isolation](#session-worktrees-are-chat-owned-isolation) · [session-worktree-branches-use-readable-stable-names](#session-worktree-branches-use-readable-stable-names) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [step-checkpoints-are-bounded-per-chat](#step-checkpoints-are-bounded-per-chat) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
+| [workspace-git](subsystems/workspace-git.md) | [git2-as-the-git-backend](#git2-as-the-git-backend) · [git-hangs-off-spaces-no-repo-registry](#git-hangs-off-spaces-no-repo-registry) · [branch-is-live-working-tree-state](#branch-is-live-working-tree-state) · [ui-driven-git-writes-agent-surface-stays-read-only](#ui-driven-git-writes-agent-surface-stays-read-only) · [turn-diff-net-change-baseline](#turn-diff-net-change-baseline) · [turn-change-sets-and-review](#turn-change-sets-and-review) · [turn-restore-from-change-records](#turn-restore-from-change-records) · [session-worktrees-are-chat-owned-isolation](#session-worktrees-are-chat-owned-isolation) · [session-worktree-branches-use-readable-stable-names](#session-worktree-branches-use-readable-stable-names) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [step-checkpoints-are-bounded-per-chat](#step-checkpoints-are-bounded-per-chat) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [checkout-diff-carries-head-identity](#checkout-diff-carries-head-identity) · [checkout-diff-watch-gates-on-head-identity-too](#checkout-diff-watch-gates-on-head-identity-too) · [checkout-diff-watch-gates-on-the-summaries-too](#checkout-diff-watch-gates-on-the-summaries-too) · [checkout-diff-watch-retires-an-unreadable-checkout](#checkout-diff-watch-retires-an-unreadable-checkout) |
 | [workspace-files](subsystems/workspace-files.md) | [file-editing-state-belongs-to-spaces](#file-editing-state-belongs-to-spaces) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
-| [shell-registry](subsystems/shell-registry.md) | [home-space-for-project-less-chats](#home-space-for-project-less-chats) · [self-update-trust-is-per-platform](#self-update-trust-is-per-platform) · [self-update-swaps-the-install-in-place-from-a-release-manifest](#self-update-swaps-the-install-in-place-from-a-release-manifest) |
-| UI, no page | [gpui-kit-owns-the-gpui-stack](#gpui-kit-owns-the-gpui-stack) · [own-send-holds-in-place-when-there-is-reply-room](#own-send-holds-in-place-when-there-is-reply-room) · [main-transcript-is-top-anchored](#main-transcript-is-top-anchored) · [nested-scroll-containers-isolate-wheel-events](#nested-scroll-containers-isolate-wheel-events) · [urls-wrap-after-slashes-never-before](#urls-wrap-after-slashes-never-before) · [ui-strings-live-in-a-compile-time-catalog](#ui-strings-live-in-a-compile-time-catalog) |
+| [shell-registry](subsystems/shell-registry.md) | [home-space-for-project-less-chats](#home-space-for-project-less-chats) · [self-update-trust-is-per-platform](#self-update-trust-is-per-platform) · [self-update-swaps-the-install-in-place-from-a-release-manifest](#self-update-swaps-the-install-in-place-from-a-release-manifest) · [chat-controls-changes-reuse-one-canonical-working-tree-tab](#chat-controls-changes-reuse-one-canonical-working-tree-tab) · [stream-receiver-drop-cancels-server-side-at-once](#stream-receiver-drop-cancels-server-side-at-once) |
+| UI, no page | [gpui-kit-owns-the-gpui-stack](#gpui-kit-owns-the-gpui-stack) · [own-send-holds-in-place-when-there-is-reply-room](#own-send-holds-in-place-when-there-is-reply-room) · [main-transcript-is-top-anchored](#main-transcript-is-top-anchored) · [nested-scroll-containers-isolate-wheel-events](#nested-scroll-containers-isolate-wheel-events) · [urls-wrap-after-slashes-never-before](#urls-wrap-after-slashes-never-before) · [ui-strings-live-in-a-compile-time-catalog](#ui-strings-live-in-a-compile-time-catalog) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) |
 
 ---
 
@@ -1380,3 +1380,183 @@ expose Active without its first Run or admit work for an objective whose
 generation had already been retired. One queue journal replacement makes
 either complete version recoverable and keeps `WatchChats` as the UI
 projection.
+
+## chat-controls-consolidate-created-chat-live-state
+
+Created Chats project active Plan/Provider Mode, the current Goal and the
+current Todo list through one Titlebar icon trigger and non-modal Chat
+Controls panel. The closed trigger is only an icon between the external-app
+opener and terminal toggle: no conversation-column surface, compact live
+summary or Goal-blocked badge. The open panel orders Mode, Goal and Todo
+without stacking independent cards. Transcript Goal/Todo parts remain the
+history, Composer remains the only Goal/Mode-draft input surface, and the panel
+calls only the existing Exit/Pause/Resume/confirmed-Stop paths. The open choice
+reuses the device-local `goal_card_expanded` setting, while diff takeover and
+narrow-layout avoidance are render-only and feed the same visibility
+calculation as the trigger's active state.
+
+Rejected: retaining the independent state card and Todo capsule (two lifecycle
+and dismissal models, with stacked or mutually-suppressing surfaces); putting
+compact Mode/Goal/Todo summaries or a blocked badge in the closed trigger
+(recreates the status-card stack in Titlebar chrome); a modal panel (live
+status should not block the conversation); Goal/Todo forms in the panel
+(duplicates Composer and the stateless Transcript record); and resetting or
+rewriting the open preference on every status/layout update (loses the user's
+explicit choice across Chats and restarts).
+
+## checkout-diff-carries-head-identity
+
+Partially superseded for how the watch re-keys by
+[checkout-diff-watch-gates-on-head-identity-too](#checkout-diff-watch-gates-on-head-identity-too).
+
+Every `CheckoutDiff` capture now carries two optional identity labels:
+`branch` (the checkout's current branch shorthand, `None` when HEAD carries
+no branch) and `headSha` (the peeled HEAD commit sha, `None` for an unborn
+HEAD — the null-oid stand-in maps to `None`, so `branch: None` +
+`headSha: Some` is detached and both `None` is an empty repository). The
+Chat Controls' read-only Changes summary renders its branch line and
+detached short SHA straight off these fields, on the frames the
+`WatchCheckoutDiffs` stream already delivers: the watch covers `.git/HEAD`
+at the space root and folds HEAD into the checksum, so a terminal-side
+branch switch or detach necessarily re-keys the capture and frames the new
+identity — one subscription supplies branch and statistics with a single
+freshness model.
+
+Rejected: `Chat.branch` (restamped at every run acceptance, stale between
+runs — not the live branch); `ListRefs`' `current` marker (a one-shot RPC
+with the picker's own invalidation model, and both detached HEAD and an
+empty repository render as "no current row", indistinguishable and SHA-less);
+`ConversationSourceContext` (stamped at run acceptance too, and pinned to
+the conversation's source, not the live HEAD); `ListGitHistory`'s head sha
+(a second one-shot RPC beside the watch — two freshness models for one
+label); adding `branch` without `headSha` (cannot show a detached short SHA
+nor tell detached from unborn); and a dedicated `GetChatStatus` RPC (a new
+engine method surface for one read-only label).
+
+The fields are `#[serde(default)]`, so an old payload decodes with both
+absent. That absence can only mean "no identity", never "detached", because
+engine and UI assemble in one binary over the in-memory transport — there is
+no peer that ships the old shape. A future out-of-process engine with
+version skew would need an explicit shim (as `changes/sync.rs` carries for
+error codes) and its own decision.
+
+## chat-controls-changes-reuse-one-canonical-working-tree-tab
+
+The Chat Controls Changes entry opens — or re-aims and re-activates — one
+canonical working-tree diff tab per panel key, tracked in a Shell-side
+registry (`panel key → diff id`) that dies with its tab. Reuse is keyed on
+the panel alone; the registry stores no checkout identity, because the
+`Changes` entity already re-resolves its content against the selected chat
+(`checkout_id` first), so a session-worktree remount re-aims the same
+entity where a destroy-and-recreate would leave a dead tab and a duplicate
+view. Opening the pane for the diff rides the existing in-memory
+`SessionPanels` flag and never writes the device-persisted Chat Controls
+open preference.
+
+Rejected: reusing by scanning the open diffs for a WorkingTree scope (the
+`+` menu's fresh tabs start on WorkingTree too — the first click would
+hijack a tab the user deliberately opened separately); storing checkout
+identity in the registry and rebuilding on mismatch (same dead-tab +
+duplicate outcome after a worktree remount); an `is_canonical` flag on the
+`Changes` entity (pushes a Shell bookkeeping concern into the entity); and
+letting the canonical tab's own subscription feed the summary (the summary
+must show statistics with no tab open).
+
+## checkout-diff-watch-gates-on-head-identity-too
+
+Partially superseded for what else the gate reads by
+[checkout-diff-watch-gates-on-the-summaries-too](#checkout-diff-watch-gates-on-the-summaries-too).
+
+`WatchCheckoutDiffs` frames a checkout when its content checksum OR its head
+identity (`branch`, `headSha`) moved — not on the checksum alone. The
+checksum stays content-only (`sha256(keying_sha ‖ NUL ‖ mode ‖ baseRef ‖
+patch_bytes)`): it keys the UI's parsed diff, the Changes row keys, and the
+file-text staleness checks, none of which a renamed HEAD moves. A
+same-commit switch (`git switch -c`, a sibling branch sitting at HEAD,
+`git switch --detach HEAD`) rewrites `.git/HEAD` and nothing else, so under a
+checksum-only gate the frame was dropped and every label that reads off
+frames — Chat Controls' branch line, its detached short SHA — kept the old
+branch until the next content change. The coverage is a real subscription
+(`watch_frames_a_same_commit_branch_switch_and_detach`), which times out
+under the old gate; the one-off `GetCheckoutDiff` read the identity labels
+first shipped with says nothing about what the stream delivers.
+
+Rejected: folding `branch` into the checksum (a label rename becomes a new
+content key, so every checksum-keyed parse, row key and scoped re-fetch
+redoes work whose result did not change, and `stale` reports a content
+change that never happened); emitting on every re-capture (a frame for
+every fs event or poll, changed or not); and a separate identity stream (a
+second subscription and freshness model for labels that ride the diff frame
+anyway).
+
+## checkout-diff-watch-retires-an-unreadable-checkout
+
+A `WatchCheckoutDiffs` checkout that stops being readable — its directory
+moved away, its `.git` removed — leaves the stream instead of leaving its
+last frame standing. One failed capture only schedules a deciding second
+read; when that fails too, the stream carries a replace-all list of what
+remains, built from fresh captures of every checkout the watch still counts
+as live (one that cannot be read for that list leaves with it, a re-check
+queued, so the list and the watch's own bookkeeping agree). Consumers fold
+a list as replace-all, so the stale statistics, the branch line and the
+clickable entry all go — an inaccessible folder is a named state (PRD
+§6.4/§8) — and the checkout returns as an ordinary frame if it reads again.
+
+Rejected: skipping failed captures (what the watch did — the space row's
+`git_detected` is stamped only at space creation, boot and Turn admission,
+so nothing else would ever tell the summary); a tombstone frame type (a new
+wire shape for one transition, where the contract's list frame already
+means "this is everything"); retiring on the first failure (a repository can
+be mid-operation for a single read, and the summary would blank and stay
+blank until the next event under that root); and the UI probing the
+filesystem at render (the workspace filesystem is the engine's, and a
+missing directory is only one of the ways a checkout stops being readable).
+
+## stream-receiver-drop-cancels-server-side-at-once
+
+Every stream the `RpcClient` opens — `subscribe` and `subscribe_checked`
+alike — arrives as a receiver (`RpcSubscription`) that sends `{id, cancel}`
+from its own drop, so the server aborts the stream's task the moment its
+last reader goes. `subscribe` used to return a bare channel receiver whose
+cancellation was lazy: the connection reader noticed the dead channel only
+when it next tried to forward an item, so an idle stream kept its
+server-side task alive — and with it whatever the service held to serve it.
+For `WatchCheckoutDiffs` that defeated the shared watcher's whole economy:
+closing the Chat Controls panel (or the Changes pane) left the engine's
+notify watcher armed until the checkout next changed, the opposite of
+"stops with its last subscriber".
+
+Rejected: keeping the lazy cancel and fixing only the checkout-diff watch
+(the same leak sat behind every replaced per-chat watch — transcript, queue,
+change set, usage — on every chat switch); detecting the closed receiver
+from the reader without a frame (a futures channel sender cannot report its
+receiver's liveness without sending to it); and a connection-level
+unsubscribe call (the cancel frame already exists — a guard on the receiver
+makes "dropped means done" true by construction).
+
+## checkout-diff-watch-gates-on-the-summaries-too
+
+The `WatchCheckoutDiffs` gate reads the checkout's summaries as well as its
+content checksum and head identity: the per-file summaries, the addition and
+deletion totals, and the `truncated` flag. The patch caps at 3 MiB, cut
+between file sections, and the checksum is taken over the capped text — so a
+file added past the cut (one sorting after a change big enough to fill the
+cap) leaves the patch byte-for-byte the same while the summaries move. Under
+the earlier gate that frame was swallowed, and the Changes summary kept
+showing the first state's file count and totals. The checksum itself stays
+content-only, for the reasons the head-identity entry gives: it keys the
+parsed diff and the staleness checks, and an unseen file moves neither.
+
+Rejected: folding the summaries into the checksum (a statistics-only change
+becomes a new content key — every checksum-keyed parse and row key redoes
+work whose result did not change, and `stale` reports a content change that
+never happened); raising or dropping the patch cap (the cap is the memory
+bound that makes a huge diff servable at all); and letting the UI poll
+`GetCheckoutDiff` for fresh counts (a second freshness model beside the
+stream the summary already reads).
+
+The same review pass fixed the retirement list's bookkeeping: a capture the
+replace-all list publishes now becomes that checkout's last frame, so a
+checkout that changed unseen, was published by the list, and reverted before
+its own next read still frames the revert instead of being filtered as a
+duplicate of a frame the UI never got.

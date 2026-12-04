@@ -220,16 +220,10 @@ sidebar_spaces:
       zh-CN: 停止目标
     cancel:
       zh-CN: 取消
-    collapse_tooltip:
-      zh-CN: 折叠卡片
     verified_count:
       zh-CN: "%{verified}/%{total} 已验证"
     verified_tooltip:
       zh-CN: 验证器最近一次检查：%{total} 个步骤中有 %{verified} 个有据可查
-    todo:
-      zh-CN: 待办
-    todo_dismiss:
-      zh-CN: 关闭，直到下一个列表
     goal_fallback:
       zh-CN: 目标
     status_working:

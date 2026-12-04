@@ -280,11 +280,10 @@ pub struct UiSettings {
     /// The Home canvas's first-project hint (ADR-home-space-for-project-less-chats) was dismissed.
     #[serde(default)]
     pub home_hint_dismissed: bool,
-    /// The goal card renders open (ADR-goal-mode-verified-loop-at-turn-settle); by default it is the
-    /// collapsed capsule, so the loop's state never takes the user's view
-    /// until they ask. A new key on purpose: the retired
-    /// `goal_card_collapsed` (default open) is ignored, so every install
-    /// starts folded.
+    /// Whether the Chat Controls panel is open; by default only its Titlebar
+    /// icon is visible. The existing `goal_card_expanded` key is deliberately
+    /// reused so migrating from the old goal card never discards the user's
+    /// device-local choice. The retired `goal_card_collapsed` key stays ignored.
     #[serde(default, rename = "goal_card_expanded")]
     pub state_card_expanded: bool,
     /// Open session tabs in visual order (drag-reorder edits in place).
@@ -1127,6 +1126,24 @@ mod tests {
         };
         settings.save(dir.path()).unwrap();
         assert_eq!(UiSettings::load(dir.path()), settings);
+    }
+
+    #[test]
+    fn chat_controls_preference_defaults_closed_and_keeps_the_legacy_key() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!UiSettings::default().state_card_expanded);
+        std::fs::write(
+            UiSettings::path(dir.path()),
+            r#"{"goal_card_expanded":true,"sidebarWidth":300}"#,
+        )
+        .unwrap();
+        let loaded = UiSettings::load(dir.path());
+        assert!(loaded.state_card_expanded);
+        assert_eq!(loaded.sidebar_width, 300.0);
+        loaded.save(dir.path()).unwrap();
+        let saved = std::fs::read_to_string(UiSettings::path(dir.path())).unwrap();
+        assert!(saved.contains("\"goal_card_expanded\": true"));
+        assert!(UiSettings::load(dir.path()).state_card_expanded);
     }
 
     #[test]

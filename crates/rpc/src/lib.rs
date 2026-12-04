@@ -921,6 +921,117 @@ mod tests {
             .expect("drop signal");
     }
 
+    /// Yields one item, then idles forever holding a drop signal. A plain
+    /// subscription has no readiness handshake, so the first item is how a
+    /// test knows the server's stream exists before it drops the receiver.
+    struct IdleAfterFirst(Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
+
+    #[async_trait]
+    impl RpcService for IdleAfterFirst {
+        async fn handle(
+            &self,
+            method: &str,
+            _params: serde_json::Value,
+        ) -> Result<RpcReply, RpcError> {
+            if method != "Idle" {
+                return Err(RpcError::UnknownMethod(method.into()));
+            }
+            let guard = DropSignal(self.0.lock().unwrap().take());
+            let stream = futures::stream::unfold((guard, false), |(guard, started)| async move {
+                if started {
+                    std::future::pending::<()>().await;
+                }
+                Some((serde_json::json!({ "started": started }), (guard, true)))
+            });
+            Ok(RpcReply::Stream(stream.boxed()))
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_plain_subscription_cancels_an_idle_server_stream_at_once() {
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let client = memory_client(Arc::new(IdleAfterFirst(Mutex::new(Some(dropped_tx)))));
+        let mut stream = client
+            .subscribe("Idle", serde_json::Value::Null)
+            .await
+            .unwrap();
+        stream
+            .recv()
+            .await
+            .expect("the server's stream is under way");
+
+        drop(stream);
+
+        // No further item ever crosses this stream, so a cancellation that
+        // waited for the connection reader to find the dead channel on the
+        // next one would never come.
+        tokio::time::timeout(std::time::Duration::from_secs(1), dropped_rx)
+            .await
+            .expect("server stream cancelled at once")
+            .expect("drop signal");
+    }
+
+    /// A cancel must depend neither on where the subscriber is released nor
+    /// on room in the outbound queue. With that queue full, the subscription
+    /// is dropped off the runtime — no ambient handle to spawn a resend on —
+    /// and the server, once it drains the queue, still receives the cancel.
+    #[test]
+    fn a_cancel_survives_a_full_queue_and_a_drop_outside_the_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // The wire's reading end stays unread until the test says otherwise.
+        let (outbound, wire) = tokio::sync::mpsc::channel::<String>(256);
+        let (server_out, replies) = tokio::sync::mpsc::channel::<String>(64);
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let service = Arc::new(CancelAwareService {
+            dropped: Mutex::new(Some(dropped_tx)),
+        });
+
+        let (_client, stream) = runtime.block_on(async {
+            let client = RpcClient::new(outbound.clone(), replies);
+            for id in 0..255u64 {
+                outbound
+                    .try_send(
+                        serde_json::to_string(&ClientFrame {
+                            id,
+                            method: Some("Nope".into()),
+                            params: serde_json::Value::Null,
+                            cancel: false,
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap();
+            }
+            // The request takes the last slot: the queue is now full.
+            let stream = client
+                .subscribe(
+                    methods::WATCH_CHECKOUT_CHANGE_REQUEST,
+                    serde_json::Value::Null,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                outbound.try_send("overflow".into()),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+            ));
+            (client, stream)
+        });
+
+        // Released off the runtime, on a thread with no ambient handle.
+        std::thread::spawn(move || drop(stream)).join().unwrap();
+
+        // The server comes up and drains the queue.
+        runtime.block_on(async {
+            tokio::spawn(serve_connection(service, server_out, wire));
+            tokio::time::timeout(std::time::Duration::from_secs(5), dropped_rx)
+                .await
+                .expect("the server received the cancel")
+                .expect("drop signal");
+        });
+    }
+
     #[tokio::test]
     async fn dropping_stream_receiver_cancels_server_side() {
         let client = memory_client(Arc::new(TestService));

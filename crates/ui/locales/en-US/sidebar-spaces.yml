@@ -220,16 +220,10 @@ sidebar_spaces:
       en-US: Stop goal
     cancel:
       en-US: Cancel
-    collapse_tooltip:
-      en-US: Collapse the card
     verified_count:
       en-US: "%{verified}/%{total} verified"
     verified_tooltip:
       en-US: "The verifier's latest pass: %{verified} of %{total} steps backed by concrete evidence"
-    todo:
-      en-US: Todo
-    todo_dismiss:
-      en-US: Close until the next list
     goal_fallback:
       en-US: Goal
     status_working:

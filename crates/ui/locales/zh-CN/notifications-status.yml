@@ -21,16 +21,8 @@ notifications_status:
     not_found:
       zh-CN: 未找到链接指向的会话
   todo:
-    task_list:
-      zh-CN: 任务列表
-    done:
-      zh-CN: 已完成
     todo:
       zh-CN: 待办
-    collapse:
-      zh-CN: 收起
-    close_until_next:
-      zh-CN: 关闭，直到下一个列表
   file_lookup:
     placeholder:
       zh-CN: 按路径搜索文件…

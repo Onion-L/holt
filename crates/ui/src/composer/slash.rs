@@ -564,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_commands_carry_their_state_card_icons() {
+    fn mode_commands_carry_their_chat_control_icons() {
         let icon_of = |name: &str| {
             SlashCandidate::Command {
                 name: name.into(),

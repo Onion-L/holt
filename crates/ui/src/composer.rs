@@ -500,6 +500,20 @@ impl Composer {
         self.sending
     }
 
+    /// Test-only draft access: the shell tests assert that view actions
+    /// (opening the working-tree diff from Chat Controls) leave the Composer
+    /// draft byte-identical. The `input` entity is private — these two
+    /// helpers are the whole production-facing surface of that check.
+    #[cfg(test)]
+    pub(crate) fn test_draft(&self, cx: &App) -> String {
+        self.input.read(cx).text().to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_draft(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.set_text(text, cx));
+    }
+
     /// Return a rewound message's text to its per-chat composer draft after
     /// the rewind applied: the body lands in the input (or its inactive-chat
     /// stash) and either attachment trailer returns as staged chips. Never

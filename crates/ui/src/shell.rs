@@ -58,6 +58,7 @@ use crate::theme::Theme;
 use crate::transcript::{self, Transcript, TranscriptEvent};
 
 mod about;
+mod chat_controls;
 mod chat_list;
 mod chat_menu;
 mod external_apps;
@@ -67,10 +68,9 @@ mod notices;
 mod panes;
 mod right_pane;
 mod spaces;
-mod state_card;
 mod tabs;
 mod titlebar;
-mod todo_capsule;
+mod todo_list;
 mod update;
 
 pub use chat_list::*;
@@ -333,22 +333,37 @@ pub struct Shell {
     /// paint-time canvas each frame, read the NEXT frame for the transcript's
     /// bottom clearance and the jump pill's anchor.
     bottom_stack: std::rc::Rc<std::cell::Cell<f32>>,
-    /// The state card's collapse/expand morph: the outgoing form's measured
-    /// outer size at the toggle instant; the box tweens toward the current
-    /// form's live measured size. `None` in the steady state.
-    state_card_morph: Option<state_card::StateCardMorph>,
-    /// The state card's goal form's measured outer size (w, h) — canvas-fed each
-    /// frame, read with the usual one-frame lag (the bottom_stack idiom).
-    state_card_size: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
-    /// The todo capsule's (issue #47, replaced surface): same mechanics as
-    /// the state card's, one surface below it.
-    todo_capsule_morph: Option<state_card::StateCardMorph>,
-    todo_capsule_size: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
-    /// The capsule's expand toggle and the manually dismissed card id —
-    /// both view chrome (the list itself lives in the transcript): in-memory,
-    /// per app session.
-    todo_capsule_expanded: bool,
-    todo_capsule_dismissed: Option<String>,
+    /// Chat Controls' internal scroll position and the TodoCard whose long
+    /// list is explicitly expanded. Neither is business state; only the
+    /// panel open preference is persisted in UiSettings.
+    chat_controls_scroll: gpui::ScrollHandle,
+    chat_controls_todo_expanded: Option<String>,
+    /// The width the conversation content gives up to the Chat Controls panel
+    /// this frame, the tween that animates a visibility flip, and the
+    /// visibility that flip was last armed for (unset until a Chat view's
+    /// first frame, and again while no Chat view is on screen).
+    chat_controls_inset: f32,
+    chat_controls_inset_tween: Option<WidthTween>,
+    chat_controls_inset_visible: Option<bool>,
+    /// The `WatchCheckoutDiffs` frames behind Chat Controls' read-only
+    /// Changes summary, folded by the same [`crate::changes::apply_diff_frame`]
+    /// the Changes pane uses. Lives only while the panel is visible with a
+    /// git-detected chat selected; the fields below reset with it, so a
+    /// hidden panel leaves no stale summary and no live subscription.
+    chat_controls_changes: Vec<holt_proto::CheckoutDiff>,
+    /// The summary's live subscription. Dropped (cancelling the stream) the
+    /// moment the panel hides, the route leaves Chat, the selection clears,
+    /// or the chat's space is not git-detected.
+    chat_controls_watch: Option<Task<()>>,
+    /// Set when the stream's opening list frame (the snapshot) has been
+    /// processed: before it the summary is Loading, after it a missing
+    /// frame for this chat's checkout means Unwatched — never clean.
+    chat_controls_snapshot_seen: bool,
+    /// The subscription failed to start or ended mid-stream (retrying with
+    /// the sync.rs cadence while the panel stays visible). `Some` carries
+    /// the error detail; the banner composes the translation. A named
+    /// state — never a downgrade to clean.
+    chat_controls_watch_failed: Option<String>,
     /// Ephemeral collapsed project sections, keyed by organization + id.
     pub(super) sidebar_collapsed_groups: std::collections::HashSet<String>,
     /// In-flight disclosure tweens, shared by the project groups.
@@ -365,14 +380,14 @@ pub struct Shell {
     window_title: Option<String>,
     /// Lazy panes: no entity (and no RPC) until first opened.
     terminal: Option<Entity<TerminalPanel>>,
-    /// The titlebar's background-process popover (the icon next to the
-    /// terminal toggle). The process LIST stays a watch frame away —
-    /// [`AppState::background_processes`].
-    background_menu: popover::Popup<()>,
-    /// Armed workflow-stop confirmation from the popover (issue #77): the
-    /// run's call id between the first stop click and its lapse. Mirrors
-    /// the transcript row's own arm — stopping a run is irreversible.
-    workflow_stop_arm: Option<(String, std::time::Instant)>,
+    /// Armed workflow-stop confirmation from Chat Controls' Background
+    /// section (issue #77), between the first stop click and its lapse —
+    /// see [`chat_controls::WorkflowStopArm`] for what it is keyed on. A
+    /// chat switch clears it during render (no notify, the frame being built
+    /// already reflects it); the 2.5 s timer retires its own arm; a settled
+    /// run leaves the list, leaving the arm nothing to act on. Mirrors the
+    /// transcript row's own arm — stopping a run is irreversible.
+    workflow_stop_arm: Option<chat_controls::WorkflowStopArm>,
     /// Embedded terminal host for right-pane Terminal surfaces — a SEPARATE
     /// entity from the bottom drawer's (own PTYs, own grid geometry; one
     /// panel can only size one visible grid at a time).
@@ -389,6 +404,14 @@ pub struct Shell {
     /// Diff surfaces by id — each tab its own [`Changes`] viewer with its own
     /// scope/base pick and diff watch (multiple diff panels, user request).
     diffs: std::collections::HashMap<u64, Entity<Changes>>,
+    /// Chat Controls' canonical working-tree Diff tab per panel key. A
+    /// summary click re-aims and re-activates the registered tab instead of
+    /// stacking another; the `+` menu's fresh tabs and the History/Commit
+    /// pinned tabs never enter the registry, so they are never re-aimed.
+    /// Entries die with their tab (close_right_surface), and no checkout
+    /// identity is stored here — the entity re-resolves against the
+    /// selected chat itself.
+    worktree_diff_tabs: std::collections::HashMap<String, u64>,
     /// Event hookups for [`Self::diffs`] (History rows opening commit tabs).
     diff_subs: std::collections::HashMap<u64, Subscription>,
     diff_seq: u64,
@@ -824,18 +847,20 @@ impl Shell {
             // Seed with the compact composer stack's rough height so the
             // first frame's clearance isn't zero (the measure corrects it).
             bottom_stack: std::rc::Rc::new(std::cell::Cell::new(120.0)),
-            state_card_morph: None,
-            state_card_size: std::rc::Rc::new(std::cell::Cell::new((0.0, 0.0))),
-            todo_capsule_morph: None,
-            todo_capsule_size: std::rc::Rc::new(std::cell::Cell::new((0.0, 0.0))),
-            todo_capsule_expanded: false,
-            todo_capsule_dismissed: None,
+            chat_controls_scroll: gpui::ScrollHandle::new(),
+            chat_controls_todo_expanded: None,
+            chat_controls_inset: 0.0,
+            chat_controls_inset_tween: None,
+            chat_controls_inset_visible: None,
+            chat_controls_changes: Vec::new(),
+            chat_controls_watch: None,
+            chat_controls_snapshot_seen: false,
+            chat_controls_watch_failed: None,
             sidebar_collapsed_groups: std::collections::HashSet::new(),
             sidebar_disclosure_motion: std::collections::HashMap::new(),
             jump_hints: false,
             window_title: None,
             terminal: None,
-            background_menu: popover::Popup::default(),
             workflow_stop_arm: None,
             right_terminal: None,
             context_usage: None,
@@ -844,6 +869,7 @@ impl Shell {
             nav_menu: popover::Popup::default(),
             external_apps: available_external_apps(),
             diffs: std::collections::HashMap::new(),
+            worktree_diff_tabs: std::collections::HashMap::new(),
             diff_subs: std::collections::HashMap::new(),
             diff_seq: 0,
             git_panels: std::collections::HashMap::new(),
@@ -1940,37 +1966,30 @@ impl Shell {
             overlays.push(popover::modal("archive-chat-dialog", viewport, card));
         }
 
-        // The chat-state card (ADR-goal-mode-verified-loop-at-turn-settle's goal card, now also carrying the
-        // Plan/Provider Mode forms): the chat's live state pinned at the
-        // column's head, notices flowing beneath it. Chat route only — the
-        // card answers to the conversation on screen. An expanded (takeover)
-        // pane hides the transcript, and with it the card; a docked pane
-        // shifts the column's right inset so the card hugs the pane's seam
-        // instead of covering its tab strip. The stack starts BELOW the
-        // titlebar band:
-        // the bar's trailing controls (external-app picker, terminal, pane
-        // toggles) own the top TITLEBAR_HEIGHT px — a smaller pad put the
-        // card right over them.
-        let state_card = if matches!(self.route, Route::Chat) && !self.right_pane_expanded {
-            self.render_state_card(&theme, cx)
-        } else {
-            None
-        };
-        // The todo capsule (issue #47) rides the same top-right stack, under
-        // the state card: the chat's live task list as a pinned pill.
-        let todo_capsule = if matches!(self.route, Route::Chat) && !self.right_pane_expanded {
-            self.render_todo_capsule(&theme, cx)
-        } else {
-            None
-        };
-        if !self.holt_notices.is_empty() || state_card.is_some() || todo_capsule.is_some() {
+        // Chat Controls owns the selected Chat's live Mode / Goal / Todo
+        // panel. Its Titlebar icon is the only closed-state surface. A docked
+        // pane keeps the panel at its seam. Takeover and narrow layouts hide
+        // it temporarily without changing the saved open preference; the
+        // icon's active state follows the same visibility calculation. The
+        // stack stays below Titlebar controls; clicking outside never
+        // dismisses it.
+        let chat_controls = self.render_chat_controls(&theme, viewport, cx);
+        if !self.holt_notices.is_empty() || chat_controls.is_some() {
             // Top-right stacked holt notices. Newest at the bottom of the
             // visual stack, so a fresh notice does not push existing ones
             // off-screen; a single fixed slot means the column only grows
             // downward and only ever needs one anchor. Each toast animates
             // in independently on its own id.
             let pane_inset = if matches!(self.route, Route::Chat) && self.right_pane_open(cx) {
-                self.settings.right_pane_width
+                if self.right_pane_expanded {
+                    // The Chat column has no seam during takeover.
+                    0.0
+                } else {
+                    // Use the clamped live width, not the persisted drag
+                    // request, so narrow windows never push the panel into
+                    // the left sidebar.
+                    self.right_target(cx)
+                }
             } else {
                 0.0
             };
@@ -1984,12 +2003,9 @@ impl Shell {
                 // Window-anchored: the stack starts below the WHOLE chrome
                 // band, which is two rows tall on Windows.
                 .pt(px(Theme::window_chrome_height() + 8.0))
-                .pr(px(14.0 + pane_inset));
-            if let Some(card) = state_card {
-                stack = stack.child(card);
-            }
-            if let Some(capsule) = todo_capsule {
-                stack = stack.child(capsule);
+                .pr(px(chat_controls::PANEL_SIDE_MARGIN + pane_inset));
+            if let Some(controls) = chat_controls {
+                stack = stack.child(controls);
             }
             for notice in &self.holt_notices {
                 let id = notice.id;
@@ -2164,10 +2180,23 @@ impl Shell {
                 chat_frosted,
                 cx,
             ));
+        // Chat Controls: while the panel shows, the content narrows by the
+        // panel's width at the column's right edge, so the transcript and the
+        // composer dock shift left instead of scrolling under the panel. The
+        // backdrop above and the drop veils below keep the whole column.
+        let content = div()
+            .debug_selector(|| "conversation-content".into())
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .mr(px(self.chat_controls_inset));
         // A chat docks the composer under its transcript; the empty canvas
         // centres the same dock in the column — the input IS the page. Equal
         // flex spacers above and below keep the dock on the column's middle.
-        let column = if has_selection {
+        let content = if has_selection {
             let stack_h = self.bottom_stack.get();
             // An expanded workflow canvas is a spatial surface, not scrolling
             // content: it meets the chrome unfaded.
@@ -2186,19 +2215,20 @@ impl Shell {
                     el.children(crate::chat_backdrop::edge_scrims(&theme_owned, stack_h))
                 })
                 .children(self.render_jump_to_bottom(stack_h, cx));
-            column
+            content
                 .child(underlay)
                 // The flex_1 spacer has no id/listeners, so pointer + wheel
                 // events over it fall through to the list below.
                 .child(div().flex_1().min_h_0())
                 .child(dock)
         } else {
-            column
+            content
                 .child(div().flex_1())
                 .child(dock)
                 .child(div().flex_1())
         };
         column
+            .child(content)
             .child(
                 div()
                     .invisible()
@@ -2842,12 +2872,15 @@ impl Render for Shell {
                 // Stamped for `right_target` — the expanded changes panel
                 // sizes itself to the viewport.
                 self.viewport_width = viewport;
+                // Chat Controls: while the panel shows, the conversation
+                // content gives up its width (see `chat_controls_inset_now`).
+                self.chat_controls_inset = self.chat_controls_inset_now(cx);
                 let main_target_width =
                     conversation_width(viewport, self.sidebar_target(), self.right_target(cx));
                 let main_transition = self.active_tween_endpoints(self.main_takeover_tween);
                 let main_content_width =
                     stable_panel_content_width(main_target_width, main_transition);
-                let main_width = (main_content_width - 10.0).max(0.0);
+                let main_width = (main_content_width - self.chat_controls_inset - 10.0).max(0.0);
                 self.composer.update(cx, |composer, cx| {
                     composer.set_available_width(main_width, cx)
                 });

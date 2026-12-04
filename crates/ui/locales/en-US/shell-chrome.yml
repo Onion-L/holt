@@ -77,8 +77,6 @@ shell_chrome:
   titlebar:
     update_pill:
       en-US: Update
-    tooltip_background:
-      en-US: background processes
     background_stop:
       en-US: Stop process
     background_stop_workflow:
@@ -93,10 +91,6 @@ shell_chrome:
       en-US: Remove from list
     background_count:
       en-US: "%{count} running"
-    background_empty:
-      en-US: No background processes
-    background_tail_empty:
-      en-US: No output yet
     background_exited:
       en-US: "exit %{code}"
     tooltip_toggle_terminal:

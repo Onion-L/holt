@@ -1393,14 +1393,25 @@ pub(crate) fn commit_capture(
     let mut find = git2::DiffFindOptions::new();
     find.renames(true);
     let _ = diff.find_similar(Some(&mut find));
-    Ok(diff_to_payload(
+    let mut payload = diff_to_payload(
         repo,
         &mut diff,
         device_id,
         "commit",
         "",
         &commit.id().to_string(),
-    ))
+    );
+    // The pinned commit keys ONLY the checksum; the identity labels stay
+    // paired to the CHECKOUT's HEAD, per the field contract (branch is the
+    // current shorthand, headSha the HEAD's peeled sha). A peel failure
+    // (unusual, but the repo may be mid-operation) leaves `None` — never a
+    // sha describing a different commit than `branch`.
+    payload.head_sha = repo
+        .head()
+        .ok()
+        .and_then(|head| head.peel_to_commit().ok())
+        .map(|head| head.id().to_string());
+    Ok(payload)
 }
 
 /// Turn a prepared diff into the wire `CheckoutDiff`: summaries, counts,
@@ -1433,6 +1444,12 @@ fn diff_to_payload(
         patch,
         files,
         truncated,
+        // Read-only identity labels for the summary surfaces. The null-oid
+        // stand-in (`EMPTY_HEAD`, an unborn HEAD) maps to `None`, so
+        // `branch: None` + `head_sha: Some` is detached and both `None` is
+        // unborn (ADR-checkout-diff-carries-head-identity).
+        branch: current_branch(repo),
+        head_sha: (head_sha != EMPTY_HEAD).then(|| head_sha.to_string()),
         updated_at: chrono::Utc::now(),
     }
 }
@@ -2046,6 +2063,10 @@ fn turn_capture(
         patch,
         files,
         truncated,
+        // Same identity mapping as every other capture: the EMPTY_HEAD
+        // stand-in (unborn HEAD) is `None`, not a sha.
+        branch: current_branch(repo),
+        head_sha: (current_head != EMPTY_HEAD).then(|| current_head.clone()),
         updated_at: chrono::Utc::now(),
     })
 }

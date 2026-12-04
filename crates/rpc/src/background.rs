@@ -6,9 +6,9 @@
 use serde::{Deserialize, Serialize};
 
 /// What one row of the background-process list is: an agent-spawned
-/// command, or a live background Workflow run (issue #77) — the popover
-/// shows both, and a workflow row's stop goes to `StopWorkflow`, not
-/// `KillBackgroundProcess`.
+/// command, or a live background Workflow run (issue #77) — the Chat
+/// Controls Background section shows both, and a workflow row's stop goes
+/// to `StopWorkflow`, not `KillBackgroundProcess`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum BackgroundProcessKind {

@@ -236,7 +236,8 @@ pub struct AppState {
     /// Routines with their next fire (WatchRoutines), in creation order.
     pub routines: Vec<holt_proto::RoutineView>,
     /// The engine's background processes (WatchBackgroundProcesses), all
-    /// chats — the titlebar's popover filters per chat.
+    /// chats — Chat Controls' Background section filters by the selected
+    /// chat.
     pub background_processes: Vec<holt_rpc::background::BackgroundProcessStatus>,
     /// The project the new-session canvas mints into. Healed by
     /// [`Self::apply_spaces`] when the row vanishes; selecting a chat implies
@@ -493,18 +494,6 @@ impl AppState {
         processes: Vec<holt_rpc::background::BackgroundProcessStatus>,
     ) {
         self.background_processes = processes;
-    }
-
-    /// Running background processes of the selected chat — the titlebar
-    /// badge's count.
-    pub fn running_background_count(&self) -> usize {
-        let Some(chat) = self.selected_chat.as_deref() else {
-            return 0;
-        };
-        self.background_processes
-            .iter()
-            .filter(|status| status.chat_id == chat && status.running)
-            .count()
     }
 
     pub fn apply_spaces(&mut self, mut spaces: Vec<Space>) {

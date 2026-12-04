@@ -1178,10 +1178,10 @@ pub fn rows_for_entry(
                 pending_group.push(item);
                 group_last_part_ix = part_ix;
             }
-            // The task list rides the top-right capsule (issue #47's
-            // replaced surface) — the transcript part is its record and
-            // transport, never a row. Fully invisible here: no flush, so
-            // the part never splits a tool group either.
+            // Chat Controls projects the task list (issue #47's replaced
+            // surface) — the Transcript part remains its durable record and
+            // transport, never a row. Fully invisible here: no flush, so the
+            // part never splits a tool group either.
             MessagePart::TodoCard { .. } => {}
             other => {
                 // A pending question card keeps the group above it as the

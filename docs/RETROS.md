@@ -116,6 +116,49 @@ intuition — three strikes is the only gate.
   one another while the full UI suite passed; their natural height was 60px,
   so the fixed frame and the cache were removed (user screenshot).
   Seen 1× (2026-11-27).
+- A claim that a stream "necessarily" picks up a change is tested through
+  that stream, on the case that moves the least. The checkout's identity
+  labels shipped green on a one-off `GetCheckoutDiff` read and a decision
+  sentence saying a branch switch always re-keys the watch — true only for
+  the switches tried, where HEAD's sha moved; a same-commit switch
+  (`git switch -c`, `--detach HEAD`) leaves the checksum still, the watch
+  dropped the frame, and the Changes summary kept the old branch (user
+  report; ADR-checkout-diff-watch-gates-on-head-identity-too).
+  Seen 1× (2026-12-04).
+- An edge case the PRD names is exercised as a transition out of the happy
+  state, never only as an opening state. "The working directory goes away"
+  was tested as an opening snapshot without the checkout; with a frame
+  already on screen the watch skipped the failed capture, and the summary
+  kept stale statistics and a clickable entry (review;
+  ADR-checkout-diff-watch-retires-an-unreadable-checkout).
+  Seen 1× (2026-12-04).
+- A claim that a resource stops with its last user is verified on the
+  resource's side, never by the client dropping its own handle. "A hidden
+  panel runs no background capture" was pinned by the UI's bookkeeping
+  while the in-memory transport kept the idle stream — and the engine's
+  watcher — alive until its next frame; a live subscriber count on the
+  fake engine failed on its first run (review;
+  ADR-stream-receiver-drop-cancels-server-side-at-once).
+  Seen 1× (2026-12-04).
+- A change gate is tested against every field its consumers read, with a
+  case that moves only that field. The diff watch's gate was keyed on the
+  checksum; a same-commit branch switch got it widened to head identity,
+  then a file added past the patch cap — identical capped patch, moved
+  summaries — got it widened again, and the summary had been stuck at the
+  first frame's counts in between (review, twice;
+  ADR-checkout-diff-watch-gates-on-the-summaries-too).
+  Seen 1× (2026-12-04).
+- An integration test that rests on a timing premise proves that premise
+  through an observable the alternative cannot produce, or reports that the
+  premise failed. "The probes flushed the post-attach pass" was true only
+  once the fs watcher had attached; under suite load the probe frames came
+  from the 2 s polling fallback instead, and the two-checkout retirement
+  test passed vacuously in two runs out of two while printing nothing a
+  green run shows — the probes now have to answer faster than a poll can,
+  and the test prints `premise void` and skips its assertions otherwise
+  (author's own catch during review fixes;
+  TASK-05-final-acceptance §8).
+  Seen 1× (2026-12-04).
 
 ## Moved
 
