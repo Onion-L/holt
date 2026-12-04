@@ -18,11 +18,18 @@ use crate::theme::Theme;
 /// otherwise snap to the post-tween target without the easing curve).
 const QUEUE_DISCLOSURE_TWEEN_GRACE: Duration = Duration::from_millis(120);
 
-/// The header's Resume control: automatic execution is paused with work
-/// waiting. A queue-level error is not an unreadable queue and must not
-/// hide the control (ADR-attended-sends-run-through-a-paused-queue).
+/// Continue automatic execution when work waits, an error can be cleared,
+/// or a parked Goal requires an explicit Continue before it can Resume.
 pub(super) fn queue_resume_visible(queue: &holt_proto::MessageQueue) -> bool {
-    queue.paused && !queue.pending.is_empty()
+    queue.paused
+        && (!queue.pending.is_empty()
+            || queue.error.is_some()
+            || queue.goal_activity.as_ref().is_some_and(|activity| {
+                matches!(
+                    activity.phase,
+                    holt_proto::GoalActivityPhase::Paused | holt_proto::GoalActivityPhase::Blocked
+                )
+            }))
 }
 
 /// Keep long queues from taking over the composer; `uniform_list` scrolls the
@@ -131,7 +138,7 @@ impl Composer {
         let Some(failed) = self.failed_submissions.get(&chat_id).cloned() else {
             return;
         };
-        let (text, params) = (failed.text, failed.params);
+        let (text, method, params) = (failed.text, failed.method, failed.params);
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
         };
@@ -141,7 +148,7 @@ impl Composer {
             let result = crate::attachments::call_with_timeout(
                 &engine,
                 cx.background_executor(),
-                methods::QUEUE_COMMAND,
+                method,
                 params,
                 std::time::Duration::from_secs(30),
             )
@@ -167,8 +174,7 @@ impl Composer {
                         }
                     }
                     Err(error) => {
-                        this.failure =
-                            Some(t!("composer_input.failure.send_failed", error = error).into());
+                        this.failure = Some(super::send::submission_error(method, error).into());
                         this.failure_key = Some(chat_id);
                     }
                 }
@@ -194,9 +200,9 @@ impl Composer {
             }) else {
                 return;
             };
-            // A pending Compaction has no edit affordance — never open an
-            // editor against its (unused) prompt.
-            let Some(split) = split_pending_prompt(item) else {
+            // A first Goal Run cannot be edited independently of its
+            // objective. Stop the Goal and submit a new `/goal` instead.
+            let Some(split) = split_pending_prompt(item).filter(|_| !first_goal_run(item)) else {
                 return;
             };
             split
@@ -445,7 +451,7 @@ impl Composer {
                 self.queue_edit = None;
             }
         }
-        if queue.pending.is_empty() && queue.error.is_none() {
+        if queue.pending.is_empty() && queue.error.is_none() && !queue_resume_visible(&queue) {
             self.queue_pending_since = None;
             self.queue_pending_grace_task = None;
             return div().into_any_element();
@@ -600,6 +606,12 @@ impl Composer {
                                 // sent bubbles.
                                 let (title, references) = split_pending_prompt(item)
                                     .unwrap_or_else(|| ("/compact".to_string(), Vec::new()));
+                                let first_goal_run = first_goal_run(item);
+                                let title = if first_goal_run {
+                                    crate::badges::split(&title).0
+                                } else {
+                                    title
+                                };
                                 // A `/goal` arming or `/workflow` send queues
                                 // the text plus a marker line: the row shows
                                 // the text only, like its sent bubble.
@@ -697,12 +709,16 @@ impl Composer {
                                                         }),
                                                     );
                                                 }
-                                                if !references.is_empty() {
+                                                if first_goal_run || !references.is_empty() {
                                                     cell = cell.child(
-                                                        crate::icons::icon(crate::icons::PAPERCLIP)
-                                                            .size(px(12.0))
-                                                            .flex_none()
-                                                            .text_color(theme.text_muted),
+                                                        crate::icons::icon(if first_goal_run {
+                                                            crate::icons::TARGET
+                                                        } else {
+                                                            crate::icons::PAPERCLIP
+                                                        })
+                                                        .size(px(12.0))
+                                                        .flex_none()
+                                                        .text_color(theme.text_muted),
                                                     );
                                                 }
                                                 // A references-only message's
@@ -854,24 +870,29 @@ impl Composer {
                                                 }
                                             },
                                         ))
-                                        .child(queue_row_action(
-                                            format!("queue-edit-{}", item.message_id),
-                                            t!("composer_input.queue.edit_aria"),
-                                            crate::icons::PEN,
-                                            theme.glass_hover(),
-                                            theme.text_muted,
-                                            {
-                                                let composer = composer.clone();
-                                                let message_id = item.message_id.clone();
-                                                move |_, _, cx| {
-                                                    composer
-                                                        .update(cx, |this, cx| {
-                                                            this.open_queue_edit(&message_id, cx)
-                                                        })
-                                                        .ok();
-                                                }
-                                            },
-                                        ))
+                                        .when(!first_goal_run, |el| {
+                                            el.child(queue_row_action(
+                                                format!("queue-edit-{}", item.message_id),
+                                                t!("composer_input.queue.edit_aria"),
+                                                crate::icons::PEN,
+                                                theme.glass_hover(),
+                                                theme.text_muted,
+                                                {
+                                                    let composer = composer.clone();
+                                                    let message_id = item.message_id.clone();
+                                                    move |_, _, cx| {
+                                                        composer
+                                                            .update(cx, |this, cx| {
+                                                                this.open_queue_edit(
+                                                                    &message_id,
+                                                                    cx,
+                                                                )
+                                                            })
+                                                            .ok();
+                                                    }
+                                                },
+                                            ))
+                                        })
                                         .child(delete),
                                 )
                             })
@@ -1076,6 +1097,10 @@ fn split_pending_prompt(
     }
 }
 
+fn first_goal_run(item: &holt_proto::PendingMessage) -> bool {
+    item.goal_generation.is_some() && item.goal_round.is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1215,6 +1240,19 @@ mod tests {
             !queue_resume_visible(&queue(true, &[])),
             "nothing parked: no control"
         );
+    }
+
+    #[test]
+    fn paused_empty_queue_can_continue_before_goal_resume() {
+        let parked = holt_proto::MessageQueue {
+            paused: true,
+            goal_activity: Some(holt_proto::GoalActivity {
+                generation: Some("parked".into()),
+                phase: holt_proto::GoalActivityPhase::Paused,
+            }),
+            ..Default::default()
+        };
+        assert!(queue_resume_visible(&parked));
     }
 
     #[test]

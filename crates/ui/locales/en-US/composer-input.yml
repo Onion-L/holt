@@ -43,6 +43,10 @@ composer_input:
       en-US: No chat here yet — /goal <objective> starts one
     goal_failed:
       en-US: "/goal failed: %{error}"
+    goal_conflicts_with_mode:
+      en-US: Leave the draft mode before starting a goal.
+    goal_missing:
+      en-US: This chat has no goal.
     plan_needs_chat:
       en-US: Start a conversation first — or use /plan <task>
     plan_failed:

@@ -165,7 +165,7 @@ pub(crate) struct ChatRuntime {
     pub(crate) title_cancel: Mutex<Option<CancellationToken>>,
     /// The goal verifier's token (ADR-goal-mode-verified-loop-at-turn-settle): the check runs after the
     /// Turn's `cancel` is already cleared, so it rides its own — cancelled
-    /// by `ClearGoal`/pause/replacement, a superseding Turn admission, and
+    /// by `ClearGoal`/pause or a new generation, a superseding Turn admission, and
     /// chat deletion. The user's Stop key does not reach it (the queue
     /// pause is what Stop drives).
     pub(crate) goal_check_cancel: Mutex<Option<CancellationToken>>,
@@ -254,6 +254,17 @@ impl ChatRuntime {
 
     /// Wake the backoff currently owned by this chat's retry loop. Repeated
     /// clicks are idempotent while that same sleep is still settling.
+    pub(crate) fn cancel_turn(&self) {
+        if let Some(token) = self
+            .cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            token.cancel();
+        }
+    }
+
     pub(crate) fn retry_now(&self) -> bool {
         let token = self
             .retry_wake
@@ -438,7 +449,7 @@ impl ChatRuntime {
                         // their echo is the mention text the new admission
                         // path understands. The skill's source file is not
                         // re-resolved on load.
-                        let parts = if is_skill {
+                        let mut parts = if is_skill {
                             let mut parts = vec![MessagePart::Text {
                                 id: "t0".into(),
                                 text: format!(
@@ -464,6 +475,13 @@ impl ChatRuntime {
                                 text: started.message.request.prompt.clone(),
                             }]
                         };
+                        if let Some(round) = started.message.goal_round {
+                            parts.push(MessagePart::GoalRound {
+                                id: "g0".into(),
+                                round,
+                                reason: started.message.goal_reason.clone(),
+                            });
+                        }
                         transcript.push(SessionMessageEntry {
                             id: started.message.message_id.clone(),
                             role: MessageRole::User,

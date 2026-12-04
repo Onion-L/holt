@@ -5,7 +5,7 @@
 //! verified indicator (per-item text left the card in issue #49: the judge
 //! owns evidence, not a plan — a checklist promised a completion contract
 //! the verdict never signs), the last verdict's reason, and the
-//! pause/resume + clear controls (it replaced the composer footer's goal
+//! pause/resume + Stop controls (it replaced the composer footer's goal
 //! chip); the mode form shows the active mode with the button forms of
 //! `/plan off` and `/provider off` (the mode-flag chips' successor). In
 //! goal mode the Turn's live todo list rides the card as a labeled section
@@ -24,7 +24,7 @@ use super::todo_capsule::{self, TodoCapsule};
 
 use std::borrow::Cow;
 
-use gpui::{AnyElement, Context, IntoElement, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, IntoElement, SharedString, Window, div, prelude::*, px};
 
 use holt_doc::TodoItemStatus;
 use holt_proto::{Chat, ChatGoalState, GoalStatus};
@@ -219,12 +219,25 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let chat = self.state.read(cx).selected_chat_row()?.clone();
+        let phase = crate::goal::loop_phase(self.state.read(cx));
         let Some(goal) = chat.goal.clone() else {
+            if phase == Some(LoopPhase::Stopping) {
+                return Some(
+                    state_card_chrome(theme)
+                        .id("goal-card-stopping")
+                        .debug_selector(|| "goal-card-stopping".to_string())
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .text_size(crate::typography::ui_rems(12.0))
+                        .text_color(theme.text_muted)
+                        .child(t!("sidebar_spaces.state_card.status_stopping"))
+                        .into_any_element(),
+                );
+            }
             let mode = mode_card_for(&chat)?;
             return Some(self.mode_card(mode, theme, cx));
         };
         let collapsed = !self.settings.state_card_expanded;
-        let phase = crate::goal::loop_phase(self.state.read(cx)).unwrap_or(LoopPhase::Working);
         // Distinct ids per form: the swap unmounts one, so the other's
         // entrance fade replays (opacity only — the morph moves the box,
         // the content never translates).
@@ -443,7 +456,7 @@ impl Shell {
     fn goal_pill(
         &mut self,
         goal: &ChatGoalState,
-        phase: LoopPhase,
+        phase: Option<LoopPhase>,
         todo: Option<&GoalTodo>,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -506,7 +519,7 @@ impl Shell {
         &mut self,
         id: &'static str,
         goal: &ChatGoalState,
-        phase: LoopPhase,
+        phase: Option<LoopPhase>,
         todo: Option<GoalTodo>,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -516,6 +529,12 @@ impl Shell {
         // either); only a live loop offers the pause.
         let stopped = goal.status != GoalStatus::Active;
         let blocked = goal.status == GoalStatus::Blocked;
+        let winding_down = matches!(phase, Some(LoopPhase::Stopping));
+        let pause_available = if stopped {
+            matches!(phase, Some(LoopPhase::Paused | LoopPhase::Blocked))
+        } else {
+            !winding_down
+        };
         let pause_id: SharedString = format!("{id}-pause").into();
         let clear_id: SharedString = format!("{id}-clear").into();
         let collapse_id: SharedString = format!("{id}-collapse").into();
@@ -586,9 +605,6 @@ impl Shell {
                             .text_color(theme.text)
                             .child(goal_title(goal)),
                     )
-                    // Pause/resume: `SetGoalPaused`'s button form. The chat
-                    // row's WatchChats republish repaints the card; a
-                    // failure rides the notice strip.
                     .child(
                         button(
                             pause_id,
@@ -604,11 +620,14 @@ impl Shell {
                                 t!("sidebar_spaces.state_card.pause_tooltip")
                             },
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_goal_paused(!stopped, cx);
-                        })),
+                        .when(!pause_available, |el| el.opacity(0.45).cursor_default())
+                        .when(pause_available, |el| {
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_goal_paused(!stopped, cx);
+                            }))
+                        }),
                     )
-                    // Clear: `/goal off`'s button form.
+                    // Stop: `/goal off`'s confirmed button form.
                     .child(
                         button(
                             clear_id,
@@ -616,8 +635,8 @@ impl Shell {
                             crate::icons::CLOSE_CIRCLE,
                             t!("sidebar_spaces.state_card.clear_tooltip"),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.clear_goal(cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_goal(window, cx);
                         })),
                     )
                     // Collapse to the capsule: view chrome (persisted in
@@ -876,54 +895,14 @@ impl Shell {
         cx.notify();
     }
 
-    /// `SetGoalPaused` from the goal form's button: fire-and-forget — the
-    /// The goal pause/clear companion halt (issue #79): the goal RPCs only
-    /// rewrote the chip while the turn chasing it kept editing and
-    /// prompting — fire the same interrupt command the stop button drives,
-    /// so the agent halts and any pending prompt settles as aborted with
-    /// the run.
-    fn stop_live_turn_for_goal(&mut self, cx: &mut Context<Self>) {
-        let Some(engine) = self.state.read(cx).engine().cloned() else {
-            return;
-        };
-        let Some(chat_id) = self.state.read(cx).selected_chat.clone() else {
-            return;
-        };
-        let live = matches!(
-            self.state
-                .read(cx)
-                .indicator_for(&chat_id, chrono::Utc::now()),
-            crate::state::Indicator::Working | crate::state::Indicator::AwaitingInput
-        );
-        if !live {
-            return;
-        }
-        let params = serde_json::json!({
-            "chatId": chat_id,
-            "command": { "kind": "interrupt" },
-        });
-        cx.spawn(async move |this, cx| {
-            if let Err(error) = engine.client().call(methods::QUEUE_COMMAND, params).await {
-                tracing::warn!(error = %error, "the goal halt failed");
-                let _ = this.update(cx, |this, cx| {
-                    this.push_holt_notice(
-                        crate::shell::HoltNoticeKind::Error,
-                        t!("composer_input.failure.stop_failed", error = error).into(),
-                        cx,
-                    );
-                });
-            }
-        })
-        .detach();
-    }
-
-    /// WatchChats republish repaints the card, and only a failure needs the
-    /// user told.
     fn set_goal_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
-        // Pausing is a halt, not a chip edit (issue #79): the running turn
-        // stops chasing the objective from here.
-        if paused {
-            self.stop_live_turn_for_goal(cx);
+        if !paused
+            && !matches!(
+                crate::goal::loop_phase(self.state.read(cx)),
+                Some(LoopPhase::Paused | LoopPhase::Blocked)
+            )
+        {
+            return;
         }
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             self.push_holt_notice(
@@ -933,15 +912,31 @@ impl Shell {
             );
             return;
         };
-        let Some(chat_id) = self.state.read(cx).selected_chat.clone() else {
+        let Some(target) = crate::goal::GoalTarget::selected(self.state.read(cx)) else {
             return;
+        };
+        let request = if paused {
+            None
+        } else {
+            self.state.read(cx).selected_chat_row().and_then(|chat| {
+                crate::goal::run_request_for_chat(
+                    chat,
+                    self.composer.read(cx).pickers().read(cx),
+                    cx,
+                )
+            })
         };
         cx.spawn(async move |this, cx| {
             let result = engine
                 .client()
                 .call(
                     methods::SET_GOAL_PAUSED,
-                    serde_json::json!({ "chatId": chat_id, "paused": paused }),
+                    serde_json::json!({
+                        "chatId": target.chat_id,
+                        "expectedGeneration": target.generation,
+                        "paused": paused,
+                        "request": request,
+                    }),
                 )
                 .await;
             if let Err(error) = result {
@@ -959,10 +954,7 @@ impl Shell {
         .detach();
     }
 
-    /// `ClearGoal` from the goal form's button (the retired chip's ×). The
-    /// running turn stops with the goal (issue #79).
-    fn clear_goal(&mut self, cx: &mut Context<Self>) {
-        self.stop_live_turn_for_goal(cx);
+    fn clear_goal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             self.push_holt_notice(
                 crate::shell::HoltNoticeKind::Error,
@@ -971,15 +963,26 @@ impl Shell {
             );
             return;
         };
-        let Some(chat_id) = self.state.read(cx).selected_chat.clone() else {
+        let Some(target) = crate::goal::GoalTarget::selected(self.state.read(cx)) else {
             return;
         };
+        let confirmation = crate::goal::confirm_clear(window, cx);
         cx.spawn(async move |this, cx| {
+            if !confirmation.await
+                || !this
+                    .update(cx, |this, cx| target.is_current(this.state.read(cx)))
+                    .unwrap_or(false)
+            {
+                return;
+            }
             let result = engine
                 .client()
                 .call(
                     methods::CLEAR_GOAL,
-                    serde_json::json!({ "chatId": chat_id }),
+                    serde_json::json!({
+                        "chatId": target.chat_id,
+                        "expectedGeneration": target.generation,
+                    }),
                 )
                 .await;
             match result {
@@ -1041,12 +1044,14 @@ fn goal_status_label(goal: &ChatGoalState, phase: LoopPhase) -> SharedString {
         }
     };
     match phase {
+        LoopPhase::Starting => t!("sidebar_spaces.state_card.status_starting").into(),
         LoopPhase::Working => round(t!("sidebar_spaces.state_card.status_working")),
         LoopPhase::Checking => t!("sidebar_spaces.state_card.status_checking").into(),
         LoopPhase::Queued => t!("sidebar_spaces.state_card.status_queued").into(),
         LoopPhase::AwaitingAnswer => t!("sidebar_spaces.state_card.status_awaiting").into(),
         LoopPhase::Paused => t!("sidebar_spaces.state_card.status_paused").into(),
         LoopPhase::Blocked => t!("sidebar_spaces.state_card.status_blocked").into(),
+        LoopPhase::Stopping => t!("sidebar_spaces.state_card.status_stopping").into(),
     }
 }
 
@@ -1055,13 +1060,16 @@ fn goal_status_label(goal: &ChatGoalState, phase: LoopPhase) -> SharedString {
 /// loop does.
 fn goal_status(
     goal: &ChatGoalState,
-    phase: LoopPhase,
+    phase: Option<LoopPhase>,
     theme: &Theme,
     cx: &mut Context<Shell>,
 ) -> AnyElement {
     // A live loop's word breathes (the compaction label's pulse); a parked
     // one holds still. No dot — the word is the whole signal.
-    let live = matches!(phase, LoopPhase::Working | LoopPhase::Checking);
+    let live = matches!(
+        phase,
+        Some(LoopPhase::Starting | LoopPhase::Working | LoopPhase::Checking)
+    );
     let opacity = if live {
         let beat = motion::pulse_delta(&motion::HOLT_PULSE, cx.entity_id(), cx);
         motion::lerp(0.5, 1.0, motion::pulse_wave(beat))
@@ -1074,18 +1082,21 @@ fn goal_status(
         .line_height(px(18.0))
         .text_color(goal_status_tint(phase, theme))
         .opacity(opacity)
-        .child(goal_status_label(goal, phase))
+        .child(phase.map_or_else(
+            || t!("sidebar_spaces.state_card.status_unavailable").into(),
+            |phase| goal_status_label(goal, phase),
+        ))
         .into_any_element()
 }
 
 /// Blocked reads at a glance (the verifier parked the loop) and an open
 /// question asks for the user; the other phases stay neutral — the card's
 /// job is presence, not alarm.
-fn goal_status_tint(phase: LoopPhase, theme: &Theme) -> gpui::Hsla {
+fn goal_status_tint(phase: Option<LoopPhase>, theme: &Theme) -> gpui::Hsla {
     match phase {
-        LoopPhase::Blocked => crate::theme::AccentColor::Orange.primary(theme.appearance),
-        LoopPhase::AwaitingAnswer => theme.accent,
-        LoopPhase::Paused => theme.text_muted,
+        Some(LoopPhase::Blocked) => crate::theme::AccentColor::Orange.primary(theme.appearance),
+        Some(LoopPhase::AwaitingAnswer) => theme.accent,
+        Some(LoopPhase::Paused) => theme.text_muted,
         _ => theme.text_faint,
     }
 }
@@ -1113,6 +1124,7 @@ mod tests {
     fn goal(status: GoalStatus, iteration: u32) -> ChatGoalState {
         ChatGoalState {
             text: "ship the compaction slice".into(),
+            generation: None,
             name: None,
             steps: Vec::new(),
             status,
@@ -1191,16 +1203,16 @@ mod tests {
         );
     }
 
-    /// The drawing + wiring half: a chat with a goal draws the card with
-    /// its controls, and the pause / clear buttons reach the loop's RPCs.
-    /// (The mode-control spec's precedent — entity state tests assert the
-    /// labels; this asserts the painted buttons do the work.)
+    /// A goal-less chat has no create/edit affordance. With a Goal, the
+    /// summary exposes only Pause/Resume and confirmed Stop, which reach the
+    /// same engine-coordinated RPCs as the Composer controls.
     #[gpui::test]
     fn the_card_controls_drive_the_goal_rpcs(cx: &mut gpui::TestAppContext) {
         use std::sync::{Arc, Mutex};
 
         use crate::state::AppState;
 
+        let _locale = crate::i18n::tests::locale_lock();
         /// Records every goal RPC; every other method is unknown, so the
         /// standing AppState watches just retry on their timer.
         struct GoalEngine {
@@ -1214,7 +1226,13 @@ mod tests {
                 method: &str,
                 params: serde_json::Value,
             ) -> Result<holt_rpc::RpcReply, holt_rpc::RpcError> {
-                if [methods::SET_GOAL_PAUSED, methods::CLEAR_GOAL].contains(&method) {
+                if [
+                    methods::SET_GOAL_PAUSED,
+                    methods::CLEAR_GOAL,
+                    methods::QUEUE_COMMAND,
+                ]
+                .contains(&method)
+                {
                     self.calls
                         .lock()
                         .unwrap()
@@ -1257,17 +1275,12 @@ mod tests {
             state.chats.push(
                 serde_json::from_value(serde_json::json!({
                     "id": "goal-chat", "deviceId": "test-device", "archived": false,
-                    "cwd": "/tmp", "createdAt": "2026-10-10T00:00:00Z",
-                    "goal": {
-                        "text": "ship the compaction slice",
-                        "status": "active", "iteration": 3,
-                        "noProgress": 0, "evalFailures": 0,
-                        "startedAt": "2026-10-10T00:00:00Z"
-                    }
+                    "cwd": "/tmp", "createdAt": "2026-10-10T00:00:00Z"
                 }))
                 .unwrap(),
             );
             state.selected_chat = Some("goal-chat".into());
+            state.begin_pending_send("goal-chat", "m-live", chrono::Utc::now());
             state
         });
         let client = {
@@ -1277,7 +1290,7 @@ mod tests {
         state.update(cx, |state, cx| state.attach_test_engine(client, cx));
         let shell = cx.new(|cx| {
             let mut shell = Shell::new(
-                state,
+                state.clone(),
                 crate::state::EngineBootConfig {
                     data_dir: std::env::temp_dir(),
                 },
@@ -1287,43 +1300,105 @@ mod tests {
             shell.settings.state_card_expanded = true;
             shell
         });
-        // Sanity: the seeded chat draws a card at all (a goal-less chat
-        // returns None — render_state_card's contract).
-        shell.update(cx, |shell, cx| {
-            let theme = Theme::of(cx).clone();
-            assert!(
-                shell.render_state_card(&theme, cx).is_some(),
-                "a chat with a goal draws the card"
-            );
-        });
         let (_view, visual) = cx.add_window_view(|_, _| GoalCardView { shell });
+        assert!(visual.debug_bounds("goal-card-create").is_none());
+        assert!(visual.debug_bounds("goal-card-edit").is_none());
+        assert!(visual.debug_bounds("goal-editor").is_none());
+        assert!(visual.debug_bounds("goal-card-pause").is_none());
 
-        // The card paints its two controls (their debug selectors); a
-        // goal-less chat would draw neither (render_state_card returns None).
+        state.update(visual, |state, cx| {
+            state.chats[0].goal = Some(
+                serde_json::from_value(serde_json::json!({
+                    "text": "ship the compaction slice",
+                    "status": "active", "iteration": 3, "generation": "first-goal",
+                    "noProgress": 0, "evalFailures": 0,
+                    "startedAt": "2026-10-10T00:00:00Z"
+                }))
+                .unwrap(),
+            );
+            state.message_queue = Some(holt_proto::MessageQueue {
+                goal_activity: Some(holt_proto::GoalActivity {
+                    generation: Some("first-goal".into()),
+                    phase: LoopPhase::Working,
+                }),
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("goal-card-name").is_some());
+        assert!(visual.debug_bounds("goal-card-create").is_none());
+        assert!(visual.debug_bounds("goal-card-edit").is_none());
+        assert!(visual.debug_bounds("goal-editor").is_none());
+
+        let pump = |visual: &mut gpui::VisualTestContext| {
+            for _ in 0..8 {
+                runtime.block_on(async { tokio::task::yield_now().await });
+                visual.run_until_parked();
+            }
+        };
+
         let pause = visual
             .debug_bounds("goal-card-pause")
             .expect("the pause button renders with the card");
+        visual.simulate_click(pause.center(), Default::default());
+        pump(visual);
+        assert_eq!(engine.calls.lock().unwrap().len(), 1);
+
+        state.update(visual, |state, cx| {
+            let goal = state.chats[0].goal.as_mut().unwrap();
+            goal.status = GoalStatus::Paused;
+            goal.generation = Some("paused-goal".into());
+            state.message_queue = Some(holt_proto::MessageQueue {
+                goal_activity: Some(holt_proto::GoalActivity {
+                    generation: Some("paused-goal".into()),
+                    phase: LoopPhase::Paused,
+                }),
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        visual.run_until_parked();
+        let resume = visual
+            .debug_bounds("goal-card-pause")
+            .expect("the same control resumes a paused goal");
+        visual.simulate_click(resume.center(), Default::default());
+        pump(visual);
+        assert_eq!(engine.calls.lock().unwrap().len(), 2);
+
         let clear = visual
             .debug_bounds("goal-card-clear")
-            .expect("the clear button renders with the card");
-
-        visual.simulate_click(pause.center(), Default::default());
+            .expect("the Stop button renders with the card");
         visual.simulate_click(clear.center(), Default::default());
-        // The RPCs are async over the in-memory transport: drive the
-        // dispatch loop on the test thread, then the gpui foreground
-        // executor.
-        for _ in 0..8 {
-            runtime.block_on(async { tokio::task::yield_now().await });
-            cx.run_until_parked();
-        }
+        assert!(visual.has_pending_prompt());
+        visual.simulate_prompt_answer(t!("sidebar_spaces.state_card.cancel").as_ref());
+        pump(visual);
+        assert_eq!(
+            engine.calls.lock().unwrap().len(),
+            2,
+            "cancelling confirmation leaves only Pause and Resume"
+        );
 
+        visual.simulate_click(clear.center(), Default::default());
+        visual
+            .simulate_prompt_answer(t!("sidebar_spaces.state_card.clear_confirm_action").as_ref());
+        pump(visual);
         let calls = engine.calls.lock().unwrap();
-        assert_eq!(calls.len(), 2, "both buttons reached the engine");
+        assert_eq!(
+            calls.len(),
+            3,
+            "Pause, Resume, and Stop each use exactly one engine-coordinated RPC"
+        );
         assert_eq!(calls[0].0, methods::SET_GOAL_PAUSED);
         assert_eq!(calls[0].1["chatId"], "goal-chat");
         assert_eq!(calls[0].1["paused"], true);
-        assert_eq!(calls[1].0, methods::CLEAR_GOAL);
-        assert_eq!(calls[1].1["chatId"], "goal-chat");
+        assert_eq!(calls[0].1["expectedGeneration"], "first-goal");
+        assert_eq!(calls[1].0, methods::SET_GOAL_PAUSED);
+        assert_eq!(calls[1].1["paused"], false);
+        assert_eq!(calls[1].1["expectedGeneration"], "paused-goal");
+        assert_eq!(calls[2].0, methods::CLEAR_GOAL);
+        assert_eq!(calls[2].1["chatId"], "goal-chat");
+        assert_eq!(calls[2].1["expectedGeneration"], "paused-goal");
     }
 
     /// The card ↔ capsule switch is view chrome: the card starts folded,

@@ -46,7 +46,7 @@ Method names live in `rpc::methods` (code is the contract). Each family's behavi
 | Provider configuration and catalog writes | `ListProviders`, `SaveProviderKey`, `SaveModelRecord`, `ProbeProvider` | [provider-transport](docs/subsystems/provider-transport.md) |
 | Permission modes, approvals, questions | `setChatPermissionMode`, `ResolveApproval`, `SettleQuestion` | [permission-gate](docs/subsystems/permission-gate.md), [conversation-policy](docs/subsystems/conversation-policy.md) |
 | Plan and Provider modes, proposals, key requests | `EnterPlanMode`, `ApplyModelProposal`, `SettleProviderKeyRequest` | [modes](docs/subsystems/modes.md) |
-| Goals and routines | `SetGoal`, `SetGoalPaused`, `ListRoutines`, `RunRoutineNow` | [goals-routines](docs/subsystems/goals-routines.md) |
+| Goals and routines | `CreateGoal`, `SetGoalPaused`, `ClearGoal`, `ListRoutines`, `RunRoutineNow` | [goals-routines](docs/subsystems/goals-routines.md) |
 | Catalog: models, commands, skills | `ListModels`, `ListCommands`, `ListSkills` | [prompts-skills](docs/subsystems/prompts-skills.md), [provider-transport](docs/subsystems/provider-transport.md) |
 | Workspace files and images | `ListWorkspaceEntries`, `ReadWorkspaceFile`, `SaveWorkspaceFile`, `StageImage`, `SearchFiles` | [workspace-files](docs/subsystems/workspace-files.md) |
 | Git and Turn change sets | `ListRefs`, `GetCheckoutDiff`, `GetTurnChangeSet`, `RestoreTurnChanges` | [workspace-git](docs/subsystems/workspace-git.md) |
@@ -70,7 +70,7 @@ Plain JSON/JSONL under the data dir; each record written by the engine, atomical
 
 - `chats.json`, `spaces.json` — shell-registry
 - `transcripts/<chatId>.jsonl` (+ legacy snapshots), `history/<chatId>.jsonl`, `usage/<chatId>.jsonl`, `usage/archive.jsonl` — persistence
-- `queues/<chatId>.json` — conversation-policy
+- `queues/<chatId>.json` — conversation-policy, goals-routines
 - `provider-credentials.json`, `provider-store.json`, `provider-settings.json`, `provider-logos/` — provider-transport
 - `provider-mode/<chatId>.json` — modes
 - `turn-changes/<chatId>/<messageId>.json` — workspace-git

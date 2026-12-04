@@ -1,6 +1,6 @@
 //! Goal mode (ADR-goal-mode-verified-loop-at-turn-settle): a chat-scoped objective the queue driver loops on.
 //!
-//! The goal lives on the chat row (`Chat::goal`); the verifier is one model
+//! Goal state and its pending work share the per-chat queue record. The verifier is one model
 //! pass that runs after a settled Turn's card frame is on its way (after
 //! `clear_final_signal`, inside the same driver iteration, so the
 //! continuation it may enqueue can never race the next admission). The
@@ -17,13 +17,16 @@ use std::sync::Arc;
 use chrono::Utc;
 use holt_core::agent::types::AgentMessage;
 use holt_proto::{
-    Chat, ChatGoalState, GoalEvent, GoalRoundKind, GoalStatus, GoalStep, TurnChangeSet,
+    Chat, ChatGoalState, GOAL_BLOCK_HEADER, GoalEvent, GoalRoundKind, GoalStatus, GoalStep,
+    PendingMessage, RunRequest, TurnChangeSet,
 };
-use holt_rpc::RpcError;
+use holt_rpc::{RpcError, RpcErrorCode, RpcReply};
+use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::EngineService;
 use crate::agent::ChatRuntime;
+use crate::queue::{GoalQueueChange, GoalRecord, Queue};
 
 /// The objective's length cap; longer objectives belong in the
 /// conversation itself.
@@ -420,65 +423,322 @@ fn truncate(text: &str, cap: usize) -> String {
     format!("{}…", &text[..end])
 }
 
-/// Mutate one chat row under the registry's persistence lock, then publish.
-/// A deleted or unknown chat is a no-op — the loop's writes are all
-/// best-effort after the fact.
-fn mutate_goal_row(
-    service: &EngineService,
-    chat_id: &str,
-    mutate: impl FnOnce(&mut ChatGoalState),
-) -> Option<ChatGoalState> {
-    let updated = {
-        let mut chats = service
-            .runtime
-            .chats
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let row = chats.iter_mut().find(|row| row.id == chat_id)?;
-        let goal = row.goal.as_mut()?;
-        mutate(goal);
-        let updated = goal.clone();
-        if let Err(error) = crate::store::persist_chats(&service.data_dir, &chats) {
-            tracing::warn!(target: "holt::goal", %error, "goal state could not persist");
-        }
-        updated
-    };
-    service.runtime.publish_chats();
-    Some(updated)
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateGoal {
+    chat_id: String,
+    text: String,
+    message_id: Option<String>,
+    request: Option<RunRequest>,
 }
 
-/// Clear the goal entirely (verifier `COMPLETE`, admission failure): the row
-/// forgets the objective, queued continuations are swept, an in-flight check
-/// is cancelled.
-pub(crate) fn clear_goal_state(service: &EngineService, chat: &Arc<ChatRuntime>) {
-    cancel_check(chat);
-    {
-        let mut queue = chat.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(error) = queue.sweep_goal_continuations() {
-            tracing::warn!(target: "holt::goal", %error, "goal continuation sweep failed");
-        }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PauseGoal {
+    chat_id: String,
+    paused: bool,
+    request: Option<RunRequest>,
+    expected_generation: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClearGoal {
+    chat_id: String,
+    expected_generation: Option<String>,
+}
+
+fn objective(text: &str) -> Result<String, RpcError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(RpcError::BadParams("goal text must not be empty".into()));
     }
+    if text.chars().count() > MAX_GOAL_CHARS {
+        return Err(RpcError::BadParams(format!(
+            "goal text is over the {MAX_GOAL_CHARS}-character cap"
+        )));
+    }
+    Ok(text.to_string())
+}
+
+fn new_generation() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn new_goal(text: String) -> ChatGoalState {
+    ChatGoalState {
+        text,
+        generation: Some(new_generation()),
+        name: None,
+        steps: Vec::new(),
+        status: GoalStatus::Paused,
+        iteration: 0,
+        no_progress: 0,
+        eval_failures: 0,
+        started_at: Utc::now(),
+        last_reason: None,
+        objective_stated_at: None,
+    }
+}
+
+fn check_unpaused(queue: &Queue) -> Result<(), RpcError> {
+    if queue.paused() {
+        return Err(RpcError::Coded {
+            code: RpcErrorCode::QueuePaused,
+            message: "The message queue is paused. Continue it before starting the goal.".into(),
+        });
+    }
+    Ok(())
+}
+
+fn check_eligible(row: &Chat) -> Result<(), RpcError> {
+    if row.plan_mode.is_some() {
+        return Err(RpcError::BadParams(
+            "the chat is in Plan Mode — exit it first (/plan)".into(),
+        ));
+    }
+    if row.provider_mode {
+        return Err(RpcError::BadParams(
+            "the chat is in Provider Mode — exit it first".into(),
+        ));
+    }
+    if row.routine_run.is_some() {
+        return Err(RpcError::BadParams(
+            "a routine run cannot carry a goal".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn captured_request(row: &Chat) -> Option<RunRequest> {
+    Some(EngineService::queued_run_request(
+        row.config.as_ref()?,
+        "",
+        row.cwd.clone()?,
+    ))
+}
+
+fn save_run_seed(mut request: RunRequest) -> RunRequest {
+    request.prompt.clear();
+    request.attachments.clear();
+    request
+}
+
+fn run_request(
+    primary: Option<RunRequest>,
+    fallback: Option<RunRequest>,
+) -> Result<RunRequest, RpcError> {
+    primary.or(fallback).ok_or_else(|| {
+        RpcError::Failed("the chat has no captured model settings or working directory".into())
+    })
+}
+
+fn record_for(queue: &Queue, row: &Chat) -> GoalRecord {
+    queue.goal_record().cloned().unwrap_or_else(|| GoalRecord {
+        state: row.goal.clone(),
+        ..GoalRecord::default()
+    })
+}
+
+fn check_generation(record: &GoalRecord, expected: Option<&str>) -> Result<(), RpcError> {
+    if let Some(expected) = expected
+        && record
+            .state
+            .as_ref()
+            .and_then(|goal| goal.generation.as_deref())
+            != Some(expected)
     {
+        return Err(RpcError::Failed(
+            "the goal changed while this action was pending".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Serialize the engine operation with admission and mode changes. On
+/// success the queue publishes only committed work, and the registry then
+/// projects that same generation to WatchChats.
+fn with_record<R>(
+    service: &EngineService,
+    chat: &ChatRuntime,
+    operation: impl FnOnce(&mut Queue, &Chat) -> Result<R, RpcError>,
+) -> Result<R, RpcError> {
+    let (result, changed) = {
+        let mut queue = chat.queue.lock().unwrap_or_else(|error| error.into_inner());
+        if chat.is_removed() {
+            return Err(RpcError::Failed("chat was deleted".into()));
+        }
         let mut chats = service
             .runtime
             .chats
             .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(row) = chats.iter_mut().find(|row| row.id == chat.chat_id) else {
-            return;
-        };
-        row.goal = None;
-        if let Err(error) = crate::store::persist_chats(&service.data_dir, &chats) {
-            tracing::warn!(target: "holt::goal", %error, "goal clear could not persist");
+            .unwrap_or_else(|error| error.into_inner());
+        let row = chats
+            .iter_mut()
+            .find(|row| row.id == chat.chat_id)
+            .ok_or_else(|| RpcError::BadParams("unknown chat".into()))?;
+        let result = operation(&mut queue, row);
+        let changed = queue.goal_record().is_some() && row.goal.as_ref() != queue.goal();
+        if changed {
+            row.goal = queue.goal().cloned();
+        }
+        (result, changed)
+    };
+    if changed {
+        service.runtime.publish_chats();
+    }
+    result
+}
+
+fn chat_for(service: &EngineService, id: &str) -> Result<Arc<ChatRuntime>, RpcError> {
+    if !crate::store::id_is_path_safe(id) {
+        return Err(RpcError::BadParams("invalid chatId".into()));
+    }
+    Ok(service.runtime.chat(id))
+}
+
+impl EngineService {
+    pub(crate) fn create_goal(&self, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        let params: CreateGoal = holt_rpc::parse_params(params)?;
+        let text = objective(&params.text)?;
+        let id = params.message_id.unwrap_or_else(new_generation);
+        if !crate::store::id_is_path_safe(&id) {
+            return Err(RpcError::BadParams("invalid messageId".into()));
+        }
+        let chat = chat_for(self, &params.chat_id)?;
+        let (goal, enqueued) = with_record(self, &chat, |queue, row| {
+            let mut record = record_for(queue, row);
+            if record.creation_ids.contains(&id) {
+                return Ok((record.state, false));
+            }
+            check_unpaused(queue)?;
+            check_eligible(row)?;
+            if record.state.is_some() {
+                return Err(RpcError::BadParams("the chat already has a goal".into()));
+            }
+            if queue.goal_waiting() {
+                return Err(RpcError::Failed(
+                    "wait for the previous goal round to finish".into(),
+                ));
+            }
+            let mut goal = new_goal(text);
+            let mut request = run_request(params.request, captured_request(row))?;
+            let opening = format!("{}\n\n{GOAL_BLOCK_HEADER}", goal.text);
+            // A Slash send may already carry comment and reference
+            // trailers. Preserve only text after this exact opening.
+            if !request
+                .prompt
+                .strip_prefix(&opening)
+                .is_some_and(|trailer| trailer.is_empty() || trailer.starts_with("\n\n"))
+            {
+                request.prompt = opening;
+            }
+            record.run_seed = Some(save_run_seed(request.clone()));
+            goal.status = GoalStatus::Active;
+            goal.objective_stated_at = Some(Utc::now().timestamp_millis());
+            let work = Queue::goal_work(
+                request,
+                id.clone(),
+                goal.generation.clone().expect("new goal has a generation"),
+                None,
+                String::new(),
+            );
+            record.creation_ids.insert(id);
+            record.state = Some(goal.clone());
+            queue.commit_goal(record, Some(work), GoalQueueChange::Replace)?;
+            Ok((Some(goal), true))
+        })?;
+        if enqueued {
+            self.kick_queue(chat);
+        }
+        match goal {
+            Some(goal) => RpcReply::value(&goal),
+            None => RpcReply::value(&serde_json::json!({ "goal": null })),
         }
     }
-    service.runtime.publish_chats();
+
+    pub(crate) fn clear_goal(&self, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        let params: ClearGoal = holt_rpc::parse_params(params)?;
+        let chat = chat_for(self, &params.chat_id)?;
+        with_record(self, &chat, |queue, row| {
+            let mut record = record_for(queue, row);
+            check_generation(&record, params.expected_generation.as_deref())?;
+            if record.state.take().is_some() {
+                record.run_seed = None;
+                queue.commit_goal(record, None, GoalQueueChange::Stop)?;
+                stop_goal_work(&chat);
+            }
+            Ok(())
+        })?;
+        RpcReply::value(&serde_json::json!({ "cleared": true }))
+    }
+
+    pub(crate) fn set_goal_paused(&self, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        let params: PauseGoal = holt_rpc::parse_params(params)?;
+        let chat = chat_for(self, &params.chat_id)?;
+        let goal = with_record(self, &chat, |queue, row| {
+            if !params.paused {
+                check_unpaused(queue)?;
+                if queue.goal_waiting() {
+                    return Err(RpcError::Failed(
+                        "wait for the previous goal round to finish".into(),
+                    ));
+                }
+            }
+            let mut record = record_for(queue, row);
+            check_generation(&record, params.expected_generation.as_deref())?;
+            let mut goal = record.state.take().ok_or_else(no_goal)?;
+            if params.paused {
+                goal.status = GoalStatus::Paused;
+                goal.generation = Some(new_generation());
+                record.state = Some(goal.clone());
+                queue.commit_goal(record, None, GoalQueueChange::Stop)?;
+                stop_goal_work(&chat);
+            } else if goal.status != GoalStatus::Active {
+                check_eligible(row)?;
+                goal.generation = Some(new_generation());
+                goal.iteration = 0;
+                goal.no_progress = 0;
+                goal.eval_failures = 0;
+                goal.status = GoalStatus::Active;
+                let request = run_request(
+                    captured_request(row),
+                    params.request.or_else(|| record.run_seed.clone()),
+                )?;
+                let request_seed = save_run_seed(request.clone());
+                let work = continuation_work(
+                    &chat,
+                    &mut goal,
+                    request,
+                    GoalRoundKind::Resume,
+                    String::new(),
+                );
+                record.run_seed = Some(request_seed);
+                record.state = Some(goal.clone());
+                queue.commit_goal(record, Some(work), GoalQueueChange::Replace)?;
+            }
+            Ok(Some(goal))
+        })?;
+        if !params.paused {
+            self.kick_queue(chat);
+        }
+        RpcReply::value(&goal)
+    }
+}
+
+fn no_goal() -> RpcError {
+    RpcError::BadParams("the chat has no goal".into())
+}
+
+fn stop_goal_work(chat: &ChatRuntime) {
+    cancel_check(chat);
+    chat.cancel_turn();
 }
 
 /// A goal lifecycle row in the Transcript (ADR-history-is-a-separate-persisted-record housekeeping: for the
 /// reader, never the model — the continuation prompt carries what the model
 /// needs).
-fn notice(service: &EngineService, chat: &Arc<ChatRuntime>, event: GoalEvent, message: String) {
+fn notice(service: &EngineService, chat: &ChatRuntime, event: GoalEvent, message: String) {
     crate::decode::push_system_part(
         chat,
         &service.engine_info.device_id,
@@ -564,7 +824,7 @@ pub(crate) fn cancel_check(chat: &ChatRuntime) {
         .goal_check_cancel
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .take()
+        .as_ref()
     {
         token.cancel();
     }
@@ -676,7 +936,11 @@ async fn run_check(
     change_set: Option<&TurnChangeSet>,
     cancel: &CancellationToken,
 ) -> Result<GoalCheckReport, String> {
-    let (model, api_key, cwd) = check_transport(service, &chat.chat_id).await?;
+    let (model, api_key, cwd) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("cancelled".into()),
+        transport = check_transport(service, &chat.chat_id) => transport?,
+    };
     let evidence = evidence_tail(chat);
     let card_state = card_state_prompt(goal);
     let prompt = format!(
@@ -763,436 +1027,365 @@ async fn run_check(
     parse_check_report(&text).ok_or_else(|| format!("garbled verdict: {}", truncate(&text, 200)))
 }
 
-/// Enqueue the loop's next step — an ordinary, visible queue row flagged as
-/// the goal's continuation (the plan follow-up's path). Best-effort: a chat
-/// without captured settings or a working directory drops the step, which
-/// the restart reconciliation then reads as a stalled loop.
-pub(crate) fn enqueue_continuation(
-    service: &EngineService,
-    chat: &Arc<ChatRuntime>,
+/// Build the loop's next visible queue row from the current generation.
+fn continuation_work(
+    chat: &ChatRuntime,
+    goal: &mut ChatGoalState,
+    mut request: RunRequest,
     round: GoalRoundKind,
     reason: String,
-) -> Result<(), RpcError> {
-    let (request, restate) = {
-        let chats = service
-            .runtime
-            .chats
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        let row = chats
-            .iter()
-            .find(|row| row.id == chat.chat_id)
-            .ok_or_else(|| RpcError::BadParams("unknown chat".into()))?;
-        let config = row
-            .config
-            .clone()
-            .ok_or_else(|| RpcError::Failed("the chat has no captured model settings".into()))?;
-        let cwd = row
-            .cwd
-            .clone()
-            .ok_or_else(|| RpcError::Failed("the chat has no working directory".into()))?;
-        let goal = row
-            .goal
-            .as_ref()
-            .ok_or_else(|| RpcError::Failed("the chat has no goal".into()))?;
-        let restate = match goal.objective_stated_at {
-            None => true,
-            Some(stated_at) => latest_compaction_at(chat).is_some_and(|at| at >= stated_at),
-        };
-        let prompt = continuation_prompt(&goal.text, round, &reason, restate);
-        (
-            EngineService::queued_run_request(&config, &prompt, cwd),
-            restate,
-        )
-    };
-    let paused = {
-        let mut queue = chat.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if chat.is_removed() {
-            return Err(RpcError::Failed("chat was deleted".into()));
-        }
-        queue.enqueue_goal_continuation(
-            request,
-            uuid::Uuid::new_v4().to_string(),
-            round,
-            reason,
-        )?;
-        queue.paused()
-    };
+) -> PendingMessage {
+    // A pause can sweep the prompt that held the previous statement
+    // before it reached History. Resume brings an explicit objective.
+    let restate = round == GoalRoundKind::Resume
+        || goal
+            .objective_stated_at
+            .is_none_or(|stated_at| latest_compaction_at(chat).is_some_and(|at| at >= stated_at));
+    request.prompt = continuation_prompt(&goal.text, round, &reason, restate);
     if restate {
-        // The objective is spelled out again; later continuations point
-        // back at it until the next compaction.
-        let now = Utc::now().timestamp_millis();
-        mutate_goal_row(service, &chat.chat_id, |goal| {
-            goal.objective_stated_at = Some(now);
-        });
+        goal.objective_stated_at = Some(Utc::now().timestamp_millis());
     }
-    if paused {
-        // The queue's pause wins (ADR-attended-sends-run-through-a-paused-queue): the row stays for the user to
-        // inspect, but the loop stands down until resumed.
-        mutate_goal_row(service, &chat.chat_id, |goal| {
-            goal.status = GoalStatus::Paused;
-        });
-        notice(service, chat, GoalEvent::Paused,
-            "Goal paused — the queue is paused. Continue the queue or resume the goal with /goal resume.".into(),
-        );
-    } else {
-        service.kick_queue(chat.clone());
-    }
-    Ok(())
+    Queue::goal_work(
+        request,
+        new_generation(),
+        goal.generation
+            .clone()
+            .expect("active goal has a generation"),
+        Some(round),
+        reason,
+    )
 }
 
-/// The queue-driver hook after a settled real Turn (ADR-goal-mode-verified-loop-at-turn-settle). Runs after
-/// `clear_final_signal`, inside the driver iteration: the verdict's Notice
-/// can never overtake the Turn's own card frame, and the continuation it may
-/// enqueue is in place before the next admission.
+fn current_goal<'a>(queue: &'a Queue, generation: &str) -> Option<&'a ChatGoalState> {
+    queue.goal().filter(|goal| {
+        goal.status == GoalStatus::Active && goal.generation.as_deref() == Some(generation)
+    })
+}
+
+fn pause(goal: &mut ChatGoalState) {
+    goal.status = GoalStatus::Paused;
+    goal.generation = Some(new_generation());
+}
+
+fn end_failed_turn(
+    service: &EngineService,
+    chat: &ChatRuntime,
+    generation: &str,
+    status: GoalEvent,
+    message: String,
+) {
+    let changed = with_record(service, chat, |queue, row| {
+        let Some(goal) = current_goal(queue, generation) else {
+            return Ok(false);
+        };
+        let mut record = record_for(queue, row);
+        if status == GoalEvent::Cleared {
+            record.state = None;
+            record.run_seed = None;
+        } else {
+            let mut goal = goal.clone();
+            pause(&mut goal);
+            record.state = Some(goal);
+        }
+        queue.commit_goal(record, None, GoalQueueChange::Replace)?;
+        Ok(true)
+    });
+    match changed {
+        Ok(true) => notice(service, chat, status, message),
+        Ok(false) => {}
+        Err(error) => goal_persistence_failed(service, chat, generation, &error),
+    }
+}
+
+/// Register the verifier while the driver owns the queue's settle. The
+/// verifier may first wait for the final change-set frame, but already
+/// carries its generation and cancellation token during that wait.
+pub(crate) fn prepare_verifier(
+    chat: &ChatRuntime,
+    queue: &mut Queue,
+    generation: &str,
+    message_id: &str,
+) -> Option<(ChatGoalState, CancellationToken)> {
+    let goal = current_goal(queue, generation)?.clone();
+    if chat.is_removed() {
+        return None;
+    }
+    if crate::tools::ask_user::has_pending_question(chat) {
+        queue.await_goal_answer(generation);
+        queue.driver_phase(message_id, None);
+        return None;
+    }
+    if queue.pending_goal(generation) {
+        queue.driver_phase(message_id, None);
+        return None;
+    }
+    let token = chat
+        .goal_check_cancel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(CancellationToken::new)
+        .clone();
+    queue.check_goal(message_id);
+    Some((goal, token))
+}
+
+/// The driver holds its iteration until the verifier completes. Every
+/// return is checked under the queue lock again before it can change the
+/// goal, queue more work, or post a verdict.
 pub(crate) async fn after_turn_settled(
     service: &EngineService,
     chat: &Arc<ChatRuntime>,
+    generation: Option<&str>,
+    message_id: &str,
     outcome: SettledTurn,
     change_set: Option<&TurnChangeSet>,
 ) {
-    let goal = {
-        let chats = service
-            .runtime
-            .chats
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(row) = chats.iter().find(|row| row.id == chat.chat_id) else {
+    let Some(generation) = generation else { return };
+    let paused_reason = match outcome {
+        SettledTurn::Interrupted => Some("the turn was interrupted"),
+        SettledTurn::Failed => Some("the last turn failed"),
+        SettledTurn::Succeeded => None,
+    };
+    if let Some(reason) = paused_reason {
+        end_failed_turn(
+            service,
+            chat,
+            generation,
+            GoalEvent::Paused,
+            format!("Goal paused — {reason}. Resume with /goal resume."),
+        );
+        return;
+    }
+
+    let (goal, token) = {
+        let mut queue = chat.queue.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(check) = prepare_verifier(chat, &mut queue, generation, message_id) else {
             return;
         };
-        row.goal.clone()
+        check
     };
-    let Some(goal) = goal else {
-        return;
-    };
-    if chat.is_removed() {
-        return;
+    let report = run_check(service, chat, &goal, change_set, &token).await;
+    if !token.is_cancelled() {
+        let progressed =
+            turn_called_tools(chat) || change_set.is_some_and(|set| !set.files.is_empty());
+        apply_verifier_report(service, chat, generation, report, progressed);
     }
-    match outcome {
-        SettledTurn::Interrupted => {
-            if goal.status == GoalStatus::Active {
-                mutate_goal_row(service, &chat.chat_id, |goal| {
-                    goal.status = GoalStatus::Paused;
-                });
-                notice(
-                    service,
-                    chat,
-                    GoalEvent::Paused,
-                    "Goal paused — the turn was interrupted. Resume with /goal resume.".into(),
-                );
+}
+
+fn apply_verifier_report(
+    service: &EngineService,
+    chat: &ChatRuntime,
+    generation: &str,
+    report: Result<GoalCheckReport, String>,
+    progressed: bool,
+) {
+    let applied = with_record(service, chat, |queue, row| {
+        let Some(mut goal) = current_goal(queue, generation).cloned() else {
+            return Ok(None);
+        };
+        let mut record = record_for(queue, row);
+        let mut event = None;
+        let mut continuation = None;
+        match report {
+            Ok(GoalCheckReport {
+                verdict: GoalVerdict::Complete(_),
+                ..
+            }) => {
+                let stats = goal_stats(chat, &goal);
+                record.state = None;
+                record.run_seed = None;
+                queue.commit_goal(record, None, GoalQueueChange::Replace)?;
+                return Ok(Some((
+                    GoalEvent::Achieved,
+                    format!("Goal achieved · {stats}"),
+                )));
             }
-            return;
-        }
-        SettledTurn::Failed => {
-            if goal.status == GoalStatus::Active {
-                mutate_goal_row(service, &chat.chat_id, |goal| {
-                    goal.status = GoalStatus::Paused;
-                });
-                notice(
-                    service,
-                    chat,
-                    GoalEvent::Paused,
-                    "Goal paused — the last turn failed. Resume with /goal resume.".into(),
-                );
+            Ok(GoalCheckReport {
+                verdict,
+                name,
+                steps,
+            }) => {
+                goal.eval_failures = 0;
+                apply_card_state(&mut goal, name, steps);
+                match verdict {
+                    GoalVerdict::Blocked(reason) => {
+                        let stats = goal_stats(chat, &goal);
+                        goal.status = GoalStatus::Blocked;
+                        goal.last_reason = Some(reason.clone());
+                        event = Some((
+                            GoalEvent::Blocked,
+                            format!("Goal blocked · {stats} — {reason}"),
+                        ));
+                    }
+                    GoalVerdict::Continue(reason) => {
+                        goal.last_reason = Some(reason.clone());
+                        goal.no_progress = if progressed { 0 } else { goal.no_progress + 1 };
+                        let cap = if goal.no_progress >= MAX_NO_PROGRESS {
+                            Some(format!(
+                                "no progress in {MAX_NO_PROGRESS} turns (no tool calls, no workspace changes)"
+                            ))
+                        } else if goal.iteration >= MAX_ITERATIONS {
+                            Some(format!("reached the {MAX_ITERATIONS}-iteration cap"))
+                        } else {
+                            None
+                        };
+                        if let Some(cap) = cap {
+                            let stats = goal_stats(chat, &goal);
+                            pause(&mut goal);
+                            event = Some((
+                                GoalEvent::Paused,
+                                format!("Goal paused · {stats} — {cap}. Resume with /goal resume."),
+                            ));
+                        } else {
+                            continuation =
+                                Some((GoalRoundKind::Continue(goal.iteration + 1), reason));
+                        }
+                    }
+                    GoalVerdict::Complete(_) => unreachable!("completion clears the record above"),
+                }
             }
-            return;
-        }
-        SettledTurn::Succeeded => {}
-    }
-    if goal.status != GoalStatus::Active {
-        return;
-    }
-    // A Turn that ends on an unanswered question card waits on the user;
-    // the settle after the answer is the one to judge.
-    if crate::tools::ask_user::has_pending_question(chat) {
-        return;
-    }
-    // Any pending row — user-typed or an orphaned continuation — means the
-    // next step is already spoken for.
-    if !chat
-        .queue
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .snapshot()
-        .pending
-        .is_empty()
-    {
-        return;
-    }
-    let token = CancellationToken::new();
-    {
-        let mut slot = chat
-            .goal_check_cancel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(previous) = slot.replace(token.clone()) {
-            previous.cancel();
-        }
-    }
-    let verdict = run_check(service, chat, &goal, change_set, &token).await;
-    chat.goal_check_cancel
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    if token.is_cancelled() {
-        // Whoever cancelled already changed the goal state this verdict
-        // would have written.
-        return;
-    }
-    let report = match verdict {
-        Ok(report) => report,
-        Err(error) => {
-            let Some(state) = mutate_goal_row(service, &chat.chat_id, |goal| {
+            Err(error) => {
                 goal.eval_failures += 1;
                 goal.last_reason = Some(error.clone());
-            }) else {
-                return;
-            };
-            if state.eval_failures >= MAX_EVAL_FAILURES {
-                let stats = goal_stats(chat, &goal);
-                mutate_goal_row(service, &chat.chat_id, |goal| {
-                    goal.status = GoalStatus::Paused;
-                });
-                notice(
-                    service,
-                    chat,
-                    GoalEvent::Paused,
-                    format!(
-                        "Goal paused · {stats} — the verifier failed {MAX_EVAL_FAILURES} times in a row. Resume with /goal resume."
-                    ),
-                );
-                return;
-            }
-            // A failed check must not silently stall the loop with the goal
-            // still active: queue the next step so the following settle
-            // re-verifies. Bounded by the failure counter above; the user
-            // queueing work mid-check takes the wheel as usual.
-            if !chat
-                .queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .snapshot()
-                .pending
-                .is_empty()
-            {
-                return;
-            }
-            if let Err(error) =
-                enqueue_continuation(service, chat, GoalRoundKind::Retry, String::new())
-            {
-                pause_on_failed_enqueue(service, chat, &error);
-            }
-            return;
-        }
-    };
-    let GoalCheckReport {
-        verdict,
-        name,
-        steps,
-    } = report;
-    match verdict {
-        GoalVerdict::Complete(_) => {
-            // The end row is a one-line status — the Turn's own final
-            // message is the summary, so the verifier's evidence would
-            // only duplicate it as a paragraph. It stays in the log.
-            let stats = goal_stats(chat, &goal);
-            clear_goal_state(service, chat);
-            notice(
-                service,
-                chat,
-                GoalEvent::Achieved,
-                format!("Goal achieved · {stats}"),
-            );
-        }
-        GoalVerdict::Blocked(reason) => {
-            let stats = goal_stats(chat, &goal);
-            mutate_goal_row(service, &chat.chat_id, |goal| {
-                goal.status = GoalStatus::Blocked;
-                goal.eval_failures = 0;
-                goal.last_reason = Some(reason.clone());
-                apply_card_state(goal, name, steps);
-            });
-            notice(
-                service,
-                chat,
-                GoalEvent::Blocked,
-                format!("Goal blocked · {stats} — {reason}"),
-            );
-        }
-        GoalVerdict::Continue(reason) => {
-            let called_tools = turn_called_tools(chat);
-            let no_changes = change_set.is_none_or(|set| set.files.is_empty());
-            let stalled = mutate_goal_row(service, &chat.chat_id, |goal| {
-                goal.eval_failures = 0;
-                goal.last_reason = Some(reason.clone());
-                apply_card_state(goal, name, steps);
-                if !called_tools && no_changes {
-                    goal.no_progress += 1;
+                if goal.eval_failures >= MAX_EVAL_FAILURES {
+                    let stats = goal_stats(chat, &goal);
+                    pause(&mut goal);
+                    event = Some((
+                        GoalEvent::Paused,
+                        format!(
+                            "Goal paused · {stats} — the verifier failed {MAX_EVAL_FAILURES} times ({error}). Resume with /goal resume."
+                        ),
+                    ));
                 } else {
-                    goal.no_progress = 0;
+                    continuation = Some((GoalRoundKind::Retry, String::new()));
                 }
-            });
-            let Some(state) = stalled else { return };
-            if state.no_progress >= MAX_NO_PROGRESS {
-                let stats = goal_stats(chat, &goal);
-                mutate_goal_row(service, &chat.chat_id, |goal| {
-                    goal.status = GoalStatus::Paused;
-                });
-                notice(
-                    service,
-                    chat,
-                    GoalEvent::Paused,
-                    format!(
-                        "Goal paused · {stats} — no progress in {MAX_NO_PROGRESS} turns (no tool calls, no workspace changes). Resume with /goal resume."
-                    ),
-                );
-                return;
-            }
-            if state.iteration >= MAX_ITERATIONS {
-                let stats = goal_stats(chat, &goal);
-                mutate_goal_row(service, &chat.chat_id, |goal| {
-                    goal.status = GoalStatus::Paused;
-                });
-                notice(
-                    service,
-                    chat,
-                    GoalEvent::Paused,
-                    format!(
-                        "Goal paused · {stats} — reached the {MAX_ITERATIONS}-iteration cap. Resume with /goal resume."
-                    ),
-                );
-                return;
-            }
-            // Re-check before enqueueing: the user may have queued work
-            // while the verifier ran — that is the user taking the wheel.
-            if !chat
-                .queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .snapshot()
-                .pending
-                .is_empty()
-            {
-                return;
-            }
-            let round = GoalRoundKind::Continue(state.iteration + 1);
-            match enqueue_continuation(service, chat, round, reason) {
-                Ok(()) => {
-                    mutate_goal_row(service, &chat.chat_id, |goal| {
-                        goal.iteration += 1;
-                    });
-                }
-                Err(error) => pause_on_failed_enqueue(service, chat, &error),
             }
         }
+        let mut work = None;
+        if let Some((round, reason)) = continuation
+            && !queue.pending_goal(generation)
+        {
+            let request = check_unpaused(queue)
+                .and_then(|()| run_request(captured_request(row), record.run_seed.clone()));
+            match request {
+                Ok(request) => {
+                    if matches!(round, GoalRoundKind::Continue(_)) {
+                        goal.iteration += 1;
+                    }
+                    work = Some(continuation_work(chat, &mut goal, request, round, reason));
+                }
+                Err(error) => {
+                    pause(&mut goal);
+                    event = Some((
+                        GoalEvent::Paused,
+                        format!(
+                            "Goal paused — the loop's next step could not be queued ({error}). Resume with /goal resume."
+                        ),
+                    ));
+                }
+            }
+        }
+        let change = if goal.status == GoalStatus::Active {
+            GoalQueueChange::Keep
+        } else {
+            GoalQueueChange::Replace
+        };
+        record.state = Some(goal);
+        queue.commit_goal(record, work, change)?;
+        Ok(event)
+    });
+    match applied {
+        Ok(Some((event, message))) => notice(service, chat, event, message),
+        Ok(None) => {}
+        Err(error) => goal_persistence_failed(service, chat, generation, &error),
     }
 }
 
-/// A continuation that could not be queued leaves an `active` goal with
-/// nothing to run — continuations are born only at a Turn settle, so the
-/// loop can never restart itself (until the boot reconciliation pauses
-/// it). Every enqueue path (a settle's Continue/Retry round, a resume's
-/// restart) lands here: pause, keeping the objective, with a Notice that
-/// says why.
-pub(crate) fn pause_on_failed_enqueue(
+fn goal_persistence_failed(
     service: &EngineService,
-    chat: &Arc<ChatRuntime>,
+    chat: &ChatRuntime,
+    generation: &str,
     error: &RpcError,
 ) {
-    tracing::warn!(target: "holt::goal", %error, "goal continuation could not be queued");
-    mutate_goal_row(service, &chat.chat_id, |goal| {
-        goal.status = GoalStatus::Paused;
+    tracing::warn!(target: "holt::goal", %error, "could not save settled goal");
+    // A verifier/Turn that already ended cannot keep Active while its
+    // write is retried. Disk recovery checks for the missing work again.
+    let _ = with_record(service, chat, |queue, _| {
+        if current_goal(queue, generation).is_some() {
+            queue.pause_goal_after_save_failure(error.to_string());
+        }
+        Ok(())
     });
-    notice(
-        service,
-        chat,
-        GoalEvent::Paused,
-        format!(
-            "Goal paused — the loop's next step could not be queued ({error}). Resume with /goal resume."
-        ),
-    );
 }
 
-/// The second hook (ADR-goal-mode-verified-loop-at-turn-settle): a Message item's admission failure — the
-/// model or credential is gone — clears the goal, since no continuation can
-/// fix it. A manual Compaction's failure on the same path never reaches
-/// here (the driver distinguishes the kinds).
-pub(crate) async fn after_admission_failure(
+pub(crate) fn after_admission_failure(
     service: &EngineService,
-    chat: &Arc<ChatRuntime>,
+    chat: &ChatRuntime,
+    generation: Option<&str>,
     error: &str,
 ) {
-    let has_goal = {
-        let chats = service
-            .runtime
-            .chats
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        chats
-            .iter()
-            .find(|row| row.id == chat.chat_id)
-            .is_some_and(|row| row.goal.is_some())
-    };
-    if !has_goal {
-        return;
+    if let Some(generation) = generation {
+        end_failed_turn(
+            service,
+            chat,
+            generation,
+            GoalEvent::Cleared,
+            format!("Goal cleared — the turn could not start: {error}"),
+        );
     }
-    clear_goal_state(service, chat);
-    notice(
-        service,
-        chat,
-        GoalEvent::Cleared,
-        format!("Goal cleared — the turn could not start: {error}"),
-    );
 }
 
-/// Deleting the loop's queued continuation is a stop request (ADR-goal-mode-verified-loop-at-turn-settle):
-/// the goal pauses, keeping the objective for an explicit resume.
-pub(crate) fn pause_for_deleted_continuation(service: &EngineService, chat: &Arc<ChatRuntime>) {
-    let active = {
-        let chats = service
-            .runtime
-            .chats
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        chats
-            .iter()
-            .find(|row| row.id == chat.chat_id)
-            .and_then(|row| row.goal.as_ref())
-            .is_some_and(|goal| goal.status == GoalStatus::Active)
-    };
-    if !active {
-        return;
-    }
-    mutate_goal_row(service, &chat.chat_id, |goal| {
-        goal.status = GoalStatus::Paused;
-    });
+pub(crate) fn refresh_projection(service: &EngineService, chat: &ChatRuntime) {
+    let _ = with_record(service, chat, |_, _| Ok(()));
+}
+
+pub(crate) fn after_goal_work_deleted(service: &EngineService, chat: &ChatRuntime) {
+    refresh_projection(service, chat);
     notice(
         service,
         chat,
         GoalEvent::Paused,
-        "Goal paused — its queued continuation was deleted. Resume with /goal resume.".into(),
+        "Goal paused — its queued work was deleted. Resume with /goal resume.".into(),
     );
 }
 
-/// Boot reconciliation (ADR-goal-mode-verified-loop-at-turn-settle): an `active` goal whose queue holds no
-/// continuation can never run again — continuations are born only at a Turn
-/// settle — so it opens paused. A started Turn that resumes at launch
-/// (ADR-turns-resume-from-an-intent-journal) settles again, so it keeps the
-/// loop too. Runs over the registry before any runtime exists; queue files
-/// are read directly.
+pub(crate) fn after_question_dismissed(service: &EngineService, chat: &ChatRuntime) {
+    let changed = with_record(service, chat, |queue, row| {
+        let Some(mut goal) = queue.goal().cloned() else {
+            return Ok(());
+        };
+        let Some(generation) = goal.generation.as_deref() else {
+            return Ok(());
+        };
+        if goal.status == GoalStatus::Active
+            && queue.is_awaiting_goal_answer(generation)
+            && !queue.pending_goal(generation)
+            && !crate::tools::ask_user::has_pending_question(chat)
+        {
+            let mut record = record_for(queue, row);
+            pause(&mut goal);
+            record.state = Some(goal);
+            if let Err(error) = queue.commit_goal(record, None, GoalQueueChange::Replace) {
+                queue.pause_goal_after_save_failure(error.to_string());
+                return Err(error);
+            }
+        }
+        Ok(())
+    });
+    if let Err(error) = changed {
+        tracing::warn!(target: "holt::goal", %error, "could not settle a dismissed goal question");
+    }
+}
+
+/// Project the queue's goal record, falling back to a pre-generation
+/// registry row only on upgrade. No legacy work is eligible to restart.
 pub(crate) fn reconcile_on_boot(data_dir: &std::path::Path, chats: &mut [Chat]) -> bool {
     let mut changed = false;
     for row in chats.iter_mut() {
-        let Some(goal) = &mut row.goal else { continue };
-        if goal.status != GoalStatus::Active {
-            continue;
-        }
-        let queue = crate::queue::Queue::load(data_dir, &row.id);
-        if queue.has_goal_continuation() || queue.may_resume() {
-            continue;
-        }
-        goal.status = GoalStatus::Paused;
-        changed = true;
+        let mut queue = Queue::load(data_dir, &row.id);
+        let goal = queue.reconcile_goal(row.goal.clone());
+        changed |= goal != row.goal;
+        row.goal = goal;
     }
     changed
 }
@@ -1200,6 +1393,139 @@ pub(crate) fn reconcile_on_boot(data_dir: &std::path::Path, chats: &mut [Chat]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn goal_engine() -> (tempfile::TempDir, crate::LocalEngine) {
+        let data = tempfile::tempdir().unwrap();
+        let row: Chat = serde_json::from_value(serde_json::json!({
+            "id": "goal-chat", "deviceId": "test-device", "archived": false,
+            "createdAt": "2026-10-10T00:00:00Z"
+        }))
+        .unwrap();
+        crate::store::persist_chats(data.path(), &[row]).unwrap();
+        let engine = crate::LocalEngine::assemble(&crate::EngineConfig {
+            data_dir: data.path().to_path_buf(),
+            personal_skills_dir: None,
+            stream_fn: None,
+            search_backend_resolver: None,
+            clock: None,
+            exec_shell: None,
+        })
+        .unwrap();
+        (data, engine)
+    }
+
+    fn goal_request(data: &tempfile::TempDir) -> RunRequest {
+        RunRequest {
+            prompt: String::new(),
+            provider: holt_proto::ProviderId("openai".into()),
+            model: "openai/gpt-5.4".into(),
+            reasoning: None,
+            model_options: serde_json::Map::new(),
+            cwd: data.path().to_string_lossy().into_owned(),
+            permission_mode: Default::default(),
+            auto_approve: false,
+            attachments: Vec::new(),
+            worktree: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn clear_and_duplicate_start_reply_over_the_real_rpc_transport() {
+        use holt_rpc::methods;
+
+        let (data, engine) = goal_engine();
+        let chat = engine.service.runtime.chat("goal-chat");
+        let _hold = chat.execution.lock().await;
+        let client = holt_rpc::memory_client(Arc::new(engine.service.clone()));
+        let params = serde_json::json!({
+            "chatId": "goal-chat", "text": "old target",
+            "messageId": "goal-message", "request": goal_request(&data),
+        });
+        let deadline = std::time::Duration::from_secs(2);
+        let created =
+            tokio::time::timeout(deadline, client.call(methods::CREATE_GOAL, params.clone()))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(created["status"], "active");
+        let cleared = tokio::time::timeout(
+            deadline,
+            client.call(
+                methods::CLEAR_GOAL,
+                serde_json::json!({
+                    "chatId": "goal-chat", "expectedGeneration": created["generation"],
+                }),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(cleared, serde_json::json!({ "cleared": true }));
+        let retried = tokio::time::timeout(deadline, client.call(methods::CREATE_GOAL, params))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried, serde_json::json!({ "goal": null }));
+        let queue = chat.queue.lock().unwrap();
+        assert!(queue.goal().is_none());
+        assert!(queue.snapshot().pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn old_verdict_cannot_write_to_a_paused_and_resumed_generation() {
+        let (data, engine) = goal_engine();
+        let service = &engine.service;
+        let chat = service.runtime.chat("goal-chat");
+        let _hold = chat.execution.lock().await;
+        service
+            .create_goal(serde_json::json!({
+                "chatId": "goal-chat", "text": "old target", "request": goal_request(&data)
+            }))
+            .unwrap();
+        let old_generation = chat
+            .queue
+            .lock()
+            .unwrap()
+            .goal()
+            .unwrap()
+            .generation
+            .clone()
+            .unwrap();
+        service
+            .set_goal_paused(serde_json::json!({
+                "chatId": "goal-chat", "paused": true
+            }))
+            .unwrap();
+        service
+            .set_goal_paused(serde_json::json!({
+                "chatId": "goal-chat", "paused": false
+            }))
+            .unwrap();
+        let (new_goal, snapshot) = {
+            let queue = chat.queue.lock().unwrap();
+            (queue.goal().cloned().unwrap(), queue.snapshot())
+        };
+        assert_ne!(
+            new_goal.generation.as_deref(),
+            Some(old_generation.as_str())
+        );
+        assert_eq!(new_goal.status, GoalStatus::Active);
+        assert_eq!(snapshot.pending.len(), 1);
+        assert_eq!(snapshot.pending[0].goal_round, Some(GoalRoundKind::Resume));
+        for verdict in ["COMPLETE", "CONTINUE", "BLOCKED"] {
+            let report = parse_check_report(&format!(
+                "{verdict}: late evidence\nNAME: stale name\nSTEPS:\n- [x] stale step"
+            ))
+            .unwrap();
+            apply_verifier_report(service, &chat, &old_generation, Ok(report), false);
+            let queue = chat.queue.lock().unwrap();
+            assert_eq!(queue.goal(), Some(&new_goal), "{verdict}");
+            assert_eq!(queue.snapshot(), snapshot, "{verdict}");
+        }
+        assert!(chat.transcript.read().unwrap().is_empty());
+        let projected = service.runtime.chats.read().unwrap();
+        assert_eq!(projected[0].goal.as_ref(), Some(&new_goal));
+    }
 
     #[test]
     fn end_stats_format_compactly() {
@@ -1318,6 +1644,7 @@ mod tests {
     fn card_state_applies_only_when_fresh() {
         let mut goal = ChatGoalState {
             text: "ship it".into(),
+            generation: None,
             name: None,
             steps: Vec::new(),
             status: GoalStatus::Active,
@@ -1348,6 +1675,7 @@ mod tests {
     fn card_state_prompt_echoes_the_shown_plan() {
         let mut goal = ChatGoalState {
             text: "ship it".into(),
+            generation: None,
             name: None,
             steps: Vec::new(),
             status: GoalStatus::Active,

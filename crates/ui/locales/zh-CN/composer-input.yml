@@ -43,6 +43,10 @@ composer_input:
       zh-CN: 这里还没有会话 — 用 /goal <目标> 开始一个
     goal_failed:
       zh-CN: "/goal 失败：%{error}"
+    goal_conflicts_with_mode:
+      zh-CN: 退出草稿模式后再开始目标。
+    goal_missing:
+      zh-CN: 此会话没有目标。
     plan_needs_chat:
       zh-CN: 请先开始一段会话 — 或使用 /plan <任务>
     plan_failed:

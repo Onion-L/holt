@@ -203,15 +203,23 @@ sidebar_spaces:
     resume_failed:
       en-US: "Resuming the goal failed: %{error}"
     goal_cleared:
-      en-US: Goal cleared
+      en-US: Goal stopped
     clear_failed:
-      en-US: "Clearing the goal failed: %{error}"
+      en-US: "Stopping the goal failed: %{error}"
     resume_tooltip:
       en-US: Resume the goal (/goal resume)
     pause_tooltip:
       en-US: Pause the goal (/goal pause)
     clear_tooltip:
-      en-US: Clear the goal (/goal off)
+      en-US: Stop the goal (/goal off)
+    clear_confirm_title:
+      en-US: Stop this goal?
+    clear_confirm_detail:
+      en-US: Goal work will stop and the goal will be cleared. The conversation history will stay in the chat.
+    clear_confirm_action:
+      en-US: Stop goal
+    cancel:
+      en-US: Cancel
     collapse_tooltip:
       en-US: Collapse the card
     verified_count:
@@ -226,12 +234,18 @@ sidebar_spaces:
       en-US: Goal
     status_working:
       en-US: working
+    status_starting:
+      en-US: starting
     status_round:
       en-US: round %{n} · %{verb}
     status_checking:
       en-US: checking
     status_queued:
-      en-US: after your queue
+      en-US: queued
+    status_stopping:
+      en-US: stopping
+    status_unavailable:
+      en-US: Waiting for goal status
     status_awaiting:
       en-US: waiting for you
     status_paused:

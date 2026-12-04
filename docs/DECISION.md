@@ -29,7 +29,7 @@ in the same commit.
 | [prompts-skills](subsystems/prompts-skills.md) | [skills-referenced-in-place-from-standard-roots](#skills-referenced-in-place-from-standard-roots) · [metadata-only-skill-advertising](#metadata-only-skill-advertising) · [skill-invocation-is-an-inline-mention](#skill-invocation-is-an-inline-mention) · [skill-listing-scales-with-context-window](#skill-listing-scales-with-context-window) |
 | [permission-gate](subsystems/permission-gate.md) | [permission-modes-gate-mutations-no-os-sandbox](#permission-modes-gate-mutations-no-os-sandbox) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
 | [modes](subsystems/modes.md) | [plan-mode-is-an-independent-approval-checkpoint](#plan-mode-is-an-independent-approval-checkpoint) · [model-setup-applies-stored-proposals](#model-setup-applies-stored-proposals) · [model-setup-scoped-chat-agent-never-applies](#model-setup-scoped-chat-agent-never-applies) · [api-keys-collected-through-key-requests](#api-keys-collected-through-key-requests) · [provider-mode-is-a-chat-mode](#provider-mode-is-a-chat-mode) |
-| [goals-routines](subsystems/goals-routines.md) | [routines-fire-in-process-and-coalesce-missed-fires](#routines-fire-in-process-and-coalesce-missed-fires) · [agent-schedules-routines-through-a-tool](#agent-schedules-routines-through-a-tool) · [goal-mode-verified-loop-at-turn-settle](#goal-mode-verified-loop-at-turn-settle) · [goal-card-drops-the-steps-checklist](#goal-card-drops-the-steps-checklist) |
+| [goals-routines](subsystems/goals-routines.md) | [routines-fire-in-process-and-coalesce-missed-fires](#routines-fire-in-process-and-coalesce-missed-fires) · [agent-schedules-routines-through-a-tool](#agent-schedules-routines-through-a-tool) · [goal-mode-verified-loop-at-turn-settle](#goal-mode-verified-loop-at-turn-settle) · [goal-card-drops-the-steps-checklist](#goal-card-drops-the-steps-checklist) · [goal-state-and-work-share-the-queue-journal](#goal-state-and-work-share-the-queue-journal) |
 | [conversation-policy](subsystems/conversation-policy.md) | [attended-sends-run-through-a-paused-queue](#attended-sends-run-through-a-paused-queue) · [steer-starts-a-new-turn](#steer-starts-a-new-turn) · [last-message-edit-restarts-a-turn](#last-message-edit-restarts-a-turn) · [compaction-is-not-a-turn](#compaction-is-not-a-turn) · [automatic-titles-run-outside-pi-hooks](#automatic-titles-run-outside-pi-hooks) · [ask-user-is-a-question-card](#ask-user-is-a-question-card) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [rewind-confirmation-is-bound-and-recovery-is-fenced](#rewind-confirmation-is-bound-and-recovery-is-fenced) |
 | [terminals](subsystems/terminals.md) | [terminals-belong-to-chats-and-end-with-the-app](#terminals-belong-to-chats-and-end-with-the-app) |
 | [background-processes](subsystems/background-processes.md) | [background-processes-are-chat-owned](#background-processes-are-chat-owned) · [workflow-runs-ride-the-background-list](#workflow-runs-ride-the-background-list) |
@@ -515,6 +515,8 @@ developer's environment (`PI_TEST_LIVE` opts in — a deliberate deviation
 from upstream's skipIf).
 
 ## goal-mode-verified-loop-at-turn-settle
+
+The registry storage and implicit Turn association were superseded by [goal-state-and-work-share-the-queue-journal](#goal-state-and-work-share-the-queue-journal).
 
 `bd5e9ae`, amended `179cbca`. The verifier runs inside the settled Turn's
 driver iteration, judged from evidence (tool calls, results, the frozen
@@ -1358,3 +1360,23 @@ changes queue semantics); a decorative button that waits for the original
 deadline; and a chat-scoped persistent wake flag or attempt number (a late
 click could skip a later backoff after the advertised one had already ended).
 A strong per-chat token was rejected for the same stale-click reason.
+
+## goal-state-and-work-share-the-queue-journal
+
+Chat Controls requires creation, pause/resume, and stop/restart to agree
+about which objective each Turn belongs to. `queues/<chatId>.json` now commits
+the goal and its work together. The queue's optional goal record supersedes
+the registry field at boot and carries a record even after Clear, so a stale
+registry copy cannot restore an objective. Each newly started or resumed
+objective gets a fresh generation. Generated work persists that identity
+through admission, and a verifier can apply a verdict only to its own Active
+generation. Pause and Clear journal the stop before signalling cancellation.
+In-place objective editing is rejected: Stop followed by a new Composer
+`/goal` keeps one atomic creation path.
+
+Considered keeping the goal in `chats.json` and compensating if the queue
+write failed. A crash or concurrent admission between the writes could
+expose Active without its first Run or admit work for an objective whose
+generation had already been retired. One queue journal replacement makes
+either complete version recoverable and keeps `WatchChats` as the UI
+projection.

@@ -203,15 +203,23 @@ sidebar_spaces:
     resume_failed:
       zh-CN: 恢复目标失败：%{error}
     goal_cleared:
-      zh-CN: 已清除目标
+      zh-CN: 目标已停止
     clear_failed:
-      zh-CN: 清除目标失败：%{error}
+      zh-CN: 停止目标失败：%{error}
     resume_tooltip:
       zh-CN: 恢复目标（/goal resume）
     pause_tooltip:
       zh-CN: 暂停目标（/goal pause）
     clear_tooltip:
-      zh-CN: 清除目标（/goal off）
+      zh-CN: 停止目标（/goal off）
+    clear_confirm_title:
+      zh-CN: 确定要停止目标吗？
+    clear_confirm_detail:
+      zh-CN: 目标工作将停止并清除目标，聊天记录会保留。
+    clear_confirm_action:
+      zh-CN: 停止目标
+    cancel:
+      zh-CN: 取消
     collapse_tooltip:
       zh-CN: 折叠卡片
     verified_count:
@@ -226,12 +234,18 @@ sidebar_spaces:
       zh-CN: 目标
     status_working:
       zh-CN: 进行中
+    status_starting:
+      zh-CN: 正在开始
     status_round:
       zh-CN: 第 %{n} 轮 · %{verb}
     status_checking:
       zh-CN: 验证中
     status_queued:
-      zh-CN: 排在队列任务之后
+      zh-CN: 已排队
+    status_stopping:
+      zh-CN: 正在停止
+    status_unavailable:
+      zh-CN: 等待目标状态
     status_awaiting:
       zh-CN: 等待你的回复
     status_paused:

@@ -489,6 +489,7 @@ impl EngineService {
             return Err(RpcError::Failed("chat was deleted".into()));
         }
         crate::tools::ask_user::dismiss_question(&chat, card_id).map_err(RpcError::Failed)?;
+        crate::goal::after_question_dismissed(self, &chat);
         // A run waiting on the dismissed question is done.
         self.routines
             .move_run(chat_id, RunOutcome::Waiting, RunOutcome::Succeeded);

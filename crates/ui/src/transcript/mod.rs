@@ -3019,6 +3019,105 @@ mod tests {
         );
     }
 
+    /// Only an ordinary latest user message offers the generic edit. The
+    /// opening Goal Run keeps its objective immutable even after admission.
+    #[gpui::test]
+    fn latest_message_edit_hides_the_first_goal_run(cx: &mut gpui::TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        use gpui::AppContext as _;
+        cx.update(|cx| cx.set_global(crate::theme::Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let (transcript, cx) = cx.add_window_view(|_, cx| Transcript::new(state.clone(), cx));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&transcript, move |_, event: &TranscriptEvent, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+        });
+        let user_entry = |text: String| SessionMessageEntry {
+            id: "m-1".into(),
+            role: holt_doc::MessageRole::User,
+            parts: vec![holt_doc::MessagePart::Text {
+                id: "t0".into(),
+                text,
+            }],
+            created_at: 0,
+            device_id: "dev".into(),
+            status: None,
+            continuation_of: None,
+        };
+
+        state.update(cx, |s, cx| {
+            s.selected_chat = Some("chat-1".into());
+            s.transcript = vec![user_entry("ordinary prompt".into())];
+            s.transcript_replayed = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let lane = cx.debug_bounds("meta-strip-m-1").expect("user strip lane");
+        cx.simulate_mouse_move(lane.center(), None, Default::default());
+        cx.run_until_parked();
+        let edit = cx
+            .debug_bounds("edit-message-m-1")
+            .expect("an ordinary latest message is editable");
+        cx.simulate_click(edit.center(), Default::default());
+        assert!(
+            matches!(
+                events.borrow().as_slice(),
+                [TranscriptEvent::EditLastMessage { chat_id, message_id, text }]
+                    if chat_id == "chat-1" && message_id == "m-1" && text == "ordinary prompt"
+            ),
+            "{:?}",
+            events.borrow()
+        );
+
+        state.update(cx, |s, cx| {
+            s.chats = vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "chat-1", "deviceId": "dev", "archived": false,
+                    "cwd": "/tmp", "createdAt": "2026-10-10T00:00:00Z",
+                    "goal": {
+                        "text": "original objective", "status": "active", "iteration": 0,
+                        "generation": "goal-generation", "noProgress": 0, "evalFailures": 0,
+                        "startedAt": "2026-10-10T00:00:00Z"
+                    }
+                }))
+                .unwrap(),
+            ];
+            s.message_queue = Some(holt_proto::MessageQueue {
+                active_message_id: Some("m-1".into()),
+                goal_activity: Some(holt_proto::GoalActivity {
+                    generation: Some("goal-generation".into()),
+                    phase: holt_proto::GoalActivityPhase::Working,
+                }),
+                ..Default::default()
+            });
+            s.transcript = vec![user_entry(crate::goal::with_goal_block(
+                "original objective",
+            ))];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("edit-message-m-1").is_none(),
+            "the admitted opening Goal Run has no generic Edit entry"
+        );
+
+        state.update(cx, |s, cx| {
+            s.chats.clear();
+            s.message_queue = None;
+            s.transcript = vec![user_entry("ordinary again".into())];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("edit-message-m-1").is_some(),
+            "hiding a Goal opening does not disable ordinary edits"
+        );
+    }
+
     /// A user row's rewind affordance (ADR-rewind-to-a-message-is-all-or-nothing):
     /// hovering the row reveals it in the metadata strip, it emits the
     /// rewind event with the row's raw text (the composer refill source),

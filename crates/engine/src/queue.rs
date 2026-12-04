@@ -13,7 +13,8 @@ use std::{
 use futures::FutureExt as _;
 use holt_doc::MessagePart;
 use holt_proto::{
-    MessageQueue, PendingKind, PendingMessage, RunOutcome, RunRequest, SessionStatus,
+    ChatGoalState, GOAL_BLOCK_HEADER, GoalActivity, GoalActivityPhase, GoalStatus, MessageQueue,
+    PendingKind, PendingMessage, RunOutcome, RunRequest, SessionStatus,
 };
 use holt_rpc::{RpcError, turns::TurnTerminalEvent};
 use serde::{Deserialize, Serialize};
@@ -85,6 +86,41 @@ struct Record {
     /// priority, consumed by `start`, and never set for a redelivered id.
     #[serde(default)]
     attended_grant: Option<String>,
+    /// Goal and its queue work cross the same replacement boundary. An
+    /// empty goal inside this record is a tombstone for the old chat row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    goal: Option<GoalRecord>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct GoalRecord {
+    pub state: Option<ChatGoalState>,
+    /// A chat can have a Goal before its first Turn captures a ChatConfig.
+    /// The start request's settings seed a later Resume in that case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_seed: Option<RunRequest>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub creation_ids: HashSet<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GoalQueueChange {
+    Keep,
+    Replace,
+    Stop,
+}
+
+struct DriverActivity {
+    message_id: String,
+    generation: Option<String>,
+    phase: Option<GoalActivityPhase>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitKind {
+    Queue,
+    Rewind,
+    Goal,
 }
 
 impl Record {
@@ -95,6 +131,21 @@ impl Record {
         if self.pending.is_empty() {
             self.paused = false;
             self.priority_only = false;
+            self.attended_grant = None;
+        }
+    }
+
+    fn sweep_goal_work(&mut self, keep: impl Fn(&PendingMessage) -> bool) {
+        self.pending
+            .retain(|item| !item.goal_continuation || keep(item));
+        let pending = &self.pending;
+        self.priority
+            .retain(|id| pending.iter().any(|item| &item.message_id == id));
+        if self
+            .attended_grant
+            .as_ref()
+            .is_some_and(|id| !pending.iter().any(|item| &item.message_id == id))
+        {
             self.attended_grant = None;
         }
     }
@@ -111,6 +162,9 @@ pub(crate) struct Queue {
     /// Once the durable record exists, ordinary queue mutations stay fenced
     /// until the whole rewind has finished.
     rewind_blocked: bool,
+    driver_activity: Option<DriverActivity>,
+    goal_wait: Option<GoalActivity>,
+    goal_answer: Option<String>,
     pub tx: watch::Sender<serde_json::Value>,
 }
 
@@ -174,6 +228,9 @@ impl Queue {
                     error: None,
                     rewind_hold: false,
                     rewind_blocked: false,
+                    driver_activity: None,
+                    goal_wait: None,
+                    goal_answer: None,
                     tx,
                 };
                 if let Err(err) = queue.commit(queue.record.clone()) {
@@ -181,6 +238,27 @@ impl Queue {
                 }
                 record = queue.record;
             }
+        }
+        let generation = record
+            .goal
+            .as_ref()
+            .and_then(|goal| goal.state.as_ref())
+            .filter(|goal| goal.status == GoalStatus::Active)
+            .and_then(|goal| goal.generation.as_deref())
+            .map(str::to_owned);
+        record.sweep_goal_work(|item| generation.is_some() && item.goal_generation == generation);
+        for item in &mut record.pending {
+            if item.goal_generation != generation {
+                item.goal_generation = None;
+            }
+        }
+        if let Some(started) = &mut record.started
+            && (started.message.goal_continuation || started.message.goal_generation.is_some())
+            && (generation.is_none() || started.message.goal_generation != generation)
+        {
+            // Keep the restart journal for normal transcript/history repair,
+            // while fencing its obsolete Turn from relaunch.
+            started.stopped = true;
         }
         record.paused |= !record.pending.is_empty() || record.started.is_some() || error.is_some();
         if record.started.is_none() && error.is_none() {
@@ -196,6 +274,9 @@ impl Queue {
             error,
             rewind_hold: false,
             rewind_blocked: false,
+            driver_activity: None,
+            goal_wait: None,
+            goal_answer: None,
             tx,
         };
         queue.publish();
@@ -232,6 +313,12 @@ impl Queue {
         }
         let mut next = self.record.clone();
         next.started = None;
+        if let Some(generation) = self.goal_generation()
+            && !self.pending_goal(generation)
+            && let Some(goal) = next.goal.as_mut().and_then(|record| record.state.as_mut())
+        {
+            goal.status = GoalStatus::Paused;
+        }
         if self.error.is_none() {
             next.clear_pause_when_empty();
         }
@@ -250,7 +337,192 @@ impl Queue {
                 .as_ref()
                 .map(|s| s.message.message_id.clone()),
             error: self.error.clone(),
+            goal_activity: self.goal_activity(),
         }
+    }
+
+    pub(crate) fn goal_record(&self) -> Option<&GoalRecord> {
+        self.record.goal.as_ref()
+    }
+
+    /// A Goal's opening Run keeps its creation identity after admission,
+    /// Clear, and restart. Generic message edits must not rewrite the
+    /// objective's visible prompt independently of the Goal record.
+    pub(crate) fn is_first_goal_run(&self, message_id: &str) -> bool {
+        self.goal_record()
+            .is_some_and(|record| record.creation_ids.contains(message_id))
+            || self
+                .record
+                .pending
+                .iter()
+                .chain(self.record.started.as_ref().map(|started| &started.message))
+                .any(|item| {
+                    item.message_id == message_id
+                        && item.goal_continuation
+                        && item.goal_round.is_none()
+                })
+    }
+
+    pub(crate) fn reconcile_goal(
+        &mut self,
+        legacy: Option<ChatGoalState>,
+    ) -> Option<ChatGoalState> {
+        if self.goal_record().is_none()
+            && let Some(goal) = &legacy
+        {
+            let opening = format!("{}\n\n{GOAL_BLOCK_HEADER}", goal.text);
+            let legacy_first_run = |item: &PendingMessage| {
+                item.request
+                    .prompt
+                    .strip_prefix(&opening)
+                    .is_some_and(|trailer| trailer.is_empty() || trailer.starts_with("\n\n"))
+            };
+            for item in &mut self.record.pending {
+                item.goal_continuation |= legacy_first_run(item);
+            }
+            if let Some(started) = &mut self.record.started
+                && legacy_first_run(&started.message)
+            {
+                started.stopped = true;
+            }
+        }
+        let state = self
+            .goal_record()
+            .map_or(legacy, |record| record.state.clone());
+        let mut goal = state?;
+        if goal.status == GoalStatus::Active {
+            if let Some(generation) = goal.generation.as_deref()
+                && (self.pending_goal(generation) || self.may_resume_goal(generation))
+            {
+                return Some(goal);
+            }
+            goal.status = GoalStatus::Paused;
+        }
+        if goal.generation.is_none() {
+            goal.generation = Some(uuid::Uuid::new_v4().to_string());
+        }
+        if self.goal() != Some(&goal) {
+            let mut record = self.goal_record().cloned().unwrap_or_default();
+            record.state = Some(goal.clone());
+            if let Err(error) = self.commit_goal(record, None, GoalQueueChange::Replace) {
+                tracing::warn!(target: "holt::goal", %error, "could not save reconstructed goal");
+            }
+        }
+        Some(goal)
+    }
+
+    pub(crate) fn pause_goal_after_save_failure(&mut self, error: String) {
+        if let Some(goal) = self
+            .record
+            .goal
+            .as_mut()
+            .and_then(|record| record.state.as_mut())
+        {
+            goal.status = GoalStatus::Paused;
+            goal.generation = Some(uuid::Uuid::new_v4().to_string());
+        }
+        self.record.sweep_goal_work(|_| false);
+        self.record.paused = true;
+        self.error = Some(error);
+        self.publish();
+    }
+
+    pub(crate) fn goal(&self) -> Option<&ChatGoalState> {
+        self.goal_record().and_then(|record| record.state.as_ref())
+    }
+
+    fn goal_generation(&self) -> Option<&str> {
+        self.goal()
+            .filter(|goal| goal.status == GoalStatus::Active)
+            .and_then(|goal| goal.generation.as_deref())
+    }
+
+    pub(crate) fn pending_goal(&self, generation: &str) -> bool {
+        self.record
+            .pending
+            .iter()
+            .any(|item| item.goal_generation.as_deref() == Some(generation))
+    }
+
+    pub(crate) fn goal_waiting(&self) -> bool {
+        self.goal_wait.is_some()
+    }
+
+    fn goal_activity(&self) -> Option<GoalActivity> {
+        if let Some(wait) = &self.goal_wait {
+            return Some(wait.clone());
+        }
+        let goal = self.goal()?;
+        let generation = goal.generation.as_deref()?;
+        let settled = match goal.status {
+            GoalStatus::Paused => Some(GoalActivityPhase::Paused),
+            GoalStatus::Blocked => Some(GoalActivityPhase::Blocked),
+            GoalStatus::Active => None,
+        };
+        let phase = self
+            .driver_activity
+            .as_ref()
+            .and_then(|activity| {
+                (activity.generation.as_deref() == Some(generation))
+                    .then_some(activity.phase)
+                    .flatten()
+            })
+            .filter(|_| settled.is_none())
+            .or(settled)
+            .or_else(|| {
+                self.pending_goal(generation)
+                    .then_some(GoalActivityPhase::Queued)
+            })
+            .or_else(|| {
+                (self.goal_answer.as_deref() == Some(generation))
+                    .then_some(GoalActivityPhase::AwaitingAnswer)
+            })?;
+        Some(GoalActivity {
+            generation: Some(generation.to_owned()),
+            phase,
+        })
+    }
+
+    fn begin_driver(&mut self, message: &PendingMessage, resumed: bool) {
+        self.driver_activity = Some(DriverActivity {
+            message_id: message.message_id.clone(),
+            generation: message.goal_generation.clone(),
+            phase: (!resumed && message.goal_continuation && message.goal_round.is_none())
+                .then_some(GoalActivityPhase::Starting),
+        });
+        self.publish();
+    }
+
+    pub(crate) fn driver_phase(&mut self, message_id: &str, phase: Option<GoalActivityPhase>) {
+        if let Some(activity) = &mut self.driver_activity
+            && activity.message_id == message_id
+        {
+            activity.phase = phase;
+            if phase == Some(GoalActivityPhase::Working) && activity.generation == self.goal_answer
+            {
+                self.goal_answer = None;
+            }
+            self.publish();
+        }
+    }
+
+    pub(crate) fn check_goal(&mut self, message_id: &str) {
+        self.driver_phase(message_id, Some(GoalActivityPhase::Checking));
+    }
+
+    pub(crate) fn await_goal_answer(&mut self, generation: &str) {
+        self.goal_answer = Some(generation.to_string());
+        self.publish();
+    }
+
+    pub(crate) fn is_awaiting_goal_answer(&self, generation: &str) -> bool {
+        self.goal_answer.as_deref() == Some(generation)
+    }
+
+    fn finish_driver(&mut self) {
+        self.driver_activity = None;
+        self.goal_wait = None;
+        self.publish();
     }
 
     /// Whether the queue's automatic execution is switched off.
@@ -284,11 +556,11 @@ impl Queue {
     }
 
     fn commit(&mut self, record: Record) -> Result<(), RpcError> {
-        self.commit_inner(record, false)
+        self.commit_inner(record, CommitKind::Queue)
     }
 
-    fn commit_inner(&mut self, record: Record, rewind_recovery: bool) -> Result<(), RpcError> {
-        if self.unreadable || (self.rewind_blocked && !rewind_recovery) {
+    fn commit_inner(&mut self, record: Record, kind: CommitKind) -> Result<(), RpcError> {
+        if self.unreadable || (self.rewind_blocked && kind != CommitKind::Rewind) {
             return Err(RpcError::Failed(self.error.clone().unwrap_or_else(|| {
                 "A rewind must finish before the queue can change".into()
             })));
@@ -316,6 +588,20 @@ impl Queue {
             result
         };
         if let Err(error) = write() {
+            if kind == CommitKind::Goal {
+                if !renamed {
+                    return Err(RpcError::Failed(format!(
+                        "Could not save the goal: {error}"
+                    )));
+                }
+                // The single record was replaced. Report its actual outcome
+                // even if the OS cannot confirm directory durability. Crash
+                // recovery will read either complete version of the record.
+                tracing::warn!(target: "holt::goal", %error, "could not sync the goal record's directory");
+                self.record = record;
+                self.error = None;
+                return Ok(());
+            }
             // After rename the durable outcome is uncertain. Keep the new
             // identities, but require a successful save before executing.
             if renamed {
@@ -328,6 +614,60 @@ impl Queue {
         }
         self.record = record;
         self.error = None;
+        if kind != CommitKind::Goal {
+            self.publish();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_goal(
+        &mut self,
+        goal: GoalRecord,
+        work: Option<PendingMessage>,
+        change: GoalQueueChange,
+    ) -> Result<(), RpcError> {
+        let new_generation = goal.state.as_ref().and_then(|goal| goal.generation.clone());
+        let mut next = self.record.clone();
+        next.goal = Some(goal);
+        if change != GoalQueueChange::Keep {
+            next.sweep_goal_work(|_| false);
+            for item in &mut next.pending {
+                item.goal_generation = None;
+            }
+        }
+        let wait = match change {
+            GoalQueueChange::Stop if self.driver_activity.is_some() || next.started.is_some() => {
+                next.paused = true;
+                if let Some(started) = &mut next.started {
+                    started.stopped = true;
+                }
+                Some(GoalActivity {
+                    generation: new_generation.clone(),
+                    phase: GoalActivityPhase::Stopping,
+                })
+            }
+            _ => self.goal_wait.as_ref().map(|wait| GoalActivity {
+                generation: new_generation,
+                phase: wait.phase,
+            }),
+        };
+        if let Some(work) = work {
+            if !next.accepted.insert(work.message_id.clone()) {
+                return Err(RpcError::BadParams("messageId was already used".into()));
+            }
+            next.pending.push(work);
+        }
+        if next.started.is_none()
+            && self.error.is_none()
+            && (self.record.pending.len() != next.pending.len() || change == GoalQueueChange::Stop)
+        {
+            next.clear_pause_when_empty();
+        }
+        self.commit_inner(next, CommitKind::Goal)?;
+        self.goal_wait = wait;
+        if change != GoalQueueChange::Keep {
+            self.goal_answer = None;
+        }
         self.publish();
         Ok(())
     }
@@ -349,7 +689,6 @@ impl Queue {
             extra_instructions,
             attended,
             None,
-            None,
         )
     }
 
@@ -370,32 +709,33 @@ impl Queue {
             None,
             None,
             false,
-            None,
             Some(mark),
         )
     }
 
-    /// The goal loop's continuation (ADR-goal-mode-verified-loop-at-turn-settle): an ordinary queued run the
-    /// verifier enqueued, flagged so deleting it pauses the goal and
-    /// `ClearGoal`/pausing sweeps it. Never attended — the loop does not
-    /// grant itself a pass through a paused queue.
-    pub fn enqueue_goal_continuation(
-        &mut self,
+    /// Engine-submitted work, tagged to be swept on replacement. A first
+    /// Run has a visible user bubble, continuations also carry round data.
+    pub(crate) fn goal_work(
         request: RunRequest,
         message_id: String,
-        round: holt_proto::GoalRoundKind,
+        generation: String,
+        round: Option<holt_proto::GoalRoundKind>,
         reason: String,
-    ) -> Result<(), RpcError> {
-        self.enqueue_inner(
-            request,
+    ) -> PendingMessage {
+        PendingMessage {
             message_id,
-            PendingKind::Ordinary,
-            None,
-            None,
-            false,
-            Some((round, reason)),
-            None,
-        )
+            request,
+            kind: PendingKind::Ordinary,
+            skill_name: None,
+            extra_instructions: None,
+            goal_continuation: true,
+            goal_generation: Some(generation),
+            goal_round: round,
+            goal_reason: reason,
+            workflow_result: None,
+            submitted_at: chrono::Utc::now().timestamp_millis(),
+            error: None,
+        }
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -407,7 +747,6 @@ impl Queue {
         skill_name: Option<String>,
         extra_instructions: Option<String>,
         attended: bool,
-        goal_round: Option<(holt_proto::GoalRoundKind, String)>,
         workflow_result: Option<holt_proto::WorkflowResultMark>,
     ) -> Result<(), RpcError> {
         if self.record.accepted.contains(&message_id) {
@@ -425,12 +764,12 @@ impl Queue {
             kind,
             skill_name,
             extra_instructions,
-            goal_continuation: goal_round.is_some(),
-            goal_reason: goal_round
-                .as_ref()
-                .map(|(_, reason)| reason.clone())
-                .unwrap_or_default(),
-            goal_round: goal_round.map(|(round, _)| round),
+            goal_continuation: false,
+            goal_generation: (kind != PendingKind::Compact)
+                .then(|| self.goal_generation().map(str::to_owned))
+                .flatten(),
+            goal_reason: String::new(),
+            goal_round: None,
             workflow_result,
             submitted_at: chrono::Utc::now().timestamp_millis(),
             error: None,
@@ -488,6 +827,7 @@ impl Queue {
             skill_name,
             extra_instructions,
             goal_continuation: false,
+            goal_generation: self.goal_generation().map(str::to_owned),
             goal_round: None,
             goal_reason: String::new(),
             workflow_result: None,
@@ -535,6 +875,11 @@ impl Queue {
         else {
             return Err(self.mutation_refusal(message_id));
         };
+        if self.is_first_goal_run(message_id) {
+            return Err(RpcError::Failed(
+                "stop the goal and submit a new /goal to change its first message".into(),
+            ));
+        }
         match item.kind {
             // Pending Skill items no longer exist (load-time migration,
             // ADR-skill-invocation-is-an-inline-mention); the arm edits the body like an ordinary message.
@@ -555,7 +900,7 @@ impl Queue {
 
     /// Remove a pending item. The others keep their relative order; a started
     /// item is execution's property now and is never removed here.
-    pub fn delete(&mut self, message_id: &str) -> Result<(), RpcError> {
+    pub fn delete(&mut self, message_id: &str) -> Result<bool, RpcError> {
         let mut next = self.record.clone();
         let Some(index) = next
             .pending
@@ -564,7 +909,34 @@ impl Queue {
         else {
             return Err(self.mutation_refusal(message_id));
         };
-        next.pending.remove(index);
+        let removed = next.pending.remove(index);
+        let mut paused_goal = false;
+        if let Some(generation) = self.goal_generation()
+            && removed.goal_generation.as_deref() == Some(generation)
+            && (removed.goal_continuation
+                || (!next
+                    .pending
+                    .iter()
+                    .any(|item| item.goal_generation.as_deref() == Some(generation))
+                    && self
+                        .driver_activity
+                        .as_ref()
+                        .is_none_or(|activity| activity.generation.as_deref() != Some(generation))
+                    && self.goal_answer.as_deref() != Some(generation)))
+        {
+            let goal = next
+                .goal
+                .as_mut()
+                .and_then(|goal| goal.state.as_mut())
+                .expect("active goal");
+            goal.status = GoalStatus::Paused;
+            goal.generation = Some(uuid::Uuid::new_v4().to_string());
+            next.sweep_goal_work(|_| false);
+            for item in &mut next.pending {
+                item.goal_generation = None;
+            }
+            paused_goal = true;
+        }
         next.priority.retain(|id| id != message_id);
         if next.attended_grant.as_deref() == Some(message_id) {
             next.attended_grant = None;
@@ -572,7 +944,14 @@ impl Queue {
         if next.pending.is_empty() && next.started.is_none() && self.error.is_none() {
             next.clear_pause_when_empty();
         }
-        self.commit(next)
+        if paused_goal {
+            self.commit_inner(next, CommitKind::Goal)?;
+            self.goal_answer = None;
+            self.publish();
+        } else {
+            self.commit(next)?;
+        }
+        Ok(paused_goal)
     }
 
     /// Remove every pending item at once — the rewind confirm's sweep:
@@ -586,10 +965,17 @@ impl Queue {
         next.pending.clear();
         next.priority.clear();
         next.attended_grant = None;
+        if let Some(goal) = next.goal.as_mut().and_then(|record| record.state.as_mut()) {
+            if goal.status == GoalStatus::Active {
+                goal.status = GoalStatus::Paused;
+                goal.generation = Some(uuid::Uuid::new_v4().to_string());
+            }
+            goal.objective_stated_at = None;
+        }
         if next.pending.is_empty() && next.started.is_none() && self.error.is_none() {
             next.clear_pause_when_empty();
         }
-        self.commit_inner(next, true)
+        self.commit_inner(next, CommitKind::Rewind)
     }
 
     pub(crate) fn hold_for_rewind(&mut self) {
@@ -636,75 +1022,17 @@ impl Queue {
         self.clear_pending_for_rewind()
     }
 
-    /// Whether a pending row is the goal loop's continuation (ADR-goal-mode-verified-loop-at-turn-settle) —
-    /// the RPC layer checks before `delete`, since deleting one pauses the
-    /// goal.
-    pub fn is_goal_continuation(&self, message_id: &str) -> bool {
-        self.record
-            .pending
-            .iter()
-            .any(|item| item.message_id == message_id && item.goal_continuation)
-    }
-
-    /// Whether any goal continuation is queued or running — the restart
-    /// reconciliation's "the loop still has its next step" test.
-    pub fn has_goal_continuation(&self) -> bool {
-        self.record
-            .pending
-            .iter()
-            .any(|item| item.goal_continuation)
-            || self
-                .record
-                .started
-                .as_ref()
-                .is_some_and(|started| started.message.goal_continuation)
-    }
-
     /// Whether the started Turn is one a restart resumes (the load-time
     /// decision also needs its History, so this is the queue's half of it):
     /// not stopped by the user, not a Compaction, under the resume limit
     /// (ADR-turns-resume-from-an-intent-journal).
-    pub(crate) fn may_resume(&self) -> bool {
+    fn may_resume_goal(&self, generation: &str) -> bool {
         self.record.started.as_ref().is_some_and(|started| {
             !started.stopped
                 && started.resumes < RESUME_LIMIT
                 && started.message.kind != PendingKind::Compact
+                && started.message.goal_generation.as_deref() == Some(generation)
         })
-    }
-
-    /// Drop every pending goal continuation (`ClearGoal`/pausing sweeps the
-    /// loop's queued steps so "off" never leaves a last Turn to run). A
-    /// started continuation is execution's property and stays — its settle
-    /// finds the goal gone and evaluates nothing.
-    pub fn sweep_goal_continuations(&mut self) -> Result<(), RpcError> {
-        if !self
-            .record
-            .pending
-            .iter()
-            .any(|item| item.goal_continuation)
-        {
-            return Ok(());
-        }
-        let mut next = self.record.clone();
-        next.pending.retain(|item| !item.goal_continuation);
-        let pending_ids: Vec<&str> = next
-            .pending
-            .iter()
-            .map(|item| item.message_id.as_str())
-            .collect();
-        next.priority
-            .retain(|id| pending_ids.contains(&id.as_str()));
-        if next
-            .attended_grant
-            .as_deref()
-            .is_some_and(|grant| !pending_ids.contains(&grant))
-        {
-            next.attended_grant = None;
-        }
-        if next.pending.is_empty() && next.started.is_none() && self.error.is_none() {
-            next.clear_pause_when_empty();
-        }
-        self.commit(next)
     }
 
     pub fn pause(&mut self, paused: bool) -> Result<(), RpcError> {
@@ -948,6 +1276,7 @@ impl EngineService {
                 continue;
             }
             let chat = self.runtime.chat(&chat_id);
+            crate::goal::refresh_projection(self, &chat);
             if chat.resume.load(Ordering::Acquire) {
                 self.kick_queue(chat);
             }
@@ -1155,7 +1484,7 @@ impl EngineService {
             loop {
                 let _execution = worker_chat.execution.lock().await;
                 let (message, cancel, picked_id, resume) = {
-                    let queue = worker_chat.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut queue = worker_chat.queue.lock().unwrap_or_else(|e| e.into_inner());
                     // A Turn a restart cut off runs first, past the
                     // load-time pause that holds everything queued behind
                     // it (ADR-turns-resume-from-an-intent-journal).
@@ -1178,9 +1507,16 @@ impl EngineService {
                     let cancel = CancellationToken::new();
                     *worker_chat.cancel.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some(cancel.clone());
+                    queue.begin_driver(&message, resume);
                     let picked_id = message.message_id.clone();
                     (message, cancel, picked_id, resume)
                 };
+                // The opening Goal's Starting phase is pre-admission, not a
+                // same-tick value that Working may supersede before a watch
+                // can observe it. Yield before admission can checkpoint it.
+                if !resume && message.goal_continuation && message.goal_round.is_none() {
+                    tokio::task::yield_now().await;
+                }
                 // One persist failure fences only the Turn that hit it:
                 // every attempt starts clean, and its own admission write
                 // re-establishes the fence if storage is still untrusted.
@@ -1199,6 +1535,7 @@ impl EngineService {
                 ));
                 worker_chat.track_task(&heartbeat);
                 let picked = picked_id.clone();
+                let goal_generation = message.goal_generation.clone();
                 // A panic anywhere in one iteration must not weld the chat
                 // shut: the spawned driver task would die silently,
                 // `driver_running` would never reset, and every later Stop
@@ -1338,13 +1675,26 @@ impl EngineService {
                             }
                             // Stop already changed the pause state. A subsequent
                             // Continue must survive the canceled Turn's cleanup.
-                            Some(queue.finish(
+                            let finished = queue.finish(
                                 (success || cancel.is_cancelled()) && persistence_error.is_none(),
                                 // This attempt's own failure is the settle's
                                 // cause; a persist error from this same Turn
                                 // is the fallback, never a stale stand-in.
                                 error.or(persistence_error.clone()),
-                            ))
+                            );
+                            if finished.is_ok()
+                                && persistence_error.is_none()
+                                && matches!(goal_turn, Some(crate::goal::SettledTurn::Succeeded))
+                                && let Some(generation) = goal_generation.as_deref()
+                            {
+                                crate::goal::prepare_verifier(
+                                    &worker_chat,
+                                    &mut queue,
+                                    generation,
+                                    &picked_id,
+                                );
+                            }
+                            Some(finished)
                         } else {
                             None
                         }
@@ -1472,13 +1822,20 @@ impl EngineService {
                     // The goal loop (ADR-goal-mode-verified-loop-at-turn-settle): after the settled card's frame
                     // grace, still inside the iteration, so a continuation can
                     // never race the next admission and the verdict's Notice
-                    // never overtakes the Turn's own card. Bounded and not
-                    // user-interruptible (the Turn's cancel token is already
-                    // cleared); `catch_unwind` below covers a panic.
-                    if let Some(goal_turn) = goal_turn {
+                    // never overtakes the Turn's own card. Bounded and
+                    // interruptible through the Goal controls after the
+                    // Turn's token is cleared. `catch_unwind` covers a panic.
+                    if let Some(mut goal_turn) = goal_turn {
+                        if settled.as_ref().is_none_or(Result::is_err)
+                            || persistence_error.is_some()
+                        {
+                            goal_turn = crate::goal::SettledTurn::Failed;
+                        }
                         crate::goal::after_turn_settled(
                             &service,
                             &worker_chat,
+                            goal_generation.as_deref(),
+                            &picked,
                             goal_turn,
                             goal_change_set.as_ref(),
                         )
@@ -1487,9 +1844,9 @@ impl EngineService {
                         crate::goal::after_admission_failure(
                             &service,
                             &worker_chat,
+                            goal_generation.as_deref(),
                             &admission_error,
-                        )
-                        .await;
+                        );
                     }
                 });
                 if let Err(payload) = iteration.catch_unwind().await {
@@ -1538,11 +1895,20 @@ impl EngineService {
                     crate::goal::after_turn_settled(
                         &service,
                         &worker_chat,
+                        goal_generation.as_deref(),
+                        &picked,
                         crate::goal::SettledTurn::Failed,
                         None,
                     )
                     .await;
                 }
+                let mut queue = worker_chat.queue.lock().unwrap_or_else(|e| e.into_inner());
+                worker_chat
+                    .goal_check_cancel
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                queue.finish_driver();
             }
         });
         chat.track_task(&task);

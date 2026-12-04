@@ -347,6 +347,9 @@ pub struct PendingMessage {
     /// mode decode with `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub goal_continuation: bool,
+    /// A Goal Run or an answer accepted while that generation is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_generation: Option<String>,
     /// What queued a goal continuation (ADR-goal-mode-verified-loop-at-turn-settle): the transcript entry and
     /// the queue row draw the loop row from it — never by parsing the
     /// prompt. `None` on every other row and on continuations queued before
@@ -417,6 +420,8 @@ pub struct MessageQueue {
     pub paused: bool,
     pub active_message_id: Option<String>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_activity: Option<crate::GoalActivity>,
 }
 
 /// One `WatchChatUsage` frame: the chat's whole-ledger token totals plus the

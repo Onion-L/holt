@@ -743,7 +743,15 @@ impl Transcript {
         let copied_message = self.copied_message.as_ref() == Some(&row.entry_id);
         let copy_text = row.copy_text.clone();
         let copy_entry_id = row.entry_id.clone();
+        let first_goal_run = matches!(
+            &row.kind,
+            RowKind::User {
+                directive_chip: Some(DirectiveChip::Goal),
+                ..
+            }
+        );
         let edit_text = if is_user_row
+            && !first_goal_run
             && self.chat_id.is_some()
             && self.doc_override.is_none()
             && self
@@ -833,8 +841,10 @@ impl Transcript {
                     let entry_id = edit_entry_id.clone();
                     let chat_id = edit_chat_id.clone();
                     let fade_key = format!("edit-message-hover-{entry_id}");
+                    let debug_selector = format!("edit-message-{entry_id}");
                     div()
                         .id(SharedString::from(format!("edit-message-{entry_id}")))
+                        .debug_selector(move || debug_selector.clone())
                         .size(px(20.0))
                         .flex()
                         .items_center()

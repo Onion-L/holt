@@ -392,6 +392,10 @@ pub enum GoalStatus {
 #[serde(rename_all = "camelCase")]
 pub struct ChatGoalState {
     pub text: String,
+    /// Identity shared with the queue checkpoint and verifier. Legacy goals
+    /// without an identity open paused and acquire one on the next action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
     /// The verifier-given short name the card shows instead of the raw
     /// objective. `None` until the first verifier pass names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -413,13 +417,38 @@ pub struct ChatGoalState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reason: Option<String>,
     /// When a continuation last spelled the objective out verbatim in the
-    /// History (epoch millis). `None` until the first one does — SetGoal can
-    /// ride any send, so the arming message is not assumed to carry it. A
+    /// History (epoch millis). `None` until the first objective prompt is queued. A
     /// compaction summary newer than this may have folded the objective
     /// away, so the next continuation restates it in full; otherwise
     /// continuations point back at it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub objective_stated_at: Option<i64>,
+}
+
+/// Marker appended to the first goal prompt and rendered as a transcript directive.
+pub const GOAL_BLOCK_HEADER: &str =
+    "Goal armed: this objective drives a verified loop; each settled Turn is judged against it.";
+
+/// Live engine work for a goal. The queue watch carries this independently
+/// of the durable goal row so the UI can follow an in-flight clear.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalActivity {
+    pub generation: Option<String>,
+    pub phase: GoalActivityPhase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GoalActivityPhase {
+    Starting,
+    Queued,
+    Working,
+    Checking,
+    Stopping,
+    AwaitingAnswer,
+    Paused,
+    Blocked,
 }
 
 /// One step of the goal's verifier-maintained plan (ADR-goal-mode-verified-loop-at-turn-settle).

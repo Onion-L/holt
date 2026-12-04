@@ -216,7 +216,7 @@ pub struct Composer {
     _input_events: Subscription,
 }
 
-/// A send whose QueueCommand reply never arrived or failed: the frozen
+/// A send whose reply never arrived or failed: the frozen
 /// payload for the retry, with the managed image references it carries —
 /// tracked structurally (never by scanning draft or payload text) so a
 /// staged image outlives its chip until the retry resolves.
@@ -225,7 +225,8 @@ pub(crate) struct FailedSubmission {
     /// The composer text at send time — the retry fires when the draft
     /// still matches it verbatim.
     pub(crate) text: String,
-    /// The frozen QueueCommand params, retried verbatim.
+    /// The original send method and parameters, retried verbatim.
+    pub(crate) method: &'static str,
     pub(crate) params: serde_json::Value,
     /// The managed image references riding the payload; the release gate
     /// in `staging` holds their files until the retry resolves.
@@ -720,7 +721,8 @@ impl Composer {
         if self.wizard.is_none() && self.approval_bar.is_none() {
             let idle = match crate::goal::loop_phase(self.state.read(cx)) {
                 Some(
-                    crate::goal::LoopPhase::Working
+                    crate::goal::LoopPhase::Starting
+                    | crate::goal::LoopPhase::Working
                     | crate::goal::LoopPhase::Checking
                     | crate::goal::LoopPhase::Queued,
                 ) => t!("composer_input.placeholder.goal"),

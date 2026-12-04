@@ -295,15 +295,12 @@ pub mod methods {
     pub const ENTER_PLAN_MODE: &str = "EnterPlanMode";
     pub const EXIT_PLAN_MODE: &str = "ExitPlanMode";
     pub const GET_PLAN_MODE: &str = "GetPlanMode";
-    /// Goal mode (ADR-goal-mode-verified-loop-at-turn-settle). `SetGoal` takes `{chatId, text}` — a
-    /// non-empty objective of at most 4000 chars — and (re)arms the chat's
-    /// goal loop; it rejects a planning, provider-mode, or routine-run
-    /// chat. `ClearGoal` (`{chatId}`) drops the objective and sweeps queued
-    /// continuations; `SetGoalPaused` (`{chatId, paused}`) stops the loop
-    /// while keeping it, and resuming enqueues a continuation when the chat
-    /// is idle. All three reply the chat's `holt_proto::Chat` row (the goal
-    /// state rides `WatchChats`); all are idempotent.
-    pub const SET_GOAL: &str = "SetGoal";
+    /// Goal mode (ADR-goal-mode-verified-loop-at-turn-settle). `CreateGoal` takes
+    /// `{chatId, text, messageId?, request?}` and atomically commits an Active
+    /// objective and its first Run. `ClearGoal` stops and clears that objective;
+    /// `SetGoalPaused` pauses it or enqueues a new Resume generation. Lifecycle
+    /// actions accept `expectedGeneration` to reject stale clicks.
+    pub const CREATE_GOAL: &str = "CreateGoal";
     pub const CLEAR_GOAL: &str = "ClearGoal";
     pub const SET_GOAL_PAUSED: &str = "SetGoalPaused";
     /// Stop a background workflow run (ADR-workflows-run-scripts-in-the-background-and-report-by-continuation):
@@ -630,6 +627,8 @@ pub enum RpcErrorCode {
     /// A stored model proposal whose touched providers moved before the
     /// Write button executed (ADR-model-setup-applies-stored-proposals's staleness gate).
     ProposalStale,
+    /// Starting or resuming a goal requires an explicitly continued queue.
+    QueuePaused,
 }
 
 impl RpcErrorCode {
@@ -638,6 +637,7 @@ impl RpcErrorCode {
             RpcErrorCode::UnknownMethod => "unknownMethod",
             RpcErrorCode::NoTurnRecorded => "noTurnRecorded",
             RpcErrorCode::ProposalStale => "proposalStale",
+            RpcErrorCode::QueuePaused => "queuePaused",
         }
     }
 
@@ -647,6 +647,7 @@ impl RpcErrorCode {
             "unknownMethod" => Some(RpcErrorCode::UnknownMethod),
             "noTurnRecorded" => Some(RpcErrorCode::NoTurnRecorded),
             "proposalStale" => Some(RpcErrorCode::ProposalStale),
+            "queuePaused" => Some(RpcErrorCode::QueuePaused),
             _ => None,
         }
     }
