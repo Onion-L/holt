@@ -220,6 +220,7 @@ async fn goal_queued_behind_an_ordinary_turn_only_verifies_its_own_turn() {
     common::wait_for_requests(&provider, 3).await;
     let checking = queue_snapshot(&engine, CHAT).await;
     assert_eq!(goal_phase(&checking), "checking", "{checking}");
+    assert!(checking["activeMessageId"].is_null(), "{checking}");
     let requests = provider.requests();
     assert_eq!(requests[2].tools, 0);
     assert!(common::summarize(&requests[2].messages)[0].contains("finish the migration"));

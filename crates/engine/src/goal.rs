@@ -17,8 +17,8 @@ use std::sync::Arc;
 use chrono::Utc;
 use holt_core::agent::types::AgentMessage;
 use holt_proto::{
-    Chat, ChatGoalState, GOAL_BLOCK_HEADER, GoalEvent, GoalRoundKind, GoalStatus, GoalStep,
-    PendingMessage, RunRequest, TurnChangeSet,
+    Chat, ChatGoalState, GOAL_BLOCK_HEADER, GoalActivityPhase, GoalEvent, GoalRoundKind,
+    GoalStatus, GoalStep, PendingMessage, RunRequest, TurnChangeSet,
 };
 use holt_rpc::{RpcError, RpcErrorCode, RpcReply};
 use serde::Deserialize;
@@ -1097,6 +1097,44 @@ fn end_failed_turn(
     }
 }
 
+/// Compute the activity carried by the queue's settlement frame. A real,
+/// durable success may enter the verifier; every other Goal outcome stops
+/// before the existing pause/clear reconciliation runs.
+pub(crate) fn settlement_phase(
+    chat: &ChatRuntime,
+    queue: &Queue,
+    generation: &str,
+    outcome: Option<&SettledTurn>,
+    finish_success: bool,
+) -> Option<GoalActivityPhase> {
+    if finish_success && matches!(outcome, Some(SettledTurn::Succeeded)) {
+        successful_turn_phase(chat, queue, generation)
+    } else {
+        Some(GoalActivityPhase::Stopping)
+    }
+}
+
+/// The activity a successful Turn must carry before its queue settlement
+/// becomes visible. Pending work and questions take precedence over a new
+/// verifier pass.
+fn successful_turn_phase(
+    chat: &ChatRuntime,
+    queue: &Queue,
+    generation: &str,
+) -> Option<GoalActivityPhase> {
+    current_goal(queue, generation)?;
+    if chat.is_removed() {
+        return None;
+    }
+    if crate::tools::ask_user::has_pending_question(chat) {
+        Some(GoalActivityPhase::AwaitingAnswer)
+    } else if queue.pending_goal(generation) {
+        Some(GoalActivityPhase::Queued)
+    } else {
+        Some(GoalActivityPhase::Checking)
+    }
+}
+
 /// Register the verifier while the driver owns the queue's settle. The
 /// verifier may first wait for the final change-set frame, but already
 /// carries its generation and cancellation token during that wait.
@@ -1107,17 +1145,18 @@ pub(crate) fn prepare_verifier(
     message_id: &str,
 ) -> Option<(ChatGoalState, CancellationToken)> {
     let goal = current_goal(queue, generation)?.clone();
-    if chat.is_removed() {
-        return None;
-    }
-    if crate::tools::ask_user::has_pending_question(chat) {
-        queue.await_goal_answer(generation);
-        queue.driver_phase(message_id, None);
-        return None;
-    }
-    if queue.pending_goal(generation) {
-        queue.driver_phase(message_id, None);
-        return None;
+    match successful_turn_phase(chat, queue, generation)? {
+        GoalActivityPhase::AwaitingAnswer => {
+            queue.await_goal_answer(generation);
+            queue.driver_phase(message_id, None);
+            return None;
+        }
+        GoalActivityPhase::Queued => {
+            queue.driver_phase(message_id, None);
+            return None;
+        }
+        GoalActivityPhase::Checking => {}
+        _ => return None,
     }
     let token = chat
         .goal_check_cancel

@@ -1098,7 +1098,9 @@ fn split_pending_prompt(
 }
 
 fn first_goal_run(item: &holt_proto::PendingMessage) -> bool {
-    item.goal_generation.is_some() && item.goal_round.is_none()
+    // Ordinary work inherits the active goal's generation; only the
+    // engine-marked continuation with no round is the opening Goal Run.
+    item.goal_continuation && item.goal_generation.is_some() && item.goal_round.is_none()
 }
 
 #[cfg(test)]
@@ -1253,6 +1255,56 @@ mod tests {
             ..Default::default()
         };
         assert!(queue_resume_visible(&parked));
+    }
+
+    #[gpui::test]
+    fn an_ordinary_pending_message_with_a_goal_generation_stays_editable(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let composer = cx.new(|cx| Composer::new(state.clone(), cx));
+        state.update(cx, |state, _| {
+            state.message_queue = Some(
+                serde_json::from_value(serde_json::json!({
+                    "pending": [{
+                        "messageId": "ordinary-goal-context", "kind": "ordinary", "submittedAt": 0,
+                        "goalGeneration": "goal-1",
+                        "request": {
+                            "prompt": "ordinary queued message", "provider": "openai",
+                            "model": "openai/gpt-5.4", "cwd": "/tmp"
+                        },
+                    }],
+                    "paused": true
+                }))
+                .unwrap(),
+            );
+        });
+        composer.update(cx, |this, cx| {
+            this.open_queue_edit("ordinary-goal-context", cx)
+        });
+        composer.update(cx, |this, _| assert!(this.queue_edit.is_some()));
+    }
+
+    #[test]
+    fn only_a_goal_continuation_without_a_round_is_the_first_goal_run() {
+        let item = |continuation| {
+            serde_json::from_value(serde_json::json!({
+                "messageId": "m-goal", "kind": "ordinary", "submittedAt": 0,
+                "goalGeneration": "goal-1", "goalContinuation": continuation,
+                "request": {
+                    "prompt": "message", "provider": "openai",
+                    "model": "openai/gpt-5.4", "cwd": "/tmp"
+                },
+            }))
+            .unwrap()
+        };
+        assert!(
+            !first_goal_run(&item(false)),
+            "ordinary work can carry the active goal's generation"
+        );
+        assert!(first_goal_run(&item(true)));
     }
 
     #[test]

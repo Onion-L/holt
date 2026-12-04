@@ -129,7 +129,9 @@ pub fn loop_phase(state: &AppState) -> Option<LoopPhase> {
     }
     let status = goal.map(|goal| goal.status);
     let matches_status = match activity.phase {
-        LoopPhase::Stopping => matches!(status, None | Some(GoalStatus::Paused)),
+        LoopPhase::Stopping => {
+            matches!(status, None | Some(GoalStatus::Active | GoalStatus::Paused))
+        }
         LoopPhase::Paused => status == Some(GoalStatus::Paused),
         LoopPhase::Blocked => status == Some(GoalStatus::Blocked),
         _ => status == Some(GoalStatus::Active),
@@ -195,6 +197,13 @@ mod tests {
             set_activity(&mut state, Some("current"), activity);
             assert_eq!(loop_phase(&state), Some(activity));
         }
+        state.message_queue.as_mut().unwrap().active_message_id = None;
+        set_activity(&mut state, Some("current"), LoopPhase::Stopping);
+        assert_eq!(
+            loop_phase(&state),
+            Some(LoopPhase::Stopping),
+            "a failed Goal is still Active until its pause commits"
+        );
     }
 
     #[test]

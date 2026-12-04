@@ -1218,12 +1218,24 @@ impl Queue {
         result
     }
 
-    /// Settle the active work. The returned Result reports whether the
-    /// completion was durably recorded: the queue/session error behavior on
-    /// a persistence failure is unchanged, but callers publishing downstream
-    /// signals (the Turn terminal event, ADR-turn-completion-is-an-engine-owned-event) must only fire after a
-    /// successful commit.
-    fn finish(&mut self, success: bool, error: Option<String>) -> Result<(), RpcError> {
+    /// Settle the active work. `goal_phase` is applied before the commit so
+    /// the settlement frame never reports an ended Goal Turn as Working.
+    /// The returned Result reports whether the completion was durably
+    /// recorded: the queue/session error behavior on a persistence failure
+    /// is unchanged, but callers publishing downstream signals (the Turn
+    /// terminal event, ADR-turn-completion-is-an-engine-owned-event) must
+    /// only fire after a successful commit.
+    fn finish(
+        &mut self,
+        success: bool,
+        error: Option<String>,
+        goal_phase: Option<GoalActivityPhase>,
+    ) -> Result<(), RpcError> {
+        if let Some(phase) = goal_phase
+            && let Some(activity) = &mut self.driver_activity
+        {
+            activity.phase = Some(phase);
+        }
         let mut next = self.record.clone();
         let was_started = next.started.take().is_some();
         next.paused |= !success || next.priority_only;
@@ -1240,6 +1252,12 @@ impl Queue {
             next.clear_pause_when_empty();
         }
         if let Err(commit_error) = self.commit(next) {
+            if goal_phase.is_some()
+                && let Some(activity) = &mut self.driver_activity
+            {
+                // No verifier can run when settlement itself was not saved.
+                activity.phase = Some(GoalActivityPhase::Stopping);
+            }
             self.record.paused = true;
             self.unreadable |= self.record.started.is_some();
             self.error = Some(commit_error.to_string());
@@ -1673,14 +1691,26 @@ impl EngineService {
                                     .turn_changes
                                     .settle(&worker_chat.chat_id, &picked_id);
                             }
+                            let finish_success =
+                                (success || cancel.is_cancelled()) && persistence_error.is_none();
+                            let goal_phase = goal_generation.as_deref().and_then(|generation| {
+                                crate::goal::settlement_phase(
+                                    &worker_chat,
+                                    &queue,
+                                    generation,
+                                    goal_turn.as_ref(),
+                                    finish_success,
+                                )
+                            });
                             // Stop already changed the pause state. A subsequent
                             // Continue must survive the canceled Turn's cleanup.
                             let finished = queue.finish(
-                                (success || cancel.is_cancelled()) && persistence_error.is_none(),
+                                finish_success,
                                 // This attempt's own failure is the settle's
                                 // cause; a persist error from this same Turn
                                 // is the fallback, never a stale stand-in.
                                 error.or(persistence_error.clone()),
+                                goal_phase,
                             );
                             if finished.is_ok()
                                 && persistence_error.is_none()
@@ -1872,7 +1902,7 @@ impl EngineService {
                             // The panic detail is this attempt's cause — a
                             // persist error from the same Turn must not
                             // stand in for it (issue #16).
-                            let _ = queue.finish(false, Some(format!("internal error: {detail}")));
+                            finish_panicked_turn(&mut queue, goal_generation.as_deref(), &detail);
                         }
                         started
                         // The guard is not `Send`: it drops with the block,
@@ -1913,6 +1943,16 @@ impl EngineService {
         });
         chat.track_task(&task);
     }
+}
+
+/// Settle the panic path through the same frame transition as an ordinary
+/// failed Turn, before the Goal's durable pause is applied.
+fn finish_panicked_turn(queue: &mut Queue, goal_generation: Option<&str>, detail: &str) {
+    let _ = queue.finish(
+        false,
+        Some(format!("internal error: {detail}")),
+        goal_generation.map(|_| GoalActivityPhase::Stopping),
+    );
 }
 
 /// Recover a panic payload's text for the settle path. The GUI app discards
@@ -2065,7 +2105,7 @@ mod tests {
         assert!(!Queue::load(dir.path(), "chat-1").snapshot().paused);
         enqueue_ordinary(&mut queue, "hi", "openai/gpt-5.4", "m-hi");
         queue.start("m-hi", 1).unwrap();
-        queue.finish(true, None).unwrap();
+        queue.finish(true, None, None).unwrap();
         assert!(
             !queue.snapshot().paused,
             "a deleted priority item must not re-pause the queue"
@@ -2080,7 +2120,7 @@ mod tests {
         queue.delete("m-c").unwrap();
         assert!(queue.snapshot().paused);
         assert_eq!(queue.snapshot().active_message_id.as_deref(), Some("m-b"));
-        queue.finish(true, None).unwrap();
+        queue.finish(true, None, None).unwrap();
         // The delete itself must not lift the pause while m-b executes, but
         // once it settles with no work left and no queue-level error, the
         // clean-state invariant clears the pause (ADR-attended-sends-run-through-a-paused-queue).
@@ -2124,7 +2164,7 @@ mod tests {
             .start("m-fresh", 1)
             .expect("the grant runs ahead of parked priority");
         assert_eq!(started.message.request.prompt, "fresh");
-        queue.finish(true, None).expect("settle");
+        queue.finish(true, None, None).expect("settle");
 
         assert!(queue.snapshot().paused, "the solo run re-pauses the queue");
         assert_eq!(
@@ -2201,7 +2241,7 @@ mod tests {
             )
             .expect("attended enqueue");
         queue.start("m-fresh", 1).unwrap();
-        queue.finish(false, None).expect("failed settle");
+        queue.finish(false, None, None).expect("failed settle");
         assert!(
             !queue.snapshot().paused,
             "nothing left to protect: the clean-state invariant outranks the failure pause"
@@ -2226,7 +2266,7 @@ mod tests {
             .expect("attended enqueue");
         queue.start("m-fresh", 1).unwrap();
         queue.error = Some("Could not save the message queue".into());
-        queue.finish(true, None).expect("settle");
+        queue.finish(true, None, None).expect("settle");
         assert!(
             queue.snapshot().paused,
             "a queue-level error keeps the pause"
@@ -2293,7 +2333,7 @@ mod tests {
         // single-run scope: when the interrupted-or-promoted work settles,
         // the queue still returns to its pause (ADR-attended-sends-run-through-a-paused-queue).
         queue.promote("m-b").expect("promote during the run");
-        queue.finish(true, None).expect("settle");
+        queue.finish(true, None, None).expect("settle");
         assert!(
             queue.snapshot().paused,
             "the solo scope survives a mid-run promotion"
@@ -2426,5 +2466,180 @@ mod tests {
         let (mut queue, _dir) = queue_with_typed();
         queue.promote("m-skill").expect("promote skill");
         assert_eq!(queue.record.priority, vec!["m-skill".to_string()]);
+    }
+
+    fn working_goal() -> (Queue, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut queue = Queue::load(dir.path(), "chat-1");
+        let generation = "generation-1".to_string();
+        let goal = ChatGoalState {
+            text: "ship it".into(),
+            generation: Some(generation.clone()),
+            name: None,
+            steps: Vec::new(),
+            status: GoalStatus::Active,
+            iteration: 0,
+            no_progress: 0,
+            eval_failures: 0,
+            started_at: chrono::Utc::now(),
+            last_reason: None,
+            objective_stated_at: None,
+        };
+        let work = Queue::goal_work(
+            request("goal work", "openai/gpt-5.4"),
+            "m-goal".into(),
+            generation,
+            None,
+            String::new(),
+        );
+        queue
+            .commit_goal(
+                GoalRecord {
+                    state: Some(goal),
+                    ..GoalRecord::default()
+                },
+                Some(work.clone()),
+                GoalQueueChange::Replace,
+            )
+            .expect("create goal");
+        queue.begin_driver(&work, false);
+        queue.start("m-goal", 1).expect("start goal");
+        queue.driver_phase("m-goal", Some(GoalActivityPhase::Working));
+        (queue, dir)
+    }
+
+    fn computed_goal_phase(
+        queue: &Queue,
+        chat: &ChatRuntime,
+        outcome: crate::goal::SettledTurn,
+        finish_success: bool,
+    ) -> Option<GoalActivityPhase> {
+        crate::goal::settlement_phase(chat, queue, "generation-1", Some(&outcome), finish_success)
+    }
+
+    #[test]
+    fn finish_publishes_checking_with_the_successful_goal_settlement_frame() {
+        let (mut queue, _dir) = working_goal();
+        let phase = computed_goal_phase(
+            &queue,
+            &ChatRuntime::new(),
+            crate::goal::SettledTurn::Succeeded,
+            true,
+        );
+        queue.finish(true, None, phase).expect("settle goal");
+        let frame = queue.tx.borrow().clone();
+        assert!(frame["activeMessageId"].is_null(), "{frame}");
+        assert_eq!(frame["goalActivity"]["phase"], "checking", "{frame}");
+    }
+
+    #[test]
+    fn finish_publishes_stopping_for_failed_and_interrupted_goal_frames() {
+        for (outcome, success, error) in [
+            (
+                crate::goal::SettledTurn::Failed,
+                false,
+                Some("failed".to_string()),
+            ),
+            (crate::goal::SettledTurn::Interrupted, true, None),
+        ] {
+            let (mut queue, _dir) = working_goal();
+            let phase = computed_goal_phase(&queue, &ChatRuntime::new(), outcome, success);
+            queue.finish(success, error, phase).expect("settle goal");
+            let frame = queue.tx.borrow().clone();
+            assert!(frame["activeMessageId"].is_null(), "{frame}");
+            assert_eq!(frame["goalActivity"]["phase"], "stopping", "{frame}");
+        }
+    }
+
+    #[test]
+    fn pending_question_computes_awaiting_answer_for_the_settlement_frame() {
+        let (mut queue, _dir) = working_goal();
+        let chat = ChatRuntime::new();
+        chat.transcript
+            .write()
+            .unwrap()
+            .push(holt_doc::SessionMessageEntry {
+                id: "question-entry".into(),
+                role: holt_doc::MessageRole::Assistant,
+                parts: vec![MessagePart::QuestionCard {
+                    id: "question".into(),
+                    questions: vec![holt_doc::parts::CardQuestion {
+                        question: "Continue?".into(),
+                        options: vec!["yes".into(), "no".into()],
+                    }],
+                    answers: Vec::new(),
+                    state: holt_doc::parts::ChoiceCardState::Pending,
+                }],
+                created_at: 0,
+                device_id: "test-device".into(),
+                status: None,
+                continuation_of: None,
+            });
+        let phase = computed_goal_phase(&queue, &chat, crate::goal::SettledTurn::Succeeded, true);
+        assert_eq!(phase, Some(GoalActivityPhase::AwaitingAnswer));
+
+        queue.finish(true, None, phase).expect("settle goal");
+        let frame = queue.tx.borrow().clone();
+        assert!(frame["activeMessageId"].is_null(), "{frame}");
+        assert_eq!(frame["goalActivity"]["phase"], "awaitingAnswer", "{frame}");
+    }
+
+    #[test]
+    fn pending_goal_work_computes_queued_for_the_settlement_frame() {
+        let (mut queue, _dir) = working_goal();
+        let next = Queue::goal_work(
+            request("next goal work", "openai/gpt-5.4"),
+            "m-next".into(),
+            "generation-1".into(),
+            Some(holt_proto::GoalRoundKind::Retry),
+            String::new(),
+        );
+        let record = queue.goal_record().cloned().expect("goal record");
+        queue
+            .commit_goal(record, Some(next), GoalQueueChange::Keep)
+            .expect("queue pending goal work");
+        let phase = computed_goal_phase(
+            &queue,
+            &ChatRuntime::new(),
+            crate::goal::SettledTurn::Succeeded,
+            true,
+        );
+        assert_eq!(phase, Some(GoalActivityPhase::Queued));
+
+        queue.finish(true, None, phase).expect("settle goal");
+        let frame = queue.tx.borrow().clone();
+        assert!(frame["activeMessageId"].is_null(), "{frame}");
+        assert_eq!(frame["goalActivity"]["phase"], "queued", "{frame}");
+        assert_eq!(frame["pending"][0]["messageId"], "m-next", "{frame}");
+    }
+
+    #[test]
+    fn a_failed_goal_finish_commit_never_leaves_the_frame_working() {
+        let (mut queue, dir) = working_goal();
+        let queue_path = dir.path().join("queues").join("chat-1.json");
+        let saved_path = queue_path.with_extension("saved");
+        std::fs::rename(&queue_path, &saved_path).expect("move queue aside");
+        std::fs::create_dir(&queue_path).expect("break the completion target");
+
+        queue
+            .finish(true, None, Some(GoalActivityPhase::Checking))
+            .expect_err("completion cannot replace a directory");
+        let frame = queue.tx.borrow().clone();
+        assert_eq!(frame["goalActivity"]["phase"], "stopping", "{frame}");
+    }
+
+    #[test]
+    fn the_panic_finish_path_publishes_stopping_with_its_settlement_frame() {
+        let (mut queue, _dir) = working_goal();
+        finish_panicked_turn(&mut queue, Some("generation-1"), "injected panic");
+        let frame = queue.tx.borrow().clone();
+        assert!(frame["activeMessageId"].is_null(), "{frame}");
+        assert_eq!(frame["goalActivity"]["phase"], "stopping", "{frame}");
+        assert!(
+            frame["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("injected panic")),
+            "{frame}"
+        );
     }
 }
