@@ -39,7 +39,7 @@ const QUEUE_LIST_MAX_HEIGHT: f32 = 240.0;
 /// How long a pending-only queue stays invisible on an otherwise healthy,
 /// unpaused, idle queue. A just-sent message parks in `pending` for one
 /// driver task hop plus a credentials resolve before `queue.start` admits
-/// it; rendering that window immediately flashes "Queued (1)" on every
+/// it; rendering that window immediately flashes the queue panel on every
 /// ordinary send. Real states — a pause, an error, a Turn holding the
 /// execution channel, a parked refusal — render with no grace.
 const QUEUE_PENDING_GRACE: Duration = Duration::from_millis(300);
@@ -459,9 +459,9 @@ impl Composer {
         // The transient window: nothing is wrong and nothing is running —
         // the only content is work the driver is seconds away from
         // admitting. Hold the panel back for the grace period so an
-        // ordinary send never flashes "Queued (1)"; anything that genuinely
-        // needs attention (pause, error, an executing Turn, a parked
-        // refusal) renders immediately.
+        // ordinary send never flashes the queue panel; anything that
+        // genuinely needs attention (pause, error, an executing Turn, a
+        // parked refusal) renders immediately.
         let settled = queue.paused
             || queue.error.is_some()
             || queue.active_message_id.is_some()
@@ -516,11 +516,11 @@ impl Composer {
             .error
             .clone()
             .or_else(|| pending.first().and_then(|item| item.error.clone()));
-        let header = if queue.paused {
-            t!("composer_input.queue.paused_count", count = count)
-        } else {
-            t!("composer_input.queue.queued_count", count = count)
-        };
+        // Only a pause names itself: the rows below already show what is
+        // waiting, and nothing else about a running queue needs a label.
+        let header = queue
+            .paused
+            .then(|| t!("composer_input.queue.paused_count", count = count));
         let expanded = self.queue_expanded;
         // Body height for the expand/collapse tween: the list viewport (the
         // rows beyond the cap scroll inside `uniform_list`) plus the error
@@ -992,6 +992,7 @@ impl Composer {
             .child(
                 div()
                     .id("message-queue-header")
+                    .debug_selector(|| "message-queue-header".into())
                     .role(gpui::Role::Button)
                     .aria_label(if expanded {
                         t!("composer_input.queue.collapse_aria")
@@ -1002,15 +1003,26 @@ impl Composer {
                     .flex()
                     .items_center()
                     .justify_between()
+                    // `justify_between` sends a lone child to the left edge, so a
+                    // header without a label pins its controls to the right.
+                    .when(header.is_none(), |el| el.justify_end())
                     .gap_2()
                     .px(px(4.0))
                     .py(px(2.0))
-                    .child(div().text_color(theme.text_muted).child(header))
+                    .when_some(header, |el, header| {
+                        el.child(
+                            div()
+                                .debug_selector(|| "message-queue-label".into())
+                                .text_color(theme.text_muted)
+                                .child(header),
+                        )
+                    })
                     // When the queue is paused with work waiting, the header carries the
                     // Resume control; it stops propagation so the header's own
                     // collapse toggle does not fire.
                     .child(
                         div()
+                            .debug_selector(|| "message-queue-toggle".into())
                             .flex()
                             .items_center()
                             .gap(px(2.0))
@@ -1174,6 +1186,107 @@ mod tests {
             px(0.0),
             "empty paused queue still occupies space"
         );
+    }
+
+    /// The header names only a pause: unpaused, the rows already say what is
+    /// waiting. With no label the controls are the header's lone child, and
+    /// `justify_between` alone would swing them to its left edge.
+    #[gpui::test]
+    fn an_unpaused_queue_header_keeps_its_controls_at_the_right_edge(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+
+        struct QueueView {
+            composer: Entity<Composer>,
+        }
+
+        impl Render for QueueView {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .justify_end()
+                        .child(
+                            self.composer
+                                .update(cx, |this, cx| this.render_message_queue(window, cx)),
+                        ),
+                )
+            }
+        }
+
+        let state = cx.new(|_| AppState::new());
+        let (view, visual) = cx.add_window_view(|_window, cx| QueueView {
+            composer: cx.new(|cx| Composer::new(state.clone(), cx)),
+        });
+        // A Turn holds the channel while one more message waits.
+        visual.update(|_, cx| {
+            state.update(cx, |state, _| {
+                state.message_queue = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "pending": [{
+                            "messageId": "m-1", "kind": "ordinary", "submittedAt": 0,
+                            "request": {
+                                "prompt": "hello", "provider": "openai",
+                                "model": "openai/gpt-5.4", "cwd": "/tmp"
+                            },
+                        }],
+                        "paused": false,
+                        "activeMessageId": "m-0"
+                    }))
+                    .unwrap(),
+                );
+            })
+        });
+        // Force the first frame: a window only paints after a notify.
+        view.update_in(&mut *visual, |_, _, cx| cx.notify());
+        visual.run_until_parked();
+
+        let header = visual
+            .debug_bounds("message-queue-header")
+            .expect("the queue renders its header");
+        let toggle = visual
+            .debug_bounds("message-queue-toggle")
+            .expect("the header keeps its toggle");
+        assert!(
+            visual.debug_bounds("message-queue-label").is_none(),
+            "an unpaused queue is not labelled"
+        );
+        // Only the header's 4px inline padding separates the two right edges.
+        assert_eq!(
+            toggle.right(),
+            header.right() - px(4.0),
+            "the toggle stays at the right edge"
+        );
+
+        // A pause is the one state the header still names, and the toggle
+        // does not move when the label returns beside it.
+        visual.update(|_, cx| {
+            state.update(cx, |state, _| {
+                state.message_queue.as_mut().unwrap().paused = true;
+            })
+        });
+        view.update_in(&mut *visual, |_, _, cx| cx.notify());
+        visual.run_until_parked();
+
+        let label = visual
+            .debug_bounds("message-queue-label")
+            .expect("a paused queue is labelled");
+        let toggle = visual
+            .debug_bounds("message-queue-toggle")
+            .expect("the paused header keeps its toggle");
+        let header = visual
+            .debug_bounds("message-queue-header")
+            .expect("the paused queue renders its header");
+        assert_eq!(
+            toggle.right(),
+            header.right() - px(4.0),
+            "the toggle stays at the right edge"
+        );
+        assert!(label.left() > header.left() && label.right() < toggle.left());
     }
 
     #[gpui::test]

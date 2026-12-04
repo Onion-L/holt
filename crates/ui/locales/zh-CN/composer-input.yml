@@ -90,8 +90,6 @@ composer_input:
     stop_tooltip:
       zh-CN: 停止并暂停队列
   queue:
-    queued_count:
-      zh-CN: 已排队（%{count}）
     paused_count:
       zh-CN: 队列已暂停（%{count}）
     collapse_aria:

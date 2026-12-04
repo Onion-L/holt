@@ -90,8 +90,6 @@ composer_input:
     stop_tooltip:
       en-US: Stop and pause queue
   queue:
-    queued_count:
-      en-US: Queued (%{count})
     paused_count:
       en-US: Queue paused (%{count})
     collapse_aria:
