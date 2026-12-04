@@ -23,6 +23,7 @@ use holt_rpc::background::{BackgroundProcessKind, BackgroundProcessStatus};
 use holt_rpc::methods;
 
 use super::panes::{WidthTween, conversation_width};
+use super::right_pane::RightSurface;
 use super::todo_list::{self, TodoList, TodoProgress};
 use super::{Route, Shell, header_icon_button};
 use crate::changes::{apply_diff_frame, resolve_diff};
@@ -52,6 +53,16 @@ const ZONE_RULE_INSET: f32 = 12.0;
 /// zone stacks is lighter, so a zone reads as the stronger grouping.
 const ZONE_RULE_ALPHA: f32 = 0.12;
 const SECTION_RULE_ALPHA: f32 = 0.06;
+/// The Changes section's horizontal padding — how far its row sits from the
+/// panel edge — and the row's own, either side of its content. The title
+/// sits [`CHANGES_TITLE_INDENT`] further in than the row.
+const CHANGES_SECTION_PADDING: f32 = 10.0;
+const CHANGES_ROW_PADDING: f32 = 8.0;
+const CHANGES_TITLE_INDENT: f32 = 7.0;
+/// The Changes row on one line: its height, and the line box inside it. The
+/// padding above and below the box is half their difference.
+const CHANGES_ROW_HEIGHT: f32 = 28.0;
+const CHANGES_ROW_LINE_HEIGHT: f32 = 18.0;
 
 /// What the Mode section shows and does for one active mode. Plan wins when
 /// both flags are somehow set; the engine keeps them mutually exclusive.
@@ -273,6 +284,33 @@ fn changes_branch_label(diff: &CheckoutDiff) -> Option<Cow<'static, str>> {
         let short: String = sha.chars().take(7).collect();
         Cow::Owned(t!("chat_controls.changes_detached", sha = short).into_owned())
     })
+}
+
+/// The Changes row's shape: the one every state of the summary renders in,
+/// so a status giving way to the entry moves nothing but the content. An
+/// 18px line box with 5px above and below is a 28px row; a status long
+/// enough to wrap grows the row instead of clipping. At rest it has no
+/// plate — the entry's active and hover states bring that.
+fn changes_row() -> gpui::Div {
+    div()
+        .w_full()
+        .min_h(px(CHANGES_ROW_HEIGHT))
+        .flex()
+        .flex_row()
+        .items_center()
+        .px(px(CHANGES_ROW_PADDING))
+        .py(px((CHANGES_ROW_HEIGHT - CHANGES_ROW_LINE_HEIGHT) / 2.0))
+        .rounded(px(Theme::CONTROL_RADIUS))
+        .line_height(px(CHANGES_ROW_LINE_HEIGHT))
+}
+
+/// The Changes row's line totals — `+22,000` and `-10,767` — grouped by
+/// thousands: a number a person reads in full. Pure.
+fn changes_stat_text(additions: u32, deletions: u32) -> (String, String) {
+    (
+        format!("+{}", crate::token_display::thousands(u64::from(additions))),
+        format!("-{}", crate::token_display::thousands(u64::from(deletions))),
+    )
 }
 
 fn now_ms() -> u64 {
@@ -973,14 +1011,18 @@ impl Shell {
     }
 
     /// The read-only Changes section (PRD §6.4): the selected chat's live
-    /// branch and working-tree summary, read straight off the frames the
+    /// branch and working-tree line totals, read straight off the frames the
     /// summary's own `WatchCheckoutDiffs` subscription folds — the patch
     /// text is never parsed (it runs to megabytes; the counts are fields).
-    /// Strictly read-only: no branch switching or staging — the Composer
-    /// picker owns those. The only affordance is the Clean/Dirty open
-    /// entry, which aims the panel's canonical working-tree diff tab; the
-    /// other states render a named status line and no entry at all, so no
-    /// click can create a forever-Preparing diff.
+    /// A title, then one row: the branch icon, `· name`, and the totals at
+    /// the right end. Strictly read-only: no branch switching or staging —
+    /// the Composer picker owns those. The only affordance is the Clean/Dirty
+    /// row itself, which aims the panel's canonical working-tree diff tab;
+    /// its plate is that row's active state — the pane showing that tab —
+    /// and its hover, never its resting look. The other states render a
+    /// named status in the same row shape and no entry at all, so no click
+    /// can create a forever-Preparing diff and Loading → Dirty moves nothing
+    /// but the content.
     fn chat_controls_changes_section(
         &mut self,
         chat: &Chat,
@@ -998,127 +1040,114 @@ impl Shell {
         let branch = resolved
             .and_then(changes_branch_label)
             .map(SharedString::from);
-        let stats = if let ChangesSummary::Dirty {
-            files,
-            additions,
-            deletions,
-            truncated,
-        } = summary
-        {
-            Some((files, additions, deletions, truncated))
-        } else {
-            None
+        // A clean tree keeps both totals, at zero: the row holds its shape
+        // and the eye its landmarks.
+        let stats = match summary {
+            ChangesSummary::Clean => Some((0, 0, false)),
+            ChangesSummary::Dirty {
+                additions,
+                deletions,
+                truncated,
+                ..
+            } => Some((additions, deletions, truncated)),
+            _ => None,
         };
         let watch_error = self.chat_controls_watch_failed.clone();
         let mut section = div()
             .debug_selector(|| "chat-controls-changes-section".into())
             .w_full()
-            .px(px(12.0))
-            .py(px(10.0))
+            .px(px(CHANGES_SECTION_PADDING))
+            .pt(px(11.0))
+            .pb(px(8.0))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(7.0))
             .child(
+                // The branch icon lives in the row, so the title stands
+                // alone, a label rather than a headline.
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        crate::icons::icon(crate::icons::GIT_BRANCH)
-                            .size(px(14.0))
-                            .flex_none()
-                            .text_color(theme.text_muted),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(crate::typography::ui_rems(13.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text)
-                            .child(t!("chat_controls.changes")),
-                    ),
+                    .pl(px(CHANGES_TITLE_INDENT))
+                    .text_size(crate::typography::ui_rems(13.0))
+                    .text_color(theme.text_muted)
+                    .child(t!("chat_controls.changes")),
             );
-        // The branch line shows for Clean and Dirty alike; an unborn repo
-        // (no branch, no HEAD sha) shows no branch line rather than a
-        // fabricated one. Long names truncate — they never widen the panel.
-        if let Some(branch) = branch {
-            section = section.child(
-                div()
-                    .debug_selector(|| "chat-controls-changes-branch".into())
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .pl(px(20.0))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(theme.font_mono.clone())
-                            .text_size(crate::typography::ui_rems(11.5))
-                            .text_color(theme.text_muted)
-                            .child(branch),
-                    ),
-            );
-        }
         match summary {
             // The two states that may open the working-tree diff. The whole
             // row is the entry: clean opens the existing (empty) diff too.
             ChangesSummary::Clean | ChangesSummary::Dirty { .. } => {
                 let tooltip: SharedString = t!("changes_git.scope.working_tree").into();
-                let mut row = div()
-                    .id("chat-controls-changes-open")
-                    .debug_selector(|| "chat-controls-changes-open".into())
+                let mut identity = div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_row()
                     .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        crate::icons::icon(crate::icons::GIT_BRANCH)
+                            .size(px(15.0))
+                            .flex_none()
+                            .text_color(theme.text),
+                    );
+                // An unborn repo (no branch, no HEAD sha) shows the icon
+                // alone rather than a fabricated name. Long names truncate
+                // — they never widen the panel.
+                if let Some(branch) = branch {
+                    identity = identity.child(
+                        div()
+                            .debug_selector(|| "chat-controls-changes-branch".into())
+                            .min_w_0()
+                            .truncate()
+                            .text_size(crate::typography::ui_rems(13.0))
+                            .text_color(theme.text)
+                            .child(SharedString::from(format!("· {branch}"))),
+                    );
+                }
+                let active = self.chat_controls_changes_active(cx);
+                let mut row = changes_row()
+                    .id("chat-controls-changes-open")
+                    .debug_selector(|| "chat-controls-changes-open".into())
                     .gap(px(8.0))
-                    .pl(px(20.0))
-                    .pr(px(4.0))
-                    .py(px(3.0))
-                    .rounded(px(5.0))
                     .cursor_pointer()
-                    .hover(|el| el.bg(crate::theme::ink(0.06)))
+                    .when(active, |el| el.bg(crate::theme::ink(0.06)))
+                    .hover(move |el| el.bg(crate::theme::ink(if active { 0.10 } else { 0.06 })))
                     .tooltip(move |_, cx| {
                         cx.new(|_| crate::popover::TextTooltip(tooltip.clone()))
                             .into()
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_chat_controls_changes(cx);
-                    }));
-                row = row.child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .text_size(crate::typography::ui_rems(12.0))
-                        .text_color(theme.text_muted)
-                        .child(match stats {
-                            Some((files, ..)) => {
-                                SharedString::from(crate::changes::uncommitted_label(files))
-                            }
-                            None => t!("changes_git.empty.no_uncommitted").into_owned().into(),
-                        }),
-                );
-                if let Some((_, additions, deletions, truncated)) = stats {
-                    row = row
+                    }))
+                    .child(identity);
+                if let Some((additions, deletions, truncated)) = stats {
+                    let (added, removed) = changes_stat_text(additions, deletions);
+                    // A zero total is the quiet tint whatever the others say.
+                    let tint = |value: u32, colour: gpui::Hsla| {
+                        if value == 0 { theme.text_faint } else { colour }
+                    };
+                    let counts = div()
+                        .debug_selector(|| "chat-controls-changes-stats".into())
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(crate::typography::ui_rems(13.0))
                         .child(
                             div()
+                                .debug_selector(|| "chat-controls-changes-additions".into())
                                 .flex_none()
-                                .font_family(theme.font_mono.clone())
-                                .text_size(crate::typography::ui_rems(11.0))
-                                .text_color(theme.diff_add)
-                                .child(SharedString::from(format!("+{additions}"))),
+                                .text_color(tint(additions, theme.diff_add))
+                                .child(SharedString::from(added)),
                         )
                         .child(
                             div()
+                                .debug_selector(|| "chat-controls-changes-deletions".into())
                                 .flex_none()
-                                .font_family(theme.font_mono.clone())
-                                .text_size(crate::typography::ui_rems(11.0))
-                                .text_color(theme.diff_del)
-                                .child(SharedString::from(format!("−{deletions}"))),
+                                .text_color(tint(deletions, theme.diff_del))
+                                .child(SharedString::from(removed)),
                         );
+                    row = row.child(counts);
                     if truncated {
                         row = row.child(
                             div()
@@ -1136,10 +1165,10 @@ impl Shell {
                 }
                 section = section.child(row);
             }
-            // Every other state is a named status line with NO clickable
-            // entry (PRD §6.4): a non-Git folder, an inaccessible one, a
-            // pending snapshot, and a failed subscription are all distinct
-            // from "no uncommitted changes".
+            // Every other state is a named status with NO clickable entry
+            // (PRD §6.4): a non-Git folder, an inaccessible one, a pending
+            // snapshot, and a failed subscription are all distinct from a
+            // clean tree.
             ChangesSummary::NotGit | ChangesSummary::Loading | ChangesSummary::Unwatched => {
                 let label = match summary {
                     ChangesSummary::NotGit => t!("chat_controls.changes_not_git"),
@@ -1147,9 +1176,8 @@ impl Shell {
                     _ => t!("chat_controls.changes_unavailable"),
                 };
                 section = section.child(
-                    div()
+                    changes_row()
                         .debug_selector(|| "chat-controls-changes-status".into())
-                        .pl(px(20.0))
                         .text_size(crate::typography::ui_rems(12.0))
                         .text_color(theme.text_faint)
                         .child(label),
@@ -1158,13 +1186,11 @@ impl Shell {
             ChangesSummary::WatchFailed => {
                 let error = watch_error.unwrap_or_default();
                 section = section.child(
-                    div()
+                    changes_row()
                         .debug_selector(|| "chat-controls-changes-status".into())
-                        .pl(px(20.0))
                         .min_w_0()
                         .line_clamp(3)
                         .text_size(crate::typography::ui_rems(12.0))
-                        .line_height(px(17.0))
                         .text_color(theme.text_faint)
                         .child(t!("chat_controls.changes_watch_failed", error = error)),
                 );
@@ -1569,6 +1595,20 @@ impl Shell {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
             }
         }));
+    }
+
+    /// Whether the Changes row is active: the right pane is open and its
+    /// showing surface is the canonical working-tree diff this row opens —
+    /// the Titlebar trigger's rule one level down, following what is
+    /// visible rather than the click that made it so. Closing the tab or
+    /// walking to another surface clears it with no bookkeeping of its own.
+    fn chat_controls_changes_active(&self, cx: &App) -> bool {
+        self.right_pane_open(cx)
+            && matches!(
+                self.resolved_right_active(cx),
+                RightSurface::Diff(id)
+                    if self.worktree_diff_tabs.get(&self.panel_key(cx)) == Some(&id)
+            )
     }
 
     /// Drop the summary subscription and its folded frames. Called on every
@@ -3472,6 +3512,22 @@ mod tests {
         assert_eq!(changes_branch_label(&unborn), None);
     }
 
+    #[test]
+    fn chat_controls_changes_stat_text_groups_the_totals() {
+        assert_eq!(
+            changes_stat_text(22_000, 10_767),
+            ("+22,000".to_string(), "-10,767".to_string())
+        );
+        assert_eq!(
+            changes_stat_text(0, 36),
+            ("+0".to_string(), "-36".to_string())
+        );
+        assert_eq!(
+            changes_stat_text(1_050_000, u32::MAX),
+            ("+1,050,000".to_string(), "-4,294,967,295".to_string())
+        );
+    }
+
     #[gpui::test]
     fn chat_controls_changes_summary_shows_live_branch_and_diff_stats(
         cx: &mut gpui::TestAppContext,
@@ -3516,6 +3572,20 @@ mod tests {
                 .debug_bounds("chat-controls-changes-branch")
                 .is_none()
         );
+        assert!(
+            visual
+                .debug_bounds("chat-controls-changes-additions")
+                .is_none(),
+            "a status shows no totals"
+        );
+        let status = visual
+            .debug_bounds("chat-controls-changes-status")
+            .expect("status row");
+        assert_eq!(
+            status.size.height,
+            px(CHANGES_ROW_HEIGHT),
+            "a status fills the row's one-line shape"
+        );
 
         // Opening list snapshot: live branch + dirty stats.
         engine.push_diff_frame(snapshot_list(vec![with_stats(
@@ -3545,6 +3615,40 @@ mod tests {
             visual
                 .debug_bounds("chat-controls-changes-truncated")
                 .is_none()
+        );
+        // One row: the branch sits in the entry, the totals at its right
+        // end — and the row that was Loading is the row that is Dirty, in
+        // the same place at the same height.
+        let row = visual
+            .debug_bounds("chat-controls-changes-open")
+            .expect("the row is the entry");
+        assert_eq!(row.size.height, px(CHANGES_ROW_HEIGHT));
+        assert_eq!(
+            row.origin.y, status.origin.y,
+            "Loading → Dirty moves nothing but the content"
+        );
+        let branch = visual
+            .debug_bounds("chat-controls-changes-branch")
+            .expect("the branch sits in the row");
+        let additions = visual
+            .debug_bounds("chat-controls-changes-additions")
+            .expect("the additions total");
+        let deletions = visual
+            .debug_bounds("chat-controls-changes-deletions")
+            .expect("the deletions total");
+        for part in [&branch, &additions, &deletions] {
+            assert!(
+                part.is_contained_within(&row),
+                "{part:?} outside the row {row:?}"
+            );
+        }
+        assert!(
+            branch.right() <= additions.origin.x && additions.right() <= deletions.origin.x,
+            "the branch, then the totals"
+        );
+        assert!(
+            row.right() - deletions.right() <= px(CHANGES_ROW_PADDING + 2.0),
+            "the totals end at the row's right edge: row {row:?} deletions {deletions:?}"
         );
         shell.read_with(visual, |shell, _| {
             let diff = shell.chat_controls_changes.first().expect("folded frame");
@@ -3615,6 +3719,15 @@ mod tests {
         assert!(
             visual.debug_bounds("chat-controls-changes-open").is_some(),
             "clean still offers the (empty) diff"
+        );
+        assert!(
+            visual
+                .debug_bounds("chat-controls-changes-additions")
+                .is_some()
+                && visual
+                    .debug_bounds("chat-controls-changes-deletions")
+                    .is_some(),
+            "a clean tree keeps both totals, at zero"
         );
         assert!(
             visual
@@ -3749,10 +3862,14 @@ mod tests {
             .map(|(id, _)| *id)
             .find(|id| *id != pinned_id)
             .expect("the fresh working-tree tab");
-        shell.read_with(visual, |shell, _| {
+        shell.read_with(visual, |shell, cx| {
             assert!(
                 !shell.worktree_diff_tabs.values().any(|id| *id == fresh_id),
                 "the '+' menu never registers its tab"
+            );
+            assert!(
+                !shell.chat_controls_changes_active(cx),
+                "a working-tree tab is showing, but not this row's: no active plate"
             );
         });
 
@@ -3774,6 +3891,10 @@ mod tests {
                 shell.panels.get(&shell.panel_key(cx)).right_active,
                 super::super::RightSurface::Diff(canonical_id),
                 "the canonical tab is active"
+            );
+            assert!(
+                shell.chat_controls_changes_active(cx),
+                "the row takes its active plate while its own tab shows"
             );
         });
 
@@ -3822,6 +3943,43 @@ mod tests {
             crate::settings::UiSettings::load(dir.path()).state_card_expanded,
             "the device preference stays expanded"
         );
+        // The plate follows what is visible, not the click: another tab
+        // showing or the pane closed clears it, and both restore it.
+        shell.update(visual, |shell, cx| {
+            shell.set_right_active(super::super::RightSurface::Diff(pinned_id), cx)
+        });
+        pump(visual, &runtime);
+        shell.read_with(visual, |shell, cx| {
+            assert!(
+                !shell.chat_controls_changes_active(cx),
+                "the pinned commit tab is showing"
+            );
+        });
+        shell.update(visual, |shell, cx| {
+            shell.set_right_active(super::super::RightSurface::Diff(canonical_id), cx)
+        });
+        pump(visual, &runtime);
+        shell.update(visual, |shell, cx| shell.toggle_right_pane(cx));
+        pump(visual, &runtime);
+        shell.read_with(visual, |shell, cx| {
+            assert_eq!(
+                shell.resolved_right_active(cx),
+                super::super::RightSurface::Diff(canonical_id),
+                "premise: the row's tab is still the pane's pick"
+            );
+            assert!(
+                !shell.chat_controls_changes_active(cx),
+                "but a closed pane shows nothing"
+            );
+        });
+        shell.update(visual, |shell, cx| shell.toggle_right_pane(cx));
+        pump(visual, &runtime);
+        shell.read_with(visual, |shell, cx| {
+            assert!(
+                shell.chat_controls_changes_active(cx),
+                "the pane shows the row's tab again"
+            );
+        });
 
         // Closing the canonical tab clears the registration, so the next
         // click opens a FRESH tab instead of re-aiming a dead id.
@@ -3834,13 +3992,17 @@ mod tests {
             2,
             "only the pinned commit and '+' tabs remain"
         );
-        shell.read_with(visual, |shell, _| {
+        shell.read_with(visual, |shell, cx| {
             assert!(
                 !shell
                     .worktree_diff_tabs
                     .values()
                     .any(|id| *id == canonical_id),
                 "the registration died with its tab"
+            );
+            assert!(
+                !shell.chat_controls_changes_active(cx),
+                "and so did the active plate"
             );
         });
         let open = visual
@@ -3902,6 +4064,15 @@ mod tests {
         assert!(
             visual.debug_bounds("chat-controls-changes-open").is_some(),
             "clean still offers the (empty) diff"
+        );
+        assert!(
+            visual
+                .debug_bounds("chat-controls-changes-additions")
+                .is_some()
+                && visual
+                    .debug_bounds("chat-controls-changes-deletions")
+                    .is_some(),
+            "a clean tree keeps both totals, at zero"
         );
         assert!(
             visual

@@ -2,6 +2,7 @@
 //! construction, validation, the API-dialect dropdown, and the dialog.
 
 use super::*;
+use crate::token_display::thousands;
 
 /// The model-record form's single-line fields, in render order:
 /// (key, label, placeholder). Laid out two per row. No `baseUrl` field —
@@ -1034,19 +1035,6 @@ enum FetchTag {
 /// sibling by.
 fn model_half(origin: &str) -> &str {
     origin.rsplit('/').next().unwrap_or(origin)
-}
-
-/// `1050000` as `1,050,000`, for a number a person reads.
-fn thousands(value: u64) -> String {
-    let digits = value.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
 }
 
 /// A price as the catalog states it: `2.5`, not `2.50` nor `2.5000001`.

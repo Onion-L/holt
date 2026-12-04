@@ -1,6 +1,7 @@
-//! Token counts as the UI prints them: one formatter for every surface that
+//! Counts as the UI prints them: one formatter for every surface that
 //! shows a count — a subagent chip's summary and the status strip's usage
-//! line — so the same number never reads two ways.
+//! line compactly, a model record's limits and a Changes summary's line
+//! totals grouped by thousands — so the same number never reads two ways.
 
 const SUFFIXES: [&str; 4] = ["k", "M", "B", "T"];
 
@@ -18,6 +19,20 @@ pub(crate) fn compact_tokens(tokens: u64) -> String {
 /// it spells.
 pub(crate) fn compact_tokens_precise(tokens: u64) -> String {
     compact_tokens_at(tokens, 2)
+}
+
+/// A count grouped by thousands: `1050000` as `1,050,000`, for a number a
+/// person reads in full.
+pub(crate) fn thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 fn compact_tokens_at(tokens: u64, decimals: u32) -> String {
@@ -80,5 +95,15 @@ mod tests {
         assert_eq!(compact_tokens_precise(999_999_499), "1B");
         assert_eq!(compact_tokens_precise(1_519_624_030), "1.52B");
         assert_eq!(compact_tokens_precise(1_567_331_771), "1.57B");
+    }
+
+    #[test]
+    fn thousands_groups_every_third_digit() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1_000), "1,000");
+        assert_eq!(thousands(10_767), "10,767");
+        assert_eq!(thousands(22_000), "22,000");
+        assert_eq!(thousands(1_050_000), "1,050,000");
     }
 }
