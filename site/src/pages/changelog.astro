@@ -123,11 +123,51 @@ import ChangelogController from '../components/ChangelogController';
 <div class="wrap">
   <ol class="vers">
 
+    <li class="ver" id="v0.10.0">
+      <div class="vhead">
+        <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.10.0">0.10.0</a>
+        <span class="vdate mono">Dec 6, 2026</span>
+        <span class="stamp mono">current</span>
+      </div>
+      <div class="vgrid">
+        <section class="vcol f">
+          <h3 class="cat mono">Features</h3>
+          <ul>
+            <li>Chat Controls gathers a chat's live state into one panel behind a titlebar icon: its Plan or Provider Mode, the current Goal with Pause, Resume and Stop, the Todo list, the Changes summary, and its background processes. The Changes row leads with the project name and reads its statistics straight off the watch — with an explicit state for loading, a non-Git folder, an unavailable folder and a failed watch — and clicking it opens, or returns to, one working-tree diff tab. The panel takes the place of the separate state card and Todo capsule; the transcript keeps the Goal and Todo history</li>
+            <li>A Goal and the work it generates are journaled together in the chat's queue, and every started or resumed objective gets a fresh generation: a verifier's verdict applies only to the generation it ran for, so one that arrives late — after a pause, a resume or a new Goal — cannot settle, pause or clear the objective in front of it. Pausing or clearing a Goal records the stop before it cancels, and an objective is changed by stopping it and setting a new one rather than edited in place</li>
+            <li>The sidebar files sessions under their spaces, and its view options group them by <code>Project</code>, by <code>Timeline</code> (Today, Yesterday, This week, Earlier) or by <code>Attention</code> (Needs attention, Recently finished, Idle). Rows are single-line and denser, a group header answers hover with a plus that starts a session in that space, and a hovered row trades its time label for its context menu</li>
+            <li>The new-chat composer sits centred on its canvas, with the branch chip in a target row of its own</li>
+            <li>Settings → Providers is a master-detail page: connected and available providers in a sidebar, and a detail pane with the endpoint and its status, the key and dialect beside Test and Save, a columned model table (context, max output, price), the models kept out of the picker, and a two-step Reset to catalog. Configure opens as a grouped form that names the models picked and confirms a Base URL edit inline</li>
+            <li>Settings → Skills becomes a master-detail surface: a filter, an enabled count, the mode, root and path of each entry, an instructions preview, and a note on an entry shadowed by a nearer root of the same name</li>
+            <li>Usage leaves the Settings pages for the sidebar's nav menu on its Settings row, in a new layout with the usage broken down by model and by project</li>
+            <li>A failed Turn's retry banner is rebuilt around <code>Retry now</code>: the countdown sits beside the button, and a click ends the wait the banner is showing without cancelling and re-queueing the Turn. <code>View details</code> unfolds the error</li>
+            <li>A Turn's change card lists its files as compact plates — the file's type icon, its name and the +/− counts — with the full path on hover</li>
+            <li>The Settings pages draw their controls from shared widgets, and interface chrome scales with the font size (code, diff and terminal text keep their pixel sizes). Five strings that were written into the code — the MCP probe's fallback reason, the usage range chips, the advanced JSON field's hint, an imported theme's default name and the workflow canvas's drag hint — are read from the locale catalog, so the Chinese locale carries them too</li>
+            <li>The model catalog is refreshed from models.dev — 1,504 to 1,495 models. MiniMax M4, GLM-5.4, Qwen4 35B-A3B, Step 5, Amazon Ergo 1.0 and the Gemini Carbon, Hydrogen and Neon aliases arrive on OpenRouter and other gateways; GPT-5 with its mini, nano and Pro variants, o3 and o3-pro leave OpenRouter, as do Codestral from Mistral, Gemini 4 Argon from Google, and Nemotron 3 Ultra from Baseten; 112 rows take new prices and 33 new output limits</li>
+          </ul>
+        </section>
+        <section class="vcol x">
+          <h3 class="cat mono">Fixes</h3>
+          <ul>
+            <li>Saving a provider's definition and its API key is one operation: a key is never left stored beside an endpoint it was not saved for. When the key's write fails after the endpoint moved, the previous definition is restored, and every reader — a probe, a Turn's admission, a title task — sees both halves from before the save or both from after it</li>
+            <li>The live checkout diff stays honest when its checkout moves. Every root is probed by its directory's identity, so a checkout swapped out for another under the same path is framed for the newcomer and watched from then on; a checkout that stops being readable is retired by a second failing read and announced as a replace-all list; and a watch taken while another directory is taking the path is torn down and taken again — on macOS it could otherwise report nothing. A same-commit switch (<code>git switch -c</code>, a detach) frames although the patch is unchanged, every frame carrying the branch and the HEAD sha, and so does a file added past the 3 MiB patch cap</li>
+            <li>Diff frames, spaces and chats share one checkout identity, so a chat whose project folder sits inside a repository resolves to that checkout's Changes; a chat with no identity of its own inherits its space's</li>
+            <li>A Goal settles before its Turn's completion is published: <code>Checking</code> when a verifier pass is due, <code>Queued</code> while work for the same generation remains, <code>AwaitingAnswer</code> for an open question and <code>Stopping</code> for a failed or interrupted Turn — a failed finish no longer leaves the frame reading Working. Only the objective's opening message refuses an edit; the continuations it generates can be edited like any queued message</li>
+            <li><code>Retry now</code> wakes only the backoff its banner is showing: each retry notice carries the id of the one backoff it announces, so a click drawn for one sleep and landing after the next failure armed another reaches nothing instead of skipping that later wait</li>
+            <li>Dropping a stream's last subscriber stops its server-side task at once — an idle watch no longer stays alive engine-side until its next frame</li>
+            <li>Starship-style prompts show their Nerd Font icons in the terminal instead of empty boxes</li>
+            <li>Dragging a session reorders it within its space group and lands where the insertion line showed — the grouped sidebar had broken the slot math the flat list used</li>
+            <li>The provider key field keeps focus while you type, and removing an MCP server asks for confirmation in a dialog</li>
+            <li>The danger button keeps readable contrast under every theme and accent preset, shortcut keycaps share one right edge, and the redundant run-failed label above the composer and the queued-count label in the queue header are gone</li>
+          </ul>
+        </section>
+      </div>
+    </li>
+
     <li class="ver" id="v0.9.2">
       <div class="vhead">
         <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.9.2">0.9.2</a>
         <span class="vdate mono">Dec 2, 2026</span>
-        <span class="stamp mono">current</span>
       </div>
       <div class="vgrid">
         <section class="vcol f">
