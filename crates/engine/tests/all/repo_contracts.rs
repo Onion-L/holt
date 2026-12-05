@@ -1846,7 +1846,13 @@ fn dispatched_consts(source: &str) -> Result<BTreeSet<String>, Vec<String>> {
             }
         }
     }
-    if !wildcard_last || !pattern.trim_matches([' ', '\n', ',']).is_empty() {
+    // What follows the last arm is whitespace — in any line ending — and
+    // nothing else.
+    if !wildcard_last
+        || !pattern
+            .trim_matches(|c: char| c.is_ascii_whitespace() || c == ',')
+            .is_empty()
+    {
         problems.push("the dispatch does not end in a `_ => … UnknownMethod` arm".to_owned());
     }
     match problems.is_empty() {
@@ -1991,6 +1997,14 @@ fn unserved_methods_match_the_allowlist() {
         dispatched_consts(dispatch),
         Ok(one_arm.clone()),
         "a handler that still names CLOSE_TERMINAL does not serve it"
+    );
+    // A checkout with CRLF line endings (core.autocrlf=true on Windows)
+    // reads the same: what follows the last arm is whitespace there too.
+    let crlf = dispatch.replace('\n', "\r\n");
+    assert_eq!(
+        dispatched_consts(&crlf),
+        Ok(one_arm.clone()),
+        "CRLF line endings must not read as a dispatch without the fallback"
     );
     let lib = "pub mod methods {\n    pub const ENGINE_INFO: &str = \"EngineInfo\";\n    pub const CLOSE_TERMINAL: &str = \"CloseTerminal\";\n    pub const CLOSE_ALL_TERMINALS: &str = \"CloseAllTerminals\";\n    pub const RETRY_DELIVERY: &str = \"RetryDelivery\";\n}\n";
     let methods = rpc_methods(lib);
