@@ -231,6 +231,348 @@ async fn a_custom_provider_flows_from_definition_to_key_to_models() {
     assert_eq!(rows[0]["defaultReasoning"], "high");
 }
 
+/// What the engine holds for a custom provider: its stored key, and the
+/// endpoint `ListProviders` serves for it.
+async fn stored_key(engine: &LocalEngine, provider: &str) -> Option<String> {
+    let RpcReply::Value(value) = engine
+        .handle(
+            methods::REVEAL_PROVIDER_KEY,
+            serde_json::json!({ "providerId": provider }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("RevealProviderKey did not return a value");
+    };
+    value["key"].as_str().map(str::to_string)
+}
+
+async fn served_endpoint(engine: &LocalEngine, provider: &str) -> Option<String> {
+    let RpcReply::Value(providers) = engine
+        .handle(methods::LIST_PROVIDERS, serde_json::json!({}))
+        .await
+        .unwrap()
+    else {
+        panic!("ListProviders did not return a value");
+    };
+    providers
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row["variants"].as_array().into_iter().flatten())
+        .find(|variant| variant["id"] == provider)
+        .and_then(|variant| variant["baseUrl"].as_str())
+        .map(str::to_string)
+}
+
+/// A custom provider's definition, with a key when `key` is some.
+fn definition(base_url: &str, name: &str, key: Option<&str>) -> serde_json::Value {
+    let mut params = serde_json::json!({
+        "id": "acme",
+        "name": name,
+        "baseUrl": base_url,
+        "defaultApi": "openai-completions",
+    });
+    if let Some(key) = key {
+        params["key"] = serde_json::json!(key);
+    }
+    params
+}
+
+/// Make the credential store stop taking writes: a non-empty directory
+/// where its file belongs fails the save's rename, while the rest of the
+/// data dir — the settings the definition is written to — stays writable.
+fn jam_credential_store(fixture: &Fixture) {
+    let credentials = fixture.data_dir.path().join("provider-credentials.json");
+    let _ = std::fs::remove_file(&credentials);
+    std::fs::create_dir(&credentials).unwrap();
+    std::fs::write(credentials.join("occupied"), b"x").unwrap();
+}
+
+/// A key riding the definition is stored with it, and a blank key is no key.
+#[tokio::test]
+async fn a_key_riding_the_definition_is_stored_with_it() {
+    let (_fixture, engine) = setup();
+    engine
+        .handle(
+            methods::SAVE_CUSTOM_PROVIDER,
+            definition("https://acme.example/v1", "Acme", Some("sk-first")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_key(&engine, "acme").await.as_deref(),
+        Some("sk-first"),
+        "the definition and its key land together"
+    );
+    // A blank key leaves what is stored alone.
+    engine
+        .handle(
+            methods::SAVE_CUSTOM_PROVIDER,
+            definition("https://acme.example/v1", "Acme", Some("   ")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_key(&engine, "acme").await.as_deref(),
+        Some("sk-first")
+    );
+}
+
+/// The second write is the one that can fail: the definition lands on a
+/// new endpoint and the key's write does not. Left as it lay, the stored
+/// key — saved for the old endpoint — would travel to the new one with the
+/// next request or probe. The endpoint goes back to the one it belongs to.
+#[tokio::test]
+async fn a_failed_key_write_withdraws_the_endpoint_it_moved() {
+    let (fixture, engine) = setup();
+    engine
+        .handle(
+            methods::SAVE_CUSTOM_PROVIDER,
+            definition("https://acme.example/v1", "Acme", Some("sk-original")),
+        )
+        .await
+        .unwrap();
+    jam_credential_store(&fixture);
+
+    let refused = engine
+        .handle(
+            methods::SAVE_CUSTOM_PROVIDER,
+            definition("https://acme.example/v2", "Acme", Some("sk-new")),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(holt_rpc::RpcError::Failed(_))),
+        "the key's write is the failure that reports"
+    );
+    assert_eq!(
+        served_endpoint(&engine, "acme").await.as_deref(),
+        Some("https://acme.example/v1"),
+        "the endpoint went back to the one the stored key belongs to"
+    );
+    assert_eq!(
+        stored_key(&engine, "acme").await.as_deref(),
+        Some("sk-original")
+    );
+}
+
+/// An endpoint that did not move is consistent with its stored key: a key
+/// rotation that fails leaves the user's edit beside it standing.
+#[tokio::test]
+async fn a_failed_key_write_on_an_unmoved_endpoint_leaves_the_edit_standing() {
+    let (fixture, engine) = setup();
+    engine
+        .handle(
+            methods::SAVE_CUSTOM_PROVIDER,
+            definition("https://acme.example/v1", "Acme", Some("sk-original")),
+        )
+        .await
+        .unwrap();
+    jam_credential_store(&fixture);
+
+    let refused = engine
+        .handle(
+            methods::SAVE_CUSTOM_PROVIDER,
+            definition("https://acme.example/v1", "Acme Relay", Some("sk-new")),
+        )
+        .await;
+    assert!(matches!(refused, Err(holt_rpc::RpcError::Failed(_))));
+    assert_eq!(
+        stored_key(&engine, "acme").await.as_deref(),
+        Some("sk-original")
+    );
+    let RpcReply::Value(providers) = engine
+        .handle(methods::LIST_PROVIDERS, serde_json::json!({}))
+        .await
+        .unwrap()
+    else {
+        panic!("ListProviders did not return a value");
+    };
+    let name = providers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "acme")
+        .map(|row| row["name"].as_str().unwrap().to_string());
+    assert_eq!(
+        name.as_deref(),
+        Some("Acme Relay"),
+        "the rename stands: its endpoint is the one the key was saved for"
+    );
+}
+
+/// A provider with no definition before the call has no stored key to
+/// strand: when its key's write fails, the definition stays unconfigured.
+#[tokio::test]
+async fn a_new_provider_whose_key_write_fails_stays_unconfigured() {
+    let (fixture, engine) = setup();
+    jam_credential_store(&fixture);
+
+    let refused = engine
+        .handle(
+            methods::SAVE_CUSTOM_PROVIDER,
+            definition("https://acme.example/v1", "Acme", Some("sk-new")),
+        )
+        .await;
+    assert!(matches!(refused, Err(holt_rpc::RpcError::Failed(_))));
+    assert_eq!(
+        served_endpoint(&engine, "acme").await.as_deref(),
+        Some("https://acme.example/v1"),
+        "the definition stands"
+    );
+    assert_eq!(
+        stored_key(&engine, "acme").await,
+        None,
+        "with no key next to it"
+    );
+}
+
+/// A key outlives the definition it was saved for: removing a provider
+/// keeps its credential, and so does a reset. Rebuilt under the same id on
+/// a new endpoint, the provider has no previous definition to fall back on
+/// — so when the new key's write fails, the definition that stays would be
+/// served with the old key and send it to the new address at the next Test.
+/// A definition new to the store is withdrawn instead.
+#[tokio::test]
+async fn a_failed_key_write_on_a_rebuilt_id_withdraws_the_definition() {
+    let (fixture, engine) = setup();
+    engine
+        .handle(
+            methods::SAVE_CUSTOM_PROVIDER,
+            definition("https://acme.example/v1", "Acme", Some("sk-original")),
+        )
+        .await
+        .unwrap();
+    engine
+        .handle(
+            methods::REMOVE_CUSTOM_PROVIDER,
+            serde_json::json!({ "providerId": "acme" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        served_endpoint(&engine, "acme").await,
+        None,
+        "premise: the definition is gone"
+    );
+    assert_eq!(
+        stored_key(&engine, "acme").await.as_deref(),
+        Some("sk-original"),
+        "premise: its key outlives it"
+    );
+    jam_credential_store(&fixture);
+
+    let refused = engine
+        .handle(
+            methods::SAVE_CUSTOM_PROVIDER,
+            definition("https://acme.example/v2", "Acme", Some("sk-new")),
+        )
+        .await;
+    assert!(matches!(refused, Err(holt_rpc::RpcError::Failed(_))));
+    assert_eq!(
+        served_endpoint(&engine, "acme").await,
+        None,
+        "the rebuilt definition did not stay beside the key it never received"
+    );
+    assert_eq!(
+        stored_key(&engine, "acme").await.as_deref(),
+        Some("sk-original"),
+        "the store is jammed: the old key is as it was, next to no definition"
+    );
+}
+
+/// The same key with no write failing: rebuilt under its id on a new
+/// endpoint with no key typed, the provider would have been served with the
+/// key the removed one was saved for. A definition new to the store starts
+/// with no key it did not bring; one typed with it replaces the old.
+#[tokio::test]
+async fn a_definition_new_to_the_store_takes_no_key_it_did_not_bring() {
+    let (_fixture, engine) = setup();
+    engine
+        .handle(
+            methods::SAVE_CUSTOM_PROVIDER,
+            definition("https://acme.example/v1", "Acme", Some("sk-original")),
+        )
+        .await
+        .unwrap();
+    engine
+        .handle(
+            methods::REMOVE_CUSTOM_PROVIDER,
+            serde_json::json!({ "providerId": "acme" }),
+        )
+        .await
+        .unwrap();
+
+    engine
+        .handle(
+            methods::SAVE_CUSTOM_PROVIDER,
+            definition("https://acme.example/v2", "Acme", None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        served_endpoint(&engine, "acme").await.as_deref(),
+        Some("https://acme.example/v2")
+    );
+    assert_eq!(
+        stored_key(&engine, "acme").await,
+        None,
+        "the old key did not follow the id to the new endpoint"
+    );
+
+    engine
+        .handle(
+            methods::SAVE_CUSTOM_PROVIDER,
+            definition("https://acme.example/v2", "Acme", Some("sk-fresh")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_key(&engine, "acme").await.as_deref(),
+        Some("sk-fresh")
+    );
+}
+
+/// The key goes before the definition lands: a store that will not take the
+/// removal leaves the rebuilt provider unwritten, rather than standing on
+/// the old key.
+#[tokio::test]
+async fn a_keyless_rebuild_does_not_stand_on_a_key_it_could_not_drop() {
+    let (fixture, engine) = setup();
+    engine
+        .handle(
+            methods::SAVE_CUSTOM_PROVIDER,
+            definition("https://acme.example/v1", "Acme", Some("sk-original")),
+        )
+        .await
+        .unwrap();
+    engine
+        .handle(
+            methods::REMOVE_CUSTOM_PROVIDER,
+            serde_json::json!({ "providerId": "acme" }),
+        )
+        .await
+        .unwrap();
+    jam_credential_store(&fixture);
+
+    let refused = engine
+        .handle(
+            methods::SAVE_CUSTOM_PROVIDER,
+            definition("https://acme.example/v2", "Acme", None),
+        )
+        .await;
+    assert!(matches!(refused, Err(holt_rpc::RpcError::Failed(_))));
+    assert_eq!(
+        served_endpoint(&engine, "acme").await,
+        None,
+        "nothing new was written"
+    );
+    assert_eq!(
+        stored_key(&engine, "acme").await.as_deref(),
+        Some("sk-original")
+    );
+}
+
 /// A record without `baseUrl` inherits the provider's default endpoint —
 /// the custom definition's for user-defined providers, the catalog entry's
 /// (else its first model's) for built-ins. An explicit value still wins.

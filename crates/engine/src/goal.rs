@@ -860,29 +860,23 @@ async fn check_transport(
             .ok_or_else(|| "the chat has no working directory".to_string())?;
         (config.provider.clone(), config.model.clone(), cwd)
     };
+    // A verifier — like the chat's own model below — takes its endpoint and
+    // its key from one version of the pair.
     if let Some(verifier_id) = service.goal_settings.get().model_id.as_deref()
         && let Some((verifier_provider, _)) = verifier_id.split_once('/')
-        && let Ok(model) = service
+        && let (Ok(model), Some(api_key)) = service
             .providers
-            .resolve_model(verifier_provider, verifier_id)
-        && let Some(api_key) = service
-            .providers
-            .credentials
-            .reveal_key(verifier_provider)
+            .model_with_key(verifier_provider, verifier_id)
             .await
     {
         return Ok((model, api_key, cwd));
     }
-    let model = service
+    let (model, api_key) = service
         .providers
-        .resolve_model(provider.as_str(), &model_id)
-        .map_err(|error| error.to_string())?;
-    let api_key = service
-        .providers
-        .credentials
-        .reveal_key(provider.as_str())
-        .await
-        .ok_or_else(|| format!("provider {provider} is not configured"))?;
+        .model_with_key(provider.as_str(), &model_id)
+        .await;
+    let model = model.map_err(|error| error.to_string())?;
+    let api_key = api_key.ok_or_else(|| format!("provider {provider} is not configured"))?;
     Ok((model, api_key, cwd))
 }
 

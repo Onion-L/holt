@@ -306,8 +306,11 @@ impl EngineService {
         if !self.providers.is_eligible(provider) {
             return None;
         }
-        let model = self.providers.resolve_model(provider, &model_id).ok()?;
-        let api_key = self.providers.credentials.reveal_key(provider).await?;
+        // The model's endpoint and the key are one version of the pair: a
+        // save in flight is never titled through half-applied.
+        let (model, api_key) = self.providers.model_with_key(provider, &model_id).await;
+        let model = model.ok()?;
+        let api_key = api_key?;
         Some(crate::title_task::TitleTaskSpec {
             chat_id: chat_id.to_string(),
             data_dir: self.data_dir.clone(),

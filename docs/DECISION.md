@@ -24,7 +24,7 @@ in the same commit.
 | [run-loop](subsystems/run-loop.md) | [turn-completion-is-an-engine-owned-event](#turn-completion-is-an-engine-owned-event) · [agent-core-is-a-holt-owned-workspace-crate](#agent-core-is-a-holt-owned-workspace-crate) · [foreign-thinking-is-dropped-not-replayed-as-text](#foreign-thinking-is-dropped-not-replayed-as-text) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [context-report-captures-the-main-request](#context-report-captures-the-main-request) · [context-report-falls-back-to-a-next-request-preview](#context-report-falls-back-to-a-next-request-preview) · [context-preview-loads-mcp-independently](#context-preview-loads-mcp-independently) · [context-preview-targets-the-queue-head](#context-preview-targets-the-queue-head) · [mcp-connections-are-per-server-single-flight](#mcp-connections-are-per-server-single-flight) · [retry-now-wakes-only-the-current-backoff](#retry-now-wakes-only-the-current-backoff) |
 | [persistence](subsystems/persistence.md) | [history-is-a-separate-persisted-record](#history-is-a-separate-persisted-record) · [transcript-append-only-log-per-chat-lock](#transcript-append-only-log-per-chat-lock) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) |
 | [toolset-mechanics](subsystems/toolset-mechanics.md) | [in-process-ripgrep-for-content-search](#in-process-ripgrep-for-content-search) · [web-tools-full-text-ungated-pluggable-search](#web-tools-full-text-ungated-pluggable-search) · [agents-read-chats-through-validated-chat-links](#agents-read-chats-through-validated-chat-links) · [mcp-servers-join-as-engine-clients-behind-the-gate](#mcp-servers-join-as-engine-clients-behind-the-gate) · [mcp-tool-schemas-defer-through-a-loader](#mcp-tool-schemas-defer-through-a-loader) · [todo-card-is-the-record](#todo-card-is-the-record) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [model-facing-time-is-pulled-not-embedded](#model-facing-time-is-pulled-not-embedded) · [agent-commands-run-under-git-bash-on-windows](#agent-commands-run-under-git-bash-on-windows) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
-| [provider-transport](subsystems/provider-transport.md) | [three-layer-provider-catalog](#three-layer-provider-catalog) · [custom-providers-accept-plaintext-http](#custom-providers-accept-plaintext-http) · [fetched-models-carry-the-dialogs-reasoning-flag](#fetched-models-carry-the-dialogs-reasoning-flag) · [compiled-model-catalog-refreshes-from-models-dev](#compiled-model-catalog-refreshes-from-models-dev) · [retired-models-leave-the-compiled-catalog](#retired-models-leave-the-compiled-catalog) · [provider-overlay-carries-overrides-not-a-snapshot](#provider-overlay-carries-overrides-not-a-snapshot) · [released-boot-snapshots-are-pinned-by-content](#released-boot-snapshots-are-pinned-by-content) · [fetched-models-adopt-the-catalogs-record](#fetched-models-adopt-the-catalogs-record) |
+| [provider-transport](subsystems/provider-transport.md) | [three-layer-provider-catalog](#three-layer-provider-catalog) · [custom-providers-accept-plaintext-http](#custom-providers-accept-plaintext-http) · [fetched-models-carry-the-dialogs-reasoning-flag](#fetched-models-carry-the-dialogs-reasoning-flag) · [compiled-model-catalog-refreshes-from-models-dev](#compiled-model-catalog-refreshes-from-models-dev) · [retired-models-leave-the-compiled-catalog](#retired-models-leave-the-compiled-catalog) · [provider-overlay-carries-overrides-not-a-snapshot](#provider-overlay-carries-overrides-not-a-snapshot) · [released-boot-snapshots-are-pinned-by-content](#released-boot-snapshots-are-pinned-by-content) · [fetched-models-adopt-the-catalogs-record](#fetched-models-adopt-the-catalogs-record) · [provider-definition-and-key-land-as-one-operation](#provider-definition-and-key-land-as-one-operation) |
 | [subagents](subsystems/subagents.md) | [subagents-use-independent-history-and-foreground-results](#subagents-use-independent-history-and-foreground-results) · [agent-fan-out-is-one-call-with-display-only-item-parts](#agent-fan-out-is-one-call-with-display-only-item-parts) · [subagent-spend-is-visible-not-bounded](#subagent-spend-is-visible-not-bounded) · [workflows-run-scripts-in-the-background-and-report-by-continuation](#workflows-run-scripts-in-the-background-and-report-by-continuation) · [workflow-runs-declare-their-plan-up-front](#workflow-runs-declare-their-plan-up-front) |
 | [prompts-skills](subsystems/prompts-skills.md) | [skills-referenced-in-place-from-standard-roots](#skills-referenced-in-place-from-standard-roots) · [metadata-only-skill-advertising](#metadata-only-skill-advertising) · [skill-invocation-is-an-inline-mention](#skill-invocation-is-an-inline-mention) · [skill-listing-scales-with-context-window](#skill-listing-scales-with-context-window) |
 | [permission-gate](subsystems/permission-gate.md) | [permission-modes-gate-mutations-no-os-sandbox](#permission-modes-gate-mutations-no-os-sandbox) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
@@ -1583,3 +1583,57 @@ and two spaces on one repository would still upsert into one frame by id);
 and the UI matching a chat's `cwd` by prefix against the frames' workdir
 roots (a path heuristic in the UI for what the engine already knows as an
 identity, and wrong for a nested repository).
+
+## provider-definition-and-key-land-as-one-operation
+
+A user-defined provider's definition and its key are saved in one
+operation, under one lock. `SaveCustomProvider {id, name, baseUrl,
+defaultApi, key?}` lands the definition, then the key, and when the key's
+write fails on an endpoint the call moved, restores the previous definition
+before it reports. A stored key must never stay beside an endpoint it was
+not saved for — the next request, or Test, would send it to that host. An
+endpoint that did not move keeps the edit beside the key it already had.
+
+One operation was not enough on its own: the definition is published before
+the key is written, and every other reader of the pair — a probe from
+another surface, a run's admission, the model-setup tool's probe, a title
+task — runs in its own task and reads the two stores itself. Holding the
+Settings page's own Test button back closed none of that. So one lock in
+`ProviderAdapter` covers the operation, the restore included, and every
+read that pairs an endpoint with a key: a reader sees both halves from
+before a save or both from after it, and a save waits for the readers in
+front of it. The Configure dialog still starts no probe and no second write
+over its own save, as a matter of not reporting on a pair the user has not
+seen land; the lock is what holds everyone else.
+
+A definition new to the store takes no key it did not bring. A key filed
+under its id belongs to a definition that is gone — a provider removed
+since, or every custom definition a reset dropped — and was saved for that
+one's endpoint. With a key typed and its write failing, the definition is
+withdrawn rather than left beside it; with no key typed, the old one goes
+before the definition lands, since nothing fails on that path to reveal
+the mismatch. A new provider with no such key filed keeps its keyless
+definition when its key will not write (it is simply unconfigured).
+
+The Configure dialog used to make two calls and compensate for neither: the
+definition landed, then `SaveProviderKey` failed, and the new endpoint stood
+with the old key. The two files are separate by design — the live layer
+holds no secret — so no single atomic write covers both, and the engine is
+the only one positioned to put them back: the server runs each request as
+its own task, so the restore happens whatever becomes of the caller.
+
+Rejected: the UI restoring the endpoint itself (a caller that drops the
+call mid-flight strands the pair — two writes with compensation, what
+[goal-state-and-work-share-the-queue-journal](#goal-state-and-work-share-the-queue-journal)
+rejected for the goal record: a crash or a drop between the writes exposes
+the half-applied pair); writing the key first (a refused definition then
+leaves a key saved for an endpoint that never landed — sent to the old host
+instead, the same mismatch mirrored); a transactional store spanning the
+two files (the live layer would hold the secret, or the credential store
+the definition); documenting the window instead (every save that moved an
+endpoint and failed its key wrote it); holding the page's probes back while
+a save is in flight (the engine's other readers are not the page's to
+hold); locking both stores across the save without the readers (a reader's
+two reads can straddle the write — only a guard the reader holds makes them
+one version); and treating a key stored behind a new definition as that
+provider's (it was saved for an endpoint nobody can name).

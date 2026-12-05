@@ -450,21 +450,19 @@ impl EngineService {
         admission: crate::queue::Admission,
     ) -> Result<AgentRun, RpcError> {
         let resume = admission == crate::queue::Admission::Resume;
-        let Some(api_key) = self
+        // The model's endpoint and the key enter the run as one version of
+        // the pair: a save in flight is never admitted half-applied.
+        let (model, api_key) = self
             .providers
-            .credentials
-            .reveal_key(request.provider.as_str())
-            .await
-        else {
+            .model_with_key(request.provider.as_str(), &request.model)
+            .await;
+        let Some(api_key) = api_key else {
             return Err(RpcError::Failed(format!(
                 "provider {} is not configured",
                 request.provider
             )));
         };
-        let model = self
-            .providers
-            .resolve_model(request.provider.as_str(), &request.model)
-            .map_err(RpcError::BadParams)?;
+        let model = model.map_err(RpcError::BadParams)?;
         let now = Utc::now();
         let timestamp = now.timestamp_millis().max(
             chat.transcript

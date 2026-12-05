@@ -241,7 +241,7 @@ impl RpcService for EngineService {
             methods::SETTLE_QUESTION => self.settle_question(params).await,
             methods::DISMISS_QUESTION => self.dismiss_question(params),
             methods::LIST_API_DIALECTS => self.list_api_dialects(),
-            methods::SAVE_CUSTOM_PROVIDER => self.save_custom_provider(params),
+            methods::SAVE_CUSTOM_PROVIDER => self.save_custom_provider(params).await,
             methods::REMOVE_CUSTOM_PROVIDER => self.remove_custom_provider(params),
             methods::SET_PROVIDER_LOGO => self.set_provider_logo(params),
             methods::REMOVE_PROVIDER_LOGO => self.remove_provider_logo(params),

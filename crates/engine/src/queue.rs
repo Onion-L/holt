@@ -1345,19 +1345,17 @@ impl EngineService {
             );
             return (true, None);
         }
-        let model = match self
+        // The model's endpoint and the key enter the run as one version of
+        // the pair: a save in flight is never admitted half-applied.
+        let (model, api_key) = self
             .providers
-            .resolve_model(request.provider.as_str(), &request.model)
-        {
+            .model_with_key(request.provider.as_str(), &request.model)
+            .await;
+        let model = match model {
             Ok(model) => model,
             Err(error) => return (false, Some(error.to_string())),
         };
-        let Some(api_key) = self
-            .providers
-            .credentials
-            .reveal_key(request.provider.as_str())
-            .await
-        else {
+        let Some(api_key) = api_key else {
             return (
                 false,
                 Some(format!("provider {} is not configured", request.provider)),

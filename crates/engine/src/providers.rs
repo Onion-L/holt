@@ -1,5 +1,6 @@
 use std::{collections::HashMap, collections::HashSet, sync::Arc};
 
+use holt_core::ai::auth::types::CredentialStore as _;
 use holt_core::ai::models::get_supported_thinking_levels;
 use holt_core::ai::types::{Model as CoreModel, ModelInput, ModelThinkingLevel};
 use holt_proto::{
@@ -13,7 +14,7 @@ use crate::{
         default_levels, estimated_levels, following_catalog, names_levels, nearest_sibling,
         plain_row, set_levels, start_from,
     },
-    provider_settings::ProviderSettingsStore,
+    provider_settings::{CustomProvider, ProviderSettingsStore},
     provider_store::{Catalog, CatalogProvider},
 };
 
@@ -28,6 +29,19 @@ pub struct ProviderAdapter {
     /// What a listing's id can adopt from that merge
     /// (`model_adoption`): built with it, so it stands as long.
     adoptable: AdoptionIndex,
+    /// Held by every reader that takes a provider's endpoint and its key
+    /// into one request, and by every write that moves either. The two live
+    /// in two stores, so a save that lands the definition before its key
+    /// has a moment in which the new endpoint stands beside the old key —
+    /// a probe reading in that moment sends the old key to the new host,
+    /// whatever the save rolls back afterwards. Under this lock a reader's
+    /// two reads are both from before a save or both from after it, and a
+    /// save waits for the readers in front of it.
+    pair: tokio::sync::RwLock<()>,
+    /// Test-only: where a definition-and-key save can be parked between its
+    /// two writes (`park_between_writes`).
+    #[cfg(test)]
+    pub(crate) save_gate: std::sync::Mutex<Option<SaveGate>>,
 }
 
 impl ProviderAdapter {
@@ -41,7 +55,59 @@ impl ProviderAdapter {
             settings,
             adoptable: AdoptionIndex::build(&catalog),
             catalog,
+            pair: tokio::sync::RwLock::new(()),
+            #[cfg(test)]
+            save_gate: std::sync::Mutex::new(None),
         }
+    }
+
+    /// A provider's model and the key stored for it, as one version of the
+    /// pair — what a run, the title task and the goal verifier carry into a
+    /// request. Read apart, the two can come from either side of a save
+    /// that moved the endpoint. The lock is released before this returns:
+    /// nothing waits on a request.
+    pub async fn model_with_key(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> (Result<CoreModel, String>, Option<String>) {
+        let _pair = self.pair.read().await;
+        (
+            self.resolve_model(provider, model),
+            self.credentials.reveal_key(provider).await,
+        )
+    }
+
+    /// Where a provider is spoken and the key stored for it, as one version
+    /// of the pair: a probe's two inputs.
+    pub async fn transport_with_key(
+        &self,
+        provider: &str,
+    ) -> Option<((String, String), Option<String>)> {
+        let _pair = self.pair.read().await;
+        let target = self.transport_target(provider)?;
+        let key = self.credentials.reveal_key(provider).await;
+        Some((target, key))
+    }
+
+    /// A key on its own: a builtin's, or a custom provider's whose endpoint
+    /// stands. It takes the pair's write lock all the same, so no reader
+    /// holds half a pair across it.
+    pub async fn save_key(
+        &self,
+        provider: &str,
+        key: &str,
+    ) -> Result<(), holt_core::ai::auth::types::AuthStorageError> {
+        let _pair = self.pair.write().await;
+        self.credentials.save_key(provider, key).await
+    }
+
+    pub async fn remove_key(
+        &self,
+        provider: &str,
+    ) -> Result<(), holt_core::ai::auth::types::AuthStorageError> {
+        let _pair = self.pair.write().await;
+        self.credentials.delete(provider, None).await
     }
 
     /// One catalog row per organization (single-provider rows included), in
@@ -479,6 +545,132 @@ impl ProviderAdapter {
         Ok(())
     }
 
+    /// Write a user-defined provider's definition — and, when `key` is
+    /// given, its key — as one operation, under the pair's lock so no
+    /// request or probe reads one half of it from before and the other from
+    /// after. The definition lands first. When the key's write then fails on
+    /// an endpoint this call moved, the previous definition is restored: a
+    /// stored key must never stay next to an endpoint it was not saved for,
+    /// to be sent there by the next request or probe. A provider with no
+    /// definition before the call has no stored key to strand (its
+    /// definition stays, unconfigured), and an endpoint that did not move
+    /// leaves the pair the user already had. `key` absent leaves the stored
+    /// key untouched — unless the definition is new to the store, which
+    /// takes no key it did not bring.
+    ///
+    /// The lock is held for the whole operation, the restore included: it
+    /// runs whatever becomes of the caller, since the server runs each
+    /// request as its own task.
+    ///
+    /// The same lock covers the reads that pair an endpoint with a key
+    /// ([`Self::model_with_key`], [`Self::transport_with_key`]) and the
+    /// key's own writes ([`Self::save_key`], [`Self::remove_key`]).
+    pub async fn save_custom_provider(
+        &self,
+        provider: CustomProvider,
+        key: Option<String>,
+    ) -> Result<(), String> {
+        self.validate_custom_provider(&provider)?;
+        let _pair = self.pair.write().await;
+        // The definition before this call: the endpoint any stored key was
+        // saved next to.
+        let previous = self.custom_provider(&provider.id);
+        // A definition new to the store starts with no key it did not
+        // bring. One already filed under the id belongs to a definition
+        // that is gone — a provider removed since, or every custom
+        // definition a reset dropped — and was saved for that one's
+        // endpoint: left in place, it would travel to this one's with the
+        // next request, with no write failing at all. It goes before the
+        // definition lands, so a store that will not take the write leaves
+        // nothing new behind.
+        if previous.is_none()
+            && key.is_none()
+            && self.credentials.reveal_key(&provider.id).await.is_some()
+        {
+            self.credentials
+                .delete(&provider.id, None)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "a key stored under this id could not be removed with \
+                         the definition that replaced its provider: {error}"
+                    )
+                })?;
+        }
+        self.settings
+            .upsert_custom_provider(provider.clone())
+            .map_err(|error| error.to_string())?;
+        #[cfg(test)]
+        self.park_between_writes().await;
+        let Some(key) = key else {
+            return Ok(());
+        };
+        if let Err(error) = self.credentials.save_key(&provider.id, &key).await {
+            return Err(self.withdraw(&provider, previous, error).await);
+        }
+        Ok(())
+    }
+
+    /// The key's write failed on a definition that has landed. Leave no
+    /// pair behind that the user never saved: the endpoint goes back to the
+    /// one the stored key belongs to when it moved, and a definition new to
+    /// the store is withdrawn when a key it never received is filed under
+    /// its id. Returns the report.
+    async fn withdraw(
+        &self,
+        provider: &CustomProvider,
+        previous: Option<CustomProvider>,
+        error: holt_core::ai::auth::types::AuthStorageError,
+    ) -> String {
+        let error = error.to_string();
+        match previous {
+            // Only when the endpoint moved: a name or dialect edit beside
+            // an unmoved endpoint is consistent with its key as it stands,
+            // and is the user's to keep.
+            Some(previous) if previous.base_url != provider.base_url => {
+                match self.settings.upsert_custom_provider(previous) {
+                    Ok(()) => format!("{error}; the endpoint change was withdrawn with it"),
+                    Err(restore) => format!(
+                        "{error}; the previous endpoint could not be restored either: {restore}"
+                    ),
+                }
+            }
+            Some(_) => error,
+            // New to the store. With no key filed under the id it stays,
+            // unconfigured; with one — left by the definition this id held
+            // before — it would stand beside a key saved for another
+            // endpoint.
+            None if self.credentials.reveal_key(&provider.id).await.is_some() => {
+                match self.settings.remove_custom_provider(&provider.id) {
+                    Ok(_) => format!(
+                        "{error}; the new provider's definition was withdrawn with it: a key \
+                         already stored under its id was saved for another endpoint"
+                    ),
+                    Err(restore) => format!(
+                        "{error}; the new provider's definition could not be withdrawn either: \
+                         {restore}"
+                    ),
+                }
+            }
+            None => error,
+        }
+    }
+
+    #[cfg(test)]
+    async fn park_between_writes(&self) {
+        let Some(gate) = self
+            .save_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        gate.parked.send_modify(|saves| *saves += 1);
+        let mut released = gate.release.subscribe();
+        let _ = released.wait_for(|released| *released).await;
+    }
+
     /// Is this provider id one the engine addresses — a boot-catalog id
     /// (compiled or overlaid) or a user-defined provider? Live records and
     /// the model-setup tools key off this.
@@ -583,6 +775,37 @@ impl ProviderAdapter {
             models.push(model);
         }
         models
+    }
+}
+
+/// Test-only gate on a definition-and-key save: parked between its two
+/// writes, the save counts itself in and waits to be released — the moment
+/// a concurrent reader would otherwise have to win by luck to observe. A
+/// watch channel, so a release sent before the save subscribes still counts.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct SaveGate {
+    parked: Arc<tokio::sync::watch::Sender<u64>>,
+    release: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+#[cfg(test)]
+impl SaveGate {
+    /// The gate, and the count of saves that reached it.
+    pub(crate) fn pair() -> (Self, tokio::sync::watch::Receiver<u64>) {
+        let (parked, reached) = tokio::sync::watch::channel(0);
+        let (release, _) = tokio::sync::watch::channel(false);
+        (
+            Self {
+                parked: Arc::new(parked),
+                release: Arc::new(release),
+            },
+            reached,
+        )
+    }
+
+    pub(crate) fn release(&self) {
+        self.release.send_replace(true);
     }
 }
 
@@ -1065,5 +1288,251 @@ mod tests {
         assert!(dated_snapshot("claude-3-5-sonnet-20241022"));
         assert!(dated_snapshot("model-2024-10-22"));
         assert!(!dated_snapshot("gpt-5.4"));
+    }
+
+    fn gateway(base_url: &str) -> CustomProvider {
+        CustomProvider {
+            id: "gw".into(),
+            name: "Gateway".into(),
+            base_url: base_url.into(),
+            default_api: "openai-completions".into(),
+        }
+    }
+
+    /// The pair as a probe takes it: the provider's endpoint and its key.
+    async fn probed(adapter: &ProviderAdapter) -> (String, Option<String>) {
+        let ((base_url, _), key) = adapter
+            .transport_with_key("gw")
+            .await
+            .expect("a transport to probe");
+        (base_url, key)
+    }
+
+    /// The pair as a run takes it: the model's endpoint and the key.
+    async fn admitted(adapter: &ProviderAdapter) -> (String, Option<String>) {
+        let (model, key) = adapter.model_with_key("gw", "gw/gw-1").await;
+        (model.expect("the model resolves").base_url, key)
+    }
+
+    /// A gateway on (v1, sk-old), with one model record.
+    async fn saved_gateway(dir: &Path) -> Arc<ProviderAdapter> {
+        let adapter = Arc::new(adapter(dir));
+        adapter
+            .save_custom_provider(gateway("https://gw.example/v1"), Some("sk-old".into()))
+            .await
+            .unwrap();
+        adapter
+            .settings
+            .upsert_model_record("gw", record("gw", "gw-1", "https://gw.example/v1"))
+            .unwrap();
+        adapter
+    }
+
+    /// Stop the credential store taking writes: a non-empty directory where
+    /// its file belongs fails the save's rename, the settings store untouched.
+    fn jam_credential_store(dir: &Path) {
+        let credentials = dir.join("provider-credentials.json");
+        let _ = std::fs::remove_file(&credentials);
+        std::fs::create_dir(&credentials).unwrap();
+        std::fs::write(credentials.join("occupied"), b"x").unwrap();
+    }
+
+    /// A definition-and-key save parked between its two writes: the
+    /// definition has landed and the key is not written yet.
+    async fn parked_save(
+        adapter: &Arc<ProviderAdapter>,
+        base_url: &str,
+        key: Option<&str>,
+    ) -> (SaveGate, tokio::task::JoinHandle<Result<(), String>>) {
+        let (gate, mut reached) = SaveGate::pair();
+        *adapter.save_gate.lock().unwrap() = Some(gate.clone());
+        let saving = tokio::spawn({
+            let adapter = adapter.clone();
+            let provider = gateway(base_url);
+            let key = key.map(str::to_string);
+            async move { adapter.save_custom_provider(provider, key).await }
+        });
+        reached.wait_for(|saves| *saves > 0).await.unwrap();
+        (gate, saving)
+    }
+
+    /// Readers let every task in front of them take its turn.
+    async fn settle() {
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A save between its two writes has the new endpoint on disk beside the
+    /// old key. A probe or an admission reading in that moment would send the
+    /// old key to the new host — whatever the save rolls back later. Both
+    /// wait for the save instead, and read the pair whole.
+    #[tokio::test]
+    async fn a_save_between_its_writes_is_never_read_half_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = saved_gateway(dir.path()).await;
+        assert_eq!(
+            probed(&adapter).await,
+            (
+                "https://gw.example/v1".to_string(),
+                Some("sk-old".to_string())
+            ),
+            "premise: the pair as it stands"
+        );
+
+        let (gate, saving) = parked_save(&adapter, "https://gw.example/v2", Some("sk-new")).await;
+        assert_eq!(
+            adapter.custom_provider("gw").unwrap().base_url,
+            "https://gw.example/v2",
+            "premise: the definition has landed"
+        );
+        assert_eq!(
+            adapter.credentials.reveal_key("gw").await.as_deref(),
+            Some("sk-old"),
+            "premise: the key has not — the mixed pair is what a reader finds right now"
+        );
+
+        let mut probes = Vec::new();
+        let mut admissions = Vec::new();
+        for _ in 0..4 {
+            probes.push(tokio::spawn({
+                let adapter = adapter.clone();
+                async move { probed(&adapter).await }
+            }));
+            admissions.push(tokio::spawn({
+                let adapter = adapter.clone();
+                async move { admitted(&adapter).await }
+            }));
+        }
+        settle().await;
+        assert!(
+            probes.iter().all(|reader| !reader.is_finished()),
+            "no probe reads the new endpoint beside the old key"
+        );
+        assert!(
+            admissions.iter().all(|reader| !reader.is_finished()),
+            "no admission reads a half-applied save"
+        );
+
+        gate.release();
+        saving.await.unwrap().unwrap();
+        for probe in probes {
+            assert_eq!(
+                probe.await.unwrap(),
+                (
+                    "https://gw.example/v2".to_string(),
+                    Some("sk-new".to_string())
+                ),
+                "the probe reads the pair the save wrote"
+            );
+        }
+        for admission in admissions {
+            assert_eq!(
+                admission.await.unwrap(),
+                (
+                    "https://gw.example/v1".to_string(),
+                    Some("sk-new".to_string())
+                ),
+                "the record keeps its own endpoint, and takes the new key"
+            );
+        }
+    }
+
+    /// The other way round: a reader that holds the pair keeps a save — of
+    /// the definition, of the key alone, of a removal — from its first write
+    /// until the pair is read.
+    #[tokio::test]
+    async fn a_reader_in_front_of_a_write_holds_it_until_the_pair_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = saved_gateway(dir.path()).await;
+
+        let held = adapter.pair.read().await;
+        let writes = vec![
+            tokio::spawn({
+                let adapter = adapter.clone();
+                async move {
+                    adapter
+                        .save_custom_provider(
+                            gateway("https://gw.example/v2"),
+                            Some("sk-new".into()),
+                        )
+                        .await
+                }
+            }),
+            tokio::spawn({
+                let adapter = adapter.clone();
+                async move {
+                    adapter
+                        .save_key("gw", "sk-rotated")
+                        .await
+                        .map_err(|error| error.to_string())
+                }
+            }),
+            tokio::spawn({
+                let adapter = adapter.clone();
+                async move {
+                    adapter
+                        .remove_key("gw")
+                        .await
+                        .map_err(|error| error.to_string())
+                }
+            }),
+        ];
+        settle().await;
+        assert!(
+            writes.iter().all(|write| !write.is_finished()),
+            "no write starts over a reader that holds the pair"
+        );
+        assert_eq!(
+            adapter.custom_provider("gw").unwrap().base_url,
+            "https://gw.example/v1",
+            "the definition has not moved"
+        );
+        assert_eq!(
+            adapter.credentials.reveal_key("gw").await.as_deref(),
+            Some("sk-old"),
+            "the key has not moved"
+        );
+
+        drop(held);
+        for write in writes {
+            write.await.unwrap().unwrap();
+        }
+        assert_eq!(
+            probed(&adapter).await,
+            ("https://gw.example/v2".to_string(), None)
+        );
+    }
+
+    /// A parked save whose key will not write: released, it takes the
+    /// endpoint back, and the reader that waited sees the pair the save
+    /// found — never the new endpoint, with either key.
+    #[tokio::test]
+    async fn a_rolled_back_save_leaves_its_readers_the_pair_it_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = saved_gateway(dir.path()).await;
+        jam_credential_store(dir.path());
+
+        let (gate, saving) = parked_save(&adapter, "https://gw.example/v2", Some("sk-new")).await;
+        let probe = tokio::spawn({
+            let adapter = adapter.clone();
+            async move { probed(&adapter).await }
+        });
+        settle().await;
+        assert!(!probe.is_finished(), "the probe waits for the save");
+
+        gate.release();
+        let refused = saving.await.unwrap().unwrap_err();
+        assert!(
+            refused.contains("withdrawn"),
+            "the failure says the endpoint went back: {refused}"
+        );
+        assert_eq!(
+            probe.await.unwrap(),
+            (
+                "https://gw.example/v1".to_string(),
+                Some("sk-old".to_string())
+            )
+        );
     }
 }

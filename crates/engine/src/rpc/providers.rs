@@ -1,7 +1,6 @@
 //! The provider/model catalog surface (ADR-three-layer-provider-catalog/0031/0037): keys, probes,
 //! records, logos, proposals, and the settle cards.
 
-use holt_core::ai::auth::types::CredentialStore;
 use holt_core::ai::models::get_supported_thinking_levels;
 use holt_core::ai::types::{Model as CoreModel, ModelThinkingLevel};
 use holt_proto::RunOutcome;
@@ -68,13 +67,16 @@ impl EngineService {
             ));
         }
         self.providers
-            .credentials
             .save_key(provider, key)
             .await
             .map_err(|error| RpcError::Failed(error.to_string()))?;
         RpcReply::value(&serde_json::json!({}))
     }
 
+    /// The Settings Test button and the fetch dialog's entry: one listing
+    /// request against the provider's endpoint with its stored key. The two
+    /// are read as one version of the pair, so a save in flight is never
+    /// probed half-applied — the new endpoint with the key it did not get.
     pub(super) async fn probe_provider(
         &self,
         params: serde_json::Value,
@@ -85,7 +87,7 @@ impl EngineService {
                 "unknown or unsupported provider".into(),
             ));
         }
-        let reply = match crate::tools::model_setup::probe_target(&self.providers, provider) {
+        let reply = match self.providers.transport_with_key(provider).await {
             None => serde_json::json!({
                 "ok": false,
                 "status": "unverifiable",
@@ -94,8 +96,7 @@ impl EngineService {
                 "dialect": serde_json::Value::Null,
                 "error": "no transport to probe",
             }),
-            Some((base_url, dialect)) => {
-                let key = self.providers.credentials.reveal_key(provider).await;
+            Some(((base_url, dialect), key)) => {
                 let started = std::time::Instant::now();
                 let result = crate::tools::model_setup::probe_models(
                     &base_url,
@@ -159,8 +160,7 @@ impl EngineService {
     ) -> Result<RpcReply, RpcError> {
         let provider = required_string(&params, "providerId")?;
         self.providers
-            .credentials
-            .delete(provider, None)
+            .remove_key(provider)
             .await
             .map_err(|error| RpcError::Failed(error.to_string()))?;
         RpcReply::value(&serde_json::json!({}))
@@ -341,12 +341,7 @@ impl EngineService {
             .map(str::trim)
             .filter(|key| !key.is_empty())
         {
-            if let Err(error) = self
-                .providers
-                .credentials
-                .save_key(&pending.provider_id, key)
-                .await
-            {
+            if let Err(error) = self.providers.save_key(&pending.provider_id, key).await {
                 fail();
                 return Err(RpcError::Failed(error.to_string()));
             }
@@ -504,7 +499,15 @@ impl EngineService {
         RpcReply::value(&serde_json::json!(ids))
     }
 
-    pub(super) fn save_custom_provider(
+    /// Write a user-defined provider's definition — and, when `key` is
+    /// given, its key — as one operation, with every read that pairs an
+    /// endpoint with a key held off until it is done
+    /// ([`ProviderAdapter::save_custom_provider`](crate::providers::ProviderAdapter::save_custom_provider)):
+    /// no probe or admission reads the new endpoint beside the old key while
+    /// the two writes are in flight, and a key that will not write takes a
+    /// moved endpoint back with it. A definition that will not serve is the
+    /// caller's mistake and writes nothing.
+    pub(super) async fn save_custom_provider(
         &self,
         params: serde_json::Value,
     ) -> Result<RpcReply, RpcError> {
@@ -512,6 +515,14 @@ impl EngineService {
         let name = required_string(&params, "name")?.trim().to_string();
         let base_url = required_string(&params, "baseUrl")?.trim().to_string();
         let default_api = required_string(&params, "defaultApi")?.trim().to_string();
+        let key = match params.get("key") {
+            None | Some(serde_json::Value::Null) => None,
+            // A blank key is no key: an emptied field writes nothing.
+            Some(serde_json::Value::String(key)) => {
+                Some(key.clone()).filter(|key| !key.trim().is_empty())
+            }
+            Some(_) => return Err(RpcError::BadParams("key must be a string".into())),
+        };
         let provider = crate::provider_settings::CustomProvider {
             id,
             name,
@@ -521,11 +532,11 @@ impl EngineService {
         self.providers
             .validate_custom_provider(&provider)
             .map_err(RpcError::BadParams)?;
-        self.providers
-            .settings
-            .upsert_custom_provider(provider)
-            .map_err(|error| RpcError::Failed(error.to_string()))?;
+        let saved = self.providers.save_custom_provider(provider, key).await;
+        // Whatever landed or was taken back, an open chat's occupancy reads
+        // the catalog as it stands now.
         self.refresh_catalog_windows();
+        saved.map_err(RpcError::Failed)?;
         RpcReply::value(&serde_json::json!({}))
     }
 

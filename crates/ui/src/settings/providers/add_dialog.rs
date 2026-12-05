@@ -494,9 +494,10 @@ impl ProvidersPage {
         };
         let base_url = field(self, "baseUrl", cx);
         let default_api = field(self, "defaultApi", cx);
-        // The optional key: non-empty rides the same credential path as
-        // every other key entry right after the definition; empty means
-        // "leave any stored key untouched" — never a clearing write.
+        // The optional key: non-empty rides the definition as one write —
+        // the engine stores it with the definition, and a key that will not
+        // write takes a moved endpoint back with it. Empty means "leave any
+        // stored key untouched" — never a clearing write.
         let api_key = field(self, "apiKey", cx);
         let logo = self.new_provider_logo.clone();
         if let Some(problem) = new_provider_problem(&id, &base_url, &default_api) {
@@ -505,32 +506,19 @@ impl ProvidersPage {
             return;
         }
         self.task = Some(cx.spawn(async move |this, cx| {
+            let mut definition = serde_json::json!({
+                "id": id,
+                "name": name,
+                "baseUrl": base_url,
+                "defaultApi": default_api,
+            });
+            if !api_key.is_empty() {
+                definition["key"] = serde_json::Value::String(api_key);
+            }
             let result = engine
                 .client()
-                .call(
-                    methods::SAVE_CUSTOM_PROVIDER,
-                    serde_json::json!({
-                        "id": id,
-                        "name": name,
-                        "baseUrl": base_url,
-                        "defaultApi": default_api,
-                    }),
-                )
+                .call(methods::SAVE_CUSTOM_PROVIDER, definition)
                 .await;
-            let key_result = match (&result, api_key.is_empty()) {
-                // The definition landed and a key was typed: write it
-                // through the credential path before closing.
-                (Ok(_), false) => Some(
-                    engine
-                        .client()
-                        .call(
-                            methods::SAVE_PROVIDER_KEY,
-                            serde_json::json!({ "providerId": id, "key": api_key }),
-                        )
-                        .await,
-                ),
-                _ => None,
-            };
             let logo_result = match (&result, logo) {
                 (Ok(_), Some(path)) => Some(match read_logo_file(&path) {
                     Ok(bytes) => upload_logo_bytes(engine.client(), &id, &bytes).await,
@@ -552,16 +540,12 @@ impl ProvidersPage {
                             input.update(cx, |input, cx| input.set_text(value, cx));
                         }
                         crate::pickers::bump_provider_catalog(cx);
-                        page.load(cx);
-                        // The definition is saved and the dialog closed; a
-                        // failed key write is a storage fault, not a form
-                        // error — surface it at the window top for a retry.
-                        // A clean save reports success to the shell.
+                        // The definition and its key saved together and the
+                        // dialog closed; a failed logo upload is a storage
+                        // fault, not a form error — surface it at the window
+                        // top for a retry. A clean save reports success to the
+                        // shell.
                         let mut failed = false;
-                        if let Some(Err(error)) = &key_result {
-                            page.fail(error.to_string(), cx);
-                            failed = true;
-                        }
                         if let Some(Err(error)) = &logo_result {
                             page.fail(
                                 t!(
@@ -580,8 +564,14 @@ impl ProvidersPage {
                             ));
                         }
                     }
+                    // Nothing of the pair is left mixed: a refused
+                    // definition wrote nothing, and a key that would not
+                    // write took its endpoint change back with it — only a
+                    // provider new to the store keeps its keyless definition.
                     Err(error) => page.new_provider_error = Some(error.to_string()),
                 }
+                // The list reads the store as it stands either way.
+                page.load(cx);
                 cx.notify();
             })
             .ok();
@@ -771,7 +761,7 @@ mod tests {
 
         harness.page.update(&mut *harness.visual, |page, cx| {
             for (field, text) in [
-                ("id", "acme"),
+                ("id", "acme-labs"),
                 ("name", "Acme Labs"),
                 ("baseUrl", "https://acme.example/v1"),
             ] {
@@ -791,6 +781,8 @@ mod tests {
     }
 
     /// Fills the manual form and saves. Returns the fake's recorded calls.
+    /// The id is no catalog row's: the engine refuses a definition under a
+    /// builtin id, and so does the fake.
     fn fill_and_save_manual(
         harness: &mut ProvidersHarness<'_>,
         key: &str,
@@ -808,7 +800,7 @@ mod tests {
         harness.page.update(&mut *harness.visual, |page, cx| {
             page.new_provider_logo = logo;
             for (field, text) in [
-                ("id", "acme"),
+                ("id", "acme-labs"),
                 ("name", "Acme Labs"),
                 ("baseUrl", "https://acme.example/v1"),
                 ("defaultApi", "openai-completions"),
@@ -828,28 +820,29 @@ mod tests {
     }
 
     /// The manual form's optional key field (issue 03): a non-empty value
-    /// rides the same credential path as every other key entry — the
-    /// provider save and the key save land together, no model involved.
+    /// rides the definition as one write — the provider and its key land
+    /// in a single call, no second key write and no model involved.
     #[gpui::test]
     fn the_manual_tab_key_field_writes_the_credential_path(cx: &mut gpui::TestAppContext) {
         let mut harness = providers_harness(cx);
         let saves = fill_and_save_manual(&mut harness, "sk-manual-secret");
         assert_eq!(saves.len(), 1, "the provider definition saved");
-        let keys = harness.engine.saved_keys.lock().unwrap().clone();
+        assert_eq!(saves[0]["id"], "acme-labs");
         assert_eq!(
-            keys.len(),
-            1,
-            "the typed key went through SaveProviderKey: {keys:?}"
+            saves[0]["key"], "sk-manual-secret",
+            "the typed key rides the definition"
         );
-        assert_eq!(keys[0]["providerId"], "acme");
-        assert_eq!(keys[0]["key"], "sk-manual-secret");
+        assert!(
+            harness.engine.saved_keys.lock().unwrap().is_empty(),
+            "one write for the pair: no separate key call"
+        );
         assert_eq!(
             harness
                 .engine
                 .keys
                 .lock()
                 .unwrap()
-                .get("acme")
+                .get("acme-labs")
                 .map(String::as_str),
             Some("sk-manual-secret"),
             "the store holds the key the reveal path reads"
@@ -859,22 +852,36 @@ mod tests {
             .update(&mut *harness.visual, |page, _| page.add_dialog);
         assert!(!open, "the dialog closed on success");
 
-        // The panel behind the dialog shows the stored state: expanding
-        // acme's panel fills its masked key input through the reveal path.
+        // The Configure dialog on the saved provider shows the stored
+        // state: opening it fills its masked key input through the reveal
+        // path.
         harness
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
-        harness.click("configure-provider-0");
+        add_custom_row(
+            &harness.engine,
+            "acme-labs",
+            "Acme Labs",
+            "https://acme.example/v1",
+            true,
+        );
+        harness
+            .page
+            .update(&mut *harness.visual, |page, cx| page.load(cx));
+        harness.pump();
+        harness.page.update(&mut *harness.visual, |page, cx| {
+            page.focus_provider("acme-labs".into(), cx)
+        });
         harness.pump();
         let stored = harness.page.update(&mut *harness.visual, |page, cx| {
             page.inputs
-                .get("acme")
+                .get("acme-labs")
                 .map(|input| input.read(cx).text().to_string())
         });
         assert_eq!(
             stored.as_deref(),
             Some("sk-manual-secret"),
-            "the panel's masked input carries the stored key"
+            "the dialog's masked input carries the stored key"
         );
     }
 
@@ -888,9 +895,13 @@ mod tests {
             .keys
             .lock()
             .unwrap()
-            .insert("acme".to_string(), "sk-original".to_string());
+            .insert("acme-labs".to_string(), "sk-original".to_string());
         let saves = fill_and_save_manual(&mut harness, "");
         assert_eq!(saves.len(), 1, "the definition still saves");
+        assert!(
+            saves[0].get("key").is_none(),
+            "an empty field carries no key at all: {saves:?}"
+        );
         assert!(
             harness.engine.saved_keys.lock().unwrap().is_empty(),
             "an empty field makes no key call"
@@ -901,7 +912,7 @@ mod tests {
                 .keys
                 .lock()
                 .unwrap()
-                .get("acme")
+                .get("acme-labs")
                 .map(String::as_str),
             Some("sk-original"),
             "the stored key survived the re-save"
@@ -920,7 +931,7 @@ mod tests {
         let calls = harness.engine.logo_calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 1, "one logo upload: {calls:?}");
         assert_eq!(calls[0].0, methods::SET_PROVIDER_LOGO);
-        assert_eq!(calls[0].1["providerId"], "acme");
+        assert_eq!(calls[0].1["providerId"], "acme-labs");
         let data = calls[0].1["data"].as_str().unwrap();
         assert_eq!(
             base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data).unwrap(),

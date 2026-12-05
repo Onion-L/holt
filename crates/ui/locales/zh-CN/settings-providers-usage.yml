@@ -194,6 +194,10 @@ settings_providers_usage:
       zh-CN: 测试
     api_key_label:
       zh-CN: API 密钥
+    remove_key:
+      zh-CN: 移除密钥
+    remove_key_armed:
+      zh-CN: 确认移除密钥
     models_label:
       zh-CN: 模型
     fetch_models:

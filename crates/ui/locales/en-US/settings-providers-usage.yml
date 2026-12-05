@@ -194,6 +194,10 @@ settings_providers_usage:
       en-US: Test
     api_key_label:
       en-US: API key
+    remove_key:
+      en-US: Remove key
+    remove_key_armed:
+      en-US: Confirm remove key
     models_label:
       en-US: Models
     fetch_models:

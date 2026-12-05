@@ -278,6 +278,9 @@ pub struct ProvidersPage {
     /// second executes. The GLOBAL reset rides a confirm dialog instead
     /// (`confirm_reset_all`) — the armed-button copy never fit the row.
     armed_reset: Option<String>,
+    /// The key row's two-step Remove key, armed for one variant: the first
+    /// click arms it, the second drops the stored key.
+    armed_remove_key: Option<String>,
     /// The remove-custom-provider confirm dialog.
     confirm_remove: Option<RemoveConfirm>,
     /// The logo dialog of the selected custom provider.
@@ -285,6 +288,15 @@ pub struct ProvidersPage {
     /// The global reset's confirm dialog is open.
     confirm_reset_all: bool,
     task: Option<Task<()>>,
+    /// The Configure dialog's write in flight — Save, or the key row's
+    /// Remove key. While it is, a custom provider's endpoint and its key are
+    /// mid-change in the engine, so Test does not read the pair back and no
+    /// second write starts over the first.
+    saving: bool,
+    /// The slot for that write: its completion owns `saving`, so a row's
+    /// Test or a model listing (which spawn into `task`) must not cancel it
+    /// and leave the flag standing.
+    write_task: Option<Task<()>>,
     /// The `Fetch models` probe and its preview: a slot of its own, so a row's
     /// pencil (which spawns into `task`) does not cancel a listing already on
     /// its way.
@@ -938,10 +950,13 @@ impl ProvidersPage {
             api_dialects: Loadable::Idle,
             hidden: HashMap::new(),
             armed_reset: None,
+            armed_remove_key: None,
             confirm_remove: None,
             logo_dialog: None,
             confirm_reset_all: false,
             task: None,
+            saving: false,
+            write_task: None,
             probe_task: None,
             focus: None,
         };
@@ -1073,15 +1088,38 @@ mod tests {
         );
     }
 
-    /// The Base URL row flips into an inline editor; the check button (or
-    /// Enter) ends the edit and keeps the draft for Save.
+    /// A user-defined provider behind the page, its Configure dialog open:
+    /// the one row whose Base URL and dialect are editable.
+    fn open_gateway(harness: &mut ProvidersHarness<'_>) {
+        add_custom_row(
+            &harness.engine,
+            "gw",
+            "Company Gateway",
+            "https://gw.example/v1",
+            true,
+        );
+        harness
+            .page
+            .update(&mut *harness.visual, |page, cx| page.load(cx));
+        harness.pump();
+        harness.page.update(&mut *harness.visual, |page, cx| {
+            page.focus_provider("gw".into(), cx)
+        });
+        harness.pump();
+    }
+
+    /// A custom provider's Base URL row flips into an inline editor; the
+    /// check button (or Enter) ends the edit and keeps the draft for Save,
+    /// which re-sends the definition carrying it — with no key typed, the
+    /// definition is the whole save, so a provider added without a key (a
+    /// local gateway) stays editable.
     #[gpui::test]
     fn the_base_url_edit_confirms_and_saves_its_draft(cx: &mut gpui::TestAppContext) {
         let mut harness = providers_harness(cx);
         harness
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
-        harness.click("configure-provider-0");
+        open_gateway(&mut harness);
 
         harness.click("edit-base-url");
         let editing = harness.page.update(&mut *harness.visual, |page, _| {
@@ -1099,9 +1137,6 @@ mod tests {
         base_input.update(&mut *harness.visual, |input, cx| {
             input.set_text("https://example.test".to_string(), cx)
         });
-        key_input.update(&mut *harness.visual, |input, cx| {
-            input.set_text("sk-test".to_string(), cx)
-        });
 
         // The same control is the check while editing.
         harness.click("edit-base-url");
@@ -1116,16 +1151,77 @@ mod tests {
         assert!(!editing, "the check ends the edit");
         assert_eq!(draft.as_deref(), Some("https://example.test"));
 
+        let key = key_input.read_with(&*harness.visual, |input, _| input.text().to_string());
+        assert!(key.is_empty(), "premise: no key typed");
+
         harness.click("configure-save");
         harness.pump();
         let saved = harness.engine.custom_saves.lock().unwrap().clone();
-        assert_eq!(saved.len(), 1, "the edited endpoint rode the save");
+        assert_eq!(saved.len(), 1, "the edited endpoint rode the definition");
+        assert_eq!(saved[0]["id"], "gw");
         assert_eq!(saved[0]["baseUrl"], "https://example.test");
+        assert!(
+            saved[0].get("key").is_none(),
+            "an empty key field carries no key"
+        );
+        assert!(
+            harness.engine.saved_keys.lock().unwrap().is_empty(),
+            "and makes no separate key call"
+        );
+        let open = harness
+            .page
+            .update(&mut *harness.visual, |page, _| page.configure_open);
+        assert!(!open, "the keyless save still closes the dialog");
+    }
+
+    /// A builtin's endpoint is the catalog overlay's to override:
+    /// `SaveCustomProvider` refuses a catalog id, so the row only states
+    /// the endpoint — no editor drafts a write that cannot land — and with
+    /// the key field empty Save has nothing to do.
+    #[gpui::test]
+    fn a_builtin_states_its_base_url_without_an_editor(cx: &mut gpui::TestAppContext) {
+        let _locale = crate::i18n::tests::locale_lock();
+        crate::i18n::tests::reset_locale();
+        let mut harness = providers_harness(cx);
+        harness
+            .visual
+            .update(|_window, cx| cx.set_reduce_motion(true));
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = errors.clone();
+        let page = harness.page.clone();
+        let _listener = harness.visual.update(|_window, cx| {
+            cx.new(|cx| {
+                cx.subscribe(&page, move |_, _, event: &ProvidersPageEvent, _| {
+                    if let ProvidersPageEvent::Error(message) = event {
+                        sink.lock().unwrap().push(message.to_string());
+                    }
+                })
+                .detach();
+            })
+        });
+        harness.click("configure-provider-0");
+        assert!(
+            harness.visual.debug_bounds("edit-base-url").is_none(),
+            "a builtin row offers no Base URL editor"
+        );
+
+        harness.click("configure-save");
+        assert_eq!(
+            errors.lock().unwrap().as_slice(),
+            [t!("settings_providers_usage.providers.error_api_key_required").to_string()],
+            "an empty key on a builtin is the one refusal"
+        );
+        assert!(harness.engine.custom_saves.lock().unwrap().is_empty());
+        assert!(harness.engine.saved_keys.lock().unwrap().is_empty());
+        let open = harness
+            .page
+            .update(&mut *harness.visual, |page, _| page.configure_open);
+        assert!(open, "the dialog stays: nothing was saved");
     }
 
     /// A save with no error retires the dialog and reports success to the
     /// shell — the settings page closes itself, the notice chip is the
-    /// shell's.
+    /// shell's. A builtin's save is its key alone: no definition is sent.
     #[gpui::test]
     fn a_successful_save_closes_the_dialog_and_emits_saved(cx: &mut gpui::TestAppContext) {
         let _locale = crate::i18n::tests::locale_lock();
@@ -1185,6 +1281,10 @@ mod tests {
                     .to_string()),
             Some(variant),
             "the key went to the engine"
+        );
+        assert!(
+            harness.engine.custom_saves.lock().unwrap().is_empty(),
+            "a builtin's save is its key alone: no definition is sent"
         );
     }
 
