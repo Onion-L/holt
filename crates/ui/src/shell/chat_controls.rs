@@ -240,6 +240,16 @@ fn chat_space_git(chat: &Chat, state: &crate::state::AppState) -> Option<bool> {
         .map(|space| space.git_detected)
 }
 
+/// The name the Changes row leads with: the project's, spelled exactly as
+/// the sidebar spells it ([`holt_proto::Space::display_name`]) — `None`
+/// only while the space row itself has not arrived.
+fn chat_space_name(chat: &Chat, state: &crate::state::AppState) -> Option<String> {
+    chat.space_id
+        .as_deref()
+        .and_then(|space_id| state.space_row(space_id))
+        .map(|space| space.display_name().to_string())
+}
+
 /// The summary state for one render: pure, so the boundaries stay
 /// unit-testable. `space_git` is `Some(false)` for a non-Git space row,
 /// `None` while the row itself is still loading.
@@ -284,6 +294,17 @@ fn changes_branch_label(diff: &CheckoutDiff) -> Option<Cow<'static, str>> {
         let short: String = sha.chars().take(7).collect();
         Cow::Owned(t!("chat_controls.changes_detached", sha = short).into_owned())
     })
+}
+
+/// The Changes row's text after the icon: the project's name, then `·` and
+/// the branch. The name alone when HEAD names nothing (an unborn
+/// repository), the branch alone before the name is in. Pure.
+fn changes_identity_label(name: Option<&str>, branch: Option<&str>) -> Option<SharedString> {
+    match (name, branch) {
+        (Some(name), Some(branch)) => Some(format!("{name} · {branch}").into()),
+        (Some(name), None) => Some(name.to_string().into()),
+        (None, branch) => branch.map(SharedString::from),
+    }
 }
 
 /// The Changes row's shape: the one every state of the summary renders in,
@@ -1014,8 +1035,8 @@ impl Shell {
     /// branch and working-tree line totals, read straight off the frames the
     /// summary's own `WatchCheckoutDiffs` subscription folds — the patch
     /// text is never parsed (it runs to megabytes; the counts are fields).
-    /// A title, then one row: the branch icon, `· name`, and the totals at
-    /// the right end. Strictly read-only: no branch switching or staging —
+    /// A title, then one row: the branch icon, `project · branch`, and the
+    /// totals at the right end. Strictly read-only: no branch switching or staging —
     /// the Composer picker owns those. The only affordance is the Clean/Dirty
     /// row itself, which aims the panel's canonical working-tree diff tab;
     /// its plate is that row's active state — the pane showing that tab —
@@ -1040,6 +1061,11 @@ impl Shell {
         let branch = resolved
             .and_then(changes_branch_label)
             .map(SharedString::from);
+        let name = {
+            let state = self.state.read(cx);
+            chat_space_name(chat, state)
+        };
+        let label = changes_identity_label(name.as_deref(), branch.as_deref());
         // A clean tree keeps both totals, at zero: the row holds its shape
         // and the eye its landmarks.
         let stats = match summary {
@@ -1082,17 +1108,17 @@ impl Shell {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(14.0))
                     .child(
                         crate::icons::icon(crate::icons::GIT_BRANCH)
                             .size(px(15.0))
                             .flex_none()
                             .text_color(theme.text),
                     );
-                // An unborn repo (no branch, no HEAD sha) shows the icon
-                // alone rather than a fabricated name. Long names truncate
-                // — they never widen the panel.
-                if let Some(branch) = branch {
+                // An unborn repo (no branch, no HEAD sha) still names its
+                // project rather than a fabricated branch. A long label
+                // truncates — it never widens the panel.
+                if let Some(label) = label {
                     identity = identity.child(
                         div()
                             .debug_selector(|| "chat-controls-changes-branch".into())
@@ -1100,7 +1126,7 @@ impl Shell {
                             .truncate()
                             .text_size(crate::typography::ui_rems(13.0))
                             .text_color(theme.text)
-                            .child(SharedString::from(format!("· {branch}"))),
+                            .child(label),
                     );
                 }
                 let active = self.chat_controls_changes_active(cx);
@@ -3510,6 +3536,54 @@ mod tests {
         let unborn = diff_frame("co", "/repo", "", None, None);
         let unborn: CheckoutDiff = serde_json::from_value(unborn).expect("fixture");
         assert_eq!(changes_branch_label(&unborn), None);
+    }
+
+    #[test]
+    fn chat_controls_changes_identity_label_joins_name_and_branch() {
+        let label = |name: Option<&str>, branch: Option<&str>| {
+            changes_identity_label(name, branch).map(|label| label.to_string())
+        };
+        assert_eq!(
+            label(Some("holt"), Some("feat/ui-optimization")).as_deref(),
+            Some("holt · feat/ui-optimization")
+        );
+        assert_eq!(
+            label(Some("holt"), None).as_deref(),
+            Some("holt"),
+            "an unborn repository names its project and nothing else"
+        );
+        assert_eq!(
+            label(None, Some("main")).as_deref(),
+            Some("main"),
+            "no stray separator before the name arrives"
+        );
+        assert_eq!(label(None, None), None);
+    }
+
+    #[gpui::test]
+    fn chat_controls_changes_leads_with_the_name_the_sidebar_shows(cx: &mut gpui::TestAppContext) {
+        let mut space = space_row("repo-space", "/work/ai-recruit/frontend", true);
+        space.name = Some("frontend-dev".into());
+        let (shell, _state) = make_changes_shell(
+            cx,
+            vec![git_chat_row(
+                "repo-chat",
+                "repo-space",
+                Some("checkout-1"),
+                "/work/ai-recruit/frontend",
+            )],
+            vec![space],
+            true,
+        );
+        shell.read_with(cx, |shell, cx| {
+            let state = shell.state.read(cx);
+            let chat = state.selected_chat_row().expect("the selected chat");
+            assert_eq!(
+                chat_space_name(chat, state).as_deref(),
+                Some("frontend-dev"),
+                "the project's own name, not its folder"
+            );
+        });
     }
 
     #[test]
