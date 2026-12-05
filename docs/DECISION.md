@@ -21,7 +21,7 @@ in the same commit.
 
 | Page | Entries |
 | --- | --- |
-| [run-loop](subsystems/run-loop.md) | [turn-completion-is-an-engine-owned-event](#turn-completion-is-an-engine-owned-event) · [agent-core-is-a-holt-owned-workspace-crate](#agent-core-is-a-holt-owned-workspace-crate) · [foreign-thinking-is-dropped-not-replayed-as-text](#foreign-thinking-is-dropped-not-replayed-as-text) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [context-report-captures-the-main-request](#context-report-captures-the-main-request) · [context-report-falls-back-to-a-next-request-preview](#context-report-falls-back-to-a-next-request-preview) · [context-preview-loads-mcp-independently](#context-preview-loads-mcp-independently) · [context-preview-targets-the-queue-head](#context-preview-targets-the-queue-head) · [mcp-connections-are-per-server-single-flight](#mcp-connections-are-per-server-single-flight) · [retry-now-wakes-only-the-current-backoff](#retry-now-wakes-only-the-current-backoff) |
+| [run-loop](subsystems/run-loop.md) | [turn-completion-is-an-engine-owned-event](#turn-completion-is-an-engine-owned-event) · [agent-core-is-a-holt-owned-workspace-crate](#agent-core-is-a-holt-owned-workspace-crate) · [foreign-thinking-is-dropped-not-replayed-as-text](#foreign-thinking-is-dropped-not-replayed-as-text) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [context-report-captures-the-main-request](#context-report-captures-the-main-request) · [context-report-falls-back-to-a-next-request-preview](#context-report-falls-back-to-a-next-request-preview) · [context-preview-loads-mcp-independently](#context-preview-loads-mcp-independently) · [context-preview-targets-the-queue-head](#context-preview-targets-the-queue-head) · [mcp-connections-are-per-server-single-flight](#mcp-connections-are-per-server-single-flight) · [retry-now-wakes-only-the-current-backoff](#retry-now-wakes-only-the-current-backoff) · [retry-now-names-the-backoff-it-answers](#retry-now-names-the-backoff-it-answers) |
 | [persistence](subsystems/persistence.md) | [history-is-a-separate-persisted-record](#history-is-a-separate-persisted-record) · [transcript-append-only-log-per-chat-lock](#transcript-append-only-log-per-chat-lock) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) |
 | [toolset-mechanics](subsystems/toolset-mechanics.md) | [in-process-ripgrep-for-content-search](#in-process-ripgrep-for-content-search) · [web-tools-full-text-ungated-pluggable-search](#web-tools-full-text-ungated-pluggable-search) · [agents-read-chats-through-validated-chat-links](#agents-read-chats-through-validated-chat-links) · [mcp-servers-join-as-engine-clients-behind-the-gate](#mcp-servers-join-as-engine-clients-behind-the-gate) · [mcp-tool-schemas-defer-through-a-loader](#mcp-tool-schemas-defer-through-a-loader) · [todo-card-is-the-record](#todo-card-is-the-record) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [model-facing-time-is-pulled-not-embedded](#model-facing-time-is-pulled-not-embedded) · [agent-commands-run-under-git-bash-on-windows](#agent-commands-run-under-git-bash-on-windows) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
 | [provider-transport](subsystems/provider-transport.md) | [three-layer-provider-catalog](#three-layer-provider-catalog) · [custom-providers-accept-plaintext-http](#custom-providers-accept-plaintext-http) · [fetched-models-carry-the-dialogs-reasoning-flag](#fetched-models-carry-the-dialogs-reasoning-flag) · [compiled-model-catalog-refreshes-from-models-dev](#compiled-model-catalog-refreshes-from-models-dev) · [retired-models-leave-the-compiled-catalog](#retired-models-leave-the-compiled-catalog) · [provider-overlay-carries-overrides-not-a-snapshot](#provider-overlay-carries-overrides-not-a-snapshot) · [released-boot-snapshots-are-pinned-by-content](#released-boot-snapshots-are-pinned-by-content) · [fetched-models-adopt-the-catalogs-record](#fetched-models-adopt-the-catalogs-record) · [provider-definition-and-key-land-as-one-operation](#provider-definition-and-key-land-as-one-operation) |
@@ -1349,6 +1349,10 @@ same-dialect record whole (a gateway's `compat` is its own protocol).
 
 ## retry-now-wakes-only-the-current-backoff
 
+Amended for how a click names its backoff by
+[retry-now-names-the-backoff-it-answers](#retry-now-names-the-backoff-it-answers):
+the weak token alone did not keep a late click from the next retry.
+
 `RetryTurnNow` shortens the wait the retry banner is actually showing, not
 the Turn's lifecycle. Each `on_retry` callback arms a fresh token before it
 publishes the notice; core races that token against only the current backoff
@@ -1583,6 +1587,27 @@ and two spaces on one repository would still upsert into one frame by id);
 and the UI matching a chat's `cwd` by prefix against the frames' workdir
 roots (a path heuristic in the UI for what the engine already knows as an
 identity, and wrong for a nested repository).
+
+## retry-now-names-the-backoff-it-answers
+
+`RetryTurnNow` takes `{chatId, retryId}`, and every `TurnRetryNotice`
+carries the `retryId` of the one backoff it announces — a process-wide id,
+never reused, because a chat's own counter would start over with a reloaded
+chat runtime. The runtime wakes a backoff only when its id matches, so a
+click drawn for one sleep and landing after the next failure armed another
+reaches nothing. A request without the id is `BadParams`, not a wake.
+
+The earlier entry held that a weak token alone kept a late click from waking
+a later retry. It did not: the weakness only outlived the sleep. Between a
+banner's draw and its click's landing, that sleep could end and the next
+failure arm a new one under the same chat, and a chat-scoped wake cut short
+a wait the user never asked to skip. The UI now clears only the banner whose
+backoff accepted the click, for the same reason in reverse — the reply to an
+older click must not wipe a newer backoff's banner.
+
+Rejected: waking whatever backoff is current (the race above); keying the
+notice on `attempt` (it counts from 1 again for every request and every
+Turn); and a per-chat counter (not unique across a reloaded chat runtime).
 
 ## provider-definition-and-key-land-as-one-operation
 

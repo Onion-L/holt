@@ -627,6 +627,7 @@ impl Transcript {
                 error_chip(&row.id, message.clone(), details_open, &theme, cx)
             }
             RowKind::RetryChip {
+                retry_id,
                 attempt,
                 max_retries,
                 delay_ms,
@@ -645,7 +646,7 @@ impl Transcript {
                     *delay_ms,
                     *retry_at_ms,
                     error.clone(),
-                    chat_id,
+                    chat_id.map(|chat_id| (chat_id, *retry_id)),
                     details_open,
                     &theme,
                     cx,
@@ -1707,7 +1708,9 @@ fn retry_chip(
     delay_ms: u64,
     retry_at_ms: i64,
     error: SharedString,
-    chat_id: Option<String>,
+    // The chat and the one backoff this chip announces: Retry now names
+    // both, so the engine wakes the sleep on screen and no later one.
+    retry_now: Option<(String, u64)>,
     details_open: bool,
     theme: &Theme,
     cx: &mut Context<Transcript>,
@@ -1815,7 +1818,7 @@ fn retry_chip(
         )
         .child(details_toggle);
 
-    let retry_now = chat_id.map(|chat_id| {
+    let retry_now = retry_now.map(|(chat_id, retry_id)| {
         div()
             .id(SharedString::from(format!("retry-now-{row_id}")))
             .debug_selector(|| "retry-now".into())
@@ -1838,6 +1841,7 @@ fn retry_chip(
                 cx.stop_propagation();
                 cx.emit(super::TranscriptEvent::RetryTurnNow {
                     chat_id: chat_id.clone(),
+                    retry_id,
                 });
             }))
     });

@@ -543,6 +543,10 @@ pub enum RowKind {
     /// app state (never the doc): the chip vanishes when transcript frames
     /// resume, leaving no trace in the record.
     RetryChip {
+        /// The id of the one backoff the notice announced: the chip's
+        /// Retry now click carries it back, so it wakes that sleep and no
+        /// later one.
+        retry_id: u64,
         /// 1-based number of the retry about to run.
         attempt: u32,
         /// The configured retry budget.
@@ -1736,6 +1740,7 @@ pub fn retry_chip_row(entry_id: SharedString, notice: &TurnRetryNotice) -> Row {
         version: notice.retry_at_ms as u64,
         turn_start: false,
         kind: RowKind::RetryChip {
+            retry_id: notice.retry_id,
             attempt: notice.attempt,
             max_retries: notice.max_retries,
             delay_ms: notice.delay_ms,
@@ -3405,6 +3410,7 @@ mod tests {
     fn retry_chip_row_carries_the_notice_and_versions_its_content() {
         let notice = holt_rpc::retries::TurnRetryNotice {
             chat_id: "chat-1".into(),
+            retry_id: 7,
             attempt: 2,
             max_retries: 5,
             delay_ms: 1500,
@@ -3418,12 +3424,15 @@ mod tests {
         assert_eq!(row.version, 1234);
         match row.kind {
             RowKind::RetryChip {
+                retry_id,
                 attempt,
                 max_retries,
                 delay_ms,
                 retry_at_ms,
                 error,
             } => {
+                // The row hands the click the id of its own backoff.
+                assert_eq!(retry_id, 7);
                 assert_eq!(attempt, 2);
                 assert_eq!(max_retries, 5);
                 assert_eq!(delay_ms, 1500);

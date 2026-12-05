@@ -561,13 +561,26 @@ impl AppState {
         }
     }
 
-    /// RetryTurnNow was accepted: the banner's wait is over even before the
-    /// first resumed transcript frame arrives to perform the ordinary clear.
-    pub fn clear_turn_retry(&mut self, chat_id: &str) {
-        if self.selected_chat.as_deref() == Some(chat_id) {
+    /// RetryTurnNow was accepted for one backoff: that banner's wait is
+    /// over even before the first resumed transcript frame arrives to
+    /// perform the ordinary clear. Only that backoff's — the next failure
+    /// may have armed another while the click was on its way, and that
+    /// banner still has a wait to show.
+    pub fn clear_turn_retry(&mut self, chat_id: &str, retry_id: u64) {
+        if self
+            .turn_retry
+            .as_ref()
+            .is_some_and(|notice| notice.chat_id == chat_id && notice.retry_id == retry_id)
+        {
             self.turn_retry = None;
         }
-        self.sub_retries.remove(chat_id);
+        if self
+            .sub_retries
+            .get(chat_id)
+            .is_some_and(|notice| notice.retry_id == retry_id)
+        {
+            self.sub_retries.remove(chat_id);
+        }
     }
 
     /// Is this chat's delivery path degraded — will a send QUEUE rather than
@@ -3024,6 +3037,7 @@ mod tests {
     fn retry_notice(chat_id: &str) -> TurnRetryNotice {
         TurnRetryNotice {
             chat_id: chat_id.into(),
+            retry_id: 1,
             attempt: 1,
             max_retries: 10,
             delay_ms: 500,
@@ -3060,7 +3074,39 @@ mod tests {
         s.apply_turn_retry(retry_notice("c-1"));
         assert!(s.turn_retry.is_some());
 
-        s.clear_turn_retry("c-1");
+        s.clear_turn_retry("c-1", 1);
+        assert!(s.turn_retry.is_none());
+    }
+
+    /// The reply to a click names the backoff the click was drawn for. When
+    /// the next failure armed a new backoff before the reply landed, the
+    /// banner on screen is that newer one's, and it keeps its wait.
+    #[test]
+    fn an_older_click_s_reply_leaves_a_newer_backoff_s_banner_standing() {
+        let mut s = AppState {
+            selected_chat: Some("c-1".into()),
+            ..AppState::default()
+        };
+        let second = TurnRetryNotice {
+            retry_id: 2,
+            ..retry_notice("c-1")
+        };
+        s.apply_turn_retry(retry_notice("c-1"));
+        s.apply_turn_retry(second.clone());
+        assert_eq!(
+            s.turn_retry.as_ref(),
+            Some(&second),
+            "premise: the newer backoff is on screen"
+        );
+
+        s.clear_turn_retry("c-1", 1);
+        assert_eq!(
+            s.turn_retry.as_ref(),
+            Some(&second),
+            "the click drawn for the first backoff retires nothing"
+        );
+
+        s.clear_turn_retry("c-1", 2);
         assert!(s.turn_retry.is_none());
     }
 }

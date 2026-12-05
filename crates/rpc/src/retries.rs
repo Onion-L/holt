@@ -14,6 +14,12 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct TurnRetryNotice {
     pub chat_id: String,
+    /// Names this one backoff: every scheduled sleep in the process gets an
+    /// id no other has. `RetryTurnNow` carries it back, so a click wakes the
+    /// sleep its banner announced — never the one the next failure armed
+    /// while the click was on its way. `attempt` cannot do this: it counts
+    /// from 1 again for every request and every Turn.
+    pub retry_id: u64,
     /// 1-based number of the retry about to run (1 = first retry).
     pub attempt: u32,
     /// The configured retry budget the attempt counts against.

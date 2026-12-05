@@ -452,9 +452,11 @@ pub enum TranscriptEvent {
         message_id: String,
         text: String,
     },
-    /// A provider retry banner's Retry now action: skip only the current
-    /// backoff sleep, leaving the running Turn and its retry budget intact.
-    RetryTurnNow { chat_id: String },
+    /// A provider retry banner's Retry now action: skip only the backoff
+    /// the banner announced, leaving the running Turn and its retry budget
+    /// intact. The id travels with the click so a late one cannot skip the
+    /// next backoff instead.
+    RetryTurnNow { chat_id: String, retry_id: u64 },
     /// A running workflow row's Stop (ADR-workflows-run-scripts-in-the-background-and-report-by-continuation).
     StopWorkflow { chat_id: String, call_id: String },
 }
@@ -2817,7 +2819,8 @@ mod tests {
     }
 
     /// The retry banner keeps the raw provider error behind Details and its
-    /// primary action emits the chat-scoped wake request, not a Turn cancel.
+    /// primary action names the backoff it announced — not a Turn cancel,
+    /// and not a wake any later backoff could answer to.
     #[gpui::test]
     fn retry_banner_expands_details_and_emits_retry_now(cx: &mut gpui::TestAppContext) {
         use std::{cell::RefCell, rc::Rc};
@@ -2851,6 +2854,7 @@ mod tests {
             s.transcript_replayed = true;
             s.apply_turn_retry(holt_rpc::retries::TurnRetryNotice {
                 chat_id: "chat-1".into(),
+                retry_id: 41,
                 attempt: 8,
                 max_retries: 10,
                 delay_ms: 30_000,
@@ -2892,7 +2896,8 @@ mod tests {
         assert!(
             matches!(
                 events.borrow().last(),
-                Some(TranscriptEvent::RetryTurnNow { chat_id }) if chat_id == "chat-1"
+                Some(TranscriptEvent::RetryTurnNow { chat_id, retry_id })
+                    if chat_id == "chat-1" && *retry_id == 41
             ),
             "{:?}",
             events.borrow()

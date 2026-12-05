@@ -1748,19 +1748,27 @@ impl EngineService {
         Ok(RpcReply::Stream(Box::pin(stream)))
     }
 
-    /// Wake exactly the provider backoff whose notice the UI is showing.
-    /// An unloaded chat or an already-finished sleep is a benign false reply:
-    /// the request is either already starting or no longer exists.
+    /// Wake the provider backoff whose notice the click answered, named by
+    /// `retryId`. A chat-scoped wake could not tell that click from one
+    /// drawn for the backoff before it: the sleep it was drawn for ends,
+    /// the next failure arms a new one, and the click on its way woke that
+    /// one. An unloaded chat, a backoff that already ended, or one not yet
+    /// armed is a benign false reply — the request is either already
+    /// starting or was never the click's to wake.
     pub(super) fn retry_turn_now(&self, params: serde_json::Value) -> Result<RpcReply, RpcError> {
         let chat_id = required_string(&params, "chatId")?;
         if !crate::store::id_is_path_safe(chat_id) {
             return Err(RpcError::BadParams("invalid chatId".into()));
         }
+        let retry_id = params
+            .get("retryId")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| RpcError::BadParams("retryId is required".into()))?;
         let accepted = self
             .runtime
             .loaded_chat(chat_id)
             .filter(|chat| !chat.is_removed())
-            .is_some_and(|chat| chat.retry_now());
+            .is_some_and(|chat| chat.retry_now(retry_id));
         RpcReply::value(&serde_json::json!({ "accepted": accepted }))
     }
 

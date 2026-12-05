@@ -649,8 +649,8 @@ impl Shell {
             } => {
                 self.plan_rewind(chat_id.clone(), message_id.clone(), text.clone(), cx);
             }
-            TranscriptEvent::RetryTurnNow { chat_id } => {
-                self.retry_turn_now(chat_id.clone(), cx);
+            TranscriptEvent::RetryTurnNow { chat_id, retry_id } => {
+                self.retry_turn_now(chat_id.clone(), *retry_id, cx);
             }
             TranscriptEvent::StopWorkflow { chat_id, call_id } => {
                 self.stop_workflow(chat_id.clone(), call_id.clone(), cx);
@@ -780,10 +780,17 @@ impl Shell {
         .detach();
     }
 
-    /// A retry banner's Retry now action. The engine wakes only the current
-    /// backoff; an accepted click can therefore retire the banner immediately
-    /// instead of waiting for the provider's first resumed frame.
-    pub(super) fn retry_turn_now(&mut self, chat_id: String, cx: &mut Context<Self>) {
+    /// A retry banner's Retry now action, for the one backoff its notice
+    /// announced. The engine wakes only that sleep; an accepted click can
+    /// therefore retire the banner immediately instead of waiting for the
+    /// provider's first resumed frame — and only that banner: the reply to
+    /// a click drawn for an earlier backoff must not wipe a later one's.
+    pub(super) fn retry_turn_now(
+        &mut self,
+        chat_id: String,
+        retry_id: u64,
+        cx: &mut Context<Self>,
+    ) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             self.push_holt_notice(
                 HoltNoticeKind::Error,
@@ -797,7 +804,7 @@ impl Shell {
                 .client()
                 .call(
                     holt_rpc::methods::RETRY_TURN_NOW,
-                    serde_json::json!({ "chatId": chat_id.clone() }),
+                    serde_json::json!({ "chatId": chat_id.clone(), "retryId": retry_id }),
                 )
                 .await;
             let _ = this.update(cx, |this, cx| match result {
@@ -808,7 +815,7 @@ impl Shell {
                         .unwrap_or(false) =>
                 {
                     this.state.update(cx, |state, cx| {
-                        state.clear_turn_retry(&chat_id);
+                        state.clear_turn_retry(&chat_id, retry_id);
                         cx.notify();
                     });
                 }

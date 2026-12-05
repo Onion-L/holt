@@ -114,6 +114,18 @@ pub(crate) async fn run_system_prompt(
     (prompt, catalog)
 }
 
+/// Ids for the process's scheduled backoffs, ascending and never reused: a
+/// chat's own counter would start over with a reloaded chat runtime, and a
+/// click drawn before that must not answer a backoff armed after it.
+static RETRY_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A live backoff's one-shot wake: the id its notice announced, and a
+/// handle that dies with the sleep.
+pub(crate) struct RetryWake {
+    id: u64,
+    token: Weak<CancellationToken>,
+}
+
 pub(crate) struct ChatRuntime {
     /// This chat's persistence lock (ADR-transcript-append-only-log-per-chat-lock): serializes the transcript
     /// log and History appends of THIS chat only. Chats persist disjoint
@@ -157,8 +169,10 @@ pub(crate) struct ChatRuntime {
     pub(crate) cancel: Mutex<Option<CancellationToken>>,
     /// The live provider backoff's one-shot wake. The retry loop owns the
     /// strong token only while sleeping, so `RetryTurnNow` cannot affect a
-    /// later attempt after this backoff has already ended.
-    pub(crate) retry_wake: Mutex<Option<Weak<CancellationToken>>>,
+    /// later attempt after this backoff has already ended — and it names the
+    /// backoff it answers, so a click drawn for one sleep never wakes the
+    /// next.
+    pub(crate) retry_wake: Mutex<Option<RetryWake>>,
     /// The one-shot Title task's token (ADR-automatic-titles-run-outside-pi-hooks): independent of `cancel`
     /// — a Turn interrupt must not stop title generation; only chat
     /// deletion cancels it (in `AgentRuntime::remove_chat`).
@@ -243,17 +257,21 @@ impl ChatRuntime {
         }
     }
 
-    /// Arm one scheduled backoff and return the token its sleep races. The
-    /// runtime keeps only a weak reference: once the sleep returns, a stale
-    /// UI click finds no live token instead of waking a future retry.
-    fn arm_retry_now(&self) -> Arc<CancellationToken> {
+    /// Arm one scheduled backoff and return what its notice names it by,
+    /// with the token its sleep races. The runtime keeps only a weak
+    /// reference: once the sleep returns, a stale UI click finds no live
+    /// token instead of waking a future retry.
+    fn arm_retry_now(&self) -> (u64, Arc<CancellationToken>) {
         let token = Arc::new(CancellationToken::new());
-        *self.retry_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&token));
-        token
+        let id = RETRY_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        *self.retry_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(RetryWake {
+            id,
+            token: Arc::downgrade(&token),
+        });
+        (id, token)
     }
 
-    /// Wake the backoff currently owned by this chat's retry loop. Repeated
-    /// clicks are idempotent while that same sleep is still settling.
+    /// Cancel the running Turn's own token — the request-level abort.
     pub(crate) fn cancel_turn(&self) {
         if let Some(token) = self
             .cancel
@@ -265,13 +283,18 @@ impl ChatRuntime {
         }
     }
 
-    pub(crate) fn retry_now(&self) -> bool {
+    /// Wake the backoff whose notice announced `retry_id`. Repeated clicks
+    /// on one live sleep are idempotent while that same sleep is settling;
+    /// a click for any other backoff — one that already ended, or one the
+    /// next failure armed after the click was drawn — reaches nothing.
+    pub(crate) fn retry_now(&self, retry_id: u64) -> bool {
         let token = self
             .retry_wake
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .and_then(Weak::upgrade);
+            .filter(|wake| wake.id == retry_id)
+            .and_then(|wake| wake.token.upgrade());
         let Some(token) = token else {
             return false;
         };
@@ -1776,10 +1799,12 @@ fn on_retry_callback(
 ) -> holt_core::ai::types::OnRetryCallback {
     Arc::new(move |attempt, max_retries, delay_ms, error| {
         // Arm before publishing: a fast RetryTurnNow click must always find
-        // the exact sleep whose notice it answered.
-        let retry_now = chat.arm_retry_now();
+        // the exact sleep whose notice it answered — which is why the
+        // notice carries the id of the sleep it announces.
+        let (retry_id, retry_now) = chat.arm_retry_now();
         retry_events.publish(holt_rpc::retries::TurnRetryNotice {
             chat_id: chat_id.clone(),
+            retry_id,
             attempt,
             max_retries,
             delay_ms,
