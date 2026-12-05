@@ -1096,6 +1096,42 @@ mod tests {
         let _ = page;
     }
 
+    /// At rest the page keeps the shared page margin on both sides — the
+    /// margins every other Settings column is matched to — down to the
+    /// narrowest real settings area: the 900px window minimum beside the
+    /// 256px default sidebar. There the header's filter still sits inside
+    /// the margins.
+    #[gpui::test]
+    fn the_resting_page_keeps_the_shared_margins_at_the_narrowest_width(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_page, visual, _engine, runtime, _dir) = skills_harness(cx, listing_json());
+        pump(visual, &runtime);
+        visual.simulate_resize(gpui::size(
+            px(900.0 - crate::settings::SIDEBAR_DEFAULT),
+            px(600.0),
+        ));
+        visual.run_until_parked();
+
+        let left = visual.debug_bounds("skills-left").unwrap();
+        let list = visual.debug_bounds("skills-list").unwrap();
+        assert_eq!(
+            list.left() - left.left(),
+            px(widgets::PAGE_SIDE_PADDING),
+            "the left margin is the shared page margin"
+        );
+        assert_eq!(
+            left.right() - list.right(),
+            px(widgets::PAGE_SIDE_PADDING),
+            "the right margin is the shared page margin"
+        );
+        let filter = visual.debug_bounds("skills-filter").unwrap();
+        assert!(
+            filter.left() >= list.left() && filter.right() <= list.right(),
+            "the filter stays inside the margins: {filter:?} vs {list:?}"
+        );
+    }
+
     #[gpui::test]
     fn the_list_scrolls_above_the_footer(cx: &mut gpui::TestAppContext) {
         // Thirty rows: the list must clip at the footer, never paint under it.

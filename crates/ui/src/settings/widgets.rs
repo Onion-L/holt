@@ -1,4 +1,4 @@
-//! Shared scaffolding for the settings pages — consistent 120px page margins
+//! Shared scaffolding for the settings pages — consistent 160px page margins
 //! (matching the Skills page at rest), section headings, row layout, badges
 //! and small buttons, so every page reads as the same product surface
 //! (holt settings.agents.tsx / settings.archived.tsx). A few cross-surface
@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// Shared horizontal margin for Settings pages (matches `SkillsPage` at rest).
-pub const PAGE_SIDE_PADDING: f32 = 120.0;
+pub const PAGE_SIDE_PADDING: f32 = 160.0;
 /// Tighter left-pane margin once `SkillsPage` opens its split detail column.
 pub const PAGE_SPLIT_SIDE_PADDING: f32 = 40.0;
 
@@ -23,7 +23,7 @@ pub const PAGE_SPLIT_SIDE_PADDING: f32 = 40.0;
 pub const ROW_TITLE_SIZE: f32 = 13.0;
 pub const ROW_DESCRIPTION_SIZE: f32 = 12.0;
 
-/// Full-width settings column sharing the Skills page's 120px horizontal
+/// Full-width settings column sharing the Skills page's 160px horizontal
 /// margins across every Settings section.
 pub fn page_column() -> gpui::Div {
     div()
@@ -36,7 +36,8 @@ pub fn page_column() -> gpui::Div {
 }
 
 /// Centered wide column (`max-w-[960px] px-6`) for dense data views like Usage
-/// whose 53-week heatmap would clip inside 120px side margins at laptop widths.
+/// whose 53-week heatmap would clip inside the shared side margins at laptop
+/// widths.
 pub fn wide_page_column() -> gpui::Div {
     div()
         .w_full()
