@@ -385,6 +385,64 @@ async fn queue_snapshot(engine: &LocalEngine, chat_id: &str) -> serde_json::Valu
     next_frame(&mut watch).await
 }
 
+/// Park the queue the way a Stop during a run leaves it — two sends still
+/// pending, paused, nothing active — and assert that state before the
+/// caller goes on.
+///
+/// The one parked shape no attended-send grant can lift
+/// (ADR-attended-sends-run-through-a-paused-queue). An interrupt on an
+/// idle queue parks nothing: once its driver is quiet, the next send is an
+/// attended send that runs through the pause by design, and whether the
+/// driver is quiet yet is a scheduling race — a test that parks that way
+/// passes only on the timings where it is not. So a second Turn runs here,
+/// gated on `gate` (its reply is the last of `provider`'s script), the two
+/// sends queue behind it, and the interrupt stops the run.
+async fn park_two_sends_behind_a_stop(
+    fixture: &Fixture,
+    engine: &LocalEngine,
+    provider: &ScriptedProvider,
+    gate: &Notify,
+) {
+    let seen = provider.requests().len();
+    run_prompt(engine, "chat-1", &fixture.repo_path(), "second turn").await;
+    wait_for_requests(provider, seen + 1).await;
+    queue_run(
+        engine,
+        "chat-1",
+        &fixture.repo_path(),
+        "parked-1",
+        "parked work",
+    )
+    .await;
+    queue_run(
+        engine,
+        "chat-1",
+        &fixture.repo_path(),
+        "parked-2",
+        "more parked work",
+    )
+    .await;
+    engine
+        .handle(
+            methods::QUEUE_COMMAND,
+            serde_json::json!({"chatId": "chat-1", "command": {"kind": "interrupt"}}),
+        )
+        .await
+        .unwrap();
+    // The gated transport does not observe cancellation on its own; release
+    // it so the Turn ends and the pause settles.
+    gate.notify_one();
+    common::wait_for_chat_status(engine, "chat-1", "idle").await;
+    let parked = queue_snapshot(engine, "chat-1").await;
+    assert_eq!(
+        parked["pending"].as_array().map(Vec::len),
+        Some(2),
+        "{parked}"
+    );
+    assert_eq!(parked["paused"], serde_json::json!(true), "{parked}");
+    assert!(parked["activeMessageId"].is_null(), "{parked}");
+}
+
 /// The change set of one specific Turn by message id.
 async fn captured_message(
     engine: &LocalEngine,
@@ -2352,35 +2410,18 @@ async fn a_conversation_only_rewind_cuts_without_touching_files() {
 #[tokio::test]
 async fn a_rewind_record_failure_keeps_the_queue_and_conversation() {
     let fixture = Fixture::new();
-    let provider = ScriptedProvider::new(vec![ScriptedReply::text("just words")]);
+    let gate = Arc::new(Notify::new());
+    let provider = ScriptedProvider::new(vec![
+        ScriptedReply::text("just words"),
+        ScriptedReply::gated(gate.clone(), "later"),
+    ]);
     let engine = fixture.engine(&provider);
     setup(&fixture, &engine).await;
     grant_full_access(&engine, "chat-1").await;
     run_prompt(&engine, "chat-1", &fixture.repo_path(), "no tools").await;
     settle_queue(&engine, "chat-1", true).await;
-    engine
-        .handle(
-            methods::QUEUE_COMMAND,
-            serde_json::json!({"chatId": "chat-1", "command": {"kind": "interrupt"}}),
-        )
-        .await
-        .unwrap();
-    queue_run(
-        &engine,
-        "chat-1",
-        &fixture.repo_path(),
-        "parked-1",
-        "parked work",
-    )
-    .await;
-    queue_run(
-        &engine,
-        "chat-1",
-        &fixture.repo_path(),
-        "parked-2",
-        "more parked work",
-    )
-    .await;
+    park_two_sends_behind_a_stop(&fixture, &engine, &provider, &gate).await;
+
     let plan = rewind_plan(&engine, &common::message_id("no tools")).await;
 
     let checkpoint_dir = fixture.data_dir.path().join("checkpoints/chat-1");
@@ -2454,46 +2495,32 @@ async fn a_failed_rewind_apply_fences_new_work_until_recovery() {
 #[tokio::test]
 async fn a_rewind_a_crash_cut_off_is_finished_by_the_next_load() {
     let fixture = Fixture::new();
-    let provider = three_step_provider(Vec::new());
+    let gate = Arc::new(Notify::new());
+    let provider = three_step_provider(vec![ScriptedReply::gated(gate.clone(), "later")]);
     let engine = fixture.engine(&provider);
     setup(&fixture, &engine).await;
     grant_full_access(&engine, "chat-1").await;
     run_prompt(&engine, "chat-1", &fixture.repo_path(), "three steps").await;
     settle_queue(&engine, "chat-1", true).await;
+    park_two_sends_behind_a_stop(&fixture, &engine, &provider, &gate).await;
     // Let the settled Turn release the chat before the "crash".
     rewind_plan(&engine, &common::message_id("three steps")).await;
-    engine
-        .handle(
-            methods::QUEUE_COMMAND,
-            serde_json::json!({"chatId": "chat-1", "command": {"kind": "interrupt"}}),
-        )
-        .await
-        .unwrap();
-    queue_run(
-        &engine,
-        "chat-1",
-        &fixture.repo_path(),
-        "parked-1",
-        "parked work",
-    )
-    .await;
-    queue_run(
-        &engine,
-        "chat-1",
-        &fixture.repo_path(),
-        "parked-2",
-        "more parked work",
-    )
-    .await;
     let snapshot = common::transcript_snapshot(&engine, "chat-1").await;
-    let entry = snapshot["reset"]
-        .as_array()
-        .unwrap()
+    let entries = snapshot["reset"].as_array().unwrap();
+    let target = entries
         .iter()
-        .find(|entry| entry["role"] == "user")
+        .position(|entry| entry["role"] == "user")
         .unwrap();
+    let entry = &entries[target];
     let message_id = entry["id"].as_str().unwrap().to_string();
     let created_at = entry["createdAt"].as_i64().unwrap();
+    // The cut takes every user Turn from the target on — the stopped
+    // second Turn included.
+    let cut_turns: Vec<&str> = entries[target..]
+        .iter()
+        .filter(|entry| entry["role"] == "user")
+        .filter_map(|entry| entry["id"].as_str())
+        .collect();
     drop(engine);
 
     // The rewind was written down, then the process died before any of it
@@ -2521,7 +2548,7 @@ async fn a_rewind_a_crash_cut_off_is_finished_by_the_next_load() {
         serde_json::to_vec(&serde_json::json!({
             "messageId": message_id,
             "createdAt": created_at,
-            "cutTurns": [message_id],
+            "cutTurns": cut_turns,
             "workdir": workdir,
             "writes": writes,
             "undone": ["w-1", "b-1"],
@@ -2752,42 +2779,19 @@ async fn a_rewind_in_a_working_tree_that_disappeared_refuses_with_the_stable_rea
 }
 
 /// Queued prompts point at a conversation the cut is about to remove: the
-/// confirm sweeps them with it, and the pause the interrupt parked lifts
+/// confirm sweeps them with it, and the pause the Stop parked lifts
 /// with the last deletion — the queue comes back clean, not parked.
 #[tokio::test]
 async fn a_confirm_sweeps_queued_items_and_lifts_the_pause() {
     let fixture = Fixture::new();
-    let engine = fixture.engine(&three_step_provider(later_work_provider()));
+    let gate = Arc::new(Notify::new());
+    let provider = three_step_provider(vec![ScriptedReply::gated(gate.clone(), "later")]);
+    let engine = fixture.engine(&provider);
     setup(&fixture, &engine).await;
     grant_full_access(&engine, "chat-1").await;
     run_prompt(&engine, "chat-1", &fixture.repo_path(), "three steps").await;
     settle_queue(&engine, "chat-1", true).await;
-
-    // Pause the queue the way an interrupt does, so two later sends stay
-    // pending — never admitted.
-    engine
-        .handle(
-            methods::QUEUE_COMMAND,
-            serde_json::json!({"chatId": "chat-1", "command": {"kind": "interrupt"}}),
-        )
-        .await
-        .unwrap();
-    queue_run(
-        &engine,
-        "chat-1",
-        &fixture.repo_path(),
-        "parked-1",
-        "parked work",
-    )
-    .await;
-    queue_run(
-        &engine,
-        "chat-1",
-        &fixture.repo_path(),
-        "parked-2",
-        "more parked work",
-    )
-    .await;
+    park_two_sends_behind_a_stop(&fixture, &engine, &provider, &gate).await;
 
     let plan = rewind_plan(&engine, &common::message_id("three steps")).await;
     assert!(plan.conflicts.is_empty() && !plan.applied);
@@ -2820,8 +2824,8 @@ async fn a_confirm_sweeps_queued_items_and_lifts_the_pause() {
 
 /// A confirm the re-derivation refuses must not eat the queue: the sweep
 /// dies with the apply, never with a refusal. The user's own pause stands
-/// (parked the way a Stop during a run leaves it — items queued behind a
-/// running Turn, so no attended-send grant can lift it).
+/// (parked the way a Stop during a run leaves it — see
+/// `park_two_sends_behind_a_stop`).
 #[tokio::test]
 async fn a_confirm_refused_by_new_conflicts_keeps_the_queue() {
     let fixture = Fixture::new();
@@ -2832,43 +2836,7 @@ async fn a_confirm_refused_by_new_conflicts_keeps_the_queue() {
     grant_full_access(&engine, "chat-1").await;
     run_prompt(&engine, "chat-1", &fixture.repo_path(), "three steps").await;
     settle_queue(&engine, "chat-1", true).await;
-
-    // A second Turn runs, two sends queue behind it, and the user stops
-    // the run: the queue parks with the two still pending.
-    run_prompt(&engine, "chat-1", &fixture.repo_path(), "second turn").await;
-    common::wait_for_requests(&provider, 4).await;
-    queue_run(
-        &engine,
-        "chat-1",
-        &fixture.repo_path(),
-        "parked-1",
-        "parked work",
-    )
-    .await;
-    queue_run(
-        &engine,
-        "chat-1",
-        &fixture.repo_path(),
-        "parked-2",
-        "more parked work",
-    )
-    .await;
-    engine
-        .handle(
-            methods::QUEUE_COMMAND,
-            serde_json::json!({"chatId": "chat-1", "command": {"kind": "interrupt"}}),
-        )
-        .await
-        .unwrap();
-    gate.notify_one();
-    common::wait_for_chat_status(&engine, "chat-1", "idle").await;
-    let parked = queue_snapshot(&engine, "chat-1").await;
-    assert_eq!(
-        parked["pending"].as_array().map(Vec::len),
-        Some(2),
-        "{parked}"
-    );
-    assert_eq!(parked["paused"], serde_json::json!(true), "{parked}");
+    park_two_sends_behind_a_stop(&fixture, &engine, &provider, &gate).await;
 
     let plan = rewind_plan(&engine, &common::message_id("three steps")).await;
     std::fs::write(fixture.path("b.txt"), "moved on\n").unwrap();

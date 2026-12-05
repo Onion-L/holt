@@ -233,6 +233,10 @@ const GEIST_MONO: [&[u8]; 8] = [
 ];
 
 /// Symbols-only icon face (Nerd Font icons: Powerline, git, dev icons…).
+/// Read on macOS, the one text system it is registered with (see
+/// `register_symbols_font_with_coretext`), and by the test that pins its
+/// family metadata. No other platform's build carries it.
+#[cfg(any(target_os = "macos", test))]
 const SYMBOLS_FONT: &[u8] = include_bytes!("../assets/fonts/SymbolsNerdFontMono-Regular.ttf");
 
 /// Family name of [`SYMBOLS_FONT`], for `FontFallbacks` lists.

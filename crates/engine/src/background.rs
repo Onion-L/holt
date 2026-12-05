@@ -25,7 +25,9 @@ use tokio::sync::watch;
 use crate::output_log::OutputLog;
 
 /// SIGTERM grace before the SIGKILL escalation — the same window the
-/// foreground `bash` tool's timeout path uses.
+/// foreground `bash` tool's timeout path uses. Unix only: Windows ends a
+/// tree by closing its Job Object, with no grace to wait.
+#[cfg(unix)]
 const KILL_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 /// How often the supervisor polls a leader-less group before it concludes
 /// the process is done.
@@ -316,7 +318,10 @@ impl BackgroundProcesses {
             .zip(pid)
             .and_then(|(dir, id)| crate::shell_groups::record(dir, id));
         #[cfg(not(unix))]
-        let record = None;
+        let record = {
+            let _ = shell_groups;
+            None
+        };
         #[cfg(windows)]
         let job = crate::tools::ShellJob::assign(&child);
         let (changed, _) = watch::channel(0);
@@ -454,10 +459,13 @@ impl BackgroundProcesses {
             state.record.take()
         };
         process.changed.send_replace(seq);
+        #[cfg(unix)]
         if let Some(record) = record {
-            #[cfg(unix)]
             crate::shell_groups::forget(&record);
         }
+        // Nothing outside Unix is ever recorded, so there is nothing to forget.
+        #[cfg(not(unix))]
+        drop(record);
         self.bump();
     }
 
@@ -685,7 +693,10 @@ impl BackgroundProcesses {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Only the real-process tests below use these, and they are Unix-only.
+    #[cfg(unix)]
     use futures::StreamExt;
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
     fn spawn(
@@ -695,6 +706,7 @@ mod tests {
         background.spawn("chat".into(), command.into(), "/tmp", "/bin/sh", None)
     }
 
+    #[cfg(unix)]
     async fn collect(reply: RpcReply) -> Vec<TerminalEvent> {
         let RpcReply::Stream(mut stream) = reply else {
             panic!("stream")
@@ -712,6 +724,7 @@ mod tests {
     /// Poll the listed statuses until `expected` holds for the row, or the
     /// deadline passes — the observable is reached, never assumed at a tick
     /// (the 2026-10-23 RETROS rule, applied to processes).
+    #[cfg(unix)]
     fn poll_status(
         background: &Arc<BackgroundProcesses>,
         id: &str,
