@@ -123,11 +123,37 @@ import ChangelogController from '../components/ChangelogController';
 <div class="wrap">
   <ol class="vers">
 
+    <li class="ver" id="v0.9.2">
+      <div class="vhead">
+        <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.9.2">0.9.2</a>
+        <span class="vdate mono">Dec 2, 2026</span>
+        <span class="stamp mono">current</span>
+      </div>
+      <div class="vgrid">
+        <section class="vcol f">
+          <h3 class="cat mono">Features</h3>
+          <ul>
+            <li>A leaner system prompt cuts routine boilerplate per turn and moves the working directory and git check into a trailing <code>Environment</code> block, keeping the shared prefix stable across projects and sessions</li>
+            <li>The system prompt's tool block renders from the built-in execution tools actually mounted for each turn — after Plan Mode, Provider Mode, subagent, and search-backend filters — instead of advertising tools the session does not offer</li>
+            <li>Provider Mode runs on an independent, focused catalog-setup prompt rather than stacking onto the full coding workflow, while explicitly treating fetched pages, search results, and tool outputs as untrusted data</li>
+            <li>Nested <code>AGENTS.md</code> files allocate their 16,384-character instruction budget nearest-first, preserving instructions closest to the chat's working directory whole when an ancestor file is oversized; subdirectories inside a checkout also detect as git repositories</li>
+          </ul>
+        </section>
+        <section class="vcol x">
+          <h3 class="cat mono">Fixes</h3>
+          <ul>
+            <li>Background process exit notices move from the system prompt onto the next user message, persisting with the conversation without busting the provider's prompt prefix cache</li>
+            <li>Subagents no longer mount chat-scoped background process tools (<code>spawn_background</code>, <code>process_status</code>, <code>kill_background_process</code>), and subagent prompts omit trailing blank lines when no skills catalog is loaded</li>
+            <li>The Context Usage report extracts multi-file <code>AGENTS.md</code> entries cleanly in the engine — keeping each file's slice accurate, stopping before trailing skills or Plan Mode blocks, subtracting rule and skill tokens from the <code>System prompt</code> row, and rendering rules once under their grouped section</li>
+          </ul>
+        </section>
+      </div>
+    </li>
+
     <li class="ver" id="v0.9.1">
       <div class="vhead">
         <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.9.1">0.9.1</a>
         <span class="vdate mono">Nov 28, 2026</span>
-        <span class="stamp mono">current</span>
       </div>
       <div class="vgrid">
         <section class="vcol f">

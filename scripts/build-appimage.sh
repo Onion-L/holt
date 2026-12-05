@@ -21,10 +21,10 @@ set -euo pipefail
 # desktop distro anyway.
 
 LINUXDEPLOY_URL_BASE="https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous"
-# Re-pinned 2026-11-02: upstream republished the `continuous` assets on
-# 2026-11-01T21:01Z, and v0.7.0's build failed closed on the old pins.
-LINUXDEPLOY_SHA256_X86_64="df908b19f1ed1cdafa79508d415aa12d6c56ce4d56d4149aa8c09286718706e5"
-LINUXDEPLOY_SHA256_AARCH64="f38e4d7cebf20d8073ec4e00e0a167ac146cd8585fe2f8fe82df27d74f2bd8e1"
+# Re-pinned 2026-12-02: upstream republished the `continuous` assets on
+# 2026-12-01T14:38Z, and v0.9.2's build failed closed on the old pins.
+LINUXDEPLOY_SHA256_X86_64="36afdc02a991409fc418c110ecc23b1d0e89b792b437551d64a165c585efb0a1"
+LINUXDEPLOY_SHA256_AARCH64="25703f02796c400e02126d3caa844048f6bc9701e38a723e3f2644346ecec287"
 
 case "$(uname -m)" in
   x86_64) ARCH="x64"; LINUXDEPLOY_ARCH="x86_64" ;;
