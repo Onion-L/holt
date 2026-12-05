@@ -225,6 +225,16 @@ intuition — three strikes is the only gate.
   opening read clearing the frame the deciding read needed to retire
   (review; ADR-checkout-diff-watch-opens-on-one-read).
   Seen 1× (2026-12-05).
+- A blocking call that binds a watcher to a path is not one read of that
+  path. The attach recorded the directory standing there after `watch`
+  returned and trusted the stream; on macOS that call stops one FSEvents
+  stream and starts another since now, so a checkout swapped in while it
+  ran could leave a stream reporting nothing — under an identity every
+  later probe called steady, so nothing polled it either. Green at rest, a
+  timeout on macOS CI under load (run 47535516095), until the attach read
+  both sides of the call and took the watch again
+  (ADR-checkout-diff-watch-takes-its-watch-on-one-directory).
+  Seen 1× (2026-12-06).
 
 ## Moved
 

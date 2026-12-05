@@ -35,7 +35,11 @@
 //! probes. A root that left, or was replaced, is re-read at once and loses
 //! the coverage the map recorded (it polls until a sync batch re-attaches
 //! it, which tears the dead watch down first); a root that returns is re-read
-//! and re-attached.
+//! and re-attached. An attach takes its watch on one directory — the one
+//! standing there before and after the call — because a watch taken while
+//! another takes the path can come back taken and dead, reporting nothing
+//! under the path, with the newcomer's identity on record where no probe
+//! can tell: such a watch is torn down and taken again ([`take_watch`]).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -65,6 +69,11 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// How long a checkout that failed one capture waits for the read that
 /// decides whether it is really gone.
 const GONE_CONFIRM: Duration = Duration::from_millis(600);
+
+/// How many times one attach takes a root's watch before it leaves the root
+/// to the polling fallback: the directory at the path has to stand still
+/// across the call ([`take_watch`]).
+const ATTACH_ATTEMPTS: u32 = 3;
 
 /// Debounce for one watched checkout: events keep pushing the deadline out;
 /// the change fires on the first tick past the deadline. Pure — all time is
@@ -450,12 +459,67 @@ struct SyncBatch {
 }
 
 /// What one sync batch concluded about a root: whether the fs watcher took
-/// it, and which directory stood there as it did — the baseline every later
-/// probe of that root is compared against.
+/// it, and which directory stood there as it did — the one that stood there
+/// before and after the watch was taken, the baseline every later probe of
+/// that root is compared against.
 #[derive(Clone, Copy)]
 struct Attach {
     watching: bool,
     standing: RootPresence,
+}
+
+/// One root's attach behind the three calls it makes: the shared watcher in
+/// [`spawn_sync`], a scripted one in the tests.
+trait WatchTake {
+    /// What stands at the root now.
+    fn standing(&mut self) -> RootPresence;
+    /// Take the watch; whether the watcher took it.
+    fn watch(&mut self) -> bool;
+    /// Give the watch back.
+    fn unwatch(&mut self);
+}
+
+/// Take a root's watch on one directory
+/// (ADR-checkout-diff-watch-takes-its-watch-on-one-directory): the one
+/// standing there before and after the call. A watch taken while another
+/// directory is taking the path can come back taken and dead — on macOS it
+/// then reports nothing under the path — and the identity read after the
+/// call already names the newcomer, so no later probe can tell. Such a
+/// watch is torn down and taken again; a path that still changes on the
+/// last attempt is left with no watch, and the root polls.
+fn take_watch(take: &mut impl WatchTake) -> Attach {
+    for attempt in 1..=ATTACH_ATTEMPTS {
+        let before = take.standing();
+        let watching = take.watch();
+        let standing = take.standing();
+        if !watching || before == standing {
+            return Attach { watching, standing };
+        }
+        take.unwatch();
+        if attempt == ATTACH_ATTEMPTS {
+            return Attach {
+                watching: false,
+                standing,
+            };
+        }
+    }
+    unreachable!("every attempt returns")
+}
+
+impl WatchTake for (&mut notify::RecommendedWatcher, &Path) {
+    fn standing(&mut self) -> RootPresence {
+        standing_at(self.1)
+    }
+
+    fn watch(&mut self) -> bool {
+        self.0
+            .watch(self.1, notify::RecursiveMode::Recursive)
+            .is_ok()
+    }
+
+    fn unwatch(&mut self) {
+        let _ = self.0.unwatch(self.1);
+    }
 }
 
 impl WatchHub {
@@ -886,7 +950,8 @@ fn plan_sync(
 /// Run one attach batch entirely off the runtime's thread: the shared
 /// watcher is taken out of the guard, its `unwatch`/`watch` calls (each a
 /// potential blocking handshake on macOS) run on the blocking pool, and the
-/// watcher is put back. Returns what the batch concluded per fresh root —
+/// watcher is put back. Each fresh root's watch is taken by [`take_watch`],
+/// on one directory. Returns what the batch concluded per fresh root —
 /// empty when the watcher is gone entirely, which leaves every root polling.
 fn spawn_sync(
     watcher: Arc<tokio::sync::Mutex<Option<notify::RecommendedWatcher>>>,
@@ -906,13 +971,14 @@ fn spawn_sync(
                 .fresh
                 .iter()
                 .map(|root| {
-                    let watching = current
-                        .watch(root, notify::RecursiveMode::Recursive)
-                        .is_ok();
                     // Looked at beside the attach, on the same thread: the
-                    // watch belongs to the directory standing there now.
-                    let standing = standing_at(root);
-                    (root.clone(), Attach { watching, standing })
+                    // watch belongs to the directory standing there now —
+                    // and it is taken again until one directory stands there
+                    // across the whole call.
+                    (
+                        root.clone(),
+                        take_watch(&mut (&mut current, root.as_path())),
+                    )
                 })
                 .collect::<HashMap<PathBuf, Attach>>();
             (current, outcomes)
@@ -1006,12 +1072,13 @@ fn roots_for_event(roots: &HashMap<PathBuf, Watched>, event: &notify::Event) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        Attach, Debounce, FrameKey, GONE_CONFIRM, POLL_INTERVAL, Presence, Recompute, RootId,
-        RootPresence, Snapshot, Watched, apply_sync, capture_due, fold_opening_failure,
-        fold_presence, fold_recompute, fold_snapshot, plan_sync, root_id, standing_at,
+        ATTACH_ATTEMPTS, Attach, Debounce, FrameKey, GONE_CONFIRM, POLL_INTERVAL, Presence,
+        Recompute, RootId, RootPresence, Snapshot, WatchTake, Watched, apply_sync, capture_due,
+        fold_opening_failure, fold_presence, fold_recompute, fold_snapshot, plan_sync, root_id,
+        standing_at, take_watch,
     };
     use holt_proto::{CheckoutDiff, DiffFileSummary, Space};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::path::PathBuf;
     use std::sync::{Arc, RwLock};
     use std::time::{Duration, Instant};
@@ -1360,6 +1427,106 @@ mod tests {
         let batch = plan_sync(&watched, &spaces);
         assert_eq!(batch.fresh, vec![PathBuf::from("/repo")]);
         assert!(batch.reattach.is_empty());
+    }
+
+    /// A watcher scripted call by call: what stands at the root on each
+    /// look, and whether each `watch` takes.
+    struct Scripted {
+        standings: VecDeque<RootPresence>,
+        watching: VecDeque<bool>,
+        watches: usize,
+        unwatches: usize,
+    }
+
+    impl Scripted {
+        fn new(
+            standings: impl IntoIterator<Item = RootPresence>,
+            watching: impl IntoIterator<Item = bool>,
+        ) -> Self {
+            Self {
+                standings: standings.into_iter().collect(),
+                watching: watching.into_iter().collect(),
+                watches: 0,
+                unwatches: 0,
+            }
+        }
+    }
+
+    impl WatchTake for Scripted {
+        fn standing(&mut self) -> RootPresence {
+            self.standings
+                .pop_front()
+                .expect("the script has a look left")
+        }
+
+        fn watch(&mut self) -> bool {
+            self.watches += 1;
+            self.watching
+                .pop_front()
+                .expect("the script has a watch left")
+        }
+
+        fn unwatch(&mut self) {
+            self.unwatches += 1;
+        }
+    }
+
+    /// The watch is taken on one directory. A directory that stands still
+    /// across the call is watched once, and it is the baseline. Another
+    /// taking the path while the watch is being taken gets that watch torn
+    /// down and a second one on itself — the first may be dead, and nothing
+    /// later can tell. A path that still changes on the last attempt is left
+    /// with no watch at all: the root polls rather than trust a watch that
+    /// may report nothing.
+    #[test]
+    fn a_watch_taken_across_a_swap_is_taken_again() {
+        let left = RootPresence::There(directory(1));
+        let newcomer = RootPresence::There(directory(2));
+
+        let mut steady = Scripted::new([left, left], [true]);
+        let attach = take_watch(&mut steady);
+        assert!(attach.watching, "a watch on a still directory is taken");
+        assert_eq!(attach.standing, left, "that directory is the baseline");
+        assert_eq!((steady.watches, steady.unwatches), (1, 0));
+
+        let mut swapped = Scripted::new([left, newcomer, newcomer, newcomer], [true, true]);
+        let attach = take_watch(&mut swapped);
+        assert!(attach.watching, "the watch is taken again, and taken");
+        assert_eq!(
+            attach.standing, newcomer,
+            "on the directory that took the path"
+        );
+        assert_eq!(
+            (swapped.watches, swapped.unwatches),
+            (2, 1),
+            "the first watch went back first"
+        );
+
+        // A watch the watcher refuses is the batch's answer as it stands.
+        let mut refused = Scripted::new([left, newcomer], [false]);
+        let attach = take_watch(&mut refused);
+        assert!(!attach.watching);
+        assert_eq!(
+            (refused.watches, refused.unwatches),
+            (1, 0),
+            "nothing was taken, so nothing goes back"
+        );
+
+        let mut restless = Scripted::new(
+            [left, newcomer, newcomer, left, left, newcomer],
+            [true; ATTACH_ATTEMPTS as usize],
+        );
+        let attach = take_watch(&mut restless);
+        assert!(
+            !attach.watching,
+            "a path that keeps changing is left unwatched"
+        );
+        assert_eq!(attach.standing, newcomer);
+        assert_eq!(
+            (restless.watches, restless.unwatches),
+            (ATTACH_ATTEMPTS as usize, ATTACH_ATTEMPTS as usize),
+            "every watch went back: nothing of the batch stays on the path"
+        );
     }
 
     /// A same-commit switch moves the key on identity alone — the checksum

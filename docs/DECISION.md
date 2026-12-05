@@ -33,7 +33,7 @@ in the same commit.
 | [conversation-policy](subsystems/conversation-policy.md) | [attended-sends-run-through-a-paused-queue](#attended-sends-run-through-a-paused-queue) · [steer-starts-a-new-turn](#steer-starts-a-new-turn) · [last-message-edit-restarts-a-turn](#last-message-edit-restarts-a-turn) · [compaction-is-not-a-turn](#compaction-is-not-a-turn) · [automatic-titles-run-outside-pi-hooks](#automatic-titles-run-outside-pi-hooks) · [ask-user-is-a-question-card](#ask-user-is-a-question-card) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [rewind-confirmation-is-bound-and-recovery-is-fenced](#rewind-confirmation-is-bound-and-recovery-is-fenced) |
 | [terminals](subsystems/terminals.md) | [terminals-belong-to-chats-and-end-with-the-app](#terminals-belong-to-chats-and-end-with-the-app) |
 | [background-processes](subsystems/background-processes.md) | [background-processes-are-chat-owned](#background-processes-are-chat-owned) · [background-exit-notices-ride-the-user-message](#background-exit-notices-ride-the-user-message) · [workflow-runs-ride-the-background-list](#workflow-runs-ride-the-background-list) |
-| [workspace-git](subsystems/workspace-git.md) | [git2-as-the-git-backend](#git2-as-the-git-backend) · [git-hangs-off-spaces-no-repo-registry](#git-hangs-off-spaces-no-repo-registry) · [branch-is-live-working-tree-state](#branch-is-live-working-tree-state) · [ui-driven-git-writes-agent-surface-stays-read-only](#ui-driven-git-writes-agent-surface-stays-read-only) · [turn-diff-net-change-baseline](#turn-diff-net-change-baseline) · [turn-change-sets-and-review](#turn-change-sets-and-review) · [turn-restore-from-change-records](#turn-restore-from-change-records) · [session-worktrees-are-chat-owned-isolation](#session-worktrees-are-chat-owned-isolation) · [session-worktree-branches-use-readable-stable-names](#session-worktree-branches-use-readable-stable-names) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [step-checkpoints-are-bounded-per-chat](#step-checkpoints-are-bounded-per-chat) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [checkout-diff-carries-head-identity](#checkout-diff-carries-head-identity) · [checkout-diff-watch-gates-on-head-identity-too](#checkout-diff-watch-gates-on-head-identity-too) · [checkout-diff-watch-gates-on-the-summaries-too](#checkout-diff-watch-gates-on-the-summaries-too) · [checkout-diff-watch-retires-an-unreadable-checkout](#checkout-diff-watch-retires-an-unreadable-checkout) · [one-checkout-identity-for-frames-spaces-and-chats](#one-checkout-identity-for-frames-spaces-and-chats) · [checkout-diff-watch-probes-root-presence](#checkout-diff-watch-probes-root-presence) · [checkout-diff-watch-opens-on-one-read](#checkout-diff-watch-opens-on-one-read) |
+| [workspace-git](subsystems/workspace-git.md) | [git2-as-the-git-backend](#git2-as-the-git-backend) · [git-hangs-off-spaces-no-repo-registry](#git-hangs-off-spaces-no-repo-registry) · [branch-is-live-working-tree-state](#branch-is-live-working-tree-state) · [ui-driven-git-writes-agent-surface-stays-read-only](#ui-driven-git-writes-agent-surface-stays-read-only) · [turn-diff-net-change-baseline](#turn-diff-net-change-baseline) · [turn-change-sets-and-review](#turn-change-sets-and-review) · [turn-restore-from-change-records](#turn-restore-from-change-records) · [session-worktrees-are-chat-owned-isolation](#session-worktrees-are-chat-owned-isolation) · [session-worktree-branches-use-readable-stable-names](#session-worktree-branches-use-readable-stable-names) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [step-checkpoints-are-bounded-per-chat](#step-checkpoints-are-bounded-per-chat) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [checkout-diff-carries-head-identity](#checkout-diff-carries-head-identity) · [checkout-diff-watch-gates-on-head-identity-too](#checkout-diff-watch-gates-on-head-identity-too) · [checkout-diff-watch-gates-on-the-summaries-too](#checkout-diff-watch-gates-on-the-summaries-too) · [checkout-diff-watch-retires-an-unreadable-checkout](#checkout-diff-watch-retires-an-unreadable-checkout) · [one-checkout-identity-for-frames-spaces-and-chats](#one-checkout-identity-for-frames-spaces-and-chats) · [checkout-diff-watch-probes-root-presence](#checkout-diff-watch-probes-root-presence) · [checkout-diff-watch-opens-on-one-read](#checkout-diff-watch-opens-on-one-read) · [checkout-diff-watch-takes-its-watch-on-one-directory](#checkout-diff-watch-takes-its-watch-on-one-directory) |
 | [workspace-files](subsystems/workspace-files.md) | [file-editing-state-belongs-to-spaces](#file-editing-state-belongs-to-spaces) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
 | [shell-registry](subsystems/shell-registry.md) | [home-space-for-project-less-chats](#home-space-for-project-less-chats) · [self-update-trust-is-per-platform](#self-update-trust-is-per-platform) · [self-update-swaps-the-install-in-place-from-a-release-manifest](#self-update-swaps-the-install-in-place-from-a-release-manifest) · [chat-controls-changes-reuse-one-canonical-working-tree-tab](#chat-controls-changes-reuse-one-canonical-working-tree-tab) · [stream-receiver-drop-cancels-server-side-at-once](#stream-receiver-drop-cancels-server-side-at-once) |
 | UI, no page | [gpui-kit-owns-the-gpui-stack](#gpui-kit-owns-the-gpui-stack) · [own-send-holds-in-place-when-there-is-reply-room](#own-send-holds-in-place-when-there-is-reply-room) · [main-transcript-is-top-anchored](#main-transcript-is-top-anchored) · [nested-scroll-containers-isolate-wheel-events](#nested-scroll-containers-isolate-wheel-events) · [urls-wrap-after-slashes-never-before](#urls-wrap-after-slashes-never-before) · [ui-strings-live-in-a-compile-time-catalog](#ui-strings-live-in-a-compile-time-catalog) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) |
@@ -1772,3 +1772,45 @@ hold); locking both stores across the save without the readers (a reader's
 two reads can straddle the write — only a guard the reader holds makes them
 one version); and treating a key stored behind a new definition as that
 provider's (it was saved for an endpoint nobody can name).
+
+## checkout-diff-watch-takes-its-watch-on-one-directory
+
+An attach takes a root's watch on one directory: the one standing at the
+path before and after the `watch` call. When the directory changed across
+the call, the watch it took is not trusted — it is torn down and taken
+again, up to three attempts — and a path still changing on the last of them
+is left with no watch, on the polling fallback.
+
+The presence probe cannot stand in for this. It reads the identity of the
+directory at the path, and the identity read after the call already names
+the newcomer: every later probe calls the root steady, the map keeps it
+covered, and nothing polls a watch that is dead. On macOS, notify's `watch`
+stops one FSEvents stream and starts another — watching since the moment it
+starts, on a thread of its own — so the call reads the path more than once,
+and a checkout swapped in under the same path while it runs can leave a
+stream that reports nothing under that path again. The subscription test
+that swaps a checkout in right after its opening list was green at rest and
+timed out on macOS CI under load: the newcomer's own frame came from the
+re-read that follows every attach, and the next change under it raised no
+event. Run 16 at a time, that test timed out in 5 of 480 runs before the fix
+— every one a call the swap landed inside, as 334 were — and in none of the
+480 after it, 336 of whose attaches took the watch again, nor in 480 more on
+the final build. Nothing tells the fatal calls apart from the harmless ones
+by their duration.
+
+Rejected: trusting the attach and leaving it to the probe (it reads the
+newcomer's identity and calls the root steady); polling every covered root
+forever (a capture per checkout per cadence, which
+[checkout-diff-watch-probes-root-presence](#checkout-diff-watch-probes-root-presence)
+rejected — and a poll beside a dead watch leaves the dead watch in place);
+taking the watch again without an `unwatch` first (FSEvents appends the path
+rather than replacing it, the reason the probe's re-attach tears the stale
+one down); retrying without a bound (a path a script keeps swapping would
+hold the attach batch, and with it every other root's attach, for as long
+as it keeps changing); a second `watch` on every attach, swap or no swap (a
+blocking handshake that can take seconds under load, doubled, where a
+`stat` on each side of the call names the swap); and having the test wait
+for the attach before it swaps (a fixed wait hides the race and proves
+nothing, what
+[checkout-diff-watch-opens-on-one-read](#checkout-diff-watch-opens-on-one-read)
+rejected).

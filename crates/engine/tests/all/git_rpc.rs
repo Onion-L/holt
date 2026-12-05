@@ -1225,6 +1225,12 @@ async fn watch_retires_a_checkout_whose_directory_moved_away() {
 /// (Windows) nothing under the new checkout would ever frame again. The
 /// probe goes by the directory's identity: the replacement is a move —
 /// framed for its own state, and watched from then on.
+///
+/// The swap follows the opening list with no pause, so it lands while the
+/// root's watch is still being taken as readily as between two probes —
+/// under load, in most runs. Either way the next change under the
+/// replacement frames: a watch taken across the swap is taken again, and
+/// one the probe finds replaced is re-attached.
 #[tokio::test]
 async fn watch_follows_a_checkout_swapped_in_under_the_same_path() {
     let fixture = Fixture::new();
