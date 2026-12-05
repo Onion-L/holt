@@ -948,9 +948,8 @@ async fn watch_emits_snapshot_then_live_frames_and_rekeys_on_commit() {
     );
     let clean_checksum = list[0].checksum.clone();
 
-    // Let the watch loop finish seeding before mutating.
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-
+    // No pause before mutating: the opening list is the watch's own record
+    // of what it carries, so a change goes out the moment the list lands.
     // A working-tree edit lands as a frame within a beat.
     std::fs::write(fixture.repo_dir.path().join("README.md"), "dirty\n").unwrap();
     let frame = tokio::time::timeout(std::time::Duration::from_secs(15), items.next())
@@ -1101,9 +1100,8 @@ async fn watch_frames_a_same_commit_branch_switch_and_detach() {
     let on_main = list[0].clone();
     assert_eq!(on_main.branch.as_deref(), Some("main"));
 
-    // Let the watch loop finish seeding before mutating.
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-
+    // No pause before mutating: the opening list is the watch's own record
+    // of what it carries, so a change goes out the moment the list lands.
     // `git switch -c topic` — a new branch at HEAD, through the app's own RPC.
     engine
         .handle(
@@ -1155,7 +1153,10 @@ async fn watch_frames_a_same_commit_branch_switch_and_detach() {
 /// clickable entry, and the summary can only learn that from what the watch
 /// delivers. There is no tombstone frame, so the withdrawal is a replace-all
 /// list — and it takes a second failing read, so one bad capture never
-/// blanks a healthy checkout.
+/// blanks a healthy checkout. The first failing read cannot count on an fs
+/// event: a watcher whose own root moved away can die without reporting
+/// anything (it does on Windows, where this test timed out before the root
+/// presence probe), so the retirement is driven by the probe there.
 #[tokio::test]
 async fn watch_retires_a_checkout_whose_directory_moved_away() {
     let fixture = Fixture::new();
@@ -1177,9 +1178,9 @@ async fn watch_retires_a_checkout_whose_directory_moved_away() {
     assert_eq!(list.len(), 1, "one watched checkout");
     let retired_id = list[0].checkout_id.clone();
 
-    // Let the watch loop finish seeding before mutating.
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-
+    // No wait: the first frame is the watch's own record of what it carries
+    // (see below), so the move goes out at once. A fixed pause here hid the
+    // window in which the frame and that record were two different reads.
     // Move the working directory out from under the watcher.
     let elsewhere = TempDir::new().unwrap();
     let moved = elsewhere.path().join("repo");
@@ -1204,10 +1205,240 @@ async fn watch_retires_a_checkout_whose_directory_moved_away() {
             .is_err()
     );
 
-    // And back where it was, it returns as a frame.
+    // And back where it was, it returns as a frame — as one the stream
+    // watches again: a later change under it still frames. The watch on its
+    // path has to be a live one for that; where the old one died with the
+    // move, the returned root polls until a sync batch attaches it.
     std::fs::rename(&moved, fixture.repo_dir.path()).unwrap();
     let frame = live_frame(&mut items).await;
     assert_eq!(frame.checkout_id, retired_id);
+    std::fs::write(fixture.repo_dir.path().join("README.md"), "back\n").unwrap();
+    let frame = live_frame(&mut items).await;
+    assert!(frame.patch.contains("+back"), "patch: {}", frame.patch);
+    std::fs::remove_dir_all(elsewhere.path()).ok();
+}
+
+/// Between two probes a checkout can leave and another take its path, and
+/// no probe ever sees the path empty: the move out and the move in land
+/// back to back. A probe that only asked whether a directory stood there
+/// would call that steady, and where the old watch died with the move
+/// (Windows) nothing under the new checkout would ever frame again. The
+/// probe goes by the directory's identity: the replacement is a move —
+/// framed for its own state, and watched from then on.
+#[tokio::test]
+async fn watch_follows_a_checkout_swapped_in_under_the_same_path() {
+    let fixture = Fixture::new();
+    let engine = fixture.engine();
+    register_space(&engine, &fixture, "space-1").await;
+    // The checkout to swap in, marked so its frame cannot read as the
+    // first one's.
+    let replacement = Fixture::new();
+    std::fs::write(
+        replacement.repo_dir.path().join("SWAPPED.md"),
+        "another checkout\n",
+    )
+    .unwrap();
+
+    let RpcReply::Stream(mut items) = engine
+        .handle(methods::WATCH_CHECKOUT_DIFFS, serde_json::json!({}))
+        .await
+        .unwrap()
+    else {
+        panic!("WatchCheckoutDiffs did not return a stream");
+    };
+    let first = tokio::time::timeout(std::time::Duration::from_secs(15), items.next())
+        .await
+        .expect("snapshot within timeout")
+        .expect("frame present");
+    let list: Vec<CheckoutDiff> = serde_json::from_value(first).unwrap();
+    assert_eq!(list.len(), 1, "one watched checkout");
+    let swapped_id = list[0].checkout_id.clone();
+
+    // Back to back, well inside one probe interval.
+    let elsewhere = tempfile::TempDir::new().unwrap();
+    std::fs::rename(fixture.repo_dir.path(), elsewhere.path().join("first")).unwrap();
+    std::fs::rename(replacement.repo_dir.path(), fixture.repo_dir.path()).unwrap();
+
+    // The replacement's own state frames...
+    let frame = live_frame(&mut items).await;
+    assert!(
+        frame.patch.contains("+another checkout"),
+        "the new checkout's state: {}",
+        frame.patch
+    );
+    assert_eq!(
+        frame.checkout_id, swapped_id,
+        "the same path, the same checkout id"
+    );
+    // ...and it is watched from then on: a change under it frames.
+    std::fs::write(
+        fixture.repo_dir.path().join("README.md"),
+        "after the swap\n",
+    )
+    .unwrap();
+    let frame = live_frame(&mut items).await;
+    assert!(
+        frame.patch.contains("+after the swap"),
+        "patch: {}",
+        frame.patch
+    );
+    std::fs::remove_dir_all(elsewhere.path()).ok();
+}
+
+/// Open a `WatchCheckoutDiffs` stream and read the list it opens on.
+async fn opened_watch(
+    engine: &LocalEngine,
+) -> (
+    futures::stream::BoxStream<'static, serde_json::Value>,
+    Vec<CheckoutDiff>,
+) {
+    let RpcReply::Stream(mut items) = engine
+        .handle(methods::WATCH_CHECKOUT_DIFFS, serde_json::json!({}))
+        .await
+        .unwrap()
+    else {
+        panic!("WatchCheckoutDiffs did not return a stream");
+    };
+    let first = tokio::time::timeout(std::time::Duration::from_secs(15), items.next())
+        .await
+        .expect("the opening list lands within timeout")
+        .expect("list present");
+    (items, serde_json::from_value(first).unwrap())
+}
+
+/// A later subscriber's opening read captures the disk as it stands — a
+/// change whose event is still inside the 200 ms debounce included — and
+/// makes that capture the checkout's last frame. Left to the new
+/// subscriber's list alone, the subscriber already on the stream never
+/// learns of it: the debounce's own read then finds nothing to send. The
+/// capture goes to both.
+#[tokio::test]
+async fn an_opening_read_delivers_the_change_it_finds_to_earlier_subscribers() {
+    let fixture = Fixture::new();
+    let engine = fixture.engine();
+    register_space(&engine, &fixture, "space-1").await;
+
+    let (mut first, list) = opened_watch(&engine).await;
+    assert_eq!(list.len(), 1, "one watched checkout");
+    assert!(list[0].patch.trim().is_empty(), "premise: clean to start");
+
+    // An edit, and — with its event still inside the debounce — a second
+    // subscriber. Its read is served on the loop's next turn.
+    let edited = std::time::Instant::now();
+    std::fs::write(fixture.repo_dir.path().join("README.md"), "first edit\n").unwrap();
+    let (mut second, list) = opened_watch(&engine).await;
+    let listed_after = edited.elapsed();
+    assert!(
+        list[0].patch.contains("+first edit"),
+        "the opening read finds the edit on disk: {}",
+        list[0].patch
+    );
+
+    // The first subscriber is told of the edit...
+    let frame = live_frame(&mut first).await;
+    assert!(
+        frame.patch.contains("+first edit"),
+        "the change reached the subscriber already on the stream: {}",
+        frame.patch
+    );
+    // ...by the opening read, which is the only thing that could have sent
+    // it this early: the read sends what it finds before it answers the
+    // subscriber that asked, and the debounce sends nothing sooner than
+    // 200 ms after the edit. Served later than that, the debounce may have
+    // carried the change itself and this run proves nothing about the race.
+    if listed_after >= std::time::Duration::from_millis(200) {
+        println!("premise void: the opening read was served after the debounce could fire");
+        return;
+    }
+
+    // The new subscriber is not told twice: its receiver is subscribed after
+    // the read, so the frame that read sent is not waiting in it.
+    std::fs::write(fixture.repo_dir.path().join("README.md"), "second edit\n").unwrap();
+    let frame = live_frame(&mut second).await;
+    assert!(
+        frame.patch.contains("+second edit"),
+        "patch: {}",
+        frame.patch
+    );
+    assert!(
+        !frame.patch.contains("+first edit"),
+        "and not the one its list carried: {}",
+        frame.patch
+    );
+    let frame = live_frame(&mut first).await;
+    assert!(
+        frame.patch.contains("+second edit"),
+        "the first subscriber is still live: {}",
+        frame.patch
+    );
+}
+
+/// A subscriber already on the stream holds a checkout's last frame. A later
+/// subscriber's opening read that cannot capture the checkout — its
+/// directory has just moved away — must not clear that frame from the
+/// bookkeeping: nothing would be left for the deciding read to retire, and
+/// the first subscriber would keep the frame of a checkout that left for
+/// good. The read queues the deciding read instead, and the retirement's
+/// replace-all list reaches everyone.
+#[tokio::test]
+async fn an_opening_read_does_not_retire_a_checkout_behind_the_earlier_subscriber() {
+    let fixture = Fixture::new();
+    let engine = fixture.engine();
+    register_space(&engine, &fixture, "space-1").await;
+
+    let (mut first, list) = opened_watch(&engine).await;
+    assert_eq!(list.len(), 1, "one watched checkout");
+    let retired_id = list[0].checkout_id.clone();
+
+    // The directory leaves, and a second subscriber opens at once: its read
+    // is served on the loop's next turn, long before the event's own two
+    // reads (200 ms of quiet, then the 600 ms deciding read) could retire
+    // the checkout without it.
+    let moved = std::time::Instant::now();
+    let elsewhere = TempDir::new().unwrap();
+    std::fs::rename(fixture.repo_dir.path(), elsewhere.path().join("repo")).unwrap();
+    let (mut second, list) = opened_watch(&engine).await;
+    let listed_after = moved.elapsed();
+    assert!(
+        list.iter().all(|diff| diff.checkout_id != retired_id),
+        "the opening read could not capture the checkout, so its list does not carry it"
+    );
+    if listed_after >= std::time::Duration::from_millis(800) {
+        println!(
+            "premise void: the opening read was served after the event's own reads could retire the checkout"
+        );
+        std::fs::remove_dir_all(elsewhere.path()).ok();
+        return;
+    }
+
+    // The first subscriber is told the checkout left — once...
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(15), first.next())
+        .await
+        .expect("the retirement lands within timeout")
+        .expect("frame present");
+    let remaining: Vec<CheckoutDiff> =
+        serde_json::from_value(frame).expect("a replace-all list, not an upsert");
+    assert!(
+        remaining.iter().all(|diff| diff.checkout_id != retired_id),
+        "the stream no longer carries the moved checkout"
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), first.next())
+            .await
+            .is_err(),
+        "no repeated lists"
+    );
+    // ...and so is the second, which never held it.
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(15), second.next())
+        .await
+        .expect("the retirement reaches every subscriber")
+        .expect("frame present");
+    let remaining: Vec<CheckoutDiff> =
+        serde_json::from_value(frame).expect("a replace-all list, not an upsert");
+    assert!(
+        remaining.iter().all(|diff| diff.checkout_id != retired_id),
+        "the second subscriber drops it too"
+    );
     std::fs::remove_dir_all(elsewhere.path()).ok();
 }
 
@@ -1236,9 +1467,8 @@ async fn watch_frames_a_file_added_past_the_patch_cap() {
     assert_eq!(list.len(), 1, "one watched checkout");
     assert!(list[0].files.is_empty(), "clean to start");
 
-    // Let the watch loop finish seeding before mutating.
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-
+    // No pause before mutating: the opening list is the watch's own record
+    // of what it carries, so a change goes out the moment the list lands.
     // One added file whose patch overflows the 3 MiB cap on its own.
     let big = (0..45_000)
         .map(|line| format!("line {line:06} {}\n", "x".repeat(60)))
@@ -1344,9 +1574,8 @@ async fn watch_retirement_list_records_what_it_publishes() {
         .expect("B's frame");
     assert_eq!(on_feature.branch.as_deref(), Some("feature"));
 
-    // Let the watch loop finish seeding before mutating.
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-
+    // No pause before mutating: the opening list is the watch's own record
+    // of what it carries, so a change goes out the moment the list lands.
     // Flush every recompute the watch owes B — and prove the flush. A probe
     // file appears and goes until three rounds in a row frame within a
     // second and a half of their write. Only an fs event answers that fast:

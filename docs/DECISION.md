@@ -33,7 +33,7 @@ in the same commit.
 | [conversation-policy](subsystems/conversation-policy.md) | [attended-sends-run-through-a-paused-queue](#attended-sends-run-through-a-paused-queue) · [steer-starts-a-new-turn](#steer-starts-a-new-turn) · [last-message-edit-restarts-a-turn](#last-message-edit-restarts-a-turn) · [compaction-is-not-a-turn](#compaction-is-not-a-turn) · [automatic-titles-run-outside-pi-hooks](#automatic-titles-run-outside-pi-hooks) · [ask-user-is-a-question-card](#ask-user-is-a-question-card) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [rewind-confirmation-is-bound-and-recovery-is-fenced](#rewind-confirmation-is-bound-and-recovery-is-fenced) |
 | [terminals](subsystems/terminals.md) | [terminals-belong-to-chats-and-end-with-the-app](#terminals-belong-to-chats-and-end-with-the-app) |
 | [background-processes](subsystems/background-processes.md) | [background-processes-are-chat-owned](#background-processes-are-chat-owned) · [workflow-runs-ride-the-background-list](#workflow-runs-ride-the-background-list) |
-| [workspace-git](subsystems/workspace-git.md) | [git2-as-the-git-backend](#git2-as-the-git-backend) · [git-hangs-off-spaces-no-repo-registry](#git-hangs-off-spaces-no-repo-registry) · [branch-is-live-working-tree-state](#branch-is-live-working-tree-state) · [ui-driven-git-writes-agent-surface-stays-read-only](#ui-driven-git-writes-agent-surface-stays-read-only) · [turn-diff-net-change-baseline](#turn-diff-net-change-baseline) · [turn-change-sets-and-review](#turn-change-sets-and-review) · [turn-restore-from-change-records](#turn-restore-from-change-records) · [session-worktrees-are-chat-owned-isolation](#session-worktrees-are-chat-owned-isolation) · [session-worktree-branches-use-readable-stable-names](#session-worktree-branches-use-readable-stable-names) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [step-checkpoints-are-bounded-per-chat](#step-checkpoints-are-bounded-per-chat) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [checkout-diff-carries-head-identity](#checkout-diff-carries-head-identity) · [checkout-diff-watch-gates-on-head-identity-too](#checkout-diff-watch-gates-on-head-identity-too) · [checkout-diff-watch-gates-on-the-summaries-too](#checkout-diff-watch-gates-on-the-summaries-too) · [checkout-diff-watch-retires-an-unreadable-checkout](#checkout-diff-watch-retires-an-unreadable-checkout) · [one-checkout-identity-for-frames-spaces-and-chats](#one-checkout-identity-for-frames-spaces-and-chats) |
+| [workspace-git](subsystems/workspace-git.md) | [git2-as-the-git-backend](#git2-as-the-git-backend) · [git-hangs-off-spaces-no-repo-registry](#git-hangs-off-spaces-no-repo-registry) · [branch-is-live-working-tree-state](#branch-is-live-working-tree-state) · [ui-driven-git-writes-agent-surface-stays-read-only](#ui-driven-git-writes-agent-surface-stays-read-only) · [turn-diff-net-change-baseline](#turn-diff-net-change-baseline) · [turn-change-sets-and-review](#turn-change-sets-and-review) · [turn-restore-from-change-records](#turn-restore-from-change-records) · [session-worktrees-are-chat-owned-isolation](#session-worktrees-are-chat-owned-isolation) · [session-worktree-branches-use-readable-stable-names](#session-worktree-branches-use-readable-stable-names) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [step-checkpoints-are-bounded-per-chat](#step-checkpoints-are-bounded-per-chat) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [checkout-diff-carries-head-identity](#checkout-diff-carries-head-identity) · [checkout-diff-watch-gates-on-head-identity-too](#checkout-diff-watch-gates-on-head-identity-too) · [checkout-diff-watch-gates-on-the-summaries-too](#checkout-diff-watch-gates-on-the-summaries-too) · [checkout-diff-watch-retires-an-unreadable-checkout](#checkout-diff-watch-retires-an-unreadable-checkout) · [one-checkout-identity-for-frames-spaces-and-chats](#one-checkout-identity-for-frames-spaces-and-chats) · [checkout-diff-watch-probes-root-presence](#checkout-diff-watch-probes-root-presence) · [checkout-diff-watch-opens-on-one-read](#checkout-diff-watch-opens-on-one-read) |
 | [workspace-files](subsystems/workspace-files.md) | [file-editing-state-belongs-to-spaces](#file-editing-state-belongs-to-spaces) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
 | [shell-registry](subsystems/shell-registry.md) | [home-space-for-project-less-chats](#home-space-for-project-less-chats) · [self-update-trust-is-per-platform](#self-update-trust-is-per-platform) · [self-update-swaps-the-install-in-place-from-a-release-manifest](#self-update-swaps-the-install-in-place-from-a-release-manifest) · [chat-controls-changes-reuse-one-canonical-working-tree-tab](#chat-controls-changes-reuse-one-canonical-working-tree-tab) · [stream-receiver-drop-cancels-server-side-at-once](#stream-receiver-drop-cancels-server-side-at-once) |
 | UI, no page | [gpui-kit-owns-the-gpui-stack](#gpui-kit-owns-the-gpui-stack) · [own-send-holds-in-place-when-there-is-reply-room](#own-send-holds-in-place-when-there-is-reply-room) · [main-transcript-is-top-anchored](#main-transcript-is-top-anchored) · [nested-scroll-containers-isolate-wheel-events](#nested-scroll-containers-isolate-wheel-events) · [urls-wrap-after-slashes-never-before](#urls-wrap-after-slashes-never-before) · [ui-strings-live-in-a-compile-time-catalog](#ui-strings-live-in-a-compile-time-catalog) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) |
@@ -1495,6 +1495,9 @@ anyway).
 
 ## checkout-diff-watch-retires-an-unreadable-checkout
 
+Extended for how the first failing read is triggered by
+[checkout-diff-watch-probes-root-presence](#checkout-diff-watch-probes-root-presence).
+
 A `WatchCheckoutDiffs` checkout that stops being readable — its directory
 moved away, its `.git` removed — leaves the stream instead of leaving its
 last frame standing. One failed capture only schedules a deciding second
@@ -1608,6 +1611,89 @@ older click must not wipe a newer backoff's banner.
 Rejected: waking whatever backoff is current (the race above); keying the
 notice on `attempt` (it counts from 1 again for every request and every
 Turn); and a per-chat counter (not unique across a reloaded chat runtime).
+
+## checkout-diff-watch-probes-root-presence
+
+Every watched root's presence is probed — one `stat` — at the polling
+cadence, fs-covered or not, and a probe that finds a root arrived, gone, or
+replaced makes its capture due at once. A root found gone or replaced also
+loses the coverage the map recorded: it joins the polling fallback, and the
+watch possibly still on its path is torn down by the sync batch that
+re-attaches the directory standing there now.
+
+The retirement entry's second failing read assumed the first one would be
+triggered — by an fs event on a covered root, by a poll on an uncovered one.
+Neither happens when the watcher's own root moves away on Windows: notify's
+backend completes the pending read with an error it never forwards, re-arms
+a read that fails on the dead handle, and reports nothing, so the map still
+believes the root covered and its last frame stands until an unrelated event
+arrives. The subscription test that retires a moved-away checkout was green
+on macOS and Linux and timed out on Windows.
+
+That a directory still stands is not the whole question, though. Between two
+probes a checkout can leave and another take its path, and a probe asking
+only that calls the root steady while the watch on its path still belongs to
+the directory that left — on Windows, dead with it. So the probe compares
+identity: birth time with device and inode on Unix; the birth time alone on
+Windows, where std's stable metadata carries no file id — which leaves one
+hole it cannot close, where NTFS's tunneling hands a re-created directory
+the birth time of the one it replaced. The first sight of a standing root is
+no move (nothing was attached to another), and a repeated answer moves
+nothing.
+
+Rejected: treating a notify error as the signal (none is reported on this
+path); a slow re-read of every covered root (a capture per checkout per
+cadence, where a `stat` answers the only question — is the root still
+there); retiring on the probe (the probe knows the directory, not the
+repository: one bad capture still blanks nothing, and the two failed reads
+stay the rule); re-attaching without an `unwatch` (FSEvents appends the
+path again rather than replacing it, and Windows keeps the dead handle);
+asking only whether a directory stands (a swap that completes between two
+probes is then never told apart); watching each root's parent for the
+replace (a watch per root under a watcher already rooted above it, for an
+event whose shape is each backend's own — and the Windows silence this probe
+exists for is an event not delivered); and the `windows_by_handle` file id
+(an unstable std feature is not a dependency to take).
+
+## checkout-diff-watch-opens-on-one-read
+
+The list a `WatchCheckoutDiffs` subscriber opens on is the loop's own read.
+The watch loop captures every checkout, folds each capture into the
+bookkeeping that gates later frames, and hands the subscriber a frame
+receiver subscribed the moment the read finished — no await between the two.
+One read serves both, so a checkout the list carried is one the loop
+carries: its leaving is a failed read the loop itself schedules the deciding
+second for, and the frames that follow a list are exactly the changes
+processed after it.
+
+Read by the subscriber and then seeded into the watcher, the list and that
+bookkeeping were two reads of one disk. A checkout moved away right after
+its first frame was in the list and carried by nothing: no watcher was on it
+yet to report the move, the map held no last frame for the probe's re-check
+to retire, and the frame the list carried stood for good. The subscription
+tests slept 400 ms before mutating to stay clear of the gap.
+
+The opening read is read for everyone. Its list makes each capture the
+checkout's last frame, so a change it finds — an edit whose event is still
+inside the debounce, a checkout the map has just gained — would be told to
+the subscriber that opened last and to nobody else: the recompute path's
+own read then finds nothing to send. The capture goes out to the
+subscribers already on the stream as well. A capture that fails is the
+other way round: it clears nothing, or nothing is left for the deciding
+read to retire and the earlier subscribers keep the frame of a checkout
+that left for good — it queues the deciding read and leaves the frame on
+record, and the retirement's replace-all list reaches them all.
+
+Rejected: the subscriber reading its own first frame and asking the loop to
+arm the watcher afterwards (the two reads above); buffering events while an
+independent opening read runs (the watcher would be attached before the read
+it must follow, and a frame replayed against a last frame recorded later is
+out of order); keeping the fixed waits in the tests (they made the race
+rare and proved nothing — the tests now mutate with no pause, on the
+premise that the opening list is the watch's own record); leaving the
+opening list private to its subscriber (the swallow above); and clearing the
+frame when an opening read fails, as the replace-all list does (that list is
+published to everyone; the opening list is not).
 
 ## provider-definition-and-key-land-as-one-operation
 

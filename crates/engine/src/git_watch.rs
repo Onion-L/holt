@@ -16,12 +16,32 @@
 //! directory moved away, its `.git` removed — is retired once a second read
 //! confirms it: the stream then carries a replace-all list of what remains,
 //! and nothing for that checkout again until it reads.
+//!
+//! Every list frame — a subscriber's opening list as much as the list that
+//! withdraws a retired checkout — is read by the watch loop and folded into
+//! the bookkeeping that gates the frames after it. A checkout a list carried
+//! is therefore one the watch carries, and its leaving is always announced.
+//! Read by the subscriber itself, the opening list raced that bookkeeping: a
+//! root moved away right after the list was taken was never recorded as
+//! carried, and its last frame stood for good.
+//!
+//! The deciding read of a retirement cannot wait for an fs event. A watcher
+//! whose own root goes away can die without a word: on Windows the pending
+//! read completes with an error notify never forwards, and the read it
+//! re-arms fails on the dead handle — no event reaches the loop, and the
+//! root is covered, so it does not poll either. Every root's presence is
+//! therefore probed at the poll cadence — by the identity of the directory
+//! standing there, since another checkout can take the path between two
+//! probes. A root that left, or was replaced, is re-read at once and loses
+//! the coverage the map recorded (it polls until a sync batch re-attaches
+//! it, which tears the dead watch down first); a root that returns is re-read
+//! and re-attached.
 
 use std::{
-    collections::HashMap,
-    path::PathBuf,
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use futures::StreamExt;
@@ -36,7 +56,10 @@ use crate::git::Git;
 /// short enough to feel live.
 const DEBOUNCE_QUIET: Duration = Duration::from_millis(200);
 
-/// Poll cadence for roots without a working fs watcher.
+/// Poll cadence: a root without a working fs watcher is re-read this often,
+/// and every root's presence is probed this often — the probe is one stat,
+/// so it costs nothing beside a capture. It bounds how long a dead watcher's
+/// checkout can keep its last frame standing.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How long a checkout that failed one capture waits for the read that
@@ -78,6 +101,17 @@ struct WatchState {
     subscribers: usize,
     cancel: Option<tokio_util::sync::CancellationToken>,
     frames: broadcast::Sender<serde_json::Value>,
+    /// Subscribers waiting for their opening lists; the loop answers them
+    /// all with one read (see [`WatchHub::opening`]).
+    openings: VecDeque<tokio::sync::oneshot::Sender<Opening>>,
+}
+
+/// What a subscriber opens on: the list of every watched checkout, and the
+/// frame receiver subscribed the moment the loop finished reading it — no
+/// frame older than the list can follow it.
+struct Opening {
+    list: Vec<CheckoutDiff>,
+    frames: broadcast::Receiver<serde_json::Value>,
 }
 
 /// Shared hub behind `WatchCheckoutDiffs`. Cloned into every subscriber
@@ -88,6 +122,8 @@ pub(crate) struct WatchHub {
     spaces: Arc<std::sync::RwLock<Vec<Space>>>,
     spaces_tx: tokio::sync::watch::Receiver<serde_json::Value>,
     state: Mutex<WatchState>,
+    /// Wakes the loop for a queued opening list.
+    opening_notify: tokio::sync::Notify,
 }
 
 /// Decrements the subscriber count on drop; the last one out stops the
@@ -108,6 +144,72 @@ impl Drop for SubscriberGuard {
     }
 }
 
+/// The identity of the directory standing at a watched root — more than the
+/// fact that one stands. Between two probes a checkout can leave and another
+/// take its path, and a probe asking only "is there a directory here" would
+/// call that steady while the watch on the path still belonged to the one
+/// that left.
+///
+/// The birth time comes first: a directory deleted and another created at
+/// the same path can even be handed the same inode back. Unix adds the
+/// device and inode. Windows, where std's stable metadata carries no file
+/// id, is left with the birth time alone: it travels with a directory and
+/// no change under the root rewrites it — with a hole this cannot close: if
+/// NTFS's tunneling hands a directory re-created under a name its
+/// predecessor just left the predecessor's birth time, a swap that
+/// completes between two probes reads as the same directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RootId {
+    /// Birth time in nanoseconds since the epoch; 0 where the filesystem
+    /// keeps none.
+    created: u64,
+    device: u64,
+    inode: u64,
+}
+
+/// A root's identity off its metadata.
+fn root_id(metadata: &std::fs::Metadata) -> RootId {
+    let created = metadata
+        .created()
+        .ok()
+        .and_then(|created| created.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos() as u64);
+    #[cfg(unix)]
+    let (device, inode) = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    };
+    #[cfg(windows)]
+    let (device, inode) = (0, 0);
+    RootId {
+        created,
+        device,
+        inode,
+    }
+}
+
+/// What the last probe — or the last attach — found standing at a watched
+/// root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootPresence {
+    /// Nothing has looked yet: there is no answer to compare against.
+    Unprobed,
+    Absent,
+    /// A directory, by identity.
+    There(RootId),
+}
+
+/// What stands at a path right now. Blocking — the attach batch calls it on
+/// the blocking pool, beside the `watch` it belongs to; the loop's probes
+/// go through `tokio::fs` for the same answer.
+fn standing_at(root: &Path) -> RootPresence {
+    std::fs::metadata(root)
+        .ok()
+        .filter(|metadata| metadata.is_dir())
+        .map(|metadata| RootPresence::There(root_id(&metadata)))
+        .unwrap_or(RootPresence::Absent)
+}
+
 /// One watched checkout.
 struct Watched {
     root: PathBuf,
@@ -117,12 +219,46 @@ struct Watched {
     poll_due: Option<Instant>,
     /// The fs watcher covers this root; only a plan pass re-arms it.
     watching: bool,
+    /// The watcher may still hold a watch on this root's path: it left
+    /// while covered (see [`fold_presence`]). Windows keeps the dead handle
+    /// in its map and macOS the path in its stream — and appending the path
+    /// again does not replace it — so the next attach tears the old watch
+    /// down first instead of stacking a second on the path.
+    stale: bool,
+    /// What stood at the root the last time anything looked — the directory
+    /// the watch was attached to, and what every later probe is compared
+    /// against. A covered root is not thereby a watched one: its watcher can
+    /// die without a word when the root itself goes away, so the map's idea
+    /// of coverage is checked against the filesystem, not trusted.
+    standing: RootPresence,
+    /// Next presence probe. `None` while one is in flight — a stat on a
+    /// hung mount never returns, and that root is simply not probed again
+    /// until it does.
+    probe_due: Option<Instant>,
     /// Key of the last emitted frame — frames fire only when it changes,
     /// and `None` means the stream does not carry this checkout.
     last_frame: Option<FrameKey>,
     /// Set when a carried checkout's capture failed: the deadline of the
     /// deciding second read (see [`fold_recompute`]).
     confirm_due: Option<Instant>,
+}
+
+impl Watched {
+    /// A checkout as the map first hears of it: covered by nothing, so on
+    /// the polling fallback from now, and carried by nothing.
+    fn new(root: PathBuf, now: Instant) -> Self {
+        Self {
+            root,
+            debounce: Debounce::new(),
+            poll_due: Some(now + POLL_INTERVAL),
+            watching: false,
+            stale: false,
+            standing: RootPresence::Unprobed,
+            probe_due: Some(now + POLL_INTERVAL),
+            last_frame: None,
+            confirm_due: None,
+        }
+    }
 }
 
 /// What the watch treats as "this checkout changed": the content checksum,
@@ -161,13 +297,46 @@ impl FrameKey {
     }
 }
 
-/// Fold a capture the replace-all list is about to publish into the
-/// checkout's bookkeeping. The list makes it the checkout's last frame,
-/// whatever the checkout's own recompute path last sent: its disk state may
-/// have moved since, with the event still inside its debounce. Pure.
-fn fold_snapshot(entry: &mut Watched, diff: &CheckoutDiff) {
-    entry.last_frame = Some(FrameKey::of(diff));
+/// What a capture taken for a list frame concluded against the checkout's
+/// last frame.
+#[derive(Debug, PartialEq, Eq)]
+enum Snapshot {
+    /// The frame the stream last carried: the list shows it again, and
+    /// nothing goes out.
+    Same,
+    /// Moved from the last frame — or there was none to move from, as with
+    /// a checkout the map just gained. The recompute path would read the
+    /// same state and find nothing to send, so the subscribers already on
+    /// the stream learn of it from the list's read or never.
+    Moved,
+}
+
+/// Fold a capture a list frame is about to publish into the checkout's
+/// bookkeeping. The list makes it the checkout's last frame, whatever the
+/// checkout's own recompute path last sent: its disk state may have moved
+/// since, with the event still inside its debounce. Returns whether the
+/// capture moved against that last frame. Pure.
+fn fold_snapshot(entry: &mut Watched, diff: &CheckoutDiff) -> Snapshot {
+    let key = FrameKey::of(diff);
+    let moved = entry.last_frame.as_ref() != Some(&key);
+    entry.last_frame = Some(key);
     entry.confirm_due = None;
+    if moved {
+        Snapshot::Moved
+    } else {
+        Snapshot::Same
+    }
+}
+
+/// An opening read that could not capture the checkout. One failed capture
+/// retires nothing, and this one must not retire it by the back door either:
+/// the frame the stream carries stays, and the deciding read is queued.
+/// Cleared here, the recompute path would find nothing left to retire, and
+/// the subscribers already on the stream would keep the frame of a checkout
+/// that left for good; confirmed by the second read, the retirement is the
+/// replace-all list that path publishes to everyone. Pure.
+fn fold_opening_failure(entry: &mut Watched, now: Instant) {
+    entry.confirm_due = Some(now + GONE_CONFIRM);
 }
 
 /// What one recompute of a checkout concluded.
@@ -216,12 +385,77 @@ fn fold_recompute(entry: &mut Watched, captured: Option<&CheckoutDiff>, now: Ins
     Recompute::Emit
 }
 
+/// What makes one checkout's capture due on a tick. The presence probe is
+/// the one trigger that needs neither an fs event nor a polling fallback: a
+/// covered root whose watcher died silently is due through it alone, and
+/// through nothing else.
+fn capture_due(
+    entry: &mut Watched,
+    recompute_all: bool,
+    presence_moved: bool,
+    now: Instant,
+) -> bool {
+    recompute_all
+        || presence_moved
+        || entry.debounce.tick(now)
+        || entry.poll_due.is_some_and(|due| now >= due)
+        || entry.confirm_due.is_some_and(|due| now >= due)
+}
+
+/// What one presence probe concluded about a checkout's root.
+#[derive(Debug, PartialEq, Eq)]
+enum Presence {
+    /// The root is what it was last time: nothing follows.
+    Steady,
+    /// The root arrived, left, or was replaced since the last probe. The
+    /// checkout is re-read at once.
+    Moved,
+}
+
+/// Fold a presence probe's answer. Pure — time is injected. A root that
+/// repeats its last answer moves nothing, and the first sight of a standing
+/// root is no move: nothing was attached to another. A root that left, or
+/// that another directory replaced while it was covered, loses the coverage
+/// the map recorded: the watcher on it may be dead without having said so,
+/// or attached to the directory that left, so from here the root is read by
+/// the polling fallback, and the stale watch on its path is marked for the
+/// next attach to tear down. The probe retires nothing by itself — the two
+/// failed reads do ([`fold_recompute`]) — and a root that returns is only
+/// re-read; its coverage comes back by a sync batch.
+fn fold_presence(entry: &mut Watched, standing: RootPresence, now: Instant) -> Presence {
+    let previous = std::mem::replace(&mut entry.standing, standing);
+    match (previous, standing) {
+        (RootPresence::Unprobed, RootPresence::There(_)) => Presence::Steady,
+        (previous, standing) if previous == standing => Presence::Steady,
+        _ => {
+            if standing == RootPresence::Absent || entry.watching {
+                entry.stale |= entry.watching;
+                entry.watching = false;
+                entry.poll_due = Some(now + POLL_INTERVAL);
+            }
+            Presence::Moved
+        }
+    }
+}
+
 /// The attach work one sync batch performs, planned on the loop and executed
 /// off-thread: drop these roots, attach those.
 #[derive(Clone)]
 struct SyncBatch {
     removed: Vec<PathBuf>,
     fresh: Vec<PathBuf>,
+    /// Roots in `fresh` whose path may still carry a watch: unwatched
+    /// before they are watched again.
+    reattach: Vec<PathBuf>,
+}
+
+/// What one sync batch concluded about a root: whether the fs watcher took
+/// it, and which directory stood there as it did — the baseline every later
+/// probe of that root is compared against.
+#[derive(Clone, Copy)]
+struct Attach {
+    watching: bool,
+    standing: RootPresence,
 }
 
 impl WatchHub {
@@ -241,13 +475,22 @@ impl WatchHub {
                 subscribers: 0,
                 cancel: None,
                 frames,
+                openings: VecDeque::new(),
             }),
+            opening_notify: tokio::sync::Notify::new(),
         }
     }
 
-    /// The `WatchCheckoutDiffs` reply: first a full snapshot of every
-    /// watched checkout, then one frame per change.
+    /// The `WatchCheckoutDiffs` reply: first a full list of every watched
+    /// checkout, then one frame per change. The list is the loop's own read,
+    /// folded into the bookkeeping that gates every later frame — one set of
+    /// captures serves both, so a checkout the list carried is one the watch
+    /// carries, and its leaving is announced. The frames are subscribed when
+    /// the list is read, so none older than it follows it. What that read
+    /// finds moved since the stream's last frames goes out to the
+    /// subscribers already live as well ([`WatchHub::opening`]).
     pub(crate) fn subscribe(self: &Arc<Self>) -> holt_rpc::RpcReply {
+        let (opening_tx, opening_rx) = tokio::sync::oneshot::channel();
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.subscribers += 1;
@@ -259,29 +502,33 @@ impl WatchHub {
                     async move { hub.run(cancel).await }
                 });
             }
+            state.openings.push_back(opening_tx);
         }
-        let hub = self.clone();
-        let guard = SubscriberGuard { hub: self.clone() };
-        let frames = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.frames.subscribe()
-        };
-        // The receiver rides the unfold state (it is not cloneable here), so
-        // each poll reuses the same subscription; the guard dies with the
-        // stream.
+        self.opening_notify.notify_one();
+        // The guard dies with the stream. The receiver rides the unfold
+        // state (it is not cloneable here), so each poll reuses the same
+        // subscription.
         let stream = futures::stream::unfold(
-            (hub, frames, guard, true),
-            |(hub, mut frames, guard, first)| async move {
-                if first {
-                    // Opening snapshot of all watched checkouts (list frame;
-                    // the UI folds a full list as a replace-all).
-                    let snapshot = hub.snapshot_all().await;
-                    let value = serde_json::to_value(&snapshot).ok()?;
-                    return Some((value, (hub, frames, guard, false)));
-                }
+            StreamState::Opening(SubscriberGuard { hub: self.clone() }, opening_rx),
+            |state| async move {
+                let (guard, mut frames) = match state {
+                    StreamState::Opening(guard, opening) => match opening.await {
+                        Ok(Opening { list, frames }) => {
+                            // Opening list (list frame; the UI folds a full
+                            // list as a replace-all).
+                            let value = serde_json::to_value(&list).ok()?;
+                            return Some((value, StreamState::Live(guard, frames)));
+                        }
+                        // The loop ended before it answered: nothing to stream.
+                        Err(_) => return None,
+                    },
+                    StreamState::Live(guard, frames) => (guard, frames),
+                };
                 loop {
                     match frames.recv().await {
-                        Ok(value) => return Some((value, (hub, frames, guard, false))),
+                        Ok(value) => {
+                            return Some((value, StreamState::Live(guard, frames)));
+                        }
                         // A slow consumer missed frames: keep the stream
                         // alive — the UI's upsert fold heals on the next
                         // live frame. Only a closed channel ends the stream.
@@ -294,16 +541,78 @@ impl WatchHub {
         holt_rpc::RpcReply::Stream(stream.boxed())
     }
 
-    /// Fresh captures for every git-detected space (failed reads skipped —
-    /// a vanished folder must not kill the stream).
-    async fn snapshot_all(&self) -> Vec<CheckoutDiff> {
-        let mut out = Vec::new();
+    /// The list a subscriber opens on: a fresh capture of every checkout,
+    /// folded into the bookkeeping exactly as [`WatchHub::resnapshot`] folds
+    /// its list. Read by the subscriber itself, the list and that
+    /// bookkeeping were two reads of one disk: a root that left between them
+    /// was in the list and carried by nothing, so no later failed read ever
+    /// announced it, and the frame it carried stood for good.
+    ///
+    /// What the read finds moved is delivered to the subscribers already on
+    /// the stream as well. The list makes it the checkout's last frame, so
+    /// the recompute path would find nothing to send when its own debounce
+    /// read came — left to the list alone, the subscriber that opened last
+    /// would see the change and the others never would. A capture that fails
+    /// queues the deciding read and leaves the frame it carries
+    /// ([`fold_opening_failure`]): the retirement, when it comes, is that
+    /// path's replace-all list, which reaches everyone.
+    async fn opening(
+        &self,
+        watched: &mut HashMap<PathBuf, Watched>,
+        frames: &broadcast::Sender<serde_json::Value>,
+        now: Instant,
+    ) -> Vec<CheckoutDiff> {
+        // A space the map has not gained yet (its sync batch is still due)
+        // is watched from this list on.
         for space in git_spaces(&self.spaces) {
-            if let Ok(diff) = self.git.working_tree(&space.path, &self.device_id).await {
-                out.push(diff);
+            let root = PathBuf::from(&space.path);
+            if !watched.contains_key(&root) {
+                watched.insert(root.clone(), Watched::new(root, now));
+            }
+        }
+        let mut out = Vec::new();
+        for entry in watched.values_mut() {
+            match self
+                .git
+                .working_tree(&entry.root.display().to_string(), &self.device_id)
+                .await
+            {
+                Ok(diff) => {
+                    if fold_snapshot(entry, &diff) == Snapshot::Moved
+                        && let Ok(value) = serde_json::to_value(&diff)
+                    {
+                        // No subscriber besides the one opening means Err
+                        // — nothing to do: its list carries the capture.
+                        let _ = frames.send(value);
+                    }
+                    out.push(diff);
+                }
+                Err(_) => fold_opening_failure(entry, now),
             }
         }
         out
+    }
+
+    /// Re-read one checkout for a replace-all list and fold what it
+    /// answered. A capture becomes its last frame; a failure carries it no
+    /// longer — the list it is left out of goes to every subscriber — and
+    /// queues the re-check that brings the checkout back if it returns.
+    async fn recapture(&self, entry: &mut Watched, now: Instant) -> Option<CheckoutDiff> {
+        match self
+            .git
+            .working_tree(&entry.root.display().to_string(), &self.device_id)
+            .await
+        {
+            Ok(diff) => {
+                fold_snapshot(entry, &diff);
+                Some(diff)
+            }
+            Err(_) => {
+                entry.last_frame = None;
+                entry.confirm_due = Some(now + GONE_CONFIRM);
+                None
+            }
+        }
     }
 
     /// The replace-all list that withdraws a retired checkout: a fresh
@@ -311,35 +620,27 @@ impl WatchHub {
     /// read right now leaves the map too, with a re-check queued — the list
     /// the consumers fold and the map's own idea of who is live must agree,
     /// or a checkout dropped by accident could never come back as a frame.
-    async fn resnapshot(&self, watched: &mut HashMap<PathBuf, Watched>) -> Vec<CheckoutDiff> {
-        let now = Instant::now();
+    async fn resnapshot(
+        &self,
+        watched: &mut HashMap<PathBuf, Watched>,
+        now: Instant,
+    ) -> Vec<CheckoutDiff> {
         let mut out = Vec::new();
         for entry in watched.values_mut() {
             if entry.last_frame.is_none() {
                 continue;
             }
-            match self
-                .git
-                .working_tree(&entry.root.display().to_string(), &self.device_id)
-                .await
-            {
-                Ok(diff) => {
-                    fold_snapshot(entry, &diff);
-                    out.push(diff);
-                }
-                Err(_) => {
-                    entry.last_frame = None;
-                    entry.confirm_due = Some(now + GONE_CONFIRM);
-                }
+            if let Some(diff) = self.recapture(entry, now).await {
+                out.push(diff);
             }
         }
         out
     }
 
-    /// The watch loop: own the notify watcher, debounce events, poll
-    /// uncovered roots, follow space changes, emit frames gated on the
-    /// checksum and the head identity, and retire a checkout that stops
-    /// being readable.
+    /// The watch loop: own the notify watcher, answer opening lists,
+    /// debounce events, probe each root's presence, poll uncovered roots,
+    /// follow space changes, emit frames gated on the checksum and the head
+    /// identity, and retire a checkout that stops being readable.
     async fn run(self: Arc<Self>, cancel: tokio_util::sync::CancellationToken) {
         let mut spaces_rx = self.spaces_tx.clone();
         let frames = self
@@ -374,40 +675,50 @@ impl WatchHub {
             .into_iter()
             .map(|space| {
                 let root = PathBuf::from(&space.path);
-                let entry = Watched {
-                    root: root.clone(),
-                    debounce: Debounce::new(),
-                    poll_due: Some(now + POLL_INTERVAL),
-                    watching: false,
-                    last_frame: None,
-                    confirm_due: None,
-                };
-                (root, entry)
+                (root.clone(), Watched::new(root, now))
             })
             .collect();
-        // Seed each checkout's last-emitted key so the loop only emits on
-        // real changes; the first subscriber's opening list carries the same
-        // data, so nothing is lost by not emitting here.
-        for entry in watched.values_mut() {
-            if let Ok(diff) = self
-                .git
-                .working_tree(&entry.root.display().to_string(), &self.device_id)
-                .await
-            {
-                entry.last_frame = Some(FrameKey::of(&diff));
-            }
-        }
 
         let mut ticker = tokio::time::interval(Duration::from_millis(100));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // One attach batch at a time; `sync_needed` requests the next one.
         let mut sync_needed = true;
-        let mut syncing: Option<(SyncBatch, tokio::task::JoinHandle<HashMap<PathBuf, bool>>)> =
+        let mut syncing: Option<(SyncBatch, tokio::task::JoinHandle<HashMap<PathBuf, Attach>>)> =
             None;
         // Set when a sync batch lands: one recompute pass heals anything the
         // pre-attach polls could not have seen.
         let mut catch_up = false;
+        // Presence probes in flight, by root. Never awaited on the loop: a
+        // stat on a hung mount would stall every checkout's frames behind
+        // it. Each is harvested on a later tick; until it answers, its root
+        // is not probed again — one blocked thread per hung root, not one
+        // per cadence.
+        let mut probing: HashMap<PathBuf, tokio::task::JoinHandle<RootPresence>> = HashMap::new();
         loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            // Opening lists go out before anything else: a subscriber waits
+            // on its list for its first frame. One read answers every
+            // request queued so far; the receivers are subscribed the moment
+            // it is done, with no await between, so every frame a subscriber
+            // then receives is at least as new as its list. A capture the
+            // read finds moved goes to the subscribers already live during
+            // the read — before these receivers exist, so none of them gets
+            // it twice.
+            let openings: Vec<_> = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut state.openings).into_iter().collect()
+            };
+            if !openings.is_empty() {
+                let list = self.opening(&mut watched, &frames, Instant::now()).await;
+                for opening in openings {
+                    let _ = opening.send(Opening {
+                        list: list.clone(),
+                        frames: frames.subscribe(),
+                    });
+                }
+            }
             // Harvest a finished attach batch without ever waiting on it in
             // the select arms.
             if syncing.as_ref().is_some_and(|(_, job)| job.is_finished()) {
@@ -418,6 +729,9 @@ impl WatchHub {
             }
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                // A subscriber queued an opening list: served at the top of
+                // the loop.
+                _ = self.opening_notify.notified() => {}
                 event = event_rx.recv() => {
                     let Some(event) = event else { break };
                     let now = Instant::now();
@@ -433,13 +747,59 @@ impl WatchHub {
                         let batch = plan_sync(&watched, &self.spaces);
                         syncing = Some((batch.clone(), spawn_sync(watcher.clone(), batch)));
                     }
+                    // The probes that answered: each re-arms its root, and a
+                    // root that moved makes its capture due and asks for a
+                    // sync — to drop what is left of its old watch, or to
+                    // attach a live one now that the root is back.
+                    let mut moved: Vec<PathBuf> = Vec::new();
+                    for (root, job) in std::mem::take(&mut probing).drain() {
+                        if !job.is_finished() {
+                            probing.insert(root, job);
+                            continue;
+                        }
+                        let Some(entry) = watched.get_mut(&root) else {
+                            continue;
+                        };
+                        match job.await {
+                            Ok(standing) => {
+                                entry.probe_due = Some(now + POLL_INTERVAL);
+                                if fold_presence(entry, standing, now) == Presence::Moved {
+                                    moved.push(root);
+                                }
+                            }
+                            // A probe that answered nothing (it was aborted
+                            // or panicked) decides nothing: the root keeps
+                            // its last answer, and is probed again on the
+                            // cadence — never on the next tick.
+                            Err(_) => entry.probe_due = Some(now + POLL_INTERVAL),
+                        }
+                    }
+                    if !moved.is_empty() {
+                        sync_needed = true;
+                    }
                     let recompute_all = std::mem::take(&mut catch_up);
                     let mut retired = false;
                     for entry in watched.values_mut() {
-                        let due = recompute_all
-                            || entry.debounce.tick(now)
-                            || entry.poll_due.is_some_and(|due| now >= due)
-                            || entry.confirm_due.is_some_and(|due| now >= due);
+                        if entry.probe_due.is_some_and(|due| now >= due) {
+                            // In flight from here: `probe_due` is what says
+                            // so, so the root is not probed twice.
+                            entry.probe_due = None;
+                            let root = entry.root.clone();
+                            probing.insert(root.clone(), tokio::spawn(async move {
+                                match tokio::fs::metadata(&root).await {
+                                    Ok(metadata) if metadata.is_dir() => {
+                                        RootPresence::There(root_id(&metadata))
+                                    }
+                                    _ => RootPresence::Absent,
+                                }
+                            }));
+                        }
+                        let due = capture_due(
+                            entry,
+                            recompute_all,
+                            moved.contains(&entry.root),
+                            now,
+                        );
                         if !due {
                             continue;
                         }
@@ -469,7 +829,7 @@ impl WatchHub {
                     // frame, so its last frame is withdrawn the one way the
                     // contract allows: a replace-all list of what remains.
                     if retired {
-                        let list = self.resnapshot(&mut watched).await;
+                        let list = self.resnapshot(&mut watched, now).await;
                         if let Ok(value) = serde_json::to_value(&list) {
                             let _ = frames.send(value);
                         }
@@ -483,9 +843,17 @@ impl WatchHub {
     }
 }
 
+/// Where one subscriber's stream is: waiting for its opening list, or
+/// receiving frames.
+enum StreamState {
+    Opening(SubscriberGuard, tokio::sync::oneshot::Receiver<Opening>),
+    Live(SubscriberGuard, broadcast::Receiver<serde_json::Value>),
+}
+
 /// Plan one attach batch against the current git-detected spaces: roots the
 /// map lost, and map entries (existing or not yet present) the fs watcher
-/// does not cover yet. Pure map/spaces reading — safe on the loop.
+/// does not cover yet — among those, the ones whose path may still carry a
+/// watch. Pure map/spaces reading — safe on the loop.
 fn plan_sync(
     watched: &HashMap<PathBuf, Watched>,
     spaces: &Arc<std::sync::RwLock<Vec<Space>>>,
@@ -503,18 +871,27 @@ fn plan_sync(
         .into_iter()
         .filter(|root| !watched.get(root).is_some_and(|entry| entry.watching))
         .collect();
-    SyncBatch { removed, fresh }
+    let reattach = fresh
+        .iter()
+        .filter(|root| watched.get(*root).is_some_and(|entry| entry.stale))
+        .cloned()
+        .collect();
+    SyncBatch {
+        removed,
+        fresh,
+        reattach,
+    }
 }
 
 /// Run one attach batch entirely off the runtime's thread: the shared
 /// watcher is taken out of the guard, its `unwatch`/`watch` calls (each a
 /// potential blocking handshake on macOS) run on the blocking pool, and the
-/// watcher is put back. Returns the attach outcome per fresh root — empty
-/// when the watcher is gone entirely, which leaves every root polling.
+/// watcher is put back. Returns what the batch concluded per fresh root —
+/// empty when the watcher is gone entirely, which leaves every root polling.
 fn spawn_sync(
     watcher: Arc<tokio::sync::Mutex<Option<notify::RecommendedWatcher>>>,
     batch: SyncBatch,
-) -> tokio::task::JoinHandle<HashMap<PathBuf, bool>> {
+) -> tokio::task::JoinHandle<HashMap<PathBuf, Attach>> {
     tokio::spawn(async move {
         let mut guard = watcher.lock().await;
         let Some(current) = guard.take() else {
@@ -522,21 +899,22 @@ fn spawn_sync(
         };
         let job = tokio::task::spawn_blocking(move || {
             let mut current = current;
-            for root in &batch.removed {
+            for root in batch.removed.iter().chain(batch.reattach.iter()) {
                 let _ = current.unwatch(root);
             }
             let outcomes = batch
                 .fresh
                 .iter()
                 .map(|root| {
-                    (
-                        root.clone(),
-                        current
-                            .watch(root, notify::RecursiveMode::Recursive)
-                            .is_ok(),
-                    )
+                    let watching = current
+                        .watch(root, notify::RecursiveMode::Recursive)
+                        .is_ok();
+                    // Looked at beside the attach, on the same thread: the
+                    // watch belongs to the directory standing there now.
+                    let standing = standing_at(root);
+                    (root.clone(), Attach { watching, standing })
                 })
-                .collect::<HashMap<PathBuf, bool>>();
+                .collect::<HashMap<PathBuf, Attach>>();
             (current, outcomes)
         });
         match job.await {
@@ -551,36 +929,40 @@ fn spawn_sync(
     })
 }
 
-/// Fold a finished batch's outcomes into the map: removed roots drop,
-/// fresh roots gain (or lose) fs coverage.
+/// Fold a finished batch's outcomes into the map: removed roots drop, fresh
+/// roots gain (or lose) fs coverage and learn what stood there as they did
+/// — the baseline their next probe is compared against. Whatever the batch
+/// found on a root's path, it is now the one watch this batch attached —
+/// live, or none: the stale one was torn down first.
 fn apply_sync(
     watched: &mut HashMap<PathBuf, Watched>,
     batch: &SyncBatch,
-    outcomes: &HashMap<PathBuf, bool>,
+    outcomes: &HashMap<PathBuf, Attach>,
 ) {
     for root in &batch.removed {
         watched.remove(root);
     }
     for root in &batch.fresh {
-        let watching = outcomes.get(root).copied().unwrap_or(false);
-        let poll_due = (!watching).then(|| Instant::now() + POLL_INTERVAL);
+        // No outcome at all: the watcher is gone, so the root keeps polling
+        // and its first probe says what stands there.
+        let attach = outcomes.get(root).copied().unwrap_or(Attach {
+            watching: false,
+            standing: RootPresence::Unprobed,
+        });
+        let poll_due = (!attach.watching).then(|| Instant::now() + POLL_INTERVAL);
         match watched.get_mut(root) {
             Some(entry) => {
-                entry.watching = watching;
+                entry.watching = attach.watching;
                 entry.poll_due = poll_due;
+                entry.stale = false;
+                entry.standing = attach.standing;
             }
             None => {
-                watched.insert(
-                    root.clone(),
-                    Watched {
-                        root: root.clone(),
-                        debounce: Debounce::new(),
-                        poll_due,
-                        watching,
-                        last_frame: None,
-                        confirm_due: None,
-                    },
-                );
+                let mut entry = Watched::new(root.clone(), Instant::now());
+                entry.watching = attach.watching;
+                entry.poll_due = poll_due;
+                entry.standing = attach.standing;
+                watched.insert(root.clone(), entry);
             }
         }
     }
@@ -624,10 +1006,14 @@ fn roots_for_event(roots: &HashMap<PathBuf, Watched>, event: &notify::Event) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        Debounce, FrameKey, GONE_CONFIRM, Recompute, Watched, fold_recompute, fold_snapshot,
+        Attach, Debounce, FrameKey, GONE_CONFIRM, POLL_INTERVAL, Presence, Recompute, RootId,
+        RootPresence, Snapshot, Watched, apply_sync, capture_due, fold_opening_failure,
+        fold_presence, fold_recompute, fold_snapshot, plan_sync, root_id, standing_at,
     };
-    use holt_proto::{CheckoutDiff, DiffFileSummary};
+    use holt_proto::{CheckoutDiff, DiffFileSummary, Space};
+    use std::collections::HashMap;
     use std::path::PathBuf;
+    use std::sync::{Arc, RwLock};
     use std::time::{Duration, Instant};
 
     fn frame(branch: Option<&str>) -> CheckoutDiff {
@@ -704,9 +1090,276 @@ mod tests {
             debounce: Debounce::new(),
             poll_due: None,
             watching: true,
+            stale: false,
+            standing: RootPresence::There(directory(7)),
+            probe_due: Some(Instant::now() + POLL_INTERVAL),
             last_frame: Some(FrameKey::of(&frame(Some("main")))),
             confirm_due: None,
         }
+    }
+
+    /// A directory's identity, by a number standing for one.
+    fn directory(id: u64) -> RootId {
+        RootId {
+            created: id,
+            device: 1,
+            inode: id,
+        }
+    }
+
+    /// A git-detected space at `path`.
+    fn space(path: &str) -> Space {
+        Space {
+            id: path.to_string(),
+            device_id: "device".into(),
+            path: path.into(),
+            name: None,
+            git_detected: true,
+            git_checked_at: None,
+            checkout_id: None,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    /// Two directories are two identities, and one directory is the same
+    /// identity every time it is read — what the probe compares, and what
+    /// decides whether the watch on a path is attached again.
+    #[test]
+    fn two_directories_never_share_an_identity() {
+        let first = tempfile::tempdir().unwrap();
+        // Far enough apart that even a coarse filesystem clock records two
+        // creation times.
+        std::thread::sleep(Duration::from_millis(20));
+        let second = tempfile::tempdir().unwrap();
+        let read = |dir: &tempfile::TempDir| root_id(&std::fs::metadata(dir.path()).unwrap());
+        let (a, b) = (read(&first), read(&second));
+        assert_ne!(a, b, "two directories are two identities");
+        assert_eq!(a, read(&first), "one directory reads the same every time");
+        // A change under the root is no part of its identity.
+        std::fs::write(first.path().join("file"), "x").unwrap();
+        assert_eq!(a, read(&first), "a file written under it leaves it itself");
+
+        assert_eq!(standing_at(first.path()), RootPresence::There(a));
+        assert_eq!(
+            standing_at(&first.path().join("file")),
+            RootPresence::Absent,
+            "a file is no root"
+        );
+        // And a path with nothing standing at it.
+        let removed = second.path().to_path_buf();
+        drop(second);
+        assert_eq!(standing_at(&removed), RootPresence::Absent);
+    }
+
+    /// The hole the probe closes: a covered root whose watcher died
+    /// silently raises no event and does not poll, so on a tick nothing
+    /// about it is due — until the probe finds the root gone.
+    #[test]
+    fn a_covered_root_is_due_through_the_probe_alone() {
+        let start = Instant::now();
+        let mut entry = carried();
+        assert!(
+            !capture_due(&mut entry, false, false, start),
+            "no event, no poll, no probe: nothing re-reads a dead watcher's root"
+        );
+        assert!(capture_due(&mut entry, false, true, start));
+    }
+
+    /// A probe that repeats the last answer moves nothing. One that finds
+    /// the root gone drops the coverage the map recorded — the watcher on it
+    /// cannot be trusted — and puts the root on the polling fallback; the
+    /// probe itself retires nothing, the two failed reads do. A root that
+    /// returns is only re-read: its coverage comes back by a sync batch.
+    #[test]
+    fn a_root_that_left_loses_the_coverage_the_map_believed() {
+        let start = Instant::now();
+        let mut entry = carried();
+        assert_eq!(
+            fold_presence(&mut entry, RootPresence::There(directory(7)), start),
+            Presence::Steady
+        );
+        assert!(
+            entry.watching && entry.poll_due.is_none(),
+            "a steady probe changes nothing"
+        );
+
+        assert_eq!(
+            fold_presence(&mut entry, RootPresence::Absent, start),
+            Presence::Moved
+        );
+        assert!(
+            !entry.watching,
+            "the watcher on a root that left may be dead"
+        );
+        assert!(entry.stale, "its path may still carry that watch");
+        assert_eq!(
+            entry.poll_due,
+            Some(start + POLL_INTERVAL),
+            "the root polls until a sync re-attaches it"
+        );
+        assert!(
+            entry.last_frame.is_some(),
+            "the probe retires nothing by itself"
+        );
+
+        assert_eq!(
+            fold_presence(&mut entry, RootPresence::Absent, start + POLL_INTERVAL),
+            Presence::Steady
+        );
+        assert_eq!(
+            fold_presence(
+                &mut entry,
+                RootPresence::There(directory(7)),
+                start + 2 * POLL_INTERVAL
+            ),
+            Presence::Moved
+        );
+        assert!(
+            !entry.watching && entry.poll_due.is_some() && entry.stale,
+            "back, but not yet covered: a sync batch does that"
+        );
+    }
+
+    /// Between two probes a checkout can leave and another take its path,
+    /// and no probe ever sees the path empty. The identity is what tells the
+    /// two apart: the second directory is a root that moved as far as the
+    /// watch is concerned — re-read at once, its coverage dropped, the stale
+    /// watch marked — though a directory stood there the whole time.
+    #[test]
+    fn a_replaced_root_is_a_root_that_moved() {
+        let start = Instant::now();
+        let mut entry = carried();
+        assert_eq!(
+            fold_presence(&mut entry, RootPresence::There(directory(8)), start),
+            Presence::Moved
+        );
+        assert!(
+            !entry.watching && entry.stale,
+            "the watch on the path belonged to the directory that left"
+        );
+        assert_eq!(entry.standing, RootPresence::There(directory(8)));
+        assert_eq!(
+            fold_presence(
+                &mut entry,
+                RootPresence::There(directory(8)),
+                start + POLL_INTERVAL
+            ),
+            Presence::Steady,
+            "the new directory, seen again, is steady"
+        );
+
+        // Never covered: no watch to drop, and the root is re-read all the same.
+        let mut uncovered = carried();
+        uncovered.watching = false;
+        uncovered.poll_due = Some(start);
+        assert_eq!(
+            fold_presence(&mut uncovered, RootPresence::There(directory(9)), start),
+            Presence::Moved
+        );
+        assert!(!uncovered.stale && !uncovered.watching);
+
+        // First sight of a standing root is no move: nothing was ever
+        // attached to another.
+        let mut fresh = carried();
+        fresh.watching = false;
+        fresh.poll_due = Some(start);
+        fresh.standing = RootPresence::Unprobed;
+        assert_eq!(
+            fold_presence(&mut fresh, RootPresence::There(directory(1)), start),
+            Presence::Steady
+        );
+        // A root found absent before anything else is a move: it is re-read,
+        // and a sync is asked for.
+        let mut missing = carried();
+        missing.watching = false;
+        missing.poll_due = Some(start);
+        missing.standing = RootPresence::Unprobed;
+        assert_eq!(
+            fold_presence(&mut missing, RootPresence::Absent, start),
+            Presence::Moved
+        );
+    }
+
+    /// A root that was never covered has no watch to tear down, and the
+    /// batch attaches it plainly. A root that left while covered has its
+    /// stale watch unwatched first — appending the path again would not
+    /// replace it — and once the batch lands the path carries exactly what
+    /// it attached: a live watch, or none. An attach records the directory
+    /// it was attached to: the baseline its next probe is compared against.
+    #[test]
+    fn a_sync_batch_tears_down_a_stale_watch_before_reattaching() {
+        let start = Instant::now();
+        let mut gone = carried();
+        assert_eq!(
+            fold_presence(&mut gone, RootPresence::Absent, start),
+            Presence::Moved
+        );
+        let mut uncovered = carried();
+        uncovered.root = PathBuf::from("/uncovered");
+        uncovered.watching = false;
+        uncovered.poll_due = Some(start);
+        let mut watched = HashMap::new();
+        watched.insert(PathBuf::from("/repo"), gone);
+        watched.insert(PathBuf::from("/uncovered"), uncovered);
+        let spaces = Arc::new(RwLock::new(vec![
+            space("/repo"),
+            space("/uncovered"),
+            space("/fresh"),
+            space("/covered"),
+        ]));
+        watched.insert(PathBuf::from("/covered"), carried());
+
+        let batch = plan_sync(&watched, &spaces);
+        assert!(batch.removed.is_empty());
+        assert_eq!(
+            batch.fresh,
+            vec![
+                PathBuf::from("/repo"),
+                PathBuf::from("/uncovered"),
+                PathBuf::from("/fresh")
+            ]
+        );
+        assert_eq!(
+            batch.reattach,
+            vec![PathBuf::from("/repo")],
+            "only the root whose path may still carry a watch"
+        );
+
+        // The attach refused the absent root and took the other two.
+        let attached = |standing: RootPresence| Attach {
+            watching: true,
+            standing,
+        };
+        let outcomes = HashMap::from([
+            (
+                PathBuf::from("/uncovered"),
+                attached(RootPresence::There(directory(3))),
+            ),
+            (
+                PathBuf::from("/fresh"),
+                attached(RootPresence::There(directory(4))),
+            ),
+        ]);
+        apply_sync(&mut watched, &batch, &outcomes);
+        let gone = &watched[&PathBuf::from("/repo")];
+        assert!(
+            !gone.watching && !gone.stale,
+            "nothing is left on the path: the stale watch went with the batch"
+        );
+        assert!(gone.poll_due.is_some(), "and the root polls");
+        assert!(watched[&PathBuf::from("/uncovered")].watching);
+        let fresh = &watched[&PathBuf::from("/fresh")];
+        assert!(fresh.watching && fresh.probe_due.is_some());
+        assert_eq!(
+            fresh.standing,
+            RootPresence::There(directory(4)),
+            "the attach says which directory the watch belongs to"
+        );
+
+        // The next pass has nothing left to attach.
+        let batch = plan_sync(&watched, &spaces);
+        assert_eq!(batch.fresh, vec![PathBuf::from("/repo")]);
+        assert!(batch.reattach.is_empty());
     }
 
     /// A same-commit switch moves the key on identity alone — the checksum
@@ -872,6 +1525,85 @@ mod tests {
             fold_recompute(&mut entry, Some(&clean), start),
             Recompute::Emit,
             "the revert is a frame: the UI was last told the other state"
+        );
+    }
+
+    /// An opening read that finds the checkout moved since the stream's last
+    /// frame makes its capture that last frame — and then the recompute
+    /// path sends nothing when its own debounce read comes. So the capture
+    /// is owed to the subscribers already on the stream the moment the list
+    /// is read: left to the list alone, the subscriber that opened last
+    /// would see the change and the others never would.
+    #[test]
+    fn an_opening_read_that_finds_a_change_owes_it_to_every_subscriber() {
+        let start = Instant::now();
+        let clean = frame(Some("main"));
+        let mut entry = carried();
+        let moved = with_an_added_file(&clean);
+        assert_eq!(
+            fold_snapshot(&mut entry, &moved),
+            Snapshot::Moved,
+            "a capture the stream has not carried goes out to everyone"
+        );
+        assert_eq!(
+            fold_recompute(&mut entry, Some(&moved), start),
+            Recompute::Unchanged,
+            "the recompute path would have sent nothing"
+        );
+        // A third subscriber opening on the same state moves nothing.
+        assert_eq!(fold_snapshot(&mut entry, &moved), Snapshot::Same);
+
+        // A checkout the map just gained has no last frame at all: its first
+        // capture is a change for the subscribers already live, who have
+        // never seen it.
+        let mut fresh = Watched::new(PathBuf::from("/repo"), start);
+        assert_eq!(fold_snapshot(&mut fresh, &clean), Snapshot::Moved);
+        assert_eq!(fold_snapshot(&mut fresh, &clean), Snapshot::Same);
+    }
+
+    /// An opening read that cannot capture a carried checkout must not
+    /// retire it by the back door. The frame the stream carries stays on
+    /// record and the deciding read is queued: confirmed, the retirement is
+    /// the replace-all list every subscriber folds; cleared by the failed
+    /// read instead, nothing would ever be left to retire.
+    #[test]
+    fn an_opening_read_that_fails_leaves_the_retirement_to_the_deciding_read() {
+        let start = Instant::now();
+        let mut entry = carried();
+        let last = entry.last_frame.clone();
+        fold_opening_failure(&mut entry, start);
+        assert_eq!(
+            entry.last_frame, last,
+            "the frame the stream carries is still on record"
+        );
+        assert_eq!(
+            entry.confirm_due,
+            Some(start + GONE_CONFIRM),
+            "and the deciding read is queued"
+        );
+        // A good read before the deadline ends the matter.
+        assert_eq!(
+            fold_recompute(
+                &mut entry,
+                Some(&frame(Some("main"))),
+                start + GONE_CONFIRM / 2
+            ),
+            Recompute::Unchanged
+        );
+        fold_opening_failure(&mut entry, start);
+        assert_eq!(
+            fold_recompute(&mut entry, None, start + GONE_CONFIRM),
+            Recompute::Retire,
+            "the second failure retires it, to everyone"
+        );
+
+        // A checkout nothing was carried for stays that way.
+        let mut fresh = Watched::new(PathBuf::from("/repo"), start);
+        fold_opening_failure(&mut fresh, start);
+        assert!(fresh.last_frame.is_none());
+        assert_eq!(
+            fold_recompute(&mut fresh, None, start + GONE_CONFIRM),
+            Recompute::Unchanged
         );
     }
 

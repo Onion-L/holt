@@ -159,6 +159,14 @@ intuition — three strikes is the only gate.
   (author's own catch during review fixes;
   TASK-05-final-acceptance §8).
   Seen 1× (2026-12-04).
+- A reaction to a filesystem loss that waits on an fs event is verified on
+  the platform whose watcher reports nothing when its own root is lost. The
+  unreadable-checkout retirement was green on macOS and Linux and timed out
+  on Windows CI: notify's Windows backend completes the read with an error
+  it never forwards, so no event reached the loop and the covered root never
+  polled — its last frame stood (run 47363439884;
+  ADR-checkout-diff-watch-probes-root-presence).
+  Seen 1× (2026-12-05).
 - A flow whose outcome is the engine's refusal is tested against the engine,
   never a fake that accepts everything. The builtin Base URL edit passed a
   test whose fake took any id in `SaveCustomProvider` while the engine
@@ -182,6 +190,13 @@ intuition — three strikes is the only gate.
   only re-masked the key field, so a cancelled draft stayed behind — masked,
   passing for the stored key on reopen, and riding the next save (review).
   Seen 1× (2026-12-05).
+- A test that waits a fixed time before acting is hiding the window it
+  should exercise. The watch subscription tests slept 400 ms before mutating
+  so that the first frame and the watcher's seed — two reads of one disk —
+  agreed; a checkout moved away inside that window was in the list, carried
+  by nothing, and its frame stood for good (review;
+  ADR-checkout-diff-watch-opens-on-one-read).
+  Seen 1× (2026-12-05).
 - A guard's test is run once with the guard removed before it is trusted.
   Two of this round's guards passed their tests with the fix gone: one
   asserted on a fake's call log that a task not yet run never reaches, the
@@ -202,6 +217,13 @@ intuition — three strikes is the only gate.
   predecessor had no stored key to strand; a removed provider leaves one,
   and the rebuilt definition stood beside it (review;
   ADR-provider-definition-and-key-land-as-one-operation).
+  Seen 1× (2026-12-05).
+- A read that updates bookkeeping shared with other consumers delivers what
+  it found to all of them. The opening list made its capture the checkout's
+  last frame and showed it to one subscriber, and the debounce then had
+  nothing to send the rest; fixing that direction found its twin, a failed
+  opening read clearing the frame the deciding read needed to retire
+  (review; ADR-checkout-diff-watch-opens-on-one-read).
   Seen 1× (2026-12-05).
 
 ## Moved
