@@ -1,99 +1,98 @@
 ---
 name: gpui
-description: "Explain and apply Holt's GPUI Kit / GPUI stack: entities and contexts, declarative views, custom elements, layout, input/focus, async tasks, lists, and tests. Use when building or changing a GPUI UI, investigating rendering/layout/event/async bugs, or resolving an API mismatch."
+description: "Where a trusted GPUI answer comes from (locked sources, crates/ui call sites, reproducing tests); how to trace and test a render, input, focus, or async bug."
 ---
 
 # GPUI
 
-Use this skill as a source-first implementation and diagnosis guide. GPUI is
-pre-1.0; verify APIs against the exact `gpui-kit` / `gpui-pre` sources selected
-by `Cargo.lock`.
+GPUI is pre-1.0 and Holt's copy is whatever `Cargo.lock` says, so an answer
+from memory or from another version's docs does not count. A trusted answer
+comes from one of three places, in this order.
 
-## Source order
+## 1. The locked source
 
-1. The `gpui-kit` facade and locked dependency sources in Cargo's registry.
-2. Existing `crates/ui` call sites.
-3. The matching GPUI Kit documentation for background.
+`Cargo.lock` picks the exact crates; this prints where they are:
 
-## Quick start
-
-Put durable state in an `Entity<T>`, render with `Render`, and notify after a
-meaningful mutation:
-
-```rust
-fn increment(&mut self, cx: &mut Context<Self>) {
-    self.value += 1;
-    cx.notify();
-}
-
-impl Render for Counter {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().id("counter").child(self.value.to_string())
-    }
-}
+```bash
+cargo metadata --format-version 1 --locked \
+  | jq -r '.packages[] | select(.name == "gpui-kit" or .name == "gpui-pre") | .manifest_path'
 ```
 
-Prefer existing elements and `RenderOnce`; use a custom `Element` only when
-manual layout, hit testing, or painting is required.
+Holt depends on the `gpui-kit` facade under the name `gpui`, components and
+assets off; `gpui-pre` is the engine under it — `Window`, `App`, `Entity`,
+the element and layout traits, the test contexts. Before relying on an API,
+read its signature and body there: `src/window.rs`, `src/app/` (its
+`test_context.rs` and `visual_test_context.rs` are the test drivers),
+`src/element.rs`, `src/elements/` (`div.rs`, `list.rs`, `text.rs`, …),
+`src/interactive.rs` (the input events), `src/key_dispatch.rs`, and
+`src/test.rs` (the `#[gpui::test]` attribute).
 
-## Feature workflow
+## 2. An existing call site in `crates/ui`
 
-1. Classify it as state/entity, render/layout, action/focus, async, list,
-   platform, or custom element; load the matching reference below.
-2. Find the closest local example with `rg`. Keep durable state in entities,
-   stable IDs on stateful elements, and task/subscription handles in their owner.
-3. Make the smallest change, then run a focused check/test and format. Done
-   means behavior and lifecycle have a reproducible test or existing invariant.
+A pattern that already runs here beats one that works elsewhere. Search for
+the API and copy the nearest real use, with its IDs, handles, and where it
+keeps its tasks:
 
-## Bug workflow
+```bash
+rg 'track_focus|on_key_down' crates/ui/src
+```
 
-1. Reproduce the smallest interaction/test and classify it as stale UI, bad
-   geometry, missed input, panic, race, or jank.
-2. Follow [debugging.md](references/debugging.md), then trace the relevant
-   local boundary: invalidation, render phase, dispatch tree, task lifetime, or
-   list state.
-3. Add the lowest-layer regression test: `VisualTestContext` for window/input;
-   ordinary Rust tests for pure state.
+## 3. A test that reproduces the interaction
 
-## Navigation
+UI tests are inline — `#[cfg(test)]` at the end of the source file — and
+drive a real window. Start from one that already reproduces the behavior:
 
-Load the relevant reference file based on the task:
+| To work on | Start from |
+| --- | --- |
+| Keys reaching a picker while its input has focus | `crates/ui/src/shell/file_lookup.rs`: `track_focus` on the card puts it on the key path, `focus_pending` hands focus over during render, `on_key_down` bubbles up from the input |
+| Focus that must survive a re-render | `crates/ui/src/settings/providers.rs`, `the_key_field_keeps_focus_when_the_dialog_rerenders` |
+| A scrollable inside a scrolling list | [nested-scroll-containers-isolate-wheel-events](../../../docs/DECISION.md#nested-scroll-containers-isolate-wheel-events): `.occlude()`; a bubble-phase wheel handler is not enough |
+| Wheel deltas on one axis | `crates/ui/src/markdown/render.rs`, `code_block_scroller_scrolls_x_and_ignores_vertical_wheel` |
+| A custom `Element` (layout, prepaint, paint) | `crates/ui/src/composer/input_element.rs`; also `terminal/view.rs`, `files/editor.rs`, `layer.rs` |
+| A page test with a fake engine and a visual window | `crates/ui/src/settings/providers/test_support.rs`: `providers_harness`, then `click` and `pump` |
 
-| Topic | File | When to load |
-|-------|------|--------------|
-| Actions & keybindings | [action.md](references/action.md) | `actions!`, `bind_keys`, `on_action`, `key_context` |
-| Async & background tasks | [async.md](references/async.md) | `cx.spawn`, `background_spawn`, `Task`, async I/O |
-| Context management | [context.md](references/context.md) | `App`, `Window`, `Context<T>`, `AsyncApp` |
-| Custom elements (low-level) | [element.md](references/element.md) | `Element` trait, `request_layout`, `prepaint`, `paint` |
-| Entity state | [entity.md](references/entity.md) | `Entity<T>`, `WeakEntity`, state management |
-| Events & subscriptions | [event.md](references/event.md) | `cx.emit`, `cx.subscribe`, `cx.observe` |
-| Focus & keyboard nav | [focus-handle.md](references/focus-handle.md) | `FocusHandle`, `track_focus`, Tab navigation |
-| Global state | [global.md](references/global.md) | `Global` trait, `cx.set_global`, app-wide config |
-| Layout & styling | [layout-style.md](references/layout-style.md) | `div()`, flexbox, overflow, positioning, SVG icon styling |
-| ElementId | [element-id.md](references/element-id.md) | `ElementId`, `.id()`, uniqueness rules, stateful elements |
-| Testing | [test.md](references/test.md) | `#[gpui::test]`, `TestAppContext`, `VisualTestContext` |
-| Debugging | [debugging.md](references/debugging.md) | stale UI, layout/input bugs, panics, async races, jank, regression tests |
+## Tracing a bug
 
-## Extended References
+Reproduce first — the smallest interaction, or a test — then check in this
+order and stop at the first boundary that is wrong:
 
-For deep-dive topics, additional reference files are available:
+| Symptom | Check |
+| --- | --- |
+| State changed, pixels stale | Which `Entity<T>` owns the value; was it mutated through `update` with `cx.notify()`; does the view read that entity? |
+| A shortcut does nothing | The action is bound in the context the focused element declares (`key_context`), that element is mounted with `track_focus`, and no child stops propagation first |
+| A click or hover misses | The stateful element has a stable, sibling-unique `ElementId` and a hitbox; paint order |
+| Inner scroll moves the outer list | `.occlude()` on the nested scroll area — the decision above |
+| A result lands on a closed view | Where the `Task` is stored; a `WeakEntity` captured; a failed `update` treated as shutdown |
+| The UI stalls during load or search | CPU and blocking I/O moved to `background_spawn`, with only the state update back on the foreground |
+| Geometry wrong, overlay clipped | Custom element phases: layout in `request_layout`, bounds and hitboxes in `prepaint`, paint in `paint`; `with_content_mask` for intended overflow |
+| Frame time grows | What invalidated, how much was laid out and shaped, what was painted — before changing abstractions |
 
-**Element trait:**
-- [element-api.md](references/element-api.md) — complete API, hitbox system, event handling
-- [element-patterns.md](references/element-patterns.md) — text, interactive, container, composite patterns
-- [element-examples.md](references/element-examples.md) — full examples: text, interactive, complex elements
-- [element-best-practices.md](references/element-best-practices.md) — performance, state, common pitfalls
-- [element-advanced.md](references/element-advanced.md) — masonry/circular layouts, async updates, virtual lists
+The rule behind GPUI's re-entrancy failures: a lease is exclusive, an
+entity's or a window's. Inside `entity.update(cx, |value, cx| …)` use
+`value`; taking the same entity by handle again from within — even through
+a callback — panics with "already being updated", and a window that is
+mid-dispatch answers "window not found".
+`crates/ui/src/app_menus.rs` (`with_active_window`) and
+`crates/ui/src/chat_usage.rs` (`ring`) are the local cases, solved by
+deferring and by passing the value in.
 
-**Entity management:**
-- [entity-api.md](references/entity-api.md) — complete Entity API, methods, lifecycle
-- [entity-patterns.md](references/entity-patterns.md) — model-view, cross-entity communication, observer
-- [entity-best-practices.md](references/entity-best-practices.md) — memory, performance, lifecycle
-- [entity-advanced.md](references/entity-advanced.md) — collections, registry, debounce, state machines
+Tasks are created in constructors or event methods, never as a render side
+effect; replaceable work lives in `Option<Task<_>>`, where storing the new
+task cancels the old one.
 
-**Testing:**
-- [test-examples.md](references/test-examples.md) — testing examples and patterns
-- [test-reference.md](references/test-reference.md) — complete testing API reference
+## Choosing a test
 
-In Holt, start with `cargo test -p holt-ui` or `cargo check -p holt-ui`, then
-run `cargo fmt --all`; widen to workspace check/clippy for cross-crate changes.
+Pick the lowest layer that can fail:
+
+- Pure reducers, derived values, ordering: an ordinary Rust test.
+- Entity notifications, subscriptions, task cancellation: `#[gpui::test]`
+  with `TestAppContext`, driving async work with `run_until_parked()`.
+- Render, focus, key dispatch, hitboxes, scroll: `VisualTestContext` with a
+  simulated event (`simulate_keystrokes`, `simulate_click`,
+  `simulate_event`) and `debug_bounds("<element-id>")` for geometry — all in
+  `gpui-pre`'s `src/app/test_context.rs`.
+
+A bug fix leaves behind the smallest test that fails again if the same
+boundary regresses. Run the focused test, then `cargo test -p holt-ui` and
+`cargo fmt --all`; widen to the workspace check and Clippy when the change
+crosses crates.

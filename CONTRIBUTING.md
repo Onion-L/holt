@@ -15,6 +15,26 @@ welcome. Please note that this project follows a
 - For anything larger than a small fix, open an issue first so we can agree on
   the direction before you invest the time.
 
+## Issues
+
+Issues are written from the templates in
+[`.github/ISSUE_TEMPLATE/`](.github/ISSUE_TEMPLATE/) — the same two files
+serve the web form and `gh issue create --body-file`.
+
+- A **bug** gives the symptom and the **trigger**: the exact conditions that
+  make it appear. Once known, add the **acceptance criteria** (given X, when
+  Y, expect Z) and the **fence** (what a fix may and may not touch).
+- A **feature** gives the idea and the context that motivated it, then the
+  acceptance criteria and the fence.
+- The first two sections are the required ones. File what you have and say
+  what is thin rather than wait for a complete write-up.
+- The title is one line describing the behavior, with no `Bug:` prefix — the
+  label carries the type. Labels are `bug` or `enhancement`: the templates
+  pre-select them in the web form, and a `gh issue create` passes its own
+  with `--label`.
+- A vulnerability is not a public issue: report it as [SECURITY.md](SECURITY.md)
+  says.
+
 ## Development Setup
 
 Holt builds on stable Rust. The repo pins the toolchain in
@@ -70,9 +90,27 @@ or error handling just to make a test pass.
 
 ## Pull Requests
 
-- Keep PRs small and scoped; one behavior change per PR.
-- Describe the user-visible behavior and how you verified it.
-- Make sure the checks above pass before requesting review.
+- Keep PRs small and scoped; one behavior change per PR. The title follows
+  the commit convention — `type(crate): summary` for the whole change.
+- Every PR carries the spec it is reviewed against. The default is a linked
+  issue (`Closes #<N>` or `Relates to #<N>`), whose Acceptance Criteria and
+  Fence the review closes against. A change with no issue carries its spec in
+  the PR instead:
+  - a decision entry in the same branch when the change makes a load-bearing
+    one (`ADR-<slug>` in [docs/DECISION.md](docs/DECISION.md), whose opening
+    section states the bar);
+  - a body with a spec-grade **What / Why** (the trigger, before, and after),
+    a **Fence** (allowed and forbidden scope), and **Verification** (a
+    command per criterion). With neither a linked issue nor that body, file
+    the issue first.
+- [The PR template](.github/PULL_REQUEST_TEMPLATE.md) has the sections. Its
+  **Subsystem** part states, for each affected subsystem, the observable
+  change, its trigger, and the before/after — see Describing a change in
+  [docs/subsystems/README.md](docs/subsystems/README.md#describing-a-change).
+  A change to a documented contract updates the owning page in the same
+  branch.
+- Describe how you verified it, including what you did not run, and make sure
+  the checks above pass before requesting review.
 
 ## Releases
 

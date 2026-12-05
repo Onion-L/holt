@@ -77,5 +77,6 @@ gap recorded on the same page.
 - Releases follow the procedure under Releases in
   [CONTRIBUTING.md](CONTRIBUTING.md#releases). The Release workflow runs over
   20 minutes — push and move on; never block a session watching it.
-- Issues are GitHub issues, filed through the `issue` skill; there is no
-  local tracker.
+- Issues are GitHub issues, written from the templates under
+  `.github/ISSUE_TEMPLATE/` (what they ask for is under Issues in
+  [CONTRIBUTING.md](CONTRIBUTING.md#issues)); there is no local tracker.
