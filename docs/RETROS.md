@@ -235,6 +235,11 @@ intuition — three strikes is the only gate.
   both sides of the call and took the watch again
   (ADR-checkout-diff-watch-takes-its-watch-on-one-directory).
   Seen 1× (2026-12-06).
+- A timing premise fixed in one test is swept across every test built on
+  it. 89052164 re-parked the refusal test's queue behind a running Turn
+  and left two siblings on the interrupt-then-send shape; the next CI run
+  failed on one of them, and all three now share one helper (72a5810c).
+  Seen 1× (2026-12-05).
 
 ## Moved
 
