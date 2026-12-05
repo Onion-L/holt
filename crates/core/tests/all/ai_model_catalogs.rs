@@ -248,26 +248,28 @@ fn registers_glm_5_2_as_the_default_openai_compatible_reasoning_model() {
     );
 }
 
+/// Baseten rides a model's thinking on `chat_template_args` alone — no
+/// `reasoning_effort` — with the ladder's own values for the levels it
+/// names. Pinned on a row the refresh writes itself, so one that touched the
+/// transport the catalog keeps (`compat`) is caught here. (The TS suite's
+/// Nemotron 3 Ultra went with its row: Baseten deprecated it on models.dev.)
 #[test]
-fn models_nemotron_3_ultra_reasoning_as_an_explicit_off_on_toggle() {
-    let model = get_model("baseten", "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B");
+fn models_kimi_k3_1_pro_on_baseten_rides_enable_thinking_without_reasoning_effort() {
+    let model = get_model("baseten", "moonshotai/Kimi-K3.1-Pro");
 
     assert_eq!(
         model.thinking_level_map,
         Some(level_map(&[
-            (ModelThinkingLevel::Off, Some("off")),
+            (ModelThinkingLevel::Off, Some("none")),
             (ModelThinkingLevel::Minimal, None),
-            (ModelThinkingLevel::Low, None),
-            (ModelThinkingLevel::Medium, None),
+            (ModelThinkingLevel::Low, Some("low")),
+            (ModelThinkingLevel::Medium, Some("medium")),
             (ModelThinkingLevel::High, Some("high")),
             (ModelThinkingLevel::Xhigh, None),
-            (ModelThinkingLevel::Max, None),
+            (ModelThinkingLevel::Max, Some("max")),
         ]))
     );
-    let compat = model
-        .compat
-        .clone()
-        .expect("baseten Nemotron 3 Ultra compat");
+    let compat = model.compat.clone().expect("baseten Kimi K3.1 Pro compat");
     assert_eq!(compat.supports_reasoning_effort, Some(false));
     assert_eq!(compat.thinking_format, Some(ThinkingFormat::Baseten));
     assert_eq!(
@@ -279,7 +281,13 @@ fn models_nemotron_3_ultra_reasoning_as_an_explicit_off_on_toggle() {
     );
     assert_eq!(
         get_supported_thinking_levels(&model),
-        vec![ModelThinkingLevel::Off, ModelThinkingLevel::High]
+        vec![
+            ModelThinkingLevel::Off,
+            ModelThinkingLevel::Low,
+            ModelThinkingLevel::Medium,
+            ModelThinkingLevel::High,
+            ModelThinkingLevel::Max,
+        ]
     );
 
     // The trailing `streamSimple` payload assertions (`chat_template_args`
@@ -892,14 +900,16 @@ fn embedded_catalog_carries_the_source_s_tiered_prices() {
 }
 
 /// models.dev omits `cache_write` from these tiers because it is unchanged
-/// from the base rate; the generated tier must carry that base rate, not zero.
+/// from the base rate; the generated tier must carry that base rate, not
+/// zero — nor the base a moving alias has left: `~google/gemini-pro-latest`
+/// was priced onto a dearer model, and its tier's cache write moved with it.
 #[test]
 fn embedded_catalog_tiers_inherit_an_omitted_cache_write_rate() {
     for (model_id, cache_write) in [
         ("google/gemini-2.5-pro-preview", 0.375),
         ("google/gemini-3.1-pro-preview", 0.375),
         ("google/gemini-3.1-pro-preview-customtools", 0.375),
-        ("~google/gemini-pro-latest", 0.1875),
+        ("~google/gemini-pro-latest", 0.375),
     ] {
         let model = get_model("openrouter", model_id);
         assert_eq!(model.cost.rates.cache_write.0, cache_write, "{model_id}");

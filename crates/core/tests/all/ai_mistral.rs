@@ -708,7 +708,9 @@ async fn preserves_http_status_and_response_bodies_in_errors() {
 // ---------------------------------------------------------------------------
 
 fn raw_stop_reason_model() -> Model {
-    builtin("codestral-latest")
+    // The TS suite's `codestral-latest` is deprecated on models.dev and has
+    // left the catalog; any non-reasoning Mistral model serves the same.
+    builtin("ministral-14b-2512")
 }
 
 fn raw_stop_reason_context() -> Context {
@@ -942,7 +944,7 @@ async fn omits_prompt_cache_key_when_cache_retention_is_disabled() {
 
 #[tokio::test]
 async fn strips_internal_schema_keys_before_the_sdk_validates_tool_schemas() {
-    let mut model = builtin("codestral-latest");
+    let mut model = builtin("ministral-14b-2512");
     model.base_url = "http://127.0.0.1:9".to_string();
     let context = Context {
         messages: vec![user_message("Hi", 0)],
