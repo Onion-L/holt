@@ -1,0 +1,30 @@
+_version: 2
+chat_controls:
+  title:
+    en-US: Chat Controls
+  all_cancelled:
+    en-US: All cancelled
+  cancelled_count:
+    en-US: "%{count} cancelled"
+  show_all:
+    en-US: Show all %{count}
+  show_fewer:
+    en-US: Show fewer
+  todo_unknown:
+    en-US: Unknown
+  background:
+    en-US: Background processes
+  changes:
+    en-US: Changes
+  changes_loading:
+    en-US: Loading…
+  changes_not_git:
+    en-US: Not a git repository
+  changes_unavailable:
+    en-US: Folder unavailable
+  changes_watch_failed:
+    en-US: "Diff watch unavailable: %{error}"
+  changes_detached:
+    en-US: "Detached %{sha}"
+  changes_truncated:
+    en-US: Partial snapshot

@@ -1135,7 +1135,7 @@ fn probe_section(
 ) -> BoxFuture<'static, String> {
     let provider_id = provider_id.to_string();
     Box::pin(async move {
-        let (base_url, dialect) = match override_target {
+        let (base_url, dialect, key) = match override_target {
             // A planned target is setup-model input nobody has approved
             // yet: it must pass the SSRF filter before any request.
             Some((base_url, dialect)) => {
@@ -1146,21 +1146,32 @@ fn probe_section(
                          never bypasses this gate"
                     );
                 }
-                (base_url, dialect)
+                let key = if allow_key {
+                    providers.credentials.reveal_key(&provider_id).await
+                } else {
+                    None
+                };
+                (base_url, dialect, key)
             }
             // A stored target is the user's own endpoint choice — probing it
             // goes exactly where a normal request would, loopback included.
+            // With its key it is one version of the pair: a save in flight
+            // is never probed half-applied.
             None => {
-                let Some((base_url, dialect)) = probe_target(&providers, &provider_id) else {
-                    return format!("probe {provider_id}: no transport to probe");
-                };
-                (base_url, dialect)
+                if allow_key {
+                    let Some(((base_url, dialect), key)) =
+                        providers.transport_with_key(&provider_id).await
+                    else {
+                        return format!("probe {provider_id}: no transport to probe");
+                    };
+                    (base_url, dialect, key)
+                } else {
+                    let Some((base_url, dialect)) = probe_target(&providers, &provider_id) else {
+                        return format!("probe {provider_id}: no transport to probe");
+                    };
+                    (base_url, dialect, None)
+                }
             }
-        };
-        let key = if allow_key {
-            providers.credentials.reveal_key(&provider_id).await
-        } else {
-            None
         };
         let key_note = if key.is_some() { ", key attached" } else { "" };
         match probe_models(&base_url, &dialect, key.as_deref(), cancellation).await {

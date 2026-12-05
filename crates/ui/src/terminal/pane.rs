@@ -344,7 +344,7 @@ impl Render for TabGhost {
             .bg(theme.surface_raised)
             .border_1()
             .border_color(theme.border_strong)
-            .text_size(px(12.0))
+            .text_size(crate::typography::ui_rems(12.0))
             .text_color(theme.text)
             .opacity(0.85)
             .child(div().truncate().child(self.title.clone()))
@@ -1730,7 +1730,7 @@ impl TerminalPane {
                                 theme.element_hover,
                             ))
                             .on_hover(motion::hover_listener(format!("term-tab-{key}")))
-                            .text_size(px(12.0))
+                            .text_size(crate::typography::ui_rems(12.0))
                             .text_color(text_color)
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1987,7 +1987,7 @@ impl Render for TerminalPane {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.0))
+                .text_size(crate::typography::ui_rems(12.0))
                 .text_color(theme.text_faint)
                 .child(SharedString::from(t!(
                     "terminal_panel.pane.select_chat_hint"

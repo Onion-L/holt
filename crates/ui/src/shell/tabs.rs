@@ -6,8 +6,6 @@
 
 use super::*;
 use crate::i18n::t;
-use holt_rpc::background::BackgroundProcessStatus;
-use holt_rpc::methods;
 
 /// The chat one step from `selected` in the sidebar `order`, wrapping at both
 /// ends. Pure.
@@ -32,26 +30,6 @@ pub(super) fn cycle_target(
         (None, false) => order.len() - 1,
     };
     Some(order[next].clone())
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-/// `1h 04m` / `3m 12s` / `45s`.
-fn elapsed_text(started_at: u64, now: u64) -> SharedString {
-    let secs = now.saturating_sub(started_at) / 1000;
-    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-    if h > 0 {
-        format!("{h}h {m:02}m").into()
-    } else if m > 0 {
-        format!("{m}m {s:02}s").into()
-    } else {
-        format!("{s}s").into()
-    }
 }
 
 pub(super) fn right_pane_expand_icon(expanded: bool) -> &'static str {
@@ -111,7 +89,7 @@ impl Shell {
         self.route = Route::Chat;
         self.state
             .update(cx, |s, cx| s.select_chat(Some(chat_id), cx));
-        self.close_titlebar_menu(cx);
+        self.close_nav_menu(cx);
         self.close_menu_bar(cx);
         cx.notify();
     }
@@ -134,7 +112,7 @@ impl Shell {
             }
             s.select_chat(None, cx);
         });
-        self.close_titlebar_menu(cx);
+        self.close_nav_menu(cx);
         self.close_menu_bar(cx);
         cx.notify();
     }
@@ -230,17 +208,19 @@ impl Shell {
     /// overlay titlebar because that overlay owns the band's hit-testing;
     /// the Windows flow row hosts it directly. Closed, it is just the stable
     /// open/close toggle. Hidden on the new-session canvas (user request).
-    fn render_session_title_trailing(
+    pub(super) fn render_session_title_trailing(
         &mut self,
         on_canvas: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // Stable right-side actions: open-with, the bottom-terminal toggle,
-        // then the shared right-pane controls (expand while open + toggle).
-        // The terminal and pane toggles track their panel state with the
-        // active background.
+        // Stable right-side actions: open-with, Chat Controls, the
+        // bottom-terminal toggle, then the shared right-pane controls
+        // (expand while open + toggle). The Chat Controls, terminal and pane
+        // toggles track their actual panel visibility with the active
+        // background.
         let right_open = self.right_pane_open(cx);
+        let show_chat_controls = !on_canvas && self.state.read(cx).selected_chat_row().is_some();
         // Glyph morph progress rides the pane's own width tween (same clock
         // as the width). Expand/un-expand tweens move between two nonzero
         // widths — the pane is open throughout, so the glyph stays put.
@@ -262,11 +242,8 @@ impl Shell {
                 cfg!(target_os = "macos") && !self.external_apps.is_empty(),
                 |el| el.child(self.render_external_app_picker(cx)),
             )
-            // The background-process popover sits LEFT of the terminal
-            // toggle (user request). Chat-scoped like the terminals: the
-            // canvas owns no processes, so no entry there either.
-            .when(!on_canvas, |cluster| {
-                cluster.child(self.render_background_menu(theme, cx))
+            .when(show_chat_controls, |cluster| {
+                cluster.child(self.render_chat_controls_trigger(theme, cx))
             })
             // Terminals are chat-scoped: the new-chat canvas carries no
             // working terminal to toggle. This toggles the BOTTOM terminal
@@ -279,6 +256,7 @@ impl Shell {
                         theme,
                         cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx)),
                     )
+                    .debug_selector(|| "toggle-terminal".into())
                     .when(self.terminal_open(cx), |el| el.bg(theme.glass_hover()))
                     .tooltip(|_, cx| {
                         cx.new(|_| {
@@ -369,7 +347,7 @@ impl Shell {
 
     /// The unified titlebar in chat mode (macOS/Linux):
     /// `[new-session +] [provider icon + session title] … [open with]
-    /// [terminal] [expand · right-pane toggle]`.
+    /// [chat controls] [terminal] [expand · right-pane toggle]`.
     /// Replaces the tab strip; inherits its titlebar duties (drag region,
     /// animated left inset). The terminal button toggles the BOTTOM terminal
     /// panel; the pane's own surface picker remains the entry point for
@@ -387,8 +365,7 @@ impl Shell {
         // Same glide as the old strip: content starts at the inset card's
         // left edge while the sidebar is open, and slides toward the control
         // cluster as it collapses — parking one group gap past the `+`, the
-        // cluster's own icon-to-icon rhythm (the "..." trigger only mounts
-        // while the sidebar affords its seam, so the slot stays empty).
+        // cluster's own icon-to-icon rhythm.
         let content_left = (sidebar_now + Theme::SPACE_LG).max(self.collapsed_content_start());
 
         // Trailing titlebar section. With the changes pane open this is the
@@ -450,414 +427,6 @@ impl Shell {
         // separation; the glass gutter shows between.
         let bar = div().h(px(Theme::TITLEBAR_HEIGHT)).flex_none().child(inner);
         self.titlebar_drag_region("chat-titlebar", bar, cx)
-            .into_any_element()
-    }
-
-    /// This chat's background processes — possibly empty (the canvas).
-    fn background_processes(&self, cx: &App) -> Vec<BackgroundProcessStatus> {
-        let Some(chat) = self.state.read(cx).selected_chat.clone() else {
-            return Vec::new();
-        };
-        self.state
-            .read(cx)
-            .background_processes
-            .iter()
-            .filter(|status| status.chat_id == chat)
-            .cloned()
-            .collect()
-    }
-
-    /// How long an armed popover workflow-stop waits for the confirming
-    /// click — the same window the transcript row's arm uses.
-    const WORKFLOW_STOP_ARM_MS: u64 = 2500;
-
-    /// Arm the popover's workflow stop (issue #77): the row's button turns
-    /// danger-dressed until the confirming click or this timer's lapse.
-    fn arm_workflow_stop(&mut self, call_id: String, cx: &mut Context<Self>) {
-        let at = std::time::Instant::now();
-        self.workflow_stop_arm = Some((call_id.clone(), at));
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(Self::WORKFLOW_STOP_ARM_MS))
-                .await;
-            this.update(cx, |this, cx| {
-                // Generation guard: the timer only retires its own arm.
-                if this
-                    .workflow_stop_arm
-                    .as_ref()
-                    .is_some_and(|(armed, armed_at)| armed == &call_id && *armed_at == at)
-                {
-                    this.workflow_stop_arm = None;
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// The titlebar's background-process entry (left of the terminal
-    /// toggle, user request): an icon with the running-count badge; the
-    /// click opens a popover listing the processes with stop/remove and a
-    /// live log tail for the hovered one. No processes, no entry.
-    fn render_background_menu(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let statuses = self.background_processes(cx);
-        let running = statuses.iter().filter(|status| status.running).count();
-        let menu_open = self.background_menu.is_open();
-        let closing = self.background_menu.closing_since();
-
-        let mut trigger = header_icon_button(
-            "background-processes",
-            icons::BACKGROUND_TASKS,
-            theme,
-            cx.listener(|this, _, window, cx| {
-                window.prevent_default();
-                this.background_menu.note_trigger_press();
-                if this.background_menu.take_press_was_open() {
-                    if this.background_menu.begin_close() {
-                        crate::popover::reap_popup(cx, |shell: &mut Self| {
-                            &mut shell.background_menu
-                        });
-                        cx.notify();
-                    }
-                } else {
-                    this.background_menu.open(());
-                    cx.notify();
-                }
-            }),
-        )
-        .when(menu_open, |el| el.bg(theme.glass_hover()))
-        .tooltip(|_, cx| {
-            cx.new(|_| {
-                crate::popover::TextTooltip(t!("shell_chrome.titlebar.tooltip_background").into())
-            })
-            .into()
-        });
-        // The running count rides the glyph's corner, the sidebar-dot idiom.
-        if running > 0 {
-            trigger = trigger.child(
-                div()
-                    .absolute()
-                    .top(px(-3.0))
-                    .right(px(-3.0))
-                    .min_w(px(13.0))
-                    .h(px(13.0))
-                    .px(px(3.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(theme.busy)
-                    .text_size(px(9.0))
-                    .font_family(theme.font_mono.clone())
-                    .text_color(theme.bg)
-                    .child(SharedString::from(running.to_string())),
-            );
-        }
-        let mut trigger = div().relative().child(trigger);
-
-        if self.background_menu.get().is_some() {
-            let selected = statuses
-                .iter()
-                .position(|status| status.running)
-                .unwrap_or(0);
-            let card = self.render_background_menu_card(&statuses, selected, theme, cx);
-            trigger = trigger.relative().child(popover::anchored_menu_below_gap(
-                "background-menu-card",
-                card,
-                closing,
-                8.0,
-            ));
-        }
-        trigger.into_any_element()
-    }
-
-    /// The popover card, sized and styled after the user's reference: a
-    /// narrow card, a muted header line, and each process as a raised
-    /// two-line block — the command on top, pid · time beneath, stop or
-    /// remove at the right end. No log area.
-    fn render_background_menu_card(
-        &mut self,
-        statuses: &[BackgroundProcessStatus],
-        _selected: usize,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let engine = self.state.read(cx).engine().cloned();
-        let now = now_ms();
-        let running = statuses.iter().filter(|status| status.running).count();
-
-        let mut card = popover::popover_card_flush(theme)
-            .bg(theme.surface_card)
-            .w(px(272.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px(px(10.0))
-                    .pt(px(10.0))
-                    .pb(px(6.0))
-                    .text_size(crate::typography::ui_rems(11.0))
-                    .text_color(theme.text_faint)
-                    .child(t!("shell_chrome.titlebar.tooltip_background"))
-                    .child(div().flex_1())
-                    .when(running > 0, |el| {
-                        el.child(SharedString::from(t!(
-                            "shell_chrome.titlebar.background_count",
-                            count = running
-                        )))
-                    }),
-            );
-
-        if statuses.is_empty() {
-            // ONE quiet line — no header, no close chrome: a click outside
-            // dismisses the card (user request).
-            return popover::popover_card_flush(theme)
-                .bg(theme.surface_card)
-                .w(px(272.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .h(px(36.0))
-                        .px(px(10.0))
-                        .text_size(crate::typography::ui_rems(12.0))
-                        .text_color(theme.text_muted)
-                        .child(t!("shell_chrome.titlebar.background_empty")),
-                )
-                .into_any_element();
-        }
-
-        card = card.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .px(px(10.0))
-                .pb(px(10.0))
-                .children(statuses.iter().map(|status| {
-                    self.render_background_row(status, engine.clone(), now, theme, cx)
-                })),
-        );
-        card.into_any_element()
-    }
-
-    /// One raised two-line block: the command over `pid · time`, stop or
-    /// remove at the right end. A workflow row (issue #77) shows the run's
-    /// name over its progress and stops through `StopWorkflow` — armed
-    /// first, confirmed by the second click inside the window.
-    fn render_background_row(
-        &mut self,
-        status: &BackgroundProcessStatus,
-        engine: Option<crate::state::EngineHandle>,
-        now: u64,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = status.process_id.clone();
-        // The command tooltip needs its own copy; the action button moves
-        // `id` into its spawn.
-        let tooltip_id = id.clone();
-        let is_workflow = status.kind == holt_rpc::background::BackgroundProcessKind::Workflow;
-        let dot = if status.running {
-            if is_workflow {
-                theme.busy
-            } else {
-                theme.success
-            }
-        } else if status.exit_code.unwrap_or(-1) == 0 {
-            theme.text_faint
-        } else {
-            theme.danger
-        };
-        let time = if status.running {
-            elapsed_text(status.started_at, now)
-        } else {
-            SharedString::from(t!(
-                "shell_chrome.titlebar.background_exited",
-                code = status.exit_code.unwrap_or(-1)
-            ))
-        };
-        let mut block = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(10.0))
-            .py(px(8.0))
-            .rounded(px(popover::CARD_RADIUS))
-            .bg(theme.surface_raised)
-            .hover(move |s| s.bg(theme.surface_raised_hover));
-        // Stop (running) or remove (exited) at the right end. A workflow's
-        // stop is the two-step kind — it withdraws agents irreversibly.
-        if let Some(engine) = engine {
-            let is_running = status.running;
-            let now_arm = std::time::Instant::now();
-            let armed = is_workflow
-                && self.workflow_stop_arm.as_ref().is_some_and(|(armed, at)| {
-                    armed == &id
-                        && now_arm.duration_since(*at).as_millis() as u64
-                            <= Self::WORKFLOW_STOP_ARM_MS
-                });
-            let (method, params) = if is_workflow {
-                (
-                    methods::STOP_WORKFLOW,
-                    serde_json::json!({
-                        "chatId": status.chat_id,
-                        "callId": status.process_id
-                    }),
-                )
-            } else if is_running {
-                (
-                    methods::KILL_BACKGROUND_PROCESS,
-                    serde_json::json!({ "processId": status.process_id }),
-                )
-            } else {
-                (
-                    methods::REMOVE_BACKGROUND_PROCESS,
-                    serde_json::json!({ "processId": status.process_id }),
-                )
-            };
-            let stop_hint: SharedString = t!(if armed {
-                "shell_chrome.titlebar.background_stop_confirm"
-            } else if is_workflow {
-                "shell_chrome.titlebar.background_stop_workflow"
-            } else {
-                "shell_chrome.titlebar.background_stop"
-            })
-            .into();
-            let clear_hint: SharedString = t!("shell_chrome.titlebar.background_clear").into();
-            let hint = if is_workflow || is_running {
-                stop_hint
-            } else {
-                clear_hint
-            };
-            let icon_color = if armed {
-                theme.danger
-            } else {
-                theme.text_muted
-            };
-            let act = div()
-                .id(SharedString::from(format!("bg-act-{id}")))
-                .size(px(24.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(Theme::CONTROL_RADIUS))
-                .cursor_pointer()
-                .when(armed, |el| el.bg(theme.danger.opacity(0.12)))
-                .tooltip(move |_, cx| cx.new(|_| crate::popover::TextTooltip(hint.clone())).into())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if armed {
-                        this.workflow_stop_arm = None;
-                        cx.notify();
-                        let engine = engine.clone();
-                        let method = method;
-                        let params = params.clone();
-                        cx.spawn(async move |_, _| {
-                            if let Err(error) = engine.client().call(method, params).await {
-                                tracing::warn!(%error, "background process action failed");
-                            }
-                        })
-                        .detach();
-                    } else if is_workflow {
-                        this.arm_workflow_stop(id.clone(), cx);
-                    } else {
-                        let engine = engine.clone();
-                        let method = method;
-                        let params = params.clone();
-                        cx.spawn(async move |_, _| {
-                            if let Err(error) = engine.client().call(method, params).await {
-                                tracing::warn!(%error, "background process action failed");
-                            }
-                        })
-                        .detach();
-                    }
-                }))
-                .child(
-                    icons::icon(if is_workflow || is_running {
-                        icons::STOP
-                    } else {
-                        icons::CLOSE
-                    })
-                    .size_3()
-                    .text_color(icon_color),
-                );
-            block = block.child(act);
-        }
-        // A workflow row's second line is its progress, not a pid.
-        let meta = if is_workflow {
-            let agents = status.agents.unwrap_or(0);
-            let tokens = status.tokens.filter(|tokens| *tokens > 0).map(|tokens| {
-                t!(
-                    "conversation_transcript.tool.tokens",
-                    count = crate::token_display::compact_tokens(tokens)
-                )
-                .to_string()
-            });
-            let label = match tokens {
-                Some(tokens) => t!(
-                    "shell_chrome.titlebar.background_workflow",
-                    agents = agents,
-                    tokens = tokens
-                )
-                .to_string(),
-                None => t!(
-                    "shell_chrome.titlebar.background_workflow_agents",
-                    count = agents
-                )
-                .to_string(),
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .text_size(crate::typography::ui_rems(10.5))
-                .text_color(theme.text_faint)
-                .child(SharedString::from(label))
-                .child(time)
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .text_size(crate::typography::ui_rems(10.5))
-                .text_color(theme.text_faint)
-                .child(status.pid.map(|pid| pid.to_string()).unwrap_or_default())
-                .child(time)
-        };
-        block
-            .child(div().size(px(5.0)).flex_none().rounded_full().bg(dot))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("bg-cmd-{}", tooltip_id)))
-                            .text_size(crate::typography::ui_rems(12.0))
-                            .line_height(px(15.0))
-                            .text_color(theme.text)
-                            .font_family(theme.font_mono.clone())
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .truncate()
-                            .tooltip({
-                                let command = status.command.clone();
-                                move |_, cx| {
-                                    cx.new(|_| crate::popover::TextTooltip(command.clone().into()))
-                                        .into()
-                                }
-                            })
-                            .child(status.command.clone()),
-                    )
-                    .child(meta),
-            )
             .into_any_element()
     }
 }

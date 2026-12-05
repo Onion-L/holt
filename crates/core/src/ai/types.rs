@@ -1376,8 +1376,11 @@ pub type OnResponseCallback =
 /// Port of the `onRetry` callback: fires once per scheduled provider retry,
 /// just before the backoff sleep, with the same argument shape as the
 /// harness-level `onRetryScheduled` (attempt 1-indexed, max_retries,
-/// delay_ms, previous error message).
-pub type OnRetryCallback = Arc<dyn Fn(u32, u32, u64, &str) + Send + Sync>;
+/// delay_ms, previous error message). A returned token interrupts only that
+/// backoff sleep; the request's own `signal` still aborts the whole request.
+pub type OnRetryCallback = Arc<
+    dyn Fn(u32, u32, u64, &str) -> Option<Arc<tokio_util::sync::CancellationToken>> + Send + Sync,
+>;
 
 /// Port of the images `onPayload` callback (`ImagesOptions` flavor).
 pub type OnPayloadCallbackImages = Arc<

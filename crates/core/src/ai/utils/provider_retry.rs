@@ -199,16 +199,21 @@ where
         let delay_ms = get_retry_delay_ms(&error, retry_index, options.max_retry_delay_ms, now_ms)
             .map_err(|message| ProviderHttpError::new(message, None, Vec::new()))?;
 
-        if let Some(on_retry) = options.on_retry.as_ref() {
+        let retry_now = options.on_retry.as_ref().and_then(|on_retry| {
             on_retry(
                 retry_index + 1,
                 max_retries,
                 delay_ms.max(0.0) as u64,
                 &error.message,
-            );
-        }
+            )
+        });
 
-        abortable_sleep_provider(delay_ms.max(0.0) as u64, options.signal.as_ref()).await?;
+        abortable_sleep_provider(
+            delay_ms.max(0.0) as u64,
+            options.signal.as_ref(),
+            retry_now.as_deref(),
+        )
+        .await?;
     }
 }
 
@@ -276,22 +281,26 @@ pub async fn retry_http_request(
 }
 
 /// The backoff sleep aborts the whole request when cancellation fires,
-/// mirroring the TypeScript abortableSleep rejection.
+/// mirroring the TypeScript abortableSleep rejection. `retry_now` instead
+/// ends only this sleep, so the next attempt starts without cancelling the
+/// request or consuming an extra retry from the budget.
 async fn abortable_sleep_provider(
     ms: u64,
     signal: Option<&CancellationToken>,
+    retry_now: Option<&CancellationToken>,
 ) -> Result<(), ProviderHttpError> {
     let sleep = tokio::time::sleep(Duration::from_millis(ms));
+    tokio::select! {
+        biased;
+        _ = cancelled_or_pending(signal) => Err(create_abort_error()),
+        _ = cancelled_or_pending(retry_now) => Ok(()),
+        () = sleep => Ok(()),
+    }
+}
+
+async fn cancelled_or_pending(signal: Option<&CancellationToken>) {
     match signal {
-        Some(signal) => {
-            tokio::select! {
-                () = sleep => Ok(()),
-                _ = signal.cancelled() => Err(create_abort_error()),
-            }
-        }
-        None => {
-            sleep.await;
-            Ok(())
-        }
+        Some(signal) => signal.cancelled().await,
+        None => std::future::pending().await,
     }
 }

@@ -392,6 +392,10 @@ pub enum GoalStatus {
 #[serde(rename_all = "camelCase")]
 pub struct ChatGoalState {
     pub text: String,
+    /// Identity shared with the queue checkpoint and verifier. Legacy goals
+    /// without an identity open paused and acquire one on the next action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
     /// The verifier-given short name the card shows instead of the raw
     /// objective. `None` until the first verifier pass names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -413,13 +417,38 @@ pub struct ChatGoalState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reason: Option<String>,
     /// When a continuation last spelled the objective out verbatim in the
-    /// History (epoch millis). `None` until the first one does — SetGoal can
-    /// ride any send, so the arming message is not assumed to carry it. A
+    /// History (epoch millis). `None` until the first objective prompt is queued. A
     /// compaction summary newer than this may have folded the objective
     /// away, so the next continuation restates it in full; otherwise
     /// continuations point back at it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub objective_stated_at: Option<i64>,
+}
+
+/// Marker appended to the first goal prompt and rendered as a transcript directive.
+pub const GOAL_BLOCK_HEADER: &str =
+    "Goal armed: this objective drives a verified loop; each settled Turn is judged against it.";
+
+/// Live engine work for a goal. The queue watch carries this independently
+/// of the durable goal row so the UI can follow an in-flight clear.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalActivity {
+    pub generation: Option<String>,
+    pub phase: GoalActivityPhase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GoalActivityPhase {
+    Starting,
+    Queued,
+    Working,
+    Checking,
+    Stopping,
+    AwaitingAnswer,
+    Paused,
+    Blocked,
 }
 
 /// One step of the goal's verifier-maintained plan (ADR-goal-mode-verified-loop-at-turn-settle).
@@ -898,6 +927,10 @@ pub struct SkillEntry {
     /// through `/skill` only (ADR-metadata-only-skill-advertising).
     #[serde(default)]
     pub disable_model_invocation: bool,
+    /// The instructions body (frontmatter stripped) — the Settings detail
+    /// pane's read-only preview. Defaulted so older engines still decode.
+    #[serde(default)]
+    pub content: String,
 }
 
 /// A valid skill that lost a name collision to a nearer root: reported so
@@ -965,13 +998,28 @@ pub struct CheckoutDiff {
     pub deletions: u32,
     /// True when the patch was truncated at the byte cap ("Partial snapshot").
     pub truncated: bool,
+    /// The checkout's current branch shorthand. `None` when HEAD carries no
+    /// branch (detached). Derived per capture; read-only labels only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// HEAD's peeled commit sha — the full 40-hex, always the CHECKOUT's
+    /// current HEAD (in commit mode the checksum keys the pinned commit, but
+    /// this label still describes HEAD). `None` for an unborn HEAD
+    /// (a repo with no commits, whose stand-in sha is the null oid). With
+    /// `branch: None` and this set, HEAD is detached. Absent fields decode as
+    /// `None`: engine and UI assemble in one binary over the in-memory
+    /// transport, so no peer sends the old shape (see
+    /// ADR-checkout-diff-carries-head-identity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
     /// Content key of this capture: the SHA-256 hex of
-    /// `head_sha ‖ NUL ‖ mode ‖ baseRef ‖ patch_bytes`, where `mode` is the
-    /// capture's scope wire value ("workingTree", "branch", "turn", or
-    /// "commit"), `baseRef` is the scope's base ref or the empty string,
-    /// and `patch_bytes` is the (possibly truncated) patch text. HEAD and
-    /// the scope fold in, so a commit that leaves the patch text identical
-    /// still re-keys the capture.
+    /// `head_sha ‖ NUL ‖ mode ‖ baseRef ‖ patch_bytes`, where `head_sha` is
+    /// the capture's own keying sha (the pinned commit in commit mode, HEAD
+    /// otherwise), `mode` is the capture's scope wire value ("workingTree",
+    /// "branch", "turn", or "commit"), `baseRef` is the scope's base ref or
+    /// the empty string, and `patch_bytes` is the (possibly truncated) patch
+    /// text. HEAD and the scope fold in, so a commit that leaves the patch
+    /// text identical still re-keys the capture.
     pub checksum: String,
     pub updated_at: DateTime<Utc>,
 }
@@ -1493,6 +1541,7 @@ mod tests {
                 file: "/home/u/.agents/skills/grill/SKILL.md".into(),
                 root: SkillRoot::Personal,
                 disable_model_invocation: true,
+                content: "# Grill\n".into(),
             }],
             shadowed: vec![ShadowedSkillEntry {
                 name: "grill".into(),

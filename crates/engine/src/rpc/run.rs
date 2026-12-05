@@ -337,14 +337,7 @@ impl EngineService {
                     return Err(RpcError::Failed("chat was deleted".into()));
                 }
                 let paused = queue.pause(true).and_then(|()| queue.mark_stopped());
-                if let Some(cancel) = chat
-                    .cancel
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                {
-                    cancel.cancel();
-                }
+                chat.cancel_turn();
                 paused?;
             }
             SessionCommandPayload::Run {
@@ -457,21 +450,19 @@ impl EngineService {
         admission: crate::queue::Admission,
     ) -> Result<AgentRun, RpcError> {
         let resume = admission == crate::queue::Admission::Resume;
-        let Some(api_key) = self
+        // The model's endpoint and the key enter the run as one version of
+        // the pair: a save in flight is never admitted half-applied.
+        let (model, api_key) = self
             .providers
-            .credentials
-            .reveal_key(request.provider.as_str())
-            .await
-        else {
+            .model_with_key(request.provider.as_str(), &request.model)
+            .await;
+        let Some(api_key) = api_key else {
             return Err(RpcError::Failed(format!(
                 "provider {} is not configured",
                 request.provider
             )));
         };
-        let model = self
-            .providers
-            .resolve_model(request.provider.as_str(), &request.model)
-            .map_err(RpcError::BadParams)?;
+        let model = model.map_err(RpcError::BadParams)?;
         let now = Utc::now();
         let timestamp = now.timestamp_millis().max(
             chat.transcript
@@ -498,11 +489,13 @@ impl EngineService {
                 if cancel.is_cancelled() || chat.is_removed() {
                     return Err(RpcError::Failed("Turn interrupted before execution".into()));
                 }
-                if resume {
+                let started = if resume {
                     queue.mark_resumed(&message_id)?
                 } else {
                     queue.start(&message_id, timestamp)?
-                }
+                };
+                queue.driver_phase(&message_id, Some(holt_proto::GoalActivityPhase::Working));
+                started
             };
             match admitted.message.kind {
                 PendingKind::Ordinary | PendingKind::Skill => {
@@ -540,6 +533,12 @@ impl EngineService {
         // the creating one, or sent after a failed materialization, still
         // resolves through the intent and can never fall back to the main
         // checkout. Materialization happens at drain time.
+        if let Some(spec) = &request.worktree {
+            // Goal creation journals the first Run with its intent in the
+            // same queue record. Absorb it here on both admission paths,
+            // including recovery before materialization ever ran.
+            self.absorb_worktree_intent(&chat, spec)?;
+        }
         let intent = self.worktree_intent(chat_id);
         let worktree_chat = intent.is_some();
         let mut preparation_failure: Option<String> = None;
@@ -876,7 +875,7 @@ impl EngineService {
         // Edits are ordinary messages now — skill mentions in the new text
         // resolve at admission like any send (ADR-skill-invocation-is-an-inline-mention). A legacy Skill-part
         // entry edits the same way; its replacement is the typed text.
-        let (request, attended) = {
+        let request = {
             let chats = self.runtime.chats.read().unwrap_or_else(|e| e.into_inner());
             let row = chats
                 .iter()
@@ -890,7 +889,7 @@ impl EngineService {
                 .cwd
                 .clone()
                 .ok_or_else(|| RpcError::Failed("chat has no working directory".into()))?;
-            let request = RunRequest {
+            RunRequest {
                 prompt: prompt.clone(),
                 provider: config.provider,
                 model: config.model,
@@ -901,30 +900,25 @@ impl EngineService {
                 auto_approve: false,
                 attachments: Vec::new(),
                 worktree: None,
-            };
-            let attended = {
-                let queue = chat.queue.lock().unwrap_or_else(|e| e.into_inner());
-                queue.paused()
-            };
-            (request, attended)
+            }
         };
 
         // Pause before cancelling so a pending item cannot be admitted while
         // the old Turn is unwinding. The execution mutex is released only
         // after queue settlement and History repair have completed.
-        {
+        let attended = {
             let mut queue = chat.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.is_first_goal_run(message_id) {
+                return Err(RpcError::Failed(
+                    "stop the goal and submit a new /goal to change its first message".into(),
+                ));
+            }
+            let attended = queue.paused();
             queue.pause(true)?;
             queue.mark_stopped()?;
-        }
-        if let Some(cancel) = chat
-            .cancel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            cancel.cancel();
-        }
+            chat.cancel_turn();
+            attended
+        };
         let _execution = chat.execution.lock().await;
 
         // The pause parks ordinary sends, but an attended send admitted
@@ -938,10 +932,12 @@ impl EngineService {
                 .rev()
                 .find(|(_, entry)| entry.role == MessageRole::User)
             else {
+                drop(transcript);
                 self.resume_after_edit_failure(&chat, attended);
                 return Err(RpcError::Failed("chat has no user message to edit".into()));
             };
             if latest_index != target_index || latest.id != message_id {
+                drop(transcript);
                 self.resume_after_edit_failure(&chat, attended);
                 return Err(RpcError::Failed(
                     "only the latest user message can be edited".into(),
@@ -1429,6 +1425,7 @@ impl EngineService {
         chat.publish();
         queue.finish_rewind_apply();
         drop(queue);
+        crate::goal::refresh_projection(self, &chat);
         drop(hold);
         *staged_plan = None;
         RpcReply::value(&holt_proto::RewindReply {
@@ -1479,6 +1476,7 @@ impl EngineService {
             return Err(RpcError::BadParams("invalid chatId".into()));
         }
         let chat = self.runtime.chat(chat_id);
+        crate::goal::refresh_projection(self, &chat);
         let receiver = chat
             .queue
             .lock()
@@ -1750,6 +1748,30 @@ impl EngineService {
         Ok(RpcReply::Stream(Box::pin(stream)))
     }
 
+    /// Wake the provider backoff whose notice the click answered, named by
+    /// `retryId`. A chat-scoped wake could not tell that click from one
+    /// drawn for the backoff before it: the sleep it was drawn for ends,
+    /// the next failure arms a new one, and the click on its way woke that
+    /// one. An unloaded chat, a backoff that already ended, or one not yet
+    /// armed is a benign false reply — the request is either already
+    /// starting or was never the click's to wake.
+    pub(super) fn retry_turn_now(&self, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        let chat_id = required_string(&params, "chatId")?;
+        if !crate::store::id_is_path_safe(chat_id) {
+            return Err(RpcError::BadParams("invalid chatId".into()));
+        }
+        let retry_id = params
+            .get("retryId")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| RpcError::BadParams("retryId is required".into()))?;
+        let accepted = self
+            .runtime
+            .loaded_chat(chat_id)
+            .filter(|chat| !chat.is_removed())
+            .is_some_and(|chat| chat.retry_now(retry_id));
+        RpcReply::value(&serde_json::json!({ "accepted": accepted }))
+    }
+
     pub(super) fn continue_message_queue(
         &self,
         params: serde_json::Value,
@@ -1806,21 +1828,17 @@ impl EngineService {
             return Err(RpcError::BadParams("invalid chatId".into()));
         }
         let chat = self.runtime.chat(chat_id);
-        let snapshot = {
+        let (snapshot, paused_goal) = {
             let mut queue = chat.queue.lock().unwrap_or_else(|e| e.into_inner());
             if chat.is_removed() {
                 return Err(RpcError::Failed("chat was deleted".into()));
             }
-            let was_goal_continuation = queue.is_goal_continuation(message_id);
-            queue.delete(message_id)?;
-            let snapshot = queue.snapshot();
-            drop(queue);
-            if was_goal_continuation {
-                // Deleting the loop's next step is a stop request (ADR-goal-mode-verified-loop-at-turn-settle).
-                crate::goal::pause_for_deleted_continuation(self, &chat);
-            }
-            snapshot
+            let paused_goal = queue.delete(message_id)?;
+            (queue.snapshot(), paused_goal)
         };
+        if paused_goal {
+            crate::goal::after_goal_work_deleted(self, &chat);
+        }
         RpcReply::value(&snapshot)
     }
 }

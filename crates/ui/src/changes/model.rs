@@ -1352,6 +1352,8 @@ rename to new_name.rs
             additions: 0,
             deletions: 0,
             truncated: false,
+            branch: None,
+            head_sha: None,
             checksum: format!("sum-{}", patch.len()),
             updated_at: Utc::now(),
         }

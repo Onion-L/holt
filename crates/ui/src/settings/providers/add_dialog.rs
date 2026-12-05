@@ -30,232 +30,353 @@ pub(super) fn new_provider_fields() -> [(&'static str, Cow<'static, str>); 5] {
     ]
 }
 
-/// The page's top action row: the manual Add Provider button next to the
-/// global reset ghost button, all pushed right by a spacer; the reset opens
-/// the confirm dialog.
-pub(super) fn top_action_row(theme: &Theme, cx: &mut Context<ProvidersPage>) -> AnyElement {
-    let danger = theme.danger;
-    let danger_muted = theme.danger_muted;
-    let hover_theme = theme.clone();
-    div()
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .pb(px(6.0))
-        .child(div().flex_1())
-        .child(
-            action_button(theme)
-                .id("open-add-provider")
-                .debug_selector(|| "open-add-provider".into())
-                .hover(move |style| widgets::ghost_hover(&hover_theme, style))
-                .on_click(cx.listener(|page, _, _, cx| page.open_add_dialog(cx)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            crate::icons::icon(crate::icons::PLUS)
-                                .size(px(13.0))
-                                .text_color(theme.text_muted),
-                        )
-                        .child(t!(
-                            "settings_providers_usage.providers.add_dialog.add_provider"
-                        )),
-                ),
-        )
-        .child(
-            widgets::ghost_action(theme)
-                .id("reset-all-providers")
-                .debug_selector(|| "reset-all-providers".into())
-                .hover(move |style| style.bg(danger.opacity(0.10)).text_color(danger_muted))
-                .on_click(cx.listener(|page, _, _, cx| {
-                    page.confirm_reset_all = true;
-                    cx.notify();
-                }))
-                .child(t!(
-                    "settings_providers_usage.providers.add_dialog.reset_all_providers"
-                )),
-        )
-        .into_any_element()
-}
-
-/// The Add Provider dialog (design-v2): the manual form. Rendered through
-/// `popover::modal` from the page.
+/// The Add Provider dialog: a grouped definition form with a separate
+/// action bar. Rendered through `popover::modal` from the page.
 pub(super) fn add_provider_dialog(
     page: &mut ProvidersPage,
     theme: &Theme,
     cx: &mut Context<ProvidersPage>,
 ) -> AnyElement {
     popover::dialog_card(theme)
-        .on_mouse_down_out(cx.listener(|page, _, _, cx| page.close_add_dialog(cx)))
-        .w(px(560.0))
-        .gap(px(14.0))
+        .id("add-provider-card")
+        .debug_selector(|| "add-provider-card".into())
+        .on_mouse_down_out(cx.listener(|page, _, _, cx| {
+            if page.add_api_menu.get().is_some() {
+                page.close_add_api_menu(cx);
+            } else {
+                page.close_add_dialog(cx);
+            }
+        }))
+        .on_key_down(cx.listener(|page, event: &gpui::KeyDownEvent, _, cx| {
+            if event.keystroke.key == "escape" {
+                if page.add_api_menu.get().is_some() {
+                    page.close_add_api_menu(cx);
+                } else {
+                    page.close_add_dialog(cx);
+                }
+                cx.stop_propagation();
+            }
+        }))
+        .w(px(620.0))
+        .p(px(0.0))
+        .gap(px(0.0))
         .child(
             div()
+                .px(px(24.0))
+                .pt(px(24.0))
+                .pb(px(20.0))
                 .flex()
-                .items_center()
-                .child(popover::dialog_title(
-                    theme,
-                    &t!("settings_providers_usage.providers.add_dialog.add_provider"),
-                ))
-                .child(div().flex_1())
+                .flex_col()
+                .gap(px(6.0))
                 .child(
-                    widgets::ghost_action(theme)
-                        .id("add-provider-close")
-                        .debug_selector(|| "add-provider-close".into())
-                        .hover(move |style| widgets::ghost_hover(theme, style))
-                        .on_click(cx.listener(|page, _, _, cx| page.close_add_dialog(cx)))
-                        .child(
-                            crate::icons::icon(crate::icons::CLOSE)
-                                .size(px(13.0))
-                                .text_color(theme.text_muted),
-                        ),
+                    popover::dialog_title(
+                        theme,
+                        &t!("settings_providers_usage.providers.add_dialog.add_provider"),
+                    )
+                    .debug_selector(|| "add-provider-title".into()),
+                )
+                .child(
+                    popover::dialog_body(
+                        theme,
+                        t!("settings_providers_usage.providers.add_dialog.description"),
+                    )
+                    .debug_selector(|| "add-provider-description".into()),
                 ),
         )
-        .child(manual_tab(
-            page.new_provider_error.clone(),
-            &page.new_provider_inputs,
-            page.new_provider_logo.as_deref(),
-            theme,
-            cx,
-        ))
+        .child(
+            div()
+                .px(px(24.0))
+                .pb(px(24.0))
+                .flex()
+                .flex_col()
+                .child(manual_tab(page, theme, cx)),
+        )
+        .child(
+            div()
+                .id("add-provider-actions")
+                .debug_selector(|| "add-provider-actions".into())
+                .border_t_1()
+                .border_color(theme.border)
+                .px(px(24.0))
+                .pt(px(16.0))
+                .pb(px(20.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(10.0))
+                .child(
+                    popover::btn_ghost(
+                        theme,
+                        &t!("settings_providers_usage.providers.cancel"),
+                        "cancel-custom-provider",
+                    )
+                    .id("cancel-custom-provider")
+                    .debug_selector(|| "cancel-custom-provider".into())
+                    .h(px(38.0))
+                    .px(px(16.0))
+                    .py(px(0.0))
+                    .flex()
+                    .items_center()
+                    .on_click(cx.listener(|page, _, _, cx| page.close_add_dialog(cx))),
+                )
+                .child(
+                    popover::btn_primary(
+                        theme,
+                        &t!("settings_providers_usage.providers.add_dialog.save_provider"),
+                    )
+                    .id("save-custom-provider")
+                    .debug_selector(|| "save-custom-provider".into())
+                    .h(px(38.0))
+                    .px(px(16.0))
+                    .py(px(0.0))
+                    .flex()
+                    .items_center()
+                    .on_click(cx.listener(|page, _, _, cx| page.save_custom_provider(cx))),
+                ),
+        )
         .into_any_element()
 }
 
-/// The custom-provider definition form (moved from the old page-bottom
-/// section).
-pub(super) fn manual_tab(
-    error: Option<String>,
-    inputs: &HashMap<&'static str, Entity<ComposerInput>>,
-    logo: Option<&std::path::Path>,
+/// The Add Provider dialog's API-dialect dropdown. The engine's registered
+/// dialects are a closed set, so the field is a picker rather than free text.
+pub(super) fn add_api_dropdown(
+    page: &ProvidersPage,
     theme: &Theme,
     cx: &mut Context<ProvidersPage>,
 ) -> AnyElement {
-    let logo_name = logo.map(|path| {
+    let selected = page
+        .new_provider_inputs
+        .get("defaultApi")
+        .map(|input| input.read(cx).text().to_string())
+        .unwrap_or_default();
+    let showing_placeholder = selected.is_empty();
+    let selected_label = if showing_placeholder {
+        t!("settings_providers_usage.providers.add_dialog.placeholder_default_api").into_owned()
+    } else {
+        selected
+    };
+    let rows: Vec<AnyElement> = page
+        .api_dialects
+        .ready()
+        .map(|dialects| {
+            dialects
+                .iter()
+                .map(|dialect| {
+                    let picked = dialect.clone();
+                    let selector = format!("add-provider-api-option-{dialect}");
+                    popover::menu_row(
+                        theme,
+                        *dialect == selected_label,
+                        format!("add-provider-api-row-{dialect}"),
+                    )
+                    .id(SharedString::from(format!("add-provider-api-{dialect}")))
+                    .debug_selector(move || selector.clone())
+                    .on_click(
+                        cx.listener(move |page, _, _, cx| page.pick_add_api(picked.clone(), cx)),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme.font_mono.clone())
+                            .text_size(crate::typography::ui_rems(widgets::ROW_TITLE_SIZE))
+                            .child(SharedString::from(dialect.clone())),
+                    )
+                    .into_any_element()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let menu = popover::popover_card(theme)
+        .w(px(300.0))
+        .occlude()
+        .on_mouse_down_out(cx.listener(|page, _, _, cx| page.close_add_api_menu(cx)))
+        .children(rows)
+        .into_any_element();
+    div()
+        .id("add-provider-api-dropdown")
+        .debug_selector(|| "add-provider-api-dropdown".into())
+        .relative()
+        .h(px(36.0))
+        .px(px(12.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .rounded(px(Theme::CONTROL_RADIUS))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.input_glass_bg())
+        .cursor_pointer()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|page, _, _, _| page.add_api_menu.note_trigger_press()),
+        )
+        .on_click(cx.listener(|page, _, _, cx| page.toggle_add_api_menu(cx)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(theme.font_mono.clone())
+                .text_size(crate::typography::ui_rems(crate::composer::INPUT_TEXT_SIZE))
+                .text_color(if showing_placeholder {
+                    theme.text_faint
+                } else {
+                    theme.text
+                })
+                .child(SharedString::from(selected_label)),
+        )
+        .child(
+            crate::icons::icon(crate::icons::ALT_ARROW_DOWN)
+                .size(px(12.0))
+                .flex_none()
+                .text_color(theme.text_muted),
+        )
+        .when_some(page.add_api_menu.get(), |trigger, _| {
+            trigger.child(popover::anchored_menu_below_end_with_priority(
+                "add-provider-api-menu",
+                menu,
+                page.add_api_menu.closing_since(),
+                popover::ABOVE_MODAL_PRIORITY,
+            ))
+        })
+        .into_any_element()
+}
+
+/// The custom-provider definition form.
+pub(super) fn manual_tab(
+    page: &ProvidersPage,
+    theme: &Theme,
+    cx: &mut Context<ProvidersPage>,
+) -> AnyElement {
+    let inputs = &page.new_provider_inputs;
+    let logo_name = page.new_provider_logo.as_deref().map(|path| {
         SharedString::from(
             path.file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         )
     });
-    let logo_row = div()
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .child(widgets::field_label(
-            theme,
-            t!("settings_providers_usage.providers.add_dialog.logo_optional"),
-        ))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    action_button(theme)
-                        .flex_none()
-                        .id("choose-new-provider-logo")
-                        .hover(move |style| widgets::ghost_hover(theme, style))
-                        .on_click(cx.listener(|page, _, _, cx| page.pick_new_provider_logo(cx)))
-                        .child(t!(
-                            "settings_providers_usage.providers.add_dialog.choose_image"
-                        )),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(crate::typography::ui_rems(11.0))
-                        .text_color(theme.text_muted)
-                        .child(logo_name.clone().unwrap_or_else(|| {
-                            t!("settings_providers_usage.providers.add_dialog.logo_hint").into()
-                        })),
-                )
-                .children(logo_name.map(|_| {
-                    widgets::ghost_action(theme)
-                        .flex_none()
-                        .id("clear-new-provider-logo")
-                        .hover(move |style| widgets::ghost_hover(theme, style))
-                        .on_click(cx.listener(|page, _, _, cx| {
-                            page.new_provider_logo = None;
-                            cx.notify();
-                        }))
-                        .child(t!("settings_providers_usage.providers.add_dialog.clear"))
-                })),
-        );
-    let field = |key: &'static str, label: Cow<'static, str>| {
-        div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(widgets::field_label(theme, label))
-            .children(inputs.get(key).map(|input| {
-                bordered_input(theme, input.clone())
-                    .w_full()
-                    .into_any_element()
-            }))
+    let api_dropdown = add_api_dropdown(page, theme, cx);
+    let input_control = |key: &'static str| {
+        let input = inputs
+            .get(key)
+            .unwrap_or_else(|| panic!("the {key} field exists"))
+            .clone();
+        bordered_input(theme, input).w_full().into_any_element()
     };
-    div()
+    let row = |key: &'static str, label: Cow<'static, str>, control: AnyElement, first: bool| {
+        grouped_form_row(theme, first)
+            .child(
+                widgets::field_label(theme, label)
+                    .debug_selector(move || format!("new-provider-{key}-label"))
+                    .w(px(138.0))
+                    .flex_none(),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("new-provider-{key}-control"))
+                    .flex_1()
+                    .min_w_0()
+                    .child(control),
+            )
+    };
+    let logo_control = div()
+        .w_full()
         .flex()
-        .flex_col()
-        .gap(px(8.0))
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
         .child(
-            div()
-                .flex()
-                .gap(px(8.0))
-                .child(field(
-                    "id",
-                    t!("settings_providers_usage.providers.add_dialog.field_provider_id"),
-                ))
-                .child(field(
-                    "name",
-                    t!("settings_providers_usage.providers.add_dialog.field_display_name"),
+            action_button(theme)
+                .flex_none()
+                .id("choose-new-provider-logo")
+                .debug_selector(|| "choose-new-provider-logo".into())
+                .hover(move |style| widgets::ghost_hover(theme, style))
+                .on_click(cx.listener(|page, _, _, cx| page.pick_new_provider_logo(cx)))
+                .child(t!(
+                    "settings_providers_usage.providers.add_dialog.choose_image"
                 )),
         )
-        .child(field(
-            "baseUrl",
-            t!("settings_providers_usage.providers.add_dialog.field_base_url"),
-        ))
-        .child(field(
-            "defaultApi",
-            t!("settings_providers_usage.providers.add_dialog.field_default_api"),
-        ))
-        .child(field(
-            "apiKey",
-            t!("settings_providers_usage.providers.add_dialog.field_api_key"),
-        ))
-        .child(logo_row)
-        .children(error.map(|message| {
-            div()
-                .text_size(crate::typography::ui_rems(11.0))
-                .text_color(theme.danger_muted.opacity(0.9))
-                .child(SharedString::from(message))
-        }))
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    action_button(theme)
-                        .id("save-custom-provider")
-                        .hover(|style| style.bg(crate::theme::ink(0.04)))
-                        .on_click(cx.listener(move |page, _, _, cx| page.save_custom_provider(cx)))
-                        .child(t!(
-                            "settings_providers_usage.providers.add_dialog.save_provider"
-                        )),
-                )
-                .child(
-                    widgets::ghost_action(theme)
-                        .id("cancel-custom-provider")
-                        .hover(move |style| widgets::ghost_hover(theme, style))
-                        .on_click(cx.listener(move |page, _, _, cx| page.close_add_dialog(cx)))
-                        .child(t!("settings_providers_usage.providers.cancel")),
-                ),
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(crate::typography::ui_rems(widgets::ROW_DESCRIPTION_SIZE))
+                .text_color(theme.text_muted)
+                .child(logo_name.clone().unwrap_or_else(|| {
+                    t!("settings_providers_usage.providers.add_dialog.logo_hint").into()
+                })),
+        )
+        .children(logo_name.map(|_| {
+            widgets::ghost_action(theme)
+                .flex_none()
+                .id("clear-new-provider-logo")
+                .debug_selector(|| "clear-new-provider-logo".into())
+                .hover(move |style| widgets::ghost_hover(theme, style))
+                .on_click(cx.listener(|page, _, _, cx| {
+                    page.new_provider_logo = None;
+                    cx.notify();
+                }))
+                .child(t!("settings_providers_usage.providers.add_dialog.clear"))
+        }))
+        .into_any_element();
+    let group = div()
+        .id("add-provider-details")
+        .debug_selector(|| "add-provider-details".into())
+        .w_full()
+        .flex()
+        .flex_col()
+        .rounded(px(Theme::PANEL_RADIUS))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.surface_card)
+        .overflow_hidden()
+        .child(row(
+            "id",
+            t!("settings_providers_usage.providers.add_dialog.field_provider_id"),
+            input_control("id"),
+            true,
+        ))
+        .child(row(
+            "name",
+            t!("settings_providers_usage.providers.add_dialog.field_display_name"),
+            input_control("name"),
+            false,
+        ))
+        .child(row(
+            "baseUrl",
+            t!("settings_providers_usage.providers.add_dialog.field_base_url"),
+            input_control("baseUrl"),
+            false,
+        ))
+        .child(row(
+            "defaultApi",
+            t!("settings_providers_usage.providers.add_dialog.field_default_api"),
+            api_dropdown,
+            false,
+        ))
+        .child(row(
+            "apiKey",
+            t!("settings_providers_usage.providers.add_dialog.field_api_key"),
+            input_control("apiKey"),
+            false,
+        ))
+        .child(row(
+            "logo",
+            t!("settings_providers_usage.providers.add_dialog.logo_optional"),
+            logo_control,
+            false,
+        ));
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(group)
+        .children(
+            page.new_provider_error
+                .clone()
+                .map(|message| widgets::error_strip(theme, message)),
         )
         .into_any_element()
 }
@@ -304,14 +425,22 @@ impl ProvidersPage {
             let secret = key == "apiKey";
             self.new_provider_inputs.entry(key).or_insert_with(|| {
                 cx.new(|cx| {
-                    if secret {
+                    let mut input = if secret {
                         ComposerInput::new_secret(placeholder, cx)
                     } else {
                         ComposerInput::new(placeholder, cx)
+                    };
+                    if key == "defaultApi" {
+                        input.set_text(
+                            t!("settings_providers_usage.providers.add_dialog.placeholder_default_api"),
+                            cx,
+                        );
                     }
+                    input
                 })
             });
         }
+        self.load_api_dialects(cx);
         cx.notify();
     }
 
@@ -319,6 +448,32 @@ impl ProvidersPage {
         self.add_dialog = false;
         self.new_provider_error = None;
         self.new_provider_logo = None;
+        self.add_api_menu = Popup::default();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_add_api_menu(&mut self, cx: &mut Context<Self>) {
+        if self.add_api_menu.take_press_was_open() || self.add_api_menu.is_open() {
+            self.close_add_api_menu(cx);
+        } else {
+            self.add_api_menu.open(());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_add_api_menu(&mut self, cx: &mut Context<Self>) {
+        if self.add_api_menu.begin_close() {
+            popover::reap_popup(cx, |page: &mut ProvidersPage| &mut page.add_api_menu);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn pick_add_api(&mut self, dialect: String, cx: &mut Context<Self>) {
+        if let Some(input) = self.new_provider_inputs.get("defaultApi") {
+            input.update(cx, |input, cx| input.set_text(dialect, cx));
+        }
+        self.new_provider_error = None;
+        self.close_add_api_menu(cx);
         cx.notify();
     }
 
@@ -339,9 +494,10 @@ impl ProvidersPage {
         };
         let base_url = field(self, "baseUrl", cx);
         let default_api = field(self, "defaultApi", cx);
-        // The optional key: non-empty rides the same credential path as
-        // every other key entry right after the definition; empty means
-        // "leave any stored key untouched" — never a clearing write.
+        // The optional key: non-empty rides the definition as one write —
+        // the engine stores it with the definition, and a key that will not
+        // write takes a moved endpoint back with it. Empty means "leave any
+        // stored key untouched" — never a clearing write.
         let api_key = field(self, "apiKey", cx);
         let logo = self.new_provider_logo.clone();
         if let Some(problem) = new_provider_problem(&id, &base_url, &default_api) {
@@ -350,32 +506,19 @@ impl ProvidersPage {
             return;
         }
         self.task = Some(cx.spawn(async move |this, cx| {
+            let mut definition = serde_json::json!({
+                "id": id,
+                "name": name,
+                "baseUrl": base_url,
+                "defaultApi": default_api,
+            });
+            if !api_key.is_empty() {
+                definition["key"] = serde_json::Value::String(api_key);
+            }
             let result = engine
                 .client()
-                .call(
-                    methods::SAVE_CUSTOM_PROVIDER,
-                    serde_json::json!({
-                        "id": id,
-                        "name": name,
-                        "baseUrl": base_url,
-                        "defaultApi": default_api,
-                    }),
-                )
+                .call(methods::SAVE_CUSTOM_PROVIDER, definition)
                 .await;
-            let key_result = match (&result, api_key.is_empty()) {
-                // The definition landed and a key was typed: write it
-                // through the credential path before closing.
-                (Ok(_), false) => Some(
-                    engine
-                        .client()
-                        .call(
-                            methods::SAVE_PROVIDER_KEY,
-                            serde_json::json!({ "providerId": id, "key": api_key }),
-                        )
-                        .await,
-                ),
-                _ => None,
-            };
             let logo_result = match (&result, logo) {
                 (Ok(_), Some(path)) => Some(match read_logo_file(&path) {
                     Ok(bytes) => upload_logo_bytes(engine.client(), &id, &bytes).await,
@@ -387,18 +530,23 @@ impl ProvidersPage {
                 match result {
                     Ok(_) => {
                         page.close_add_dialog(cx);
-                        for input in page.new_provider_inputs.values() {
-                            input.update(cx, |input, cx| input.set_text("", cx));
+                        for (key, input) in &page.new_provider_inputs {
+                            let value = if *key == "defaultApi" {
+                                t!("settings_providers_usage.providers.add_dialog.placeholder_default_api")
+                                    .into_owned()
+                            } else {
+                                String::new()
+                            };
+                            input.update(cx, |input, cx| input.set_text(value, cx));
                         }
                         crate::pickers::bump_provider_catalog(cx);
-                        page.load(cx);
-                        // The definition is saved and the dialog closed; a
-                        // failed key write is a storage fault, not a form
-                        // error — surface it at the window top for a retry.
-                        if let Some(Err(error)) = key_result {
-                            page.fail(error.to_string(), cx);
-                        }
-                        if let Some(Err(error)) = logo_result {
+                        // The definition and its key saved together and the
+                        // dialog closed; a failed logo upload is a storage
+                        // fault, not a form error — surface it at the window
+                        // top for a retry. A clean save reports success to the
+                        // shell.
+                        let mut failed = false;
+                        if let Some(Err(error)) = &logo_result {
                             page.fail(
                                 t!(
                                     "settings_providers_usage.providers.logo_not_saved",
@@ -406,10 +554,24 @@ impl ProvidersPage {
                                 ),
                                 cx,
                             );
+                            failed = true;
+                        }
+                        if !failed {
+                            cx.emit(ProvidersPageEvent::Saved(
+                                t!("settings_providers_usage.providers.save_success")
+                                    .into_owned()
+                                    .into(),
+                            ));
                         }
                     }
+                    // Nothing of the pair is left mixed: a refused
+                    // definition wrote nothing, and a key that would not
+                    // write took its endpoint change back with it — only a
+                    // provider new to the store keeps its keyless definition.
                     Err(error) => page.new_provider_error = Some(error.to_string()),
                 }
+                // The list reads the store as it stands either way.
+                page.load(cx);
                 cx.notify();
             })
             .ok();
@@ -454,8 +616,12 @@ impl ProvidersPage {
                 match result {
                     Ok(_) => {
                         page.close_panel_forms();
-                        page.expanded = None;
-                        page.begin_collapse(org_id, cx);
+                        // The removed provider must not keep the pane: the
+                        // reload that follows re-selects the first connected
+                        // row when nothing is selected.
+                        if page.selected.as_deref() == Some(org_id.as_str()) {
+                            page.selected = None;
+                        }
                         crate::pickers::bump_provider_catalog(cx);
                         page.load(cx);
                     }
@@ -490,7 +656,133 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn the_add_dialog_uses_the_grouped_form_layout(cx: &mut gpui::TestAppContext) {
+        let mut harness = providers_harness(cx);
+        harness
+            .visual
+            .update(|_window, cx| cx.set_reduce_motion(true));
+        harness.click("open-add-provider");
+
+        let card = harness.visual.debug_bounds("add-provider-card").unwrap();
+        assert!((f32::from(card.size.width) - 620.0).abs() < 0.01);
+
+        let first = harness
+            .visual
+            .debug_bounds("new-provider-id-control")
+            .unwrap();
+        for selector in [
+            "new-provider-name-control",
+            "new-provider-baseUrl-control",
+            "new-provider-defaultApi-control",
+            "new-provider-apiKey-control",
+            "new-provider-logo-control",
+        ] {
+            let bounds = harness.visual.debug_bounds(selector).unwrap();
+            assert!((f32::from(bounds.left()) - f32::from(first.left())).abs() < 0.01);
+            assert!((f32::from(bounds.size.width) - f32::from(first.size.width)).abs() < 0.01);
+        }
+        let label = harness
+            .visual
+            .debug_bounds("new-provider-id-label")
+            .unwrap();
+        assert!(label.right() <= first.left());
+
+        let cancel = harness
+            .visual
+            .debug_bounds("cancel-custom-provider")
+            .unwrap();
+        let save = harness.visual.debug_bounds("save-custom-provider").unwrap();
+        assert!(cancel.right() <= save.left());
+        assert!((f32::from(cancel.top()) - f32::from(save.top())).abs() < 0.01);
+        assert!(save.right() <= card.right());
+    }
+
+    #[gpui::test]
+    fn the_add_dialog_type_scale_tracks_the_window_rem_size(cx: &mut gpui::TestAppContext) {
+        let mut harness = providers_harness(cx);
+        harness
+            .visual
+            .update(|window, _| window.set_rem_size(px(16.0)));
+        harness.pump();
+        harness.click("open-add-provider");
+
+        let title = harness.visual.debug_bounds("add-provider-title").unwrap();
+        let label = harness
+            .visual
+            .debug_bounds("new-provider-id-label")
+            .unwrap();
+        let ratio = f32::from(title.size.height) / f32::from(label.size.height);
+        assert!(
+            ratio < 1.35,
+            "dialog title stays within the settings type scale"
+        );
+
+        harness.visual.update(|window, cx| {
+            window.set_rem_size(px(20.0));
+            cx.refresh_windows();
+        });
+        harness.pump();
+        let zoomed_title = harness.visual.debug_bounds("add-provider-title").unwrap();
+        let zoomed_label = harness
+            .visual
+            .debug_bounds("new-provider-id-label")
+            .unwrap();
+        assert!(zoomed_title.size.height > title.size.height);
+        assert!(zoomed_label.size.height > label.size.height);
+        let zoomed_ratio =
+            f32::from(zoomed_title.size.height) / f32::from(zoomed_label.size.height);
+        assert!((ratio - zoomed_ratio).abs() < 0.08);
+    }
+
+    #[gpui::test]
+    fn the_add_dialog_picks_the_api_dialect_from_a_dropdown(cx: &mut gpui::TestAppContext) {
+        let mut harness = providers_harness(cx);
+        harness
+            .visual
+            .update(|_window, cx| cx.set_reduce_motion(true));
+        harness.click("open-add-provider");
+
+        let selected = harness.page.update(&mut *harness.visual, |page, cx| {
+            page.new_provider_inputs
+                .get("defaultApi")
+                .map(|input| input.read(cx).text().to_string())
+        });
+        assert_eq!(selected.as_deref(), Some("openai-completions"));
+
+        harness.click("add-provider-api-dropdown");
+        harness.click("add-provider-api-option-anthropic-messages");
+        let selected = harness.page.update(&mut *harness.visual, |page, cx| {
+            page.new_provider_inputs
+                .get("defaultApi")
+                .map(|input| input.read(cx).text().to_string())
+        });
+        assert_eq!(selected.as_deref(), Some("anthropic-messages"));
+
+        harness.page.update(&mut *harness.visual, |page, cx| {
+            for (field, text) in [
+                ("id", "acme-labs"),
+                ("name", "Acme Labs"),
+                ("baseUrl", "https://acme.example/v1"),
+            ] {
+                page.new_provider_inputs
+                    .get(field)
+                    .unwrap_or_else(|| panic!("the {field} field exists"))
+                    .clone()
+                    .update(cx, |input, cx| input.set_text(text, cx));
+            }
+        });
+        harness.click("save-custom-provider");
+        harness.pump();
+
+        let saves = harness.engine.custom_saves.lock().unwrap().clone();
+        assert_eq!(saves.len(), 1, "one SaveCustomProvider");
+        assert_eq!(saves[0]["defaultApi"], "anthropic-messages");
+    }
+
     /// Fills the manual form and saves. Returns the fake's recorded calls.
+    /// The id is no catalog row's: the engine refuses a definition under a
+    /// builtin id, and so does the fake.
     fn fill_and_save_manual(
         harness: &mut ProvidersHarness<'_>,
         key: &str,
@@ -508,7 +800,7 @@ mod tests {
         harness.page.update(&mut *harness.visual, |page, cx| {
             page.new_provider_logo = logo;
             for (field, text) in [
-                ("id", "acme"),
+                ("id", "acme-labs"),
                 ("name", "Acme Labs"),
                 ("baseUrl", "https://acme.example/v1"),
                 ("defaultApi", "openai-completions"),
@@ -528,28 +820,29 @@ mod tests {
     }
 
     /// The manual form's optional key field (issue 03): a non-empty value
-    /// rides the same credential path as every other key entry — the
-    /// provider save and the key save land together, no model involved.
+    /// rides the definition as one write — the provider and its key land
+    /// in a single call, no second key write and no model involved.
     #[gpui::test]
     fn the_manual_tab_key_field_writes_the_credential_path(cx: &mut gpui::TestAppContext) {
         let mut harness = providers_harness(cx);
         let saves = fill_and_save_manual(&mut harness, "sk-manual-secret");
         assert_eq!(saves.len(), 1, "the provider definition saved");
-        let keys = harness.engine.saved_keys.lock().unwrap().clone();
+        assert_eq!(saves[0]["id"], "acme-labs");
         assert_eq!(
-            keys.len(),
-            1,
-            "the typed key went through SaveProviderKey: {keys:?}"
+            saves[0]["key"], "sk-manual-secret",
+            "the typed key rides the definition"
         );
-        assert_eq!(keys[0]["providerId"], "acme");
-        assert_eq!(keys[0]["key"], "sk-manual-secret");
+        assert!(
+            harness.engine.saved_keys.lock().unwrap().is_empty(),
+            "one write for the pair: no separate key call"
+        );
         assert_eq!(
             harness
                 .engine
                 .keys
                 .lock()
                 .unwrap()
-                .get("acme")
+                .get("acme-labs")
                 .map(String::as_str),
             Some("sk-manual-secret"),
             "the store holds the key the reveal path reads"
@@ -559,22 +852,36 @@ mod tests {
             .update(&mut *harness.visual, |page, _| page.add_dialog);
         assert!(!open, "the dialog closed on success");
 
-        // The panel behind the dialog shows the stored state: expanding
-        // acme's panel fills its masked key input through the reveal path.
+        // The Configure dialog on the saved provider shows the stored
+        // state: opening it fills its masked key input through the reveal
+        // path.
         harness
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
-        harness.click("provider-row-0");
+        add_custom_row(
+            &harness.engine,
+            "acme-labs",
+            "Acme Labs",
+            "https://acme.example/v1",
+            true,
+        );
+        harness
+            .page
+            .update(&mut *harness.visual, |page, cx| page.load(cx));
+        harness.pump();
+        harness.page.update(&mut *harness.visual, |page, cx| {
+            page.focus_provider("acme-labs".into(), cx)
+        });
         harness.pump();
         let stored = harness.page.update(&mut *harness.visual, |page, cx| {
             page.inputs
-                .get("acme")
+                .get("acme-labs")
                 .map(|input| input.read(cx).text().to_string())
         });
         assert_eq!(
             stored.as_deref(),
             Some("sk-manual-secret"),
-            "the panel's masked input carries the stored key"
+            "the dialog's masked input carries the stored key"
         );
     }
 
@@ -588,9 +895,13 @@ mod tests {
             .keys
             .lock()
             .unwrap()
-            .insert("acme".to_string(), "sk-original".to_string());
+            .insert("acme-labs".to_string(), "sk-original".to_string());
         let saves = fill_and_save_manual(&mut harness, "");
         assert_eq!(saves.len(), 1, "the definition still saves");
+        assert!(
+            saves[0].get("key").is_none(),
+            "an empty field carries no key at all: {saves:?}"
+        );
         assert!(
             harness.engine.saved_keys.lock().unwrap().is_empty(),
             "an empty field makes no key call"
@@ -601,7 +912,7 @@ mod tests {
                 .keys
                 .lock()
                 .unwrap()
-                .get("acme")
+                .get("acme-labs")
                 .map(String::as_str),
             Some("sk-original"),
             "the stored key survived the re-save"
@@ -620,7 +931,7 @@ mod tests {
         let calls = harness.engine.logo_calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 1, "one logo upload: {calls:?}");
         assert_eq!(calls[0].0, methods::SET_PROVIDER_LOGO);
-        assert_eq!(calls[0].1["providerId"], "acme");
+        assert_eq!(calls[0].1["providerId"], "acme-labs");
         let data = calls[0].1["data"].as_str().unwrap();
         assert_eq!(
             base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data).unwrap(),

@@ -216,7 +216,7 @@ pub struct Composer {
     _input_events: Subscription,
 }
 
-/// A send whose QueueCommand reply never arrived or failed: the frozen
+/// A send whose reply never arrived or failed: the frozen
 /// payload for the retry, with the managed image references it carries —
 /// tracked structurally (never by scanning draft or payload text) so a
 /// staged image outlives its chip until the retry resolves.
@@ -225,7 +225,8 @@ pub(crate) struct FailedSubmission {
     /// The composer text at send time — the retry fires when the draft
     /// still matches it verbatim.
     pub(crate) text: String,
-    /// The frozen QueueCommand params, retried verbatim.
+    /// The original send method and parameters, retried verbatim.
+    pub(crate) method: &'static str,
     pub(crate) params: serde_json::Value,
     /// The managed image references riding the payload; the release gate
     /// in `staging` holds their files until the retry resolves.
@@ -499,6 +500,20 @@ impl Composer {
         self.sending
     }
 
+    /// Test-only draft access: the shell tests assert that view actions
+    /// (opening the working-tree diff from Chat Controls) leave the Composer
+    /// draft byte-identical. The `input` entity is private — these two
+    /// helpers are the whole production-facing surface of that check.
+    #[cfg(test)]
+    pub(crate) fn test_draft(&self, cx: &App) -> String {
+        self.input.read(cx).text().to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_draft(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.set_text(text, cx));
+    }
+
     /// Return a rewound message's text to its per-chat composer draft after
     /// the rewind applied: the body lands in the input (or its inactive-chat
     /// stash) and either attachment trailer returns as staged chips. Never
@@ -720,7 +735,8 @@ impl Composer {
         if self.wizard.is_none() && self.approval_bar.is_none() {
             let idle = match crate::goal::loop_phase(self.state.read(cx)) {
                 Some(
-                    crate::goal::LoopPhase::Working
+                    crate::goal::LoopPhase::Starting
+                    | crate::goal::LoopPhase::Working
                     | crate::goal::LoopPhase::Checking
                     | crate::goal::LoopPhase::Queued,
                 ) => t!("composer_input.placeholder.goal"),
@@ -901,6 +917,7 @@ impl Render for Composer {
         };
         // Centered composer column (holt `mx-auto w-full max-w-3xl`).
         let container = div()
+            .debug_selector(|| "composer-column".into())
             .w_full()
             .max_w(px(COMPOSER_MAX_WIDTH))
             .mx_auto()
@@ -963,7 +980,7 @@ impl Render for Composer {
                         .px(px(12.0))
                         .py(px(8.0))
                         .text_size(crate::typography::ui_rems(12.0))
-                        .line_height(px(16.0))
+                        .line_height(crate::typography::ui_rems(16.0))
                         .text_color(text_c)
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1033,8 +1050,8 @@ impl Render for Composer {
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
+                        .text_size(crate::typography::ui_rems(11.0))
+                        .line_height(crate::typography::ui_rems(14.0))
                         .text_color(theme.text_faint)
                         .child(div().size(px(5.0)).rounded_full().bg(dot))
                         .child(div().min_w_0().truncate().child(notice)),
@@ -1069,8 +1086,8 @@ impl Render for Composer {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
+                            .text_size(crate::typography::ui_rems(11.0))
+                            .line_height(crate::typography::ui_rems(14.0))
                             .text_color(theme.text_faint)
                             // The model case's whole row opens the model
                             // menu; the provider case's button deep-links.
@@ -1347,7 +1364,7 @@ impl Render for Composer {
                         ),
                 )
         };
-        // New sessions: the TARGET row (device + project chips) sits ABOVE
+        // New sessions: the TARGET row (project + branch chips) sits ABOVE
         // the pill, left-aligned like the checkout toolbar below it (user
         // request — moved off the canvas). Existing sessions name their
         // target in the titlebar instead.
@@ -1380,7 +1397,7 @@ impl Render for Composer {
                 div()
                     .px(px(16.0))
                     .py(px(6.0))
-                    .text_size(px(12.0))
+                    .text_size(crate::typography::ui_rems(12.0))
                     .text_color(theme.text_muted)
                     .child(text)
             }))

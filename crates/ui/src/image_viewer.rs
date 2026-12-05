@@ -344,8 +344,15 @@ impl ImageViewer {
         id: &'static str,
         tooltip: Cow<'static, str>,
         child: impl IntoElement,
+        theme: &Theme,
     ) -> gpui::Stateful<gpui::Div> {
         let aria = tooltip.clone();
+        // Hover must stay an opaque plate: `element_hover` is a translucent
+        // wash, and chained onto an opaque `.bg` it *replaces* the plate in
+        // GPUI and lets the scrim bleed through. `surface_raised_hover` is no
+        // help — the runtime resolves it equal to the resting plate — so the
+        // wash is flattened over the plate instead.
+        let hover_bg = crate::theme::flatten(theme.element_hover, theme.surface_raised);
         div()
             .id(id)
             .debug_selector(|| id.to_string())
@@ -359,10 +366,10 @@ impl ImageViewer {
             .items_center()
             .justify_center()
             .rounded_full()
-            .text_size(px(12.0))
-            .text_color(gpui::rgb(0xd4d4d4))
-            .bg(gpui::rgb(0x303030))
-            .hover(|el| el.bg(gpui::rgb(0x444444)))
+            .text_size(crate::typography::ui_rems(12.0))
+            .text_color(theme.text)
+            .bg(theme.surface_raised)
+            .hover(move |el| el.bg(hover_bg))
             .cursor_pointer()
             .tooltip(move |_, cx| {
                 cx.new(|_| crate::popover::TextTooltip(tooltip.clone().into()))
@@ -371,12 +378,17 @@ impl ImageViewer {
             .child(child)
     }
 
-    fn render_toolbar(&self, viewport: Size<Pixels>, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_toolbar(
+        &self,
+        viewport: Size<Pixels>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let zoom_label = format!("{:.0}%", self.scale(viewport) * 100.0);
         let glyph = |name| {
             crate::icons::icon(name)
                 .size(px(18.0))
-                .text_color(gpui::rgb(0xd4d4d4))
+                .text_color(theme.text)
         };
         div()
             .absolute()
@@ -393,7 +405,10 @@ impl ImageViewer {
                             "viewer-download",
                             t!("pickers_dialogs.image_viewer.download_original"),
                             glyph(crate::icons::DOWNLOAD_MINIMALISTIC),
+                            theme,
                         )
+                        .border_1()
+                        .border_color(theme.border)
                         .when(self.downloading, |el| el.opacity(0.5))
                         .on_click(cx.listener(|this, _, window, cx| this.download(window, cx))),
                     )
@@ -402,7 +417,10 @@ impl ImageViewer {
                             "viewer-close",
                             t!("pickers_dialogs.image_viewer.close"),
                             glyph(crate::icons::CLOSE),
+                            theme,
                         )
+                        .border_1()
+                        .border_color(theme.border)
                         .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     ),
             )
@@ -412,7 +430,10 @@ impl ImageViewer {
                         "viewer-prev",
                         t!("pickers_dialogs.image_viewer.previous"),
                         glyph(crate::icons::ALT_ARROW_LEFT),
+                        theme,
                     )
+                    .border_1()
+                    .border_color(theme.border)
                     .absolute()
                     .left(px(16.0))
                     .top(viewport.height / 2.0 - px(18.0))
@@ -424,7 +445,10 @@ impl ImageViewer {
                         "viewer-next",
                         t!("pickers_dialogs.image_viewer.next"),
                         glyph(crate::icons::ALT_ARROW_RIGHT),
+                        theme,
                     )
+                    .border_1()
+                    .border_color(theme.border)
                     .absolute()
                     .right(px(16.0))
                     .top(viewport.height / 2.0 - px(18.0))
@@ -450,12 +474,15 @@ impl ImageViewer {
                             .items_center()
                             .p(px(4.0))
                             .rounded_full()
-                            .bg(gpui::rgb(0x242424))
+                            .bg(theme.surface_overlay)
+                            .border_1()
+                            .border_color(theme.border)
                             .child(
                                 Self::toolbar_button(
                                     "viewer-zoom-out",
                                     t!("pickers_dialogs.image_viewer.zoom_out"),
                                     glyph(crate::icons::WINDOW_MINIMIZE),
+                                    theme,
                                 )
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
@@ -468,8 +495,12 @@ impl ImageViewer {
                                     "viewer-100",
                                     t!("pickers_dialogs.image_viewer.actual_size"),
                                     zoom_label,
+                                    theme,
                                 )
-                                .w(px(60.0))
+                                .w_auto()
+                                .min_w(crate::typography::ui_rems(60.0))
+                                .px(px(8.0))
+                                .whitespace_nowrap()
                                 .bg(gpui::transparent_black())
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
@@ -482,6 +513,7 @@ impl ImageViewer {
                                     "viewer-zoom-in",
                                     t!("pickers_dialogs.image_viewer.zoom_in"),
                                     glyph(crate::icons::PLUS),
+                                    theme,
                                 )
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
@@ -614,25 +646,16 @@ impl Render for ImageViewer {
                     .child(
                         div()
                             .max_w(px(480.0))
-                            .text_size(px(13.0))
+                            .text_size(crate::typography::ui_rems(13.0))
                             .text_color(theme.text_muted)
                             .text_center()
                             .child(cause.clone()),
                     )
                     .child(
-                        div()
-                            .id("viewer-retry")
+                        crate::settings::widgets::state_action_button("viewer-retry", &theme)
                             .role(gpui::Role::Button)
                             .aria_label(t!("pickers_dialogs.image_viewer.retry_preview"))
                             .focusable()
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(crate::theme::ink(0.08))
-                            .text_size(px(12.0))
-                            .text_color(theme.text)
-                            .cursor_pointer()
-                            .hover(|el| el.bg(crate::theme::ink(0.14)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.retry(cx);
@@ -706,7 +729,7 @@ impl Render for ImageViewer {
                         }
                     }))
                     .child(surface)
-                    .child(self.render_toolbar(viewport, cx)),
+                    .child(self.render_toolbar(viewport, &theme, cx)),
             ),
         )
         .priority(3)

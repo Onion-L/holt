@@ -523,6 +523,7 @@ mod tests {
         let with_failed = HashMap::from([(
             "chat-1".to_string(),
             FailedSubmission {
+                method: holt_rpc::methods::QUEUE_COMMAND,
                 text: "look at this".into(),
                 params: serde_json::json!({}),
                 managed_refs: vec![reference(&image)],
@@ -534,6 +535,7 @@ mod tests {
         let other = HashMap::from([(
             "chat-1".to_string(),
             FailedSubmission {
+                method: holt_rpc::methods::QUEUE_COMMAND,
                 text: String::new(),
                 params: serde_json::json!({}),
                 managed_refs: vec![reference(&PathBuf::from("/holt/images/other.png"))],

@@ -8,6 +8,12 @@
 //! - The terminal tab glyphs (`terminal`, `plus`, `close`) and the stop square
 //!   are ports of the hand-drawn inline SVGs in holt's `terminal-panel.tsx` /
 //!   `composer-actions.tsx`.
+//! - The file-type icons under `icons/file/` are the **Material Icon Theme**
+//!   by Material Extensions (PKief), MIT — the license text sits beside the
+//!   assets, `assets/icons/file/LICENSE-MATERIAL-ICON-THEME.txt`. They are
+//!   full-colour, so they render through `img` (at their 16px intrinsic size)
+//!   rather than the tinted `svg` path; `crate::file_icons` picks one for a
+//!   path.
 //!
 //! Icons render via [`icon`]: `icon(icons::PAPERCLIP).size(px(16.)).text_color(…)`.
 
@@ -271,6 +277,7 @@ icon_assets![
     // Hand-drawn info glyph in the Solar Linear style (like the terminal/
     // plus/return ports) — the embedded set has no info-circle.
     (INFO_CIRCLE, "info-circle"),
+    (DANGER_CIRCLE, "danger-circle"),
     (DANGER_TRIANGLE, "danger-triangle"),
     (CHAT_ROUND_LINE, "chat-round-line"),
     // Inbox tray — the titlebar nav menu's Chat manager row.
@@ -321,6 +328,62 @@ icon_assets![
     (LOCK_OPEN, "lock-open"),
     // Global navigation rail glyphs.
     (NAVIGATION_CHART, "navigation-chart"),
+    // File-type icons (crate::file_icons): Material Icon Theme, MIT. Full-
+    // colour, so they render through `img`, not the tinted `svg` path.
+    (FILE_AUDIO, "file/audio"),
+    (FILE_BUN, "file/bun"),
+    (FILE_C, "file/c"),
+    (FILE_CMAKE, "file/cmake"),
+    (FILE_CPP, "file/cpp"),
+    (FILE_CSS, "file/css"),
+    (FILE_DART, "file/dart"),
+    (FILE_DATABASE, "file/database"),
+    (FILE_DEFAULT, "file/default"),
+    (FILE_DOCKER, "file/docker"),
+    (FILE_EDITORCONFIG, "file/editorconfig"),
+    (FILE_ELIXIR, "file/elixir"),
+    (FILE_FONT, "file/font"),
+    (FILE_GIT, "file/git"),
+    (FILE_GO, "file/go"),
+    (FILE_GRAPHQL, "file/graphql"),
+    (FILE_HASKELL, "file/haskell"),
+    (FILE_HTML, "file/html"),
+    (FILE_IMAGE, "file/image"),
+    (FILE_JAVA, "file/java"),
+    (FILE_JAVASCRIPT, "file/javascript"),
+    (FILE_JSON, "file/json"),
+    (FILE_KOTLIN, "file/kotlin"),
+    (FILE_LESS, "file/less"),
+    (FILE_LICENSE, "file/license"),
+    (FILE_LOCK, "file/lock"),
+    (FILE_LUA, "file/lua"),
+    (FILE_MAKEFILE, "file/makefile"),
+    (FILE_MARKDOWN, "file/markdown"),
+    (FILE_MARKDOWN_MDX, "file/markdown-mdx"),
+    (FILE_NIX, "file/nix"),
+    (FILE_PACKAGE_JSON, "file/package-json"),
+    (FILE_PDF, "file/pdf"),
+    (FILE_PHP, "file/php"),
+    (FILE_PNPM, "file/pnpm"),
+    (FILE_POWERSHELL, "file/powershell"),
+    (FILE_PYTHON, "file/python"),
+    (FILE_REACT, "file/react"),
+    (FILE_REACT_TS, "file/react-ts"),
+    (FILE_RUBY, "file/ruby"),
+    (FILE_RUST, "file/rust"),
+    (FILE_SASS, "file/sass"),
+    (FILE_SVELTE, "file/svelte"),
+    (FILE_SVG, "file/svg"),
+    (FILE_SWIFT, "file/swift"),
+    (FILE_TOML, "file/toml"),
+    (FILE_TYPESCRIPT, "file/typescript"),
+    (FILE_VIDEO, "file/video"),
+    (FILE_VUE, "file/vue"),
+    (FILE_XML, "file/xml"),
+    (FILE_YAML, "file/yaml"),
+    (FILE_YARN, "file/yarn"),
+    (FILE_ZIG, "file/zig"),
+    (FILE_ZIP, "file/zip"),
 ];
 
 /// An icon element for an embedded asset path. Size and colour are set by the

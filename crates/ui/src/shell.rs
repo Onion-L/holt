@@ -49,8 +49,8 @@ use crate::settings::shortcuts::{ShortcutsEvent, ShortcutsPage};
 use crate::settings::{
     self, CHAT_PANEL_MIN, FILE_TREE_DEFAULT, FILE_TREE_MIN, JUMP_SLOTS, KeymapConfig,
     RIGHT_PANE_DEFAULT, RIGHT_PANE_MIN, SIDEBAR_DEFAULT, SIDEBAR_MAX, SIDEBAR_MIN, SavePolicy,
-    ShortcutId, SidebarSort, TERMINAL_DEFAULT_HEIGHT, UiSettings, badge_combo, jump_hints_visible,
-    platform_combo,
+    ShortcutId, SidebarOrganization, SidebarSort, TERMINAL_DEFAULT_HEIGHT, UiSettings, badge_combo,
+    jump_hints_visible, platform_combo,
 };
 use crate::state::{AppState, EngineBootConfig, GatePhase, Indicator, format_time_ago};
 use crate::terminal::panel::{TerminalPanel, ToggleTerminal, clamp_terminal_height};
@@ -58,6 +58,7 @@ use crate::theme::Theme;
 use crate::transcript::{self, Transcript, TranscriptEvent};
 
 mod about;
+mod chat_controls;
 mod chat_list;
 mod chat_menu;
 mod external_apps;
@@ -67,10 +68,9 @@ mod notices;
 mod panes;
 mod right_pane;
 mod spaces;
-mod state_card;
 mod tabs;
 mod titlebar;
-mod todo_capsule;
+mod todo_list;
 mod update;
 
 pub use chat_list::*;
@@ -102,9 +102,7 @@ actions!(
         PrevSession,
         ArchiveSession,
         OpenChatManager,
-        /// ⌘⇧R — Scheduled reached without the titlebar menu, which the
-        /// collapsed/narrow sidebar hides (the menu only mounts while the
-        /// seam affords it).
+        /// ⌘⇧R — Scheduled reached without the sidebar's "..." menu.
         OpenScheduled
     ]
 );
@@ -114,16 +112,6 @@ actions!(
 const SHELL_INSET: f32 = 0.0;
 /// Corner radius of the app's rounded frame.
 const APP_RADIUS: f32 = 12.0;
-
-/// Random index into `loaders::MARK_SHAPES` — time-seeded, display-only (no
-/// crypto need). Re-rolled per new-chat canvas visit.
-fn random_mark_index() -> usize {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as usize)
-        .unwrap_or(0)
-        % loaders::MARK_SHAPES.len()
-}
 
 /// Open the session at `slot` (zero-based) of the sidebar's active list. One
 /// action carrying the slot, rather than nine near-identical action types.
@@ -256,19 +244,17 @@ pub enum SettingsSection {
     Shortcuts,
     Skills,
     Mcp,
-    Usage,
     Archived,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 8] = [
+    pub const ALL: [SettingsSection; 7] = [
         SettingsSection::General,
         SettingsSection::Providers,
         SettingsSection::Appearance,
         SettingsSection::Shortcuts,
         SettingsSection::Skills,
         SettingsSection::Mcp,
-        SettingsSection::Usage,
         SettingsSection::Archived,
     ];
 
@@ -284,7 +270,6 @@ impl SettingsSection {
             SettingsSection::Shortcuts => "shortcuts",
             SettingsSection::Skills => "skills",
             SettingsSection::Mcp => "mcp",
-            SettingsSection::Usage => "usage",
             SettingsSection::Archived => "archived",
         }
     }
@@ -299,7 +284,6 @@ impl SettingsSection {
             SettingsSection::Shortcuts => t!("shell_chrome.settings_section.shortcuts"),
             SettingsSection::Skills => t!("shell_chrome.settings_section.skills"),
             SettingsSection::Mcp => t!("shell_chrome.settings_section.mcp"),
-            SettingsSection::Usage => t!("shell_chrome.settings_section.usage"),
             SettingsSection::General => t!("shell_chrome.settings_section.general"),
             SettingsSection::Archived => t!("shell_chrome.settings_section.archived"),
         }
@@ -311,6 +295,8 @@ impl SettingsSection {
 pub enum Route {
     Chat,
     Settings(SettingsSection),
+    /// The usage page (aggregate token usage over time).
+    Usage,
     /// The Chat manager page (glossary) — global batch session operations.
     ChatManager,
     /// The Scheduled page (glossary: Routine).
@@ -347,22 +333,37 @@ pub struct Shell {
     /// paint-time canvas each frame, read the NEXT frame for the transcript's
     /// bottom clearance and the jump pill's anchor.
     bottom_stack: std::rc::Rc<std::cell::Cell<f32>>,
-    /// The state card's collapse/expand morph: the outgoing form's measured
-    /// outer size at the toggle instant; the box tweens toward the current
-    /// form's live measured size. `None` in the steady state.
-    state_card_morph: Option<state_card::StateCardMorph>,
-    /// The state card's goal form's measured outer size (w, h) — canvas-fed each
-    /// frame, read with the usual one-frame lag (the bottom_stack idiom).
-    state_card_size: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
-    /// The todo capsule's (issue #47, replaced surface): same mechanics as
-    /// the state card's, one surface below it.
-    todo_capsule_morph: Option<state_card::StateCardMorph>,
-    todo_capsule_size: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
-    /// The capsule's expand toggle and the manually dismissed card id —
-    /// both view chrome (the list itself lives in the transcript): in-memory,
-    /// per app session.
-    todo_capsule_expanded: bool,
-    todo_capsule_dismissed: Option<String>,
+    /// Chat Controls' internal scroll position and the TodoCard whose long
+    /// list is explicitly expanded. Neither is business state; only the
+    /// panel open preference is persisted in UiSettings.
+    chat_controls_scroll: gpui::ScrollHandle,
+    chat_controls_todo_expanded: Option<String>,
+    /// The width the conversation content gives up to the Chat Controls panel
+    /// this frame, the tween that animates a visibility flip, and the
+    /// visibility that flip was last armed for (unset until a Chat view's
+    /// first frame, and again while no Chat view is on screen).
+    chat_controls_inset: f32,
+    chat_controls_inset_tween: Option<WidthTween>,
+    chat_controls_inset_visible: Option<bool>,
+    /// The `WatchCheckoutDiffs` frames behind Chat Controls' read-only
+    /// Changes summary, folded by the same [`crate::changes::apply_diff_frame`]
+    /// the Changes pane uses. Lives only while the panel is visible with a
+    /// git-detected chat selected; the fields below reset with it, so a
+    /// hidden panel leaves no stale summary and no live subscription.
+    chat_controls_changes: Vec<holt_proto::CheckoutDiff>,
+    /// The summary's live subscription. Dropped (cancelling the stream) the
+    /// moment the panel hides, the route leaves Chat, the selection clears,
+    /// or the chat's space is not git-detected.
+    chat_controls_watch: Option<Task<()>>,
+    /// Set when the stream's opening list frame (the snapshot) has been
+    /// processed: before it the summary is Loading, after it a missing
+    /// frame for this chat's checkout means Unwatched — never clean.
+    chat_controls_snapshot_seen: bool,
+    /// The subscription failed to start or ended mid-stream (retrying with
+    /// the sync.rs cadence while the panel stays visible). `Some` carries
+    /// the error detail; the banner composes the translation. A named
+    /// state — never a downgrade to clean.
+    chat_controls_watch_failed: Option<String>,
     /// Ephemeral collapsed project sections, keyed by organization + id.
     pub(super) sidebar_collapsed_groups: std::collections::HashSet<String>,
     /// In-flight disclosure tweens, shared by the project groups.
@@ -377,20 +378,16 @@ pub struct Shell {
     /// The window title this process last pushed to the platform — the
     /// render pass only crosses the FFI on a change.
     window_title: Option<String>,
-    /// Which `loaders::MARK_SHAPES` variant the new-chat canvas shows —
-    /// re-rolled at random each time a chat is selected, so the next visit
-    /// to the bare canvas gets a fresh shape.
-    new_chat_mark: usize,
     /// Lazy panes: no entity (and no RPC) until first opened.
     terminal: Option<Entity<TerminalPanel>>,
-    /// The titlebar's background-process popover (the icon next to the
-    /// terminal toggle). The process LIST stays a watch frame away —
-    /// [`AppState::background_processes`].
-    background_menu: popover::Popup<()>,
-    /// Armed workflow-stop confirmation from the popover (issue #77): the
-    /// run's call id between the first stop click and its lapse. Mirrors
-    /// the transcript row's own arm — stopping a run is irreversible.
-    workflow_stop_arm: Option<(String, std::time::Instant)>,
+    /// Armed workflow-stop confirmation from Chat Controls' Background
+    /// section (issue #77), between the first stop click and its lapse —
+    /// see [`chat_controls::WorkflowStopArm`] for what it is keyed on. A
+    /// chat switch clears it during render (no notify, the frame being built
+    /// already reflects it); the 2.5 s timer retires its own arm; a settled
+    /// run leaves the list, leaving the arm nothing to act on. Mirrors the
+    /// transcript row's own arm — stopping a run is irreversible.
+    workflow_stop_arm: Option<chat_controls::WorkflowStopArm>,
     /// Embedded terminal host for right-pane Terminal surfaces — a SEPARATE
     /// entity from the bottom drawer's (own PTYs, own grid geometry; one
     /// panel can only size one visible grid at a time).
@@ -401,12 +398,20 @@ pub struct Shell {
     right_plus: popover::Popup<()>,
     /// External workspace application picker in the session titlebar.
     external_app_menu: popover::Popup<ExternalApp>,
-    titlebar_menu: popover::Popup<titlebar::TitlebarMenu>,
+    nav_menu: popover::Popup<chat_list::NavMenu>,
     /// Applications detected on the host and offered by the picker.
     external_apps: Vec<ExternalApp>,
     /// Diff surfaces by id — each tab its own [`Changes`] viewer with its own
     /// scope/base pick and diff watch (multiple diff panels, user request).
     diffs: std::collections::HashMap<u64, Entity<Changes>>,
+    /// Chat Controls' canonical working-tree Diff tab per panel key. A
+    /// summary click re-aims and re-activates the registered tab instead of
+    /// stacking another; the `+` menu's fresh tabs and the History/Commit
+    /// pinned tabs never enter the registry, so they are never re-aimed.
+    /// Entries die with their tab (close_right_surface), and no checkout
+    /// identity is stored here — the entity re-resolves against the
+    /// selected chat itself.
+    worktree_diff_tabs: std::collections::HashMap<String, u64>,
     /// Event hookups for [`Self::diffs`] (History rows opening commit tabs).
     diff_subs: std::collections::HashMap<u64, Subscription>,
     diff_seq: u64,
@@ -502,12 +507,6 @@ pub struct Shell {
     chat_manager_sub: Option<Subscription>,
     scheduled_page: Option<Entity<ScheduledPage>>,
     scheduled_sub: Option<Subscription>,
-    /// Last action failure from the providers page, shown as the window-top
-    /// error alert until its 2s timer fires or the close button is pressed.
-    provider_error: Option<SharedString>,
-    /// The auto-dismiss timer. Replaced on every new error and dropped on
-    /// manual dismissal — dropping a `Task` cancels it, so no epoch guard.
-    provider_error_timer: Option<Task<()>>,
     shortcuts_sub: Option<Subscription>,
     /// Session-row context menu, including the Copy submenu.
     chat_menu: popover::Popup<ChatMenuState>,
@@ -543,8 +542,8 @@ pub struct Shell {
     add_space: Option<AddSpaceFlow>,
     /// The sidebar's space-filter dropdown.
     spaces_menu: popover::Popup<spaces::SpacesMenu>,
-    /// The sidebar's view-options dropdown (session sort order + which row
-    /// metadata each session shows).
+    /// The sidebar's view-options dropdown (project/timeline/attention grouping
+    /// and session sort order).
     sidebar_view_menu: popover::Popup<spaces::SidebarViewMenu>,
     /// Natural-tab-order focus target for the icon-only view-options button.
     sidebar_view_trigger_focus: gpui::FocusHandle,
@@ -577,6 +576,10 @@ pub struct Shell {
     resort_epoch: usize,
     /// In-flight session-row drag (sidebar manual reorder).
     sidebar_drag: Option<SidebarRowDragState>,
+    /// Each rendered session row's (chat id, content y, pinned, group key) —
+    /// the drag slot math reads it instead of assuming a flat list (rows now
+    /// live inside space groups whose chrome offsets the rows).
+    sidebar_drag_geometry: Option<chat_list::SidebarDragGeometry>,
     /// Delayed, row-anchored identity card for the hovered session.
     session_row_hover: SessionRowHover,
     /// Last observed `window.is_window_active()` — rising edge fires a
@@ -660,6 +663,7 @@ struct ShellSettingsFields {
     file_tree_width: f32,
     last_space_id: Option<String>,
     space_filter: Option<String>,
+    sidebar_organization: SidebarOrganization,
     sidebar_sort: SidebarSort,
     sidebar_order: Vec<String>,
     sidebar_show_pull_request: bool,
@@ -684,6 +688,7 @@ impl ShellSettingsFields {
             file_tree_width: settings.file_tree_width,
             last_space_id: settings.last_space_id.clone(),
             space_filter: settings.space_filter.clone(),
+            sidebar_organization: settings.sidebar_organization,
             sidebar_sort: settings.sidebar_sort,
             sidebar_order: settings.sidebar_order.clone(),
             sidebar_show_pull_request: settings.sidebar_show_pull_request,
@@ -707,6 +712,7 @@ impl ShellSettingsFields {
         current.file_tree_width = self.file_tree_width;
         current.last_space_id = self.last_space_id;
         current.space_filter = self.space_filter;
+        current.sidebar_organization = self.sidebar_organization;
         current.sidebar_sort = self.sidebar_sort;
         current.sidebar_order = self.sidebar_order;
         current.sidebar_show_pull_request = self.sidebar_show_pull_request;
@@ -800,8 +806,9 @@ impl Shell {
             Some("settings/appearance") => Route::Settings(SettingsSection::Appearance),
             Some("settings/shortcuts") => Route::Settings(SettingsSection::Shortcuts),
             Some("settings/skills") => Route::Settings(SettingsSection::Skills),
-            Some("settings/usage") => Route::Settings(SettingsSection::Usage),
             Some("settings/archived") => Route::Settings(SettingsSection::Archived),
+            // `usage` boots straight into the usage page.
+            Some("usage") | Some("settings/usage") => Route::Usage,
             // `chats` boots straight into the Chat manager page.
             Some("chats") => Route::ChatManager,
             Some("scheduled") => Route::Scheduled,
@@ -829,6 +836,7 @@ impl Shell {
         let nav = NavHistory::new(match route {
             Route::Chat => NavEntry::Chat(String::new()),
             Route::Settings(section) => NavEntry::Settings(section),
+            Route::Usage => NavEntry::Usage,
             Route::ChatManager => NavEntry::ChatManager,
             Route::Scheduled => NavEntry::Scheduled,
         });
@@ -839,27 +847,29 @@ impl Shell {
             // Seed with the compact composer stack's rough height so the
             // first frame's clearance isn't zero (the measure corrects it).
             bottom_stack: std::rc::Rc::new(std::cell::Cell::new(120.0)),
-            state_card_morph: None,
-            state_card_size: std::rc::Rc::new(std::cell::Cell::new((0.0, 0.0))),
-            todo_capsule_morph: None,
-            todo_capsule_size: std::rc::Rc::new(std::cell::Cell::new((0.0, 0.0))),
-            todo_capsule_expanded: false,
-            todo_capsule_dismissed: None,
+            chat_controls_scroll: gpui::ScrollHandle::new(),
+            chat_controls_todo_expanded: None,
+            chat_controls_inset: 0.0,
+            chat_controls_inset_tween: None,
+            chat_controls_inset_visible: None,
+            chat_controls_changes: Vec::new(),
+            chat_controls_watch: None,
+            chat_controls_snapshot_seen: false,
+            chat_controls_watch_failed: None,
             sidebar_collapsed_groups: std::collections::HashSet::new(),
             sidebar_disclosure_motion: std::collections::HashMap::new(),
             jump_hints: false,
             window_title: None,
-            new_chat_mark: random_mark_index(),
             terminal: None,
-            background_menu: popover::Popup::default(),
             workflow_stop_arm: None,
             right_terminal: None,
             context_usage: None,
             right_plus: popover::Popup::default(),
             external_app_menu: popover::Popup::default(),
-            titlebar_menu: popover::Popup::default(),
+            nav_menu: popover::Popup::default(),
             external_apps: available_external_apps(),
             diffs: std::collections::HashMap::new(),
+            worktree_diff_tabs: std::collections::HashMap::new(),
             diff_subs: std::collections::HashMap::new(),
             diff_seq: 0,
             git_panels: std::collections::HashMap::new(),
@@ -907,8 +917,6 @@ impl Shell {
             chat_manager_sub: None,
             scheduled_page: None,
             scheduled_sub: None,
-            provider_error: None,
-            provider_error_timer: None,
             shortcuts_sub: None,
             chat_menu: popover::Popup::default(),
             menu_bar: popover::Popup::default(),
@@ -942,6 +950,7 @@ impl Shell {
             sidebar_new_keys: std::collections::HashSet::new(),
             resort_epoch: 0,
             sidebar_drag: None,
+            sidebar_drag_geometry: None,
             session_row_hover: SessionRowHover::default(),
             was_window_active: false,
             debug_dialog,
@@ -1212,23 +1221,9 @@ impl Shell {
         cx.notify();
     }
 
-    /// Raise the top-center error alert and arm its 2s auto-dismiss. Each
-    /// new error replaces the timer, so a rapid error never inherits a
-    /// previous (shorter) deadline.
+    /// Report a providers-page failure through the shared toast stack.
     fn show_provider_error(&mut self, message: SharedString, cx: &mut Context<Self>) {
-        self.provider_error = Some(message);
-        self.provider_error_timer = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(2000))
-                .await;
-            this.update(cx, |this, cx| {
-                this.provider_error = None;
-                this.provider_error_timer = None;
-                cx.notify();
-            })
-            .ok();
-        }));
-        cx.notify();
+        self.push_holt_notice(HoltNoticeKind::Error, message, cx);
     }
 
     fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
@@ -1252,15 +1247,23 @@ impl Shell {
         if section == SettingsSection::General {
             self.general_page = None;
         }
-        // Same for Usage: the aggregate is re-queried on every entry, so a
-        // refresh elsewhere in the app shows up without a restart.
-        if section == SettingsSection::Usage {
-            self.usage_page = None;
-        }
         self.route = Route::Settings(section);
         self.nav.push(NavEntry::Settings(section));
         self.close_chat_menu(cx);
-        self.close_titlebar_menu(cx);
+        self.close_nav_menu(cx);
+        self.close_menu_bar(cx);
+        cx.notify();
+    }
+
+    /// Open the usage page (⌘-less: the sidebar's chart icon). Recreates the
+    /// page per visit — the aggregate is re-queried on every entry, so a
+    /// refresh elsewhere in the app shows up without a restart.
+    fn open_usage(&mut self, cx: &mut Context<Self>) {
+        self.usage_page = None;
+        self.route = Route::Usage;
+        self.nav.push(NavEntry::Usage);
+        self.close_chat_menu(cx);
+        self.close_nav_menu(cx);
         self.close_menu_bar(cx);
         cx.notify();
     }
@@ -1277,7 +1280,7 @@ impl Shell {
         self.nav.push(NavEntry::ChatManager);
         self.reveal_chat_manager(cx);
         self.close_chat_menu(cx);
-        self.close_titlebar_menu(cx);
+        self.close_nav_menu(cx);
         self.close_menu_bar(cx);
         cx.notify();
     }
@@ -1313,7 +1316,7 @@ impl Shell {
         self.nav.push(NavEntry::Scheduled);
         self.reveal_scheduled(cx);
         self.close_chat_menu(cx);
-        self.close_titlebar_menu(cx);
+        self.close_nav_menu(cx);
         self.close_menu_bar(cx);
         cx.notify();
     }
@@ -1374,6 +1377,13 @@ impl Shell {
             |this: &mut Shell, _, event: &ProvidersPageEvent, cx| match event {
                 ProvidersPageEvent::Error(message) => {
                     this.show_provider_error(message.clone(), cx);
+                }
+                ProvidersPageEvent::Saved(message) => {
+                    this.push_holt_notice(
+                        crate::shell::HoltNoticeKind::Success,
+                        message.clone(),
+                        cx,
+                    );
                 }
             },
         ));
@@ -1479,17 +1489,18 @@ impl Shell {
                     None => Empty.into_any_element(),
                 }
             }
-            SettingsSection::Usage => {
-                if self.usage_page.is_none() {
-                    let state = self.state.clone();
-                    self.usage_page =
-                        Some(cx.new(|cx| crate::settings::usage::UsagePage::new(state, cx)));
-                }
-                match &self.usage_page {
-                    Some(page) => page.clone().into_any_element(),
-                    None => Empty.into_any_element(),
-                }
-            }
+        }
+    }
+
+    /// The usage page, created on first use per visit.
+    fn usage_outlet(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.usage_page.is_none() {
+            let state = self.state.clone();
+            self.usage_page = Some(cx.new(|cx| crate::settings::usage::UsagePage::new(state, cx)));
+        }
+        match &self.usage_page {
+            Some(page) => page.clone().into_any_element(),
+            None => Empty.into_any_element(),
         }
     }
 
@@ -1955,97 +1966,30 @@ impl Shell {
             overlays.push(popover::modal("archive-chat-dialog", viewport, card));
         }
 
-        if let Some(error) = self.provider_error.clone() {
-            // Top-center alert: danger tint, 2s auto-dismiss (the timer is
-            // armed in `show_provider_error`), dedicated close button, and no
-            // scrim — the page stays live underneath.
-            let card = div()
-                .id("provider-error-alert")
-                .occlude()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .max_w(px(640.0))
-                .pl(px(14.0))
-                .pr(px(8.0))
-                .py(px(8.0))
-                .rounded(px(12.0))
-                .border_1()
-                .border_color(theme.danger.opacity(0.35))
-                .bg(theme.surface_dialog)
-                .shadow_lg()
-                .text_size(crate::typography::ui_rems(12.5))
-                .text_color(theme.danger_muted)
-                .child(
-                    icon(icons::DANGER_TRIANGLE)
-                        .size(px(15.0))
-                        .flex_none()
-                        .text_color(theme.danger),
-                )
-                // min_w(0) beats flex `min-width: auto` — gpui measures text
-                // min-content as the full unwrapped width, so without it a
-                // long unbreakable URL cannot shrink and overflows the chip.
-                .child(div().min_w(px(0.0)).overflow_hidden().child(error))
-                .child(
-                    div()
-                        .id("provider-error-dismiss")
-                        .flex_none()
-                        .cursor_pointer()
-                        .p(px(4.0))
-                        .rounded(px(6.0))
-                        .hover(|style| style.bg(crate::theme::ink(0.08)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.provider_error = None;
-                            this.provider_error_timer = None;
-                            cx.notify();
-                        }))
-                        .child(
-                            icon(icons::CLOSE)
-                                .size(px(12.0))
-                                .text_color(theme.text_muted),
-                        ),
-                )
-                .into_any_element();
-            overlays.push(popover::top_alert(
-                "provider-error-alert",
-                viewport,
-                Theme::flow_chrome_height(),
-                card,
-            ));
-        }
-
-        // The chat-state card (ADR-goal-mode-verified-loop-at-turn-settle's goal card, now also carrying the
-        // Plan/Provider Mode forms): the chat's live state pinned at the
-        // column's head, notices flowing beneath it. Chat route only — the
-        // card answers to the conversation on screen. An expanded (takeover)
-        // pane hides the transcript, and with it the card; a docked pane
-        // shifts the column's right inset so the card hugs the pane's seam
-        // instead of covering its tab strip. The stack starts BELOW the
-        // titlebar band:
-        // the bar's trailing controls (external-app picker, terminal, pane
-        // toggles) own the top TITLEBAR_HEIGHT px — a smaller pad put the
-        // card right over them.
-        let state_card = if matches!(self.route, Route::Chat) && !self.right_pane_expanded {
-            self.render_state_card(&theme, cx)
-        } else {
-            None
-        };
-        // The todo capsule (issue #47) rides the same top-right stack, under
-        // the state card: the chat's live task list as a pinned pill.
-        let todo_capsule = if matches!(self.route, Route::Chat) && !self.right_pane_expanded {
-            self.render_todo_capsule(&theme, cx)
-        } else {
-            None
-        };
-        if !self.holt_notices.is_empty() || state_card.is_some() || todo_capsule.is_some() {
+        // Chat Controls owns the selected Chat's live Mode / Goal / Todo
+        // panel. Its Titlebar icon is the only closed-state surface. A docked
+        // pane keeps the panel at its seam. Takeover and narrow layouts hide
+        // it temporarily without changing the saved open preference; the
+        // icon's active state follows the same visibility calculation. The
+        // stack stays below Titlebar controls; clicking outside never
+        // dismisses it.
+        let chat_controls = self.render_chat_controls(&theme, viewport, cx);
+        if !self.holt_notices.is_empty() || chat_controls.is_some() {
             // Top-right stacked holt notices. Newest at the bottom of the
-            // visual stack (matches the top alert above) so a fresh notice
-            // does not push existing ones off-screen; a single fixed slot
-            // means the column only grows downward and only ever needs one
-            // anchor. Each chip animates in independently on its own id.
+            // visual stack, so a fresh notice does not push existing ones
+            // off-screen; a single fixed slot means the column only grows
+            // downward and only ever needs one anchor. Each toast animates
+            // in independently on its own id.
             let pane_inset = if matches!(self.route, Route::Chat) && self.right_pane_open(cx) {
-                self.settings.right_pane_width
+                if self.right_pane_expanded {
+                    // The Chat column has no seam during takeover.
+                    0.0
+                } else {
+                    // Use the clamped live width, not the persisted drag
+                    // request, so narrow windows never push the panel into
+                    // the left sidebar.
+                    self.right_target(cx)
+                }
             } else {
                 0.0
             };
@@ -2059,12 +2003,9 @@ impl Shell {
                 // Window-anchored: the stack starts below the WHOLE chrome
                 // band, which is two rows tall on Windows.
                 .pt(px(Theme::window_chrome_height() + 8.0))
-                .pr(px(14.0 + pane_inset));
-            if let Some(card) = state_card {
-                stack = stack.child(card);
-            }
-            if let Some(capsule) = todo_capsule {
-                stack = stack.child(capsule);
+                .pr(px(chat_controls::PANEL_SIDE_MARGIN + pane_inset));
+            if let Some(controls) = chat_controls {
+                stack = stack.child(controls);
             }
             for notice in &self.holt_notices {
                 let id = notice.id;
@@ -2100,6 +2041,7 @@ impl Shell {
         // Pages never underlap: pad below the overlaid titlebar.
         let page_outlet: Option<AnyElement> = match self.route {
             Route::Settings(section) => Some(self.settings_outlet(section, cx)),
+            Route::Usage => Some(self.usage_outlet(cx)),
             Route::ChatManager => Some(self.chat_manager_page(cx).into_any_element()),
             Route::Scheduled => Some(self.scheduled_page(cx).into_any_element()),
             Route::Chat => None,
@@ -2125,121 +2067,103 @@ impl Shell {
             !state.transcript.is_empty()
         };
 
-        // Content outlet: selected chat → transcript; nothing selected → a
-        // bare canvas (the composer stack carries the affordances). The
-        // composer sits below (new-chat mode mints the chat id on first
-        // send). The Home space guarantees a working directory from the
-        // first boot, so there is no blocking onboarding step anymore —
-        // a first-project hint rides the canvas instead (ADR-home-space-for-project-less-chats).
+        // Content outlet: a selected chat shows its transcript. With nothing
+        // selected the canvas has no body of its own — the composer column
+        // itself is the page (centred, see the dock below). The Home space
+        // guarantees a working directory from the first boot, so there is no
+        // blocking onboarding step anymore — a first-project hint rides under
+        // the composer instead (ADR-home-space-for-project-less-chats).
         let outlet: AnyElement = if has_selection {
-            // Re-roll the new-chat mark while the canvas is hidden, so the
-            // next bare-canvas visit shows a fresh random shape.
-            self.new_chat_mark = random_mark_index();
             self.transcript.clone().into_any_element()
         } else {
-            // New-chat canvas: the holt mark (mona) over a prompt naming the
-            // selected project (user request). The project selectors live
-            // above the composer pill (composer.rs renders them via
-            // `render_target_selectors`).
-            let project = self
+            Empty.into_any_element()
+        };
+        // First-project hint: only while the Home space is the whole world —
+        // the canvas works without a project, the hint just keeps the folder
+        // onboarding one click away.
+        let show_hint = !has_selection
+            && !self.settings.home_hint_dismissed
+            && self.state.read(cx).spaces.len() == 1
+            && self
                 .state
                 .read(cx)
                 .selected_space_row()
-                .map(|space| space.display_name().to_string());
-            let prompt: SharedString = match project {
-                Some(name) => t!("shell_chrome.canvas.prompt_in_project", name = name).into(),
-                None => t!("shell_chrome.canvas.prompt").into(),
-            };
-            // First-project hint: only while the Home space is the whole
-            // world (ADR-home-space-for-project-less-chats) — the canvas works without a project, the
-            // hint just keeps the folder onboarding one click away.
-            let show_hint = !self.settings.home_hint_dismissed
-                && self.state.read(cx).spaces.len() == 1
-                && self
-                    .state
-                    .read(cx)
-                    .selected_space_row()
-                    .is_some_and(|space| space.id == holt_proto::HOME_SPACE_ID);
+                .is_some_and(|space| space.id == holt_proto::HOME_SPACE_ID);
+
+        let status = has_selection.then(|| self.render_status_strip(cx));
+        // The composer dock: reserved status strip (h-6, the WorkingIndicator
+        // — the composer below never shifts), the composer, and on the empty
+        // canvas the first-project hint. A paint-time canvas measures the dock
+        // for next frame's transcript clearance and jump-pill anchor.
+        let dock = {
+            let measured = self.bottom_stack.clone();
             div()
-                .size_full()
+                .flex_none()
+                .relative()
                 .flex()
                 .flex_col()
-                .items_center()
-                .justify_center()
-                .child(motion::fade_in(
-                    "new-chat-canvas",
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .child(loaders::holt_mark_loader(
-                            "new-chat-mark",
-                            theme,
-                            56.0,
-                            loaders::MARK_SHAPES[self.new_chat_mark],
-                            cx.entity_id(),
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .mt(px(16.0))
-                                .text_size(crate::typography::ui_rems(16.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.text)
-                                .child(prompt),
-                        )
-                        .when(show_hint, |canvas| {
-                            canvas.child(
-                                div()
-                                    .mt(px(20.0))
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        popover::btn_primary(
-                                            &theme_owned,
-                                            &t!("shell_chrome.canvas.add_project"),
-                                        )
-                                        .id("home-add-space")
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.open_add_space(cx);
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("home-add-space-dismiss")
-                                            .ml(px(10.0))
-                                            .text_size(crate::typography::ui_rems(12.0))
-                                            .text_color(theme.text_faint)
-                                            .hover(|style| style.text_color(theme.text_muted))
-                                            .child(t!("shell_chrome.canvas.dismiss"))
-                                            .on_click(cx.listener(|_, _, _, cx| {
-                                                crate::settings::update(
-                                                    crate::settings::SavePolicy::Immediate,
-                                                    cx,
-                                                    |current| {
-                                                        current.home_hint_dismissed = true;
-                                                    },
-                                                );
-                                                cx.notify();
-                                            })),
-                                    ),
+                .child(
+                    gpui::canvas(
+                        move |bounds, _, _| measured.set(f32::from(bounds.size.height)),
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .children(status)
+                .child(self.composer.clone())
+                .when(show_hint, |el| {
+                    el.child(
+                        div()
+                            .mx(px(Theme::SPACE_LG))
+                            .mb(px(Theme::SPACE_LG))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                popover::btn_primary(
+                                    &theme_owned,
+                                    &t!("shell_chrome.canvas.add_project"),
+                                )
+                                .id("home-add-space")
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.open_add_space(cx);
+                                    },
+                                )),
                             )
-                        }),
-                ))
-                .into_any_element()
+                            .child(
+                                div()
+                                    .id("home-add-space-dismiss")
+                                    .ml(px(10.0))
+                                    .text_size(crate::typography::ui_rems(12.0))
+                                    .text_color(theme.text_faint)
+                                    .hover(|style| style.text_color(theme.text_muted))
+                                    .child(t!("shell_chrome.canvas.dismiss"))
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        crate::settings::update(
+                                            crate::settings::SavePolicy::Immediate,
+                                            cx,
+                                            |current| {
+                                                current.home_hint_dismissed = true;
+                                            },
+                                        );
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                })
         };
-
-        let status = self.render_status_strip(cx);
         // File dropzone over the ENTIRE conversation column (transcript +
         // composer, not just the pill): dragging OS files anywhere across the
         // chat area shows the "Drop images to attach" veil; a drop stages the
         // files in the composer. GPUI derives the veil's visibility from the
         // active payload type: an internal drag such as a pane resize must
         // never be able to resurrect stale external-file hover state.
-        div()
+        let column = div()
             .id("chat-dropzone")
+            .debug_selector(|| "chat-dropzone".into())
             .relative()
             .flex_1()
             .min_w_0()
@@ -2255,56 +2179,56 @@ impl Shell {
                 &theme_owned,
                 chat_frosted,
                 cx,
-            ))
-            .child(
+            ));
+        // Chat Controls: while the panel shows, the content narrows by the
+        // panel's width at the column's right edge, so the transcript and the
+        // composer dock shift left instead of scrolling under the panel. The
+        // backdrop above and the drop veils below keep the whole column.
+        let content = div()
+            .debug_selector(|| "conversation-content".into())
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .mr(px(self.chat_controls_inset));
+        // A chat docks the composer under its transcript; the empty canvas
+        // centres the same dock in the column — the input IS the page. Equal
+        // flex spacers above and below keep the dock on the column's middle.
+        let content = if has_selection {
+            let stack_h = self.bottom_stack.get();
+            // An expanded workflow canvas is a spatial surface, not scrolling
+            // content: it meets the chrome unfaded.
+            let faded = !self.transcript.read(cx).workflow_expanded();
+            let underlay = div()
                 // Full-height underlay: the transcript viewport spans the
                 // whole column, scrolling UNDER the titlebar above and the
                 // composer stack below. Edge scrims melt the scrolled-under
                 // content into the chrome (the vendored fork's per-glyph
                 // EdgeFade is gone with gpui-kit). The jump pill floats
                 // outside the scrims, anchored above the measured stack.
-                {
-                    // The dock sits below this entire row; only the composer
-                    // and status strip overlap the transcript viewport.
-                    let stack_h = self.bottom_stack.get();
-                    // An expanded workflow canvas is a spatial surface, not
-                    // scrolling content: it meets the chrome unfaded.
-                    let faded = !self.transcript.read(cx).workflow_expanded();
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .child(div().size_full().child(outlet))
-                        .when(faded, |el| {
-                            el.children(crate::chat_backdrop::edge_scrims(&theme_owned, stack_h))
-                        })
-                        .children(self.render_jump_to_bottom(stack_h, cx))
-                },
-            )
-            // The glass chrome stack, floating over the transcript's bottom:
-            // reserved status strip (h-6, the WorkingIndicator — the composer
-            // below never shifts) and composer. A paint-time
-            // canvas measures the stack for next frame's transcript clearance
-            // and jump-pill anchor. The flex_1 spacer has no id/listeners, so
-            // pointer + wheel events over it fall through to the list below.
-            .child(div().flex_1().min_h_0())
-            .child({
-                let measured = self.bottom_stack.clone();
-                div()
-                    .flex_none()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        gpui::canvas(
-                            move |bounds, _, _| measured.set(f32::from(bounds.size.height)),
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-                    .child(status)
-                    .child(self.composer.clone())
-            })
+                .absolute()
+                .inset_0()
+                .child(div().size_full().child(outlet))
+                .when(faded, |el| {
+                    el.children(crate::chat_backdrop::edge_scrims(&theme_owned, stack_h))
+                })
+                .children(self.render_jump_to_bottom(stack_h, cx));
+            content
+                .child(underlay)
+                // The flex_1 spacer has no id/listeners, so pointer + wheel
+                // events over it fall through to the list below.
+                .child(div().flex_1().min_h_0())
+                .child(dock)
+        } else {
+            content
+                .child(div().flex_1())
+                .child(dock)
+                .child(div().flex_1())
+        };
+        column
+            .child(content)
             .child(
                 div()
                     .invisible()
@@ -2542,9 +2466,9 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Working indicator strip: gradient spinner + rotating flavour word (7s,
-    /// seeded per chat) + elapsed, staleness-gated via [`Indicator`]; falls back
-    /// to a "Sending…" bridge and then the engine mode line.
+    /// Status strip above the composer: shows the "Sending…" bridge while a
+    /// send is in flight, and otherwise reserves its height so the composer
+    /// never shifts.
     fn render_status_strip(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).clone();
         let now = Utc::now();
@@ -2553,6 +2477,7 @@ impl Shell {
         // Aligned with the composer column: centered, same max width, small
         // inner gutter (holt's `mx-auto h-6 max-w-3xl px-2`).
         let strip = div()
+            .debug_selector(|| "status-strip".into())
             .h(px(Theme::STATUS_STRIP_HEIGHT))
             .flex_none()
             .w_full()
@@ -2568,36 +2493,15 @@ impl Shell {
             return strip.into_any_element();
         };
         let indicator = state.indicator_for(&chat_id, now);
-        // Timer base: the freshest of the session row's turn start and the
-        // in-flight send. During the send→ack window the row (if any) still
-        // carries the PREVIOUS turn's start, and using it opened the timer at
-        // the old turn's elapsed instead of 0:00.
-        let started = state
-            .session_for(&chat_id)
-            .and_then(|s| s.started_at)
-            .into_iter()
-            .chain(state.pending_send_started(&chat_id, now))
-            .max();
-        let elapsed_secs = started
-            .map(|t| now.signed_duration_since(t).num_seconds().max(0))
-            .unwrap_or(0);
         let sending = self.composer.read(cx).is_sending();
 
-        // Unused here since the Working loader moved into the transcript
-        // (its trailer computes its own elapsed).
-        let _ = elapsed_secs;
         match indicator {
-            // The working loader lives in the TRANSCRIPT now, under the
-            // streaming reply (user request) — the strip stays empty (its
+            // Working, awaiting-input, and errored states live in the
+            // transcript and sidebar status — the strip stays empty (its
             // reserved height still steadies the composer).
-            Indicator::Working => strip.into_any_element(),
-            // No label: the QuestionPanel right below IS the awaiting-input
-            // surface — a strip caption above it was redundant (user request).
-            Indicator::AwaitingInput => strip.into_any_element(),
-            Indicator::Errored => strip
-                .text_color(theme.danger)
-                .child(t!("shell_chrome.status_strip.run_failed"))
-                .into_any_element(),
+            Indicator::Working | Indicator::AwaitingInput | Indicator::Errored => {
+                strip.into_any_element()
+            }
             Indicator::None if sending => strip
                 .child(loaders::gradient_spinner(
                     "sending-indicator",
@@ -2608,6 +2512,7 @@ impl Shell {
                 ))
                 .child(
                     div()
+                        .debug_selector(|| "status-strip-sending".into())
                         .text_size(crate::typography::ui_rems(12.0))
                         .text_color(theme.text_muted)
                         .child(t!("shell_chrome.status_strip.sending")),
@@ -2685,11 +2590,10 @@ impl Render for Shell {
             Route::Settings(_) => {
                 format!("{} — holt", t!("sidebar_spaces.sidebar.settings")).into()
             }
-            Route::Scheduled => {
-                format!("{} — holt", t!("shell_chrome.titlebar.nav_scheduled")).into()
-            }
+            Route::Usage => format!("{} — holt", t!("shell_chrome.settings_section.usage")).into(),
+            Route::Scheduled => format!("{} — holt", t!("shell_chrome.nav_menu.scheduled")).into(),
             Route::ChatManager => {
-                format!("{} — holt", t!("shell_chrome.titlebar.nav_chat_manager")).into()
+                format!("{} — holt", t!("shell_chrome.nav_menu.chat_manager")).into()
             }
         };
         if self.window_title.as_deref() != Some(title.as_ref()) {
@@ -2771,7 +2675,9 @@ impl Render for Shell {
                     // reads None (the render hook below re-lands focus when the
                     // route returns to Chat; a lingering unmounted handle would
                     // otherwise dead-end keyboard dispatch for good).
-                    Route::Settings(_) | Route::ChatManager | Route::Scheduled => window.blur(cx),
+                    Route::Settings(_) | Route::Usage | Route::ChatManager | Route::Scheduled => {
+                        window.blur(cx)
+                    }
                 }
             }));
         }
@@ -2966,12 +2872,15 @@ impl Render for Shell {
                 // Stamped for `right_target` — the expanded changes panel
                 // sizes itself to the viewport.
                 self.viewport_width = viewport;
+                // Chat Controls: while the panel shows, the conversation
+                // content gives up its width (see `chat_controls_inset_now`).
+                self.chat_controls_inset = self.chat_controls_inset_now(cx);
                 let main_target_width =
                     conversation_width(viewport, self.sidebar_target(), self.right_target(cx));
                 let main_transition = self.active_tween_endpoints(self.main_takeover_tween);
                 let main_content_width =
                     stable_panel_content_width(main_target_width, main_transition);
-                let main_width = (main_content_width - 10.0).max(0.0);
+                let main_width = (main_content_width - self.chat_controls_inset - 10.0).max(0.0);
                 self.composer.update(cx, |composer, cx| {
                     composer.set_available_width(main_width, cx)
                 });
@@ -3144,6 +3053,7 @@ impl Render for Shell {
                                 title_bar.take().unwrap_or_else(|| div().into_any_element()),
                             ))
                             .child(self.render_titlebar_cluster(cx))
+                            .child(self.render_sidebar_view_overlay(cx))
                     };
                 let page = page
                     .children(self.render_windows_caption_controls(window, cx))
@@ -3245,6 +3155,7 @@ mod tests {
         });
         shell.update(cx, |shell, cx| {
             shell.settings.sidebar_width = 300.0;
+            shell.settings.sidebar_organization = SidebarOrganization::ByTimeline;
             shell.settings.file_navigation.insert(
                 "space-a".into(),
                 settings::SpaceFileNavigation {
@@ -3261,6 +3172,10 @@ mod tests {
         cx.update(|cx| {
             let current = crate::settings::current(cx);
             assert_eq!(current.sidebar_width, 300.0);
+            assert_eq!(
+                current.sidebar_organization,
+                SidebarOrganization::ByTimeline
+            );
             assert!(!current.completion_notifications);
             assert_eq!(current.disabled_skills, ["grill".to_string()]);
             assert!(current.file_navigation.contains_key("space-a"));
@@ -3268,6 +3183,10 @@ mod tests {
         });
         let reloaded = UiSettings::load(dir.path());
         assert_eq!(reloaded.sidebar_width, 300.0);
+        assert_eq!(
+            reloaded.sidebar_organization,
+            SidebarOrganization::ByTimeline
+        );
         assert!(!reloaded.completion_notifications);
         assert_eq!(reloaded.disabled_skills, ["grill".to_string()]);
         let navigation = &reloaded.file_navigation["space-a"];
@@ -3483,8 +3402,8 @@ mod tests {
         assert!(cx.debug_bounds("chat-usage-card").is_some());
     }
 
-    /// The Turn review companion (ADR-turn-change-sets-and-review ticket 04): a card's Review opens
-    /// ONE read-only surface in the right pane and aims it at the Turn's
+    /// The Turn review companion (ADR-turn-change-sets-and-review ticket 04): a card's file row
+    /// opens ONE read-only surface in the right pane and aims it at the Turn's
     /// file; a second selection re-aims that same surface rather than
     /// stacking tabs; a closed review is recreated by the next selection.
     #[gpui::test]
@@ -3566,7 +3485,7 @@ mod tests {
                 assert_eq!(
                     aimed_path(shell, first, cx).as_deref(),
                     Some("a.rs"),
-                    "the header's Review aims the Turn's first file"
+                    "an unscoped review aims the Turn's first file"
                 );
 
                 // A row's Review re-aims the SAME companion: one surface,
@@ -3830,7 +3749,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_live_run_marks_the_titlebar_menu_and_the_card(cx: &mut gpui::TestAppContext) {
+    fn a_live_run_marks_the_nav_menu_and_the_card(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| cx.set_global(Theme::default()));
         let state = cx.new(|_| routine_state("waiting"));
         let (shell, cx) = cx.add_window_view(|_, cx| {
@@ -3845,7 +3764,7 @@ mod tests {
             shell
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("titlebar-scheduled-live").is_some());
+        assert!(cx.debug_bounds("sidebar-nav-live").is_some());
 
         shell.update(cx, |shell, cx| shell.open_scheduled(cx));
         cx.run_until_parked();
@@ -3856,7 +3775,7 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("titlebar-scheduled-live").is_none());
+        assert!(cx.debug_bounds("sidebar-nav-live").is_none());
         assert!(cx.debug_bounds("routine-live-r1").is_none());
     }
 
@@ -3877,38 +3796,38 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // The "..." trigger next to the new-session `+` opens the nav menu.
-        let more = cx.debug_bounds("titlebar-menu").unwrap().center();
+        // The "..." trigger on the sidebar's Settings row opens the nav menu.
+        let more = cx.debug_bounds("sidebar-nav-menu").unwrap().center();
         cx.simulate_click(more, Default::default());
         cx.run_until_parked();
-        assert!(cx.debug_bounds("titlebar-menu-row-0").is_some());
-        let scheduled = cx.debug_bounds("titlebar-menu-row-0").unwrap().center();
+        assert!(cx.debug_bounds("nav-menu-row-0").is_some());
+        let scheduled = cx.debug_bounds("nav-menu-row-0").unwrap().center();
         cx.simulate_click(scheduled, Default::default());
         cx.run_until_parked();
         shell.read_with(cx, |shell, _| {
             assert!(matches!(shell.route, Route::Scheduled));
-            assert!(shell.titlebar_menu.closing_since().is_some());
+            assert!(shell.nav_menu.closing_since().is_some());
         });
 
         // Reopen (programmatically — a mid-exit press counts as mounted by
         // design) and open the Chat manager row from the keyboard.
-        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.open_titlebar_menu(window, cx)));
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.open_nav_menu(window, cx)));
         cx.run_until_parked();
         cx.simulate_keystrokes("down down enter");
         cx.run_until_parked();
         shell.read_with(cx, |shell, _| {
             assert!(matches!(shell.route, Route::ChatManager));
-            assert!(shell.titlebar_menu.closing_since().is_some());
+            assert!(shell.nav_menu.closing_since().is_some());
         });
 
         // Esc closes without navigating.
-        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.open_titlebar_menu(window, cx)));
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.open_nav_menu(window, cx)));
         cx.run_until_parked();
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         shell.read_with(cx, |shell, _| {
             assert!(matches!(shell.route, Route::ChatManager));
-            assert!(shell.titlebar_menu.closing_since().is_some());
+            assert!(shell.nav_menu.closing_since().is_some());
         });
 
         // Settings sits at the sidebar column's bottom.
@@ -3921,29 +3840,28 @@ mod tests {
                 Route::Settings(SettingsSection::General)
             ));
         });
-        assert!(cx.debug_bounds("titlebar-menu-card").is_none());
+        assert!(cx.debug_bounds("nav-menu-card").is_none());
 
-        // Sidebar collapsed: the seam-aligned trigger is gone entirely —
-        // the identity parks one group gap past the `+` instead. Windows'
-        // trigger lives in the content header's nav cluster and stays put
-        // by design.
-        if !cfg!(target_os = "windows") {
-            shell.update(cx, |shell, cx| {
-                shell.toggle_sidebar(cx);
-                // Tests don't run real-time tweens — snap to the target.
-                shell.sidebar_tween = None;
-                cx.notify();
-            });
-            cx.run_until_parked();
-            assert!(cx.debug_bounds("titlebar-menu").is_none());
-            shell.update(cx, |shell, cx| {
-                shell.toggle_sidebar(cx);
-                shell.sidebar_tween = None;
-                cx.notify();
-            });
-            cx.run_until_parked();
-            assert!(cx.debug_bounds("titlebar-menu").is_some());
-        }
+        // The usage page opens from the "..." nav menu (usage is not a
+        // Settings section and no longer has a sidebar icon of its own).
+        shell.update(cx, |shell, cx| shell.close_settings(cx));
+        cx.run_until_parked();
+
+        // The nav menu's "..." rides the sidebar's Settings row now — the
+        // trigger is a sidebar footer control, not titlebar chrome. The
+        // keyboard path opens it: a trigger click right after another close
+        // lands while the dying card is still mounted (its exit runs on the
+        // wall clock, which a parked test never advances), so the press-note
+        // logic would read the reopen as a dismissal.
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.open_nav_menu(window, cx)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down down down enter");
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert!(matches!(shell.route, Route::Usage));
+            assert_eq!(*shell.nav.current(), NavEntry::Usage);
+            assert!(shell.nav_menu.closing_since().is_some());
+        });
     }
 
     // ---- navigation history (titlebar back/forward) ----
@@ -4040,5 +3958,109 @@ mod tests {
             Some(NavEntry::Settings(SettingsSection::Providers))
         );
         assert_eq!(nav.back(), Some(chat("a")));
+    }
+
+    /// The empty canvas is the composer: it sits on the conversation column's
+    /// vertical middle (equal spacers above and below), not docked at the
+    /// bottom. A regression here would silently restore the old bottom row.
+    #[gpui::test]
+    fn the_empty_canvas_centres_the_composer(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let (_shell, cx) = cx.add_window_view(|_, cx| {
+            let mut shell = Shell::new(
+                state.clone(),
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            );
+            shell.debug_gate = Some(GatePhase::Ready);
+            shell
+        });
+        cx.run_until_parked();
+        let selected = state.update(&mut *cx, |state, _| state.selected_chat.clone());
+        assert!(selected.is_none(), "this test needs the empty canvas");
+
+        let column = cx
+            .debug_bounds("chat-dropzone")
+            .expect("conversation column");
+        let composer = cx.debug_bounds("composer-column").expect("composer");
+        let drift = f32::from(composer.center().y - column.center().y).abs();
+        assert!(
+            drift <= 1.0,
+            "the empty canvas centres the composer (drift {drift}px)"
+        );
+        // It is the middle of the page, not merely off the bottom edge.
+        assert!(
+            composer.top() > column.top() + px(40.0),
+            "composer sits below the titlebar, not against it"
+        );
+    }
+
+    #[gpui::test]
+    fn errored_session_keeps_the_status_strip_empty(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let now = Utc::now();
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.selected_chat = Some("c-errored".into());
+            state.chats.push(holt_proto::Chat {
+                id: "c-errored".into(),
+                device_id: "d".into(),
+                title: Some("Broken run".into()),
+                title_source: Default::default(),
+                title_task_started: false,
+                archived: false,
+                pinned: false,
+                cwd: None,
+                branch: None,
+                checkout_id: None,
+                source_context: None,
+                config: None,
+                last_message_preview: None,
+                last_message_at: Some(now),
+                created_at: now,
+                space_id: None,
+                last_seen_at: None,
+                room_gen: None,
+                compact_before_next_turn: false,
+                plan_mode: None,
+                worktree: None,
+                provider_mode: false,
+                routine_run: None,
+                goal: None,
+            });
+            state.sessions.push(holt_proto::Session {
+                chat_id: "c-errored".into(),
+                device_id: "d".into(),
+                status: holt_proto::SessionStatus::Errored,
+                started_at: Some(now),
+                updated_at: now,
+            });
+            state
+        });
+        let (_shell, cx) = cx.add_window_view(|_, cx| {
+            let mut shell = Shell::new(
+                state.clone(),
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            );
+            shell.debug_gate = Some(GatePhase::Ready);
+            shell
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            state.read_with(cx, |s, _| s.indicator_for("c-errored", now)),
+            Indicator::Errored
+        );
+        let strip = cx
+            .debug_bounds("status-strip")
+            .expect("reserved status strip");
+        assert_eq!(f32::from(strip.size.height), Theme::STATUS_STRIP_HEIGHT);
+        assert!(cx.debug_bounds("status-strip-sending").is_none());
     }
 }

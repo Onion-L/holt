@@ -513,28 +513,9 @@ impl GeneralPage {
             .children(rows)
             .into_any_element();
         let open = self.language_menu.is_open();
-        div()
+        widgets::dropdown_trigger(theme, CONTROL_WIDTH, open)
             .id("interface-language-dropdown")
             .debug_selector(|| "interface-language-dropdown".into())
-            .relative()
-            .flex_none()
-            .w(px(CONTROL_WIDTH))
-            .h(px(CONTROL_HEIGHT))
-            .px(px(10.0))
-            .rounded(px(Theme::CONTROL_RADIUS))
-            .bg(if open {
-                theme.ink(0.09)
-            } else {
-                theme.ink(0.05)
-            })
-            .when(!open, |el| {
-                el.hover(|style| style.bg(crate::theme::ink(0.07)))
-            })
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|page, _, _, _| page.language_menu.note_trigger_press()),
@@ -829,32 +810,9 @@ impl GeneralPage {
         let selected_row = rows.iter().find(|row| row.selected).unwrap_or(&rows[0]);
         let selected_label = SharedString::from(selected_row.title.clone());
         let trigger_debug_id = trigger_id;
-        let trigger = div()
+        let trigger = widgets::dropdown_trigger(theme, CONTROL_WIDTH, self.menu(target).is_open())
             .id(trigger_id)
             .debug_selector(move || trigger_debug_id.to_string())
-            .relative()
-            .flex_none()
-            .w(px(CONTROL_WIDTH))
-            .h(px(CONTROL_HEIGHT))
-            .px(px(10.0))
-            .rounded(px(Theme::CONTROL_RADIUS))
-            .bg(if self.menu(target).is_open() {
-                theme.ink(0.09)
-            } else {
-                theme.ink(0.05)
-            })
-            .when(!self.menu(target).is_open(), |el| {
-                el.hover(|style| style.bg(crate::theme::ink(0.07)))
-            })
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |page, _, _, _| page.menu_for(target).note_trigger_press()),
-            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |page, _, _, _| page.menu_for(target).note_trigger_press()),
@@ -947,10 +905,9 @@ impl GeneralPage {
     }
 }
 
-/// Shared geometry for the right-hand controls (dropdown triggers, key
+/// Shared width for the right-hand controls (dropdown triggers, key
 /// fields), so every row's control lines up on one column.
 const CONTROL_WIDTH: f32 = 280.0;
-const CONTROL_HEIGHT: f32 = 32.0;
 /// Vertical space between groups — wider than the row rhythm so each
 /// group reads as its own block without a surface around it.
 const GROUP_GAP: f32 = 40.0;
@@ -1316,6 +1273,8 @@ mod tests {
             custom: false,
             context_window: None,
             image_capability: holt_proto::ImageCapability::Unknown,
+            max_output_tokens: None,
+            cost: None,
         }
     }
 
@@ -1379,11 +1338,15 @@ mod tests {
                     id: ProviderId::from("acme-us"),
                     name: "Acme US".into(),
                     configured: true,
+                    base_url: None,
+                    api: None,
                 },
                 ProviderVariant {
                     id: ProviderId::from("acme-eu"),
                     name: "Acme EU".into(),
                     configured: false,
+                    base_url: None,
+                    api: None,
                 },
             ],
             custom: false,

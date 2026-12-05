@@ -153,15 +153,8 @@ impl Render for ArchivedPage {
                 let chat_id = chat.id.clone();
                 // holt settings.archived.tsx row: archive tile, medium title
                 // + tabular time, quiet location meta, Unarchive.
-                div()
+                widgets::list_row()
                     .id(("archived-row", ix))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.0))
-                    .rounded(px(8.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
                     .hover(|s| s.bg(crate::theme::ink(0.03)))
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered {
@@ -171,22 +164,10 @@ impl Render for ArchivedPage {
                         }
                         cx.notify();
                     }))
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(32.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                crate::icons::icon(crate::icons::ARCHIVE_MINIMALISTIC)
-                                    .size(px(16.0))
-                                    .text_color(theme.text_muted.opacity(0.6)),
-                            ),
-                    )
+                    .child(widgets::row_tile(
+                        &theme,
+                        crate::icons::ARCHIVE_MINIMALISTIC,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -237,23 +218,10 @@ impl Render for ArchivedPage {
                         // Hidden until the row is hovered (holt `opacity-0
                         // group-hover:opacity-100`); hover fill is the solid
                         // accent tone (`hover:bg-accent`).
-                        div()
+                        widgets::outlined_action(&theme)
                             .id(("unarchive", ix))
-                            .flex_none()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_size(crate::typography::ui_rems(12.0))
-                            .text_color(theme.text_muted)
                             .opacity(if row_hovered || is_busy { 1.0 } else { 0.0 })
                             .when(is_busy, |el| el.opacity(0.4))
-                            .cursor_pointer()
                             .hover(|s| s.bg(theme.surface_raised).text_color(theme.text))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.unarchive(chat_id.clone(), cx);
@@ -316,21 +284,10 @@ impl Render for ArchivedPage {
         // Clear-all lives on the headline row, right-anchored, and only when
         // there is something to clear (holt settings.archived.tsx has no
         // counterpart — this page is the only surface archived sessions have).
-        let clear_button = div()
+        let clear_button = widgets::outlined_action(&theme)
             .id("clear-archived")
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .px(px(10.0))
-            .py(px(4.0))
-            .rounded(px(6.0))
-            .border_1()
             .border_color(theme.danger.opacity(0.25))
-            .text_size(crate::typography::ui_rems(12.0))
             .text_color(theme.danger_muted)
-            .cursor_pointer()
             .hover(|s| s.bg(theme.danger.opacity(0.08)).text_color(theme.danger))
             .when(self.clearing, |el| el.opacity(0.4))
             .on_click(cx.listener(|this, _, _, cx| {

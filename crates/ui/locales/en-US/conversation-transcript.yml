@@ -23,8 +23,36 @@ conversation_transcript:
   retry:
     label:
       en-US: "Retrying · attempt %{attempt}/%{max}"
-    in:
-      en-US: "in %{secs}s"
+    seconds:
+      en-US: "%{secs}s"
+    now:
+      en-US: Retry now
+    view_details:
+      en-US: View details
+    hide_details:
+      en-US: Hide details
+  error:
+    provider_timed_out:
+      en-US: Provider timed out
+    details:
+      en-US: Details
+    hide_details:
+      en-US: Hide details
+    no_response_minutes:
+      one:
+        en-US: "No response for %{count} minute. The request was closed."
+      other:
+        en-US: "No response for %{count} minutes. The request was closed."
+    no_response_seconds:
+      one:
+        en-US: "No response for %{count} second. The request was closed."
+      other:
+        en-US: "No response for %{count} seconds. The request was closed."
+    no_response_milliseconds:
+      one:
+        en-US: "No response for %{count} millisecond. The request was closed."
+      other:
+        en-US: "No response for %{count} milliseconds. The request was closed."
   question:
     label:
       en-US: Question
@@ -120,13 +148,11 @@ conversation_transcript:
   turn_card:
     edited_files:
       one:
-        en-US: "Edited %{count} file"
+        en-US: "%{count} file changed"
       other:
-        en-US: "Edited %{count} files"
+        en-US: "%{count} files changed"
     undo:
       en-US: Undo
-    review_changes:
-      en-US: Review changes
     show_more:
       en-US: "Show %{count} more"
     show_less:
@@ -235,6 +261,8 @@ conversation_transcript:
       en-US: "Expand"
     collapse:
       en-US: "Collapse"
+    drag_hint:
+      en-US: "DRAG TO PAN / %{zoom}%"
     step_waiting:
       en-US: "waiting"
     step_skipped:
@@ -349,6 +377,8 @@ conversation_transcript:
       sha:
         en-US: SHA
   usage:
+    view_report:
+      en-US: View Report
     title:
       en-US: Context Usage
     full:
@@ -437,12 +467,8 @@ conversation_transcript:
     window_unknown:
       en-US: · window unknown
     note:
-      estimated_unknown:
-        en-US: "Estimated from history; the window is unknown."
       estimated:
         en-US: Estimated from history until the next reply reports usage.
-      window_unknown:
-        en-US: Context window size is unknown.
   user_row:
     open_skill:
       en-US: Open SKILL.md

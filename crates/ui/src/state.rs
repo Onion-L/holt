@@ -236,7 +236,8 @@ pub struct AppState {
     /// Routines with their next fire (WatchRoutines), in creation order.
     pub routines: Vec<holt_proto::RoutineView>,
     /// The engine's background processes (WatchBackgroundProcesses), all
-    /// chats — the titlebar's popover filters per chat.
+    /// chats — Chat Controls' Background section filters by the selected
+    /// chat.
     pub background_processes: Vec<holt_rpc::background::BackgroundProcessStatus>,
     /// The project the new-session canvas mints into. Healed by
     /// [`Self::apply_spaces`] when the row vanishes; selecting a chat implies
@@ -495,18 +496,6 @@ impl AppState {
         self.background_processes = processes;
     }
 
-    /// Running background processes of the selected chat — the titlebar
-    /// badge's count.
-    pub fn running_background_count(&self) -> usize {
-        let Some(chat) = self.selected_chat.as_deref() else {
-            return 0;
-        };
-        self.background_processes
-            .iter()
-            .filter(|status| status.chat_id == chat && status.running)
-            .count()
-    }
-
     pub fn apply_spaces(&mut self, mut spaces: Vec<Space>) {
         sort_spaces(&mut spaces);
         self.spaces = spaces;
@@ -569,6 +558,28 @@ impl AppState {
             self.turn_retry = Some(notice);
         } else if self.sub_transcripts.contains_key(&notice.chat_id) {
             self.sub_retries.insert(notice.chat_id.clone(), notice);
+        }
+    }
+
+    /// RetryTurnNow was accepted for one backoff: that banner's wait is
+    /// over even before the first resumed transcript frame arrives to
+    /// perform the ordinary clear. Only that backoff's — the next failure
+    /// may have armed another while the click was on its way, and that
+    /// banner still has a wait to show.
+    pub fn clear_turn_retry(&mut self, chat_id: &str, retry_id: u64) {
+        if self
+            .turn_retry
+            .as_ref()
+            .is_some_and(|notice| notice.chat_id == chat_id && notice.retry_id == retry_id)
+        {
+            self.turn_retry = None;
+        }
+        if self
+            .sub_retries
+            .get(chat_id)
+            .is_some_and(|notice| notice.retry_id == retry_id)
+        {
+            self.sub_retries.remove(chat_id);
         }
     }
 
@@ -3026,6 +3037,7 @@ mod tests {
     fn retry_notice(chat_id: &str) -> TurnRetryNotice {
         TurnRetryNotice {
             chat_id: chat_id.into(),
+            retry_id: 1,
             attempt: 1,
             max_retries: 10,
             delay_ms: 500,
@@ -3051,5 +3063,50 @@ mod tests {
 
         s.unwatch_subagent_doc("c-1-sub");
         assert!(s.sub_retry("c-1-sub").is_none());
+    }
+
+    #[test]
+    fn an_accepted_retry_now_clears_the_live_banner() {
+        let mut s = AppState {
+            selected_chat: Some("c-1".into()),
+            ..AppState::default()
+        };
+        s.apply_turn_retry(retry_notice("c-1"));
+        assert!(s.turn_retry.is_some());
+
+        s.clear_turn_retry("c-1", 1);
+        assert!(s.turn_retry.is_none());
+    }
+
+    /// The reply to a click names the backoff the click was drawn for. When
+    /// the next failure armed a new backoff before the reply landed, the
+    /// banner on screen is that newer one's, and it keeps its wait.
+    #[test]
+    fn an_older_click_s_reply_leaves_a_newer_backoff_s_banner_standing() {
+        let mut s = AppState {
+            selected_chat: Some("c-1".into()),
+            ..AppState::default()
+        };
+        let second = TurnRetryNotice {
+            retry_id: 2,
+            ..retry_notice("c-1")
+        };
+        s.apply_turn_retry(retry_notice("c-1"));
+        s.apply_turn_retry(second.clone());
+        assert_eq!(
+            s.turn_retry.as_ref(),
+            Some(&second),
+            "premise: the newer backoff is on screen"
+        );
+
+        s.clear_turn_retry("c-1", 1);
+        assert_eq!(
+            s.turn_retry.as_ref(),
+            Some(&second),
+            "the click drawn for the first backoff retires nothing"
+        );
+
+        s.clear_turn_retry("c-1", 2);
+        assert!(s.turn_retry.is_none());
     }
 }

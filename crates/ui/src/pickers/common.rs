@@ -282,16 +282,8 @@ impl Pickers {
     ) -> AnyElement {
         popover::error_row(theme, message)
             .child(
-                div()
+                popover::retry_button(theme, t!("pickers_dialogs.common.retry"))
                     .id(id)
-                    .px(px(Theme::SPACE_SM))
-                    .py(px(3.0))
-                    .rounded(px(Theme::CONTROL_RADIUS))
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_color(theme.text)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.element_hover))
                     .on_click(cx.listener(move |this, _, _, cx| match kind {
                         PickerKind::Branch | PickerKind::Checkout => this.ensure_refs(true, cx),
                         PickerKind::ProviderModel => {
@@ -306,8 +298,7 @@ impl Pickers {
                         PickerKind::Mode => {}
                         // The usage card has no independent fetch to retry.
                         PickerKind::ContextUsage => {}
-                    }))
-                    .child(SharedString::from(t!("pickers_dialogs.common.retry"))),
+                    })),
             )
             .into_any_element()
     }

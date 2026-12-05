@@ -71,6 +71,7 @@ impl Catalog {
                     file: skill.file_path.clone(),
                     root: *root,
                     disable_model_invocation: skill.disable_model_invocation.unwrap_or(false),
+                    content: skill.content.clone(),
                 })
                 .collect(),
             shadowed: self
@@ -816,6 +817,9 @@ mod tests {
         assert_eq!(listing.skills.len(), 1);
         assert_eq!(listing.skills[0].file, addressed(&personal_file));
         assert_eq!(listing.skills[0].root, SkillRoot::Personal);
+        // The listing carries the instructions body for the Settings
+        // detail pane (frontmatter stripped).
+        assert_eq!(listing.skills[0].content, "body");
 
         // Same name in a nearer root shadows the personal entry.
         let project_file = skill_in(

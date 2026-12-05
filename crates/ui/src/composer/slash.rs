@@ -68,7 +68,7 @@ pub(crate) enum Parsed {
 /// One `/goal` form (ADR-goal-mode-verified-loop-at-turn-settle).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GoalAction {
-    /// `/goal <objective>` — set or replace the chat's goal.
+    /// `/goal <objective>` — start a goal when the chat has none.
     Set(String),
     /// `/goal off` — drop it (queued continuations are swept).
     Clear,
@@ -514,6 +514,7 @@ mod tests {
             file: format!("/roots/{name}/SKILL.md"),
             root: holt_proto::SkillRoot::Personal,
             disable_model_invocation: false,
+            content: String::new(),
         }
     }
 
@@ -563,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_commands_carry_their_state_card_icons() {
+    fn mode_commands_carry_their_chat_control_icons() {
         let icon_of = |name: &str| {
             SlashCandidate::Command {
                 name: name.into(),

@@ -69,15 +69,14 @@ shell_chrome:
       zh-CN: 切换终端
     toggle_changes:
       zh-CN: 切换更改面板
-  titlebar:
-    nav_scheduled:
+  nav_menu:
+    scheduled:
       zh-CN: 定时任务
-    nav_chat_manager:
+    chat_manager:
       zh-CN: 会话管理
+  titlebar:
     update_pill:
       zh-CN: 更新
-    tooltip_background:
-      zh-CN: 后台进程
     background_stop:
       zh-CN: 停止进程
     background_stop_workflow:
@@ -92,10 +91,6 @@ shell_chrome:
       zh-CN: 移除
     background_count:
       zh-CN: "%{count} 个运行中"
-    background_empty:
-      zh-CN: 没有后台进程
-    background_tail_empty:
-      zh-CN: 暂无输出
     background_exited:
       zh-CN: "退出码 %{code}"
     tooltip_toggle_terminal:
@@ -211,10 +206,6 @@ shell_chrome:
     confirm:
       zh-CN: 归档
   canvas:
-    prompt_in_project:
-      zh-CN: 想在 %{name} 中构建什么？
-    prompt:
-      zh-CN: 想构建什么？
     add_project:
       zh-CN: 添加项目
     dismiss:
@@ -228,8 +219,6 @@ shell_chrome:
     scroll_to_bottom:
       zh-CN: 滚动到底部
   status_strip:
-    run_failed:
-      zh-CN: 运行失败
     sending:
       zh-CN: 发送中…
   gate:

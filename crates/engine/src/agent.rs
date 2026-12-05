@@ -6,7 +6,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -206,6 +206,18 @@ pub(crate) async fn run_system_prompt(
     (prompt, catalog)
 }
 
+/// Ids for the process's scheduled backoffs, ascending and never reused: a
+/// chat's own counter would start over with a reloaded chat runtime, and a
+/// click drawn before that must not answer a backoff armed after it.
+static RETRY_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A live backoff's one-shot wake: the id its notice announced, and a
+/// handle that dies with the sleep.
+pub(crate) struct RetryWake {
+    id: u64,
+    token: Weak<CancellationToken>,
+}
+
 pub(crate) struct ChatRuntime {
     /// This chat's persistence lock (ADR-transcript-append-only-log-per-chat-lock): serializes the transcript
     /// log and History appends of THIS chat only. Chats persist disjoint
@@ -247,13 +259,19 @@ pub(crate) struct ChatRuntime {
     /// re-serializes the whole Context.
     pub(crate) context_snapshot: Mutex<Option<crate::usage::ContextSlot>>,
     pub(crate) cancel: Mutex<Option<CancellationToken>>,
+    /// The live provider backoff's one-shot wake. The retry loop owns the
+    /// strong token only while sleeping, so `RetryTurnNow` cannot affect a
+    /// later attempt after this backoff has already ended — and it names the
+    /// backoff it answers, so a click drawn for one sleep never wakes the
+    /// next.
+    pub(crate) retry_wake: Mutex<Option<RetryWake>>,
     /// The one-shot Title task's token (ADR-automatic-titles-run-outside-pi-hooks): independent of `cancel`
     /// — a Turn interrupt must not stop title generation; only chat
     /// deletion cancels it (in `AgentRuntime::remove_chat`).
     pub(crate) title_cancel: Mutex<Option<CancellationToken>>,
     /// The goal verifier's token (ADR-goal-mode-verified-loop-at-turn-settle): the check runs after the
     /// Turn's `cancel` is already cleared, so it rides its own — cancelled
-    /// by `ClearGoal`/pause/replacement, a superseding Turn admission, and
+    /// by `ClearGoal`/pause or a new generation, a superseding Turn admission, and
     /// chat deletion. The user's Stop key does not reach it (the queue
     /// pause is what Stop drives).
     pub(crate) goal_check_cancel: Mutex<Option<CancellationToken>>,
@@ -331,6 +349,51 @@ impl ChatRuntime {
         }
     }
 
+    /// Arm one scheduled backoff and return what its notice names it by,
+    /// with the token its sleep races. The runtime keeps only a weak
+    /// reference: once the sleep returns, a stale UI click finds no live
+    /// token instead of waking a future retry.
+    fn arm_retry_now(&self) -> (u64, Arc<CancellationToken>) {
+        let token = Arc::new(CancellationToken::new());
+        let id = RETRY_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        *self.retry_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(RetryWake {
+            id,
+            token: Arc::downgrade(&token),
+        });
+        (id, token)
+    }
+
+    /// Cancel the running Turn's own token — the request-level abort.
+    pub(crate) fn cancel_turn(&self) {
+        if let Some(token) = self
+            .cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            token.cancel();
+        }
+    }
+
+    /// Wake the backoff whose notice announced `retry_id`. Repeated clicks
+    /// on one live sleep are idempotent while that same sleep is settling;
+    /// a click for any other backoff — one that already ended, or one the
+    /// next failure armed after the click was drawn — reaches nothing.
+    pub(crate) fn retry_now(&self, retry_id: u64) -> bool {
+        let token = self
+            .retry_wake
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|wake| wake.id == retry_id)
+            .and_then(|wake| wake.token.upgrade());
+        let Some(token) = token else {
+            return false;
+        };
+        token.cancel();
+        true
+    }
+
     #[cfg(test)]
     pub(crate) fn new() -> Self {
         let (transcript_tx, _) = watch::channel(Arc::new(Vec::new()));
@@ -351,6 +414,7 @@ impl ChatRuntime {
             usage_last_report: Mutex::new(None),
             context_snapshot: Mutex::new(None),
             cancel: Mutex::new(None),
+            retry_wake: Mutex::new(None),
             title_cancel: Mutex::new(None),
             goal_check_cancel: Mutex::new(None),
             data_dir: PathBuf::new(),
@@ -500,7 +564,7 @@ impl ChatRuntime {
                         // their echo is the mention text the new admission
                         // path understands. The skill's source file is not
                         // re-resolved on load.
-                        let parts = if is_skill {
+                        let mut parts = if is_skill {
                             let mut parts = vec![MessagePart::Text {
                                 id: "t0".into(),
                                 text: format!(
@@ -526,6 +590,13 @@ impl ChatRuntime {
                                 text: started.message.request.prompt.clone(),
                             }]
                         };
+                        if let Some(round) = started.message.goal_round {
+                            parts.push(MessagePart::GoalRound {
+                                id: "g0".into(),
+                                round,
+                                reason: started.message.goal_reason.clone(),
+                            });
+                        }
                         transcript.push(SessionMessageEntry {
                             id: started.message.message_id.clone(),
                             role: MessageRole::User,
@@ -654,6 +725,7 @@ impl ChatRuntime {
             usage_last_report: Mutex::new(None),
             context_snapshot: Mutex::new(None),
             cancel: Mutex::new(None),
+            retry_wake: Mutex::new(None),
             title_cancel: Mutex::new(None),
             goal_check_cancel: Mutex::new(None),
             data_dir: data_dir.to_path_buf(),
@@ -1814,17 +1886,24 @@ fn ends_on_rejected_overflow(messages: &[AgentMessage], model: &PiModel) -> bool
 /// with no subscriber is a no-op.
 fn on_retry_callback(
     retry_events: crate::retry_events::RetryEvents,
+    chat: Arc<ChatRuntime>,
     chat_id: String,
 ) -> holt_core::ai::types::OnRetryCallback {
     Arc::new(move |attempt, max_retries, delay_ms, error| {
+        // Arm before publishing: a fast RetryTurnNow click must always find
+        // the exact sleep whose notice it answered — which is why the
+        // notice carries the id of the sleep it announces.
+        let (retry_id, retry_now) = chat.arm_retry_now();
         retry_events.publish(holt_rpc::retries::TurnRetryNotice {
             chat_id: chat_id.clone(),
+            retry_id,
             attempt,
             max_retries,
             delay_ms,
             retry_at_ms: Utc::now().timestamp_millis() + delay_ms as i64,
             error: error.to_string(),
         });
+        Some(retry_now)
     })
 }
 
@@ -2125,7 +2204,8 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
     });
     // Every request the Turn makes (its own, compaction, the gate reviewer)
     // also retries content-free mid-stream failures.
-    let turn_on_retry = on_retry_callback(runtime.retry_events.clone(), chat_id.clone());
+    let turn_on_retry =
+        on_retry_callback(runtime.retry_events.clone(), chat.clone(), chat_id.clone());
     let stream_fn = retry_stream_fn(stream_fn, turn_on_retry.clone());
     let mut history = chat
         .history
@@ -2764,6 +2844,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
     };
     settle_unresolved_tools(&chat);
     *chat.cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *chat.retry_wake.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if cancel.is_cancelled() {
         TurnEnd::Interrupted
     } else if let Some(reason) = failure_reason {

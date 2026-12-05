@@ -84,8 +84,11 @@ impl AppearancePage {
             return;
         }
         let path = PathBuf::from(&source);
-        let family_name = source_name(&path);
-        let family_id = format!("custom-{}", slug(&family_name));
+        let stem = source_stem(&path);
+        let family_name = stem.map(str::to_owned).unwrap_or_else(|| {
+            t!("settings_general_appearance.appearance.import.default_name").into_owned()
+        });
+        let family_id = source_family_id(stem);
         match theme_library::compile(&path, &family_id, &family_name) {
             Ok(compilation) => {
                 dialog.selected = compilation
@@ -491,20 +494,14 @@ impl AppearancePage {
                 );
             }
             for failure in &compilation.failures {
-                main = main.child(
-                    div()
-                        .mt(px(8.0))
-                        .p(px(10.0))
-                        .rounded(px(8.0))
-                        .bg(theme.warning.opacity(0.08))
-                        .text_size(crate::typography::ui_rems(11.0))
-                        .text_color(theme.warning)
-                        .child(t!(
-                            "settings_general_appearance.appearance.import.failure",
-                            name = failure.name,
-                            message = failure.message
-                        )),
-                );
+                main = main.child(widgets::warning_strip(
+                    theme,
+                    t!(
+                        "settings_general_appearance.appearance.import.failure",
+                        name = failure.name,
+                        message = failure.message
+                    ),
+                ));
             }
         } else {
             main = main.child(
@@ -529,26 +526,7 @@ impl AppearancePage {
         }
 
         if let Some(error) = error {
-            main = main.child(
-                div()
-                    .mt(px(12.0))
-                    .p(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(theme.danger.opacity(0.08))
-                    .flex()
-                    .items_start()
-                    .gap(px(7.0))
-                    .text_size(crate::typography::ui_rems(11.0))
-                    .line_height(px(16.0))
-                    .text_color(theme.danger)
-                    .child(
-                        icons::icon(icons::DANGER_TRIANGLE)
-                            .size(px(13.0))
-                            .flex_none()
-                            .mt(px(1.0)),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(error)),
-            );
+            main = main.child(widgets::error_strip(theme, error));
         }
 
         let header = div()
@@ -696,7 +674,11 @@ impl AppearancePage {
     }
 }
 
-fn source_name(path: &Path) -> String {
+/// The display name's stem: the source's own file stem (`package.json`
+/// resolves to its parent folder), `None` when the path offers no usable
+/// one. Kept language-independent so the derived `family_id` never shifts
+/// with the interface language.
+fn source_stem(path: &Path) -> Option<&str> {
     let path = if path.file_name().and_then(|name| name.to_str()) == Some("package.json") {
         path.parent().unwrap_or(path)
     } else {
@@ -705,8 +687,13 @@ fn source_name(path: &Path) -> String {
     path.file_stem()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
-        .unwrap_or("Custom theme")
-        .to_owned()
+}
+
+fn source_family_id(stem: Option<&str>) -> String {
+    format!(
+        "custom-{}",
+        stem.map(slug).unwrap_or_else(|| "theme".into())
+    )
 }
 
 fn slug(value: &str) -> String {
@@ -899,4 +886,47 @@ pub(super) fn report_panel(theme: &Theme, report: &ImportReport) -> gpui::Statef
                 key = mapping.vscode_key
             ))
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_stem_and_family_id_stay_language_independent() {
+        assert_eq!(
+            source_stem(Path::new("dir/Nord Dark.json")),
+            Some("Nord Dark")
+        );
+        assert_eq!(
+            source_family_id(source_stem(Path::new("dir/Nord Dark.json"))),
+            "custom-nord-dark"
+        );
+        assert_eq!(
+            source_stem(Path::new("dir/my-ext/package.json")),
+            Some("my-ext")
+        );
+        assert_eq!(
+            source_family_id(source_stem(Path::new("dir/my-ext/package.json"))),
+            "custom-my-ext"
+        );
+        // Paths with no usable stem fall back to the stable "custom-theme" ID
+        // rather than slugging a localized display name.
+        assert_eq!(source_stem(Path::new("package.json")), None);
+        assert_eq!(
+            source_family_id(source_stem(Path::new("package.json"))),
+            "custom-theme"
+        );
+        assert_eq!(source_stem(Path::new("")), None);
+        assert_eq!(source_family_id(source_stem(Path::new(""))), "custom-theme");
+        // Pure non-ASCII file stems still resolve through slug's "theme" fallback.
+        assert_eq!(
+            source_stem(Path::new("dir/自定义主题.json")),
+            Some("自定义主题")
+        );
+        assert_eq!(
+            source_family_id(source_stem(Path::new("dir/自定义主题.json"))),
+            "custom-theme"
+        );
+    }
 }

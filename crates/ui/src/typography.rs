@@ -232,6 +232,83 @@ const GEIST_MONO: [&[u8]; 8] = [
     include_bytes!("../assets/fonts/GeistMono-BoldItalic.ttf"),
 ];
 
+/// Symbols-only icon face (Nerd Font icons: Powerline, git, dev icons…).
+const SYMBOLS_FONT: &[u8] = include_bytes!("../assets/fonts/SymbolsNerdFontMono-Regular.ttf");
+
+/// Family name of [`SYMBOLS_FONT`], for `FontFallbacks` lists.
+pub const SYMBOLS_FONT_FAMILY: &str = "Symbols Nerd Font Mono";
+
+/// Register embedded font data with CoreText at process scope. GPUI's
+/// `add_fonts` only feeds its private font-kit source, which the CoreText
+/// cascade (`kCTFontCascadeListAttribute`, how [`gpui::FontFallbacks`] is
+/// applied) cannot see — and the primary-family loader refuses symbols-only
+/// faces outright (they have no `m` glyph). Fonts referenced through
+/// `FontFallbacks` therefore must be registered here instead.
+#[cfg(target_os = "macos")]
+fn register_symbols_font_with_coretext() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDataProviderCreateWithData(
+            info: *mut std::ffi::c_void,
+            data: *const u8,
+            size: usize,
+            release_callback: *const std::ffi::c_void,
+        ) -> *mut std::ffi::c_void;
+        fn CGFontCreateWithDataProvider(provider: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn CGDataProviderRelease(provider: *mut std::ffi::c_void);
+        fn CGFontRelease(font: *mut std::ffi::c_void);
+    }
+    #[link(name = "CoreText", kind = "framework")]
+    unsafe extern "C" {
+        fn CTFontManagerRegisterGraphicsFont(
+            font: *mut std::ffi::c_void,
+            error: *mut *mut std::ffi::c_void,
+        ) -> bool;
+    }
+
+    unsafe {
+        let provider = CGDataProviderCreateWithData(
+            std::ptr::null_mut(),
+            SYMBOLS_FONT.as_ptr(),
+            SYMBOLS_FONT.len(),
+            std::ptr::null(),
+        );
+        if provider.is_null() {
+            tracing::warn!(
+                font_family = SYMBOLS_FONT_FAMILY,
+                "could not read bundled symbols font"
+            );
+            return false;
+        }
+        let font = CGFontCreateWithDataProvider(provider);
+        CGDataProviderRelease(provider);
+        if font.is_null() {
+            tracing::warn!(
+                font_family = SYMBOLS_FONT_FAMILY,
+                "bundled symbols font is not a valid font"
+            );
+            return false;
+        }
+        let registered = CTFontManagerRegisterGraphicsFont(font, std::ptr::null_mut());
+        CGFontRelease(font);
+        if !registered {
+            tracing::warn!(
+                font_family = SYMBOLS_FONT_FAMILY,
+                "CoreText registration of the bundled symbols font failed"
+            );
+        }
+        registered
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn register_symbols_font_with_coretext() -> bool {
+    // The other platforms' text systems do not apply `FontFallbacks` yet, so
+    // there is nothing to register the symbols face with; Nerd Font icon
+    // glyphs keep rendering as missing-glyph boxes there.
+    false
+}
+
 fn register_family(cx: &App, family: &UiFontFamily, faces: &'static [&'static [u8]]) -> bool {
     let fonts = faces.iter().map(|face| Cow::Borrowed(*face)).collect();
     match cx.text_system().add_fonts(fonts) {
@@ -279,11 +356,21 @@ pub fn register_fonts(cx: &App) -> FontAvailability {
         .all_font_names()
         .into_iter()
         .filter(|name| !name.starts_with('.'))
-        .filter(|name| name != "Geist" && name != "Geist Mono")
+        // Our own embedded faces: Geist choices are the explicit catalog
+        // entries; the symbols face is a fallback-only target, never a picker
+        // choice (and would fail the Latin-metrics check below anyway).
+        .filter(|name| name != "Geist" && name != "Geist Mono" && name != SYMBOLS_FONT_FAMILY)
         .filter(|name| families_with_latin_metrics.contains(name))
         .collect();
     let geist = register_family(cx, &UiFontFamily::Geist, &GEIST);
     let geist_mono = register_family(cx, &UiFontFamily::GeistMono, &GEIST_MONO);
+    let symbols = register_symbols_font_with_coretext();
+    if cfg!(target_os = "macos") && !symbols {
+        // Terminal icon glyphs (Nerd Font Private Use Area) fall back to
+        // missing-glyph boxes without the symbols face; everything else keeps
+        // working, so log and carry on.
+        tracing::warn!("terminal Nerd Font icons will render as missing-glyph boxes");
+    }
     let mut choices = vec![
         UiFontFamily::Geist,
         UiFontFamily::GeistMono,
@@ -506,6 +593,26 @@ mod tests {
     fn latin_metric_filter_requires_the_glyph_gpui_measures() {
         let latin = ttf_parser::Face::parse(GEIST[0], 0).unwrap();
         assert!(latin.glyph_index('m').is_some());
+    }
+
+    #[test]
+    fn symbols_face_is_the_fallback_family_and_covers_terminal_icons() {
+        let face = ttf_parser::Face::parse(SYMBOLS_FONT, 0).unwrap();
+        let has_family = face.names().into_iter().any(|name| {
+            (name.name_id == ttf_parser::name_id::TYPOGRAPHIC_FAMILY
+                || name.name_id == ttf_parser::name_id::FAMILY)
+                && name.to_string().as_deref() == Some(SYMBOLS_FONT_FAMILY)
+        });
+        assert!(
+            has_family,
+            "wrong family metadata for {SYMBOLS_FONT_FAMILY}"
+        );
+        // The glyphs the terminal fallback exists for: starship's default
+        // git-branch icon and the Powerline range it belongs to.
+        assert!(
+            face.glyph_index('\u{E0A0}').is_some(),
+            "symbols face is missing the U+E0A0 branch glyph"
+        );
     }
 
     #[test]

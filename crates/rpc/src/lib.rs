@@ -227,6 +227,10 @@ pub mod methods {
     /// subscriber sees only retries scheduled after it subscribed, and a
     /// stale notice is dropped when transcript frames resume.
     pub const WATCH_TURN_RETRY: &str = "WatchTurnRetry";
+    /// Skip the current provider-retry backoff without cancelling the Turn.
+    /// Params `{chatId}`; replies `{accepted}` — false when the sleep already
+    /// ended, so a late click cannot wake a future retry.
+    pub const RETRY_TURN_NOW: &str = "RetryTurnNow";
     /// Resume automatic queue execution after Stop, failure, or restart.
     /// Params `{chatId}`; replies with the accepted `MessageQueue` snapshot.
     pub const CONTINUE_MESSAGE_QUEUE: &str = "ContinueMessageQueue";
@@ -291,15 +295,12 @@ pub mod methods {
     pub const ENTER_PLAN_MODE: &str = "EnterPlanMode";
     pub const EXIT_PLAN_MODE: &str = "ExitPlanMode";
     pub const GET_PLAN_MODE: &str = "GetPlanMode";
-    /// Goal mode (ADR-goal-mode-verified-loop-at-turn-settle). `SetGoal` takes `{chatId, text}` — a
-    /// non-empty objective of at most 4000 chars — and (re)arms the chat's
-    /// goal loop; it rejects a planning, provider-mode, or routine-run
-    /// chat. `ClearGoal` (`{chatId}`) drops the objective and sweeps queued
-    /// continuations; `SetGoalPaused` (`{chatId, paused}`) stops the loop
-    /// while keeping it, and resuming enqueues a continuation when the chat
-    /// is idle. All three reply the chat's `holt_proto::Chat` row (the goal
-    /// state rides `WatchChats`); all are idempotent.
-    pub const SET_GOAL: &str = "SetGoal";
+    /// Goal mode (ADR-goal-mode-verified-loop-at-turn-settle). `CreateGoal` takes
+    /// `{chatId, text, messageId?, request?}` and atomically commits an Active
+    /// objective and its first Run. `ClearGoal` stops and clears that objective;
+    /// `SetGoalPaused` pauses it or enqueues a new Resume generation. Lifecycle
+    /// actions accept `expectedGeneration` to reject stale clicks.
+    pub const CREATE_GOAL: &str = "CreateGoal";
     pub const CLEAR_GOAL: &str = "ClearGoal";
     pub const SET_GOAL_PAUSED: &str = "SetGoalPaused";
     /// Stop a background workflow run (ADR-workflows-run-scripts-in-the-background-and-report-by-continuation):
@@ -626,6 +627,8 @@ pub enum RpcErrorCode {
     /// A stored model proposal whose touched providers moved before the
     /// Write button executed (ADR-model-setup-applies-stored-proposals's staleness gate).
     ProposalStale,
+    /// Starting or resuming a goal requires an explicitly continued queue.
+    QueuePaused,
 }
 
 impl RpcErrorCode {
@@ -634,6 +637,7 @@ impl RpcErrorCode {
             RpcErrorCode::UnknownMethod => "unknownMethod",
             RpcErrorCode::NoTurnRecorded => "noTurnRecorded",
             RpcErrorCode::ProposalStale => "proposalStale",
+            RpcErrorCode::QueuePaused => "queuePaused",
         }
     }
 
@@ -643,6 +647,7 @@ impl RpcErrorCode {
             "unknownMethod" => Some(RpcErrorCode::UnknownMethod),
             "noTurnRecorded" => Some(RpcErrorCode::NoTurnRecorded),
             "proposalStale" => Some(RpcErrorCode::ProposalStale),
+            "queuePaused" => Some(RpcErrorCode::QueuePaused),
             _ => None,
         }
     }
@@ -914,6 +919,117 @@ mod tests {
             .await
             .expect("server stream cancelled")
             .expect("drop signal");
+    }
+
+    /// Yields one item, then idles forever holding a drop signal. A plain
+    /// subscription has no readiness handshake, so the first item is how a
+    /// test knows the server's stream exists before it drops the receiver.
+    struct IdleAfterFirst(Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
+
+    #[async_trait]
+    impl RpcService for IdleAfterFirst {
+        async fn handle(
+            &self,
+            method: &str,
+            _params: serde_json::Value,
+        ) -> Result<RpcReply, RpcError> {
+            if method != "Idle" {
+                return Err(RpcError::UnknownMethod(method.into()));
+            }
+            let guard = DropSignal(self.0.lock().unwrap().take());
+            let stream = futures::stream::unfold((guard, false), |(guard, started)| async move {
+                if started {
+                    std::future::pending::<()>().await;
+                }
+                Some((serde_json::json!({ "started": started }), (guard, true)))
+            });
+            Ok(RpcReply::Stream(stream.boxed()))
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_plain_subscription_cancels_an_idle_server_stream_at_once() {
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let client = memory_client(Arc::new(IdleAfterFirst(Mutex::new(Some(dropped_tx)))));
+        let mut stream = client
+            .subscribe("Idle", serde_json::Value::Null)
+            .await
+            .unwrap();
+        stream
+            .recv()
+            .await
+            .expect("the server's stream is under way");
+
+        drop(stream);
+
+        // No further item ever crosses this stream, so a cancellation that
+        // waited for the connection reader to find the dead channel on the
+        // next one would never come.
+        tokio::time::timeout(std::time::Duration::from_secs(1), dropped_rx)
+            .await
+            .expect("server stream cancelled at once")
+            .expect("drop signal");
+    }
+
+    /// A cancel must depend neither on where the subscriber is released nor
+    /// on room in the outbound queue. With that queue full, the subscription
+    /// is dropped off the runtime — no ambient handle to spawn a resend on —
+    /// and the server, once it drains the queue, still receives the cancel.
+    #[test]
+    fn a_cancel_survives_a_full_queue_and_a_drop_outside_the_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // The wire's reading end stays unread until the test says otherwise.
+        let (outbound, wire) = tokio::sync::mpsc::channel::<String>(256);
+        let (server_out, replies) = tokio::sync::mpsc::channel::<String>(64);
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let service = Arc::new(CancelAwareService {
+            dropped: Mutex::new(Some(dropped_tx)),
+        });
+
+        let (_client, stream) = runtime.block_on(async {
+            let client = RpcClient::new(outbound.clone(), replies);
+            for id in 0..255u64 {
+                outbound
+                    .try_send(
+                        serde_json::to_string(&ClientFrame {
+                            id,
+                            method: Some("Nope".into()),
+                            params: serde_json::Value::Null,
+                            cancel: false,
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap();
+            }
+            // The request takes the last slot: the queue is now full.
+            let stream = client
+                .subscribe(
+                    methods::WATCH_CHECKOUT_CHANGE_REQUEST,
+                    serde_json::Value::Null,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                outbound.try_send("overflow".into()),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+            ));
+            (client, stream)
+        });
+
+        // Released off the runtime, on a thread with no ambient handle.
+        std::thread::spawn(move || drop(stream)).join().unwrap();
+
+        // The server comes up and drains the queue.
+        runtime.block_on(async {
+            tokio::spawn(serve_connection(service, server_out, wire));
+            tokio::time::timeout(std::time::Duration::from_secs(5), dropped_rx)
+                .await
+                .expect("the server received the cancel")
+                .expect("drop signal");
+        });
     }
 
     #[tokio::test]

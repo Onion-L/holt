@@ -18,11 +18,11 @@ Not here: the permission gate that audits mutating calls (see permission-gate �
 | Proposal lifecycle | `ApplyModelProposal` re-validates and applies under a baseline check narrowed to the touched providers; `DiscardModelProposal` drops it. A newer proposal on the same provider supersedes the older card; each card's state (pending, written, discarded, superseded) is stamped into the transcript | `model_setup.rs` (`apply_stored`, `baseline_fingerprint`) |
 | The apply gate | `model_apply` is a forced approval: every apply asks the human gatekeeper regardless of the chat's permission mode, grants never exempt it, and the forced chip carries the proposal summary | permission-gate (`forces_approval`) |
 | Key requests | A Key request lands as a card; `SettleProviderKeyRequest` carries the displayed `(cardId, providerId, destination)` and refuses if a newer request has replaced it, leaving the replacement pending. A matching Save writes the key to the credential store — never the chat — approves that exact destination for later probes, and queues the fixed notice that continues the Turn. The current request stays durable while its settle is in flight: success consumes only the claimed request and stamps only its card, failure releases only the in-flight marker so the request stays retryable, and a replacement remains pending. A legacy request without a card id adopts the actual pending card's id, never the stale click's | [`rpc/providers.rs`](../../crates/engine/src/rpc/providers.rs), `provider_mode.rs` (`claim_key_request`, `finish_key_request_settle`, `stamp_key_card`), `model_setup.rs` |
-| UI cutaways | The approval bar's plan card and the transcript's proposal / key-request cards; the composer chips a `/plan` or `/provider` directive | [`crates/ui/src/transcript/plan_card.rs`](../../crates/ui/src/transcript/plan_card.rs), [`provider_card.rs`](../../crates/ui/src/transcript/provider_card.rs) |
+| UI cutaways | The approval bar's plan card and the transcript's proposal / key-request cards; the composer chips a `/plan` or `/provider` directive. For a created Chat, the Titlebar Chat Controls icon opens a panel showing only the row's active Mode, its explanation and the existing Exit RPC; the closed icon carries no Mode summary. New-Chat Plan/Provider drafts stay exclusively in Composer and create neither a trigger nor a Controls section | [`crates/ui/src/transcript/plan_card.rs`](../../crates/ui/src/transcript/plan_card.rs), [`provider_card.rs`](../../crates/ui/src/transcript/provider_card.rs), [`shell/chat_controls.rs`](../../crates/ui/src/shell/chat_controls.rs), [`shell/tabs.rs`](../../crates/ui/src/shell/tabs.rs) |
 
 ## Runtime path
 
-1. **Enter** (`EnterPlanMode` / `EnterProviderMode`, idempotent). Both reject a chat carrying the other mode — or, for Provider Mode, any goal state.
+1. **Enter** (`EnterPlanMode` / `EnterProviderMode`, idempotent). Both reject a chat carrying goal state, including a paused goal. Plan and Provider can replace each other.
 2. **A Turn admitted under the flag** mounts the narrowed toolset and the mode's prompt: Plan appends its submission-channel block to the ordinary prompt; Provider replaces that base with its independent catalog workflow. Plan mounts exploration plus `submit_plan`; Provider mounts the web tools, `model_proposal`, `request_provider_key`, and `model_apply`. No file tools, no delegation. A switch during a running Turn takes effect from the next Turn.
 3. **Landing.** A submitted plan or a stored proposal lands as a typed card in the transcript (the fallback text block folds the same way).
 4. **The user settles the card.** Plan: approve / reject / remain as above. Provider: the Write button *is* the human approval — it re-validates against the current catalog (a changed baseline refuses with a stale error) and applies; Discard drops it.
@@ -33,7 +33,7 @@ Not here: the permission gate that audits mutating calls (see permission-gate �
 - **No file tools in either mode** — planning explores, catalog setup proposes; neither writes the workspace.
 - **A proposal is validated twice**: at creation against the catalog, and again at apply against a baseline narrowed to the touched providers. A catalog that moved underneath refuses (`stale`) rather than writing a change the user never saw.
 - **Keys never enter History, a tool argument, or the transcript.** The persisted mode state carries destinations and requests, never values; the credential store is the only home for a key.
-- **Mutual exclusion is rejection, not eviction**: entering one mode rejects a chat carrying the other (and Provider Mode rejects a chat with a goal), so nothing is silently cleared. Legacy `model-setup` chat rows are deleted at startup — the superseded design leaves no residue.
+- **Goal mutual exclusion**: entering Plan or Provider Mode rejects a chat carrying a goal. Goal creation rejects either mode and routine-run chats. Legacy `model-setup` chat rows are deleted at startup — the superseded design leaves no residue.
 - **A mode switch never rewinds a running Turn** — the flag is read at admission.
 - The Title task, Compaction, and subagent runs mount no mode toolset and never see these paths.
 
@@ -44,6 +44,7 @@ cargo test -p holt-engine plan_mode
 cargo test -p holt-engine model_setup
 cargo test -p holt-engine provider_mode
 cargo test -p holt-ui plan_card
+cargo test -p holt-ui mode
 ```
 
 The suites cover the read-only whitelist and planning prompt block, Provider Mode's independent prompt, submission and replacement (tool channel and text fallback), verdict flows and card settling, proposal validation and the stale-baseline refusal, the probe's bounds, key-request settling including stale-card refusal without consuming the replacement, a settle stamping only its own card and leaving a replacement pending, a failed settle leaving its request retryable even with another settle in flight, and the persisted mode state across a simulated restart.

@@ -7,7 +7,7 @@ use holt_rpc::{RpcError, RpcReply};
 use crate::EngineService;
 use crate::agent::AgentRuntime;
 
-/// The popover's rows: the process registry's list plus the live workflow
+/// The Chat Controls Background section's rows: the process registry's list plus the live workflow
 /// runs (issue #77), oldest first. Workflow rows stop through
 /// `StopWorkflow`; the agent's own process tools keep seeing processes
 /// only.

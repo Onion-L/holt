@@ -1040,17 +1040,26 @@ impl Pickers {
         )
     }
 
-    /// The new-session target row — the project selector chip rendered ABOVE
-    /// the composer pill, left-aligned like the checkout toolbar (the
-    /// composer footer carries only checkout + ref, and sessions show their
-    /// target in the titlebar instead).
+    /// The new-session target row — the project and branch selectors rendered
+    /// ABOVE the composer pill, left-aligned like the checkout toolbar (the
+    /// composer footer keeps only the mode + checkout chips, and sessions show
+    /// their target in the titlebar instead).
     pub fn render_target_selectors(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).clone();
         let closing = self.open.closing_since();
+        let git = self
+            .state
+            .read(cx)
+            .selected_space_row()
+            .is_some_and(|space| space.git_detected);
         let mut overlay: Option<(PickerKind, AnyElement)> = match self.mounted_kind() {
             Some(PickerKind::Space) => {
                 let content = self.render_space_popover(cx);
                 Some((PickerKind::Space, self.popover_frame(280.0, content, cx)))
+            }
+            Some(PickerKind::Branch) if git => {
+                let content = self.render_branch_popover(cx);
+                Some((PickerKind::Branch, self.popover_frame(320.0, content, cx)))
             }
             _ => None,
         };
@@ -1070,6 +1079,21 @@ impl Pickers {
             &theme,
             cx,
         );
+        // The target's branch rides here with the project (the reference's
+        // target row); the footer below the pill is left for the mode and
+        // checkout chips.
+        let branch_chip = git.then(|| {
+            self.ensure_refs(false, cx);
+            let ref_label = self.ref_label();
+            self.footer_chip(
+                PickerKind::Branch,
+                "picker-branch",
+                crate::icons::GIT_BRANCH,
+                ref_label,
+                &theme,
+                cx,
+            )
+        });
         // Same left-edge geometry as the checkout toolbar under the pill
         // (`render_footer`'s row): full-width, 10px inset, chips hugging the
         // left. The row sits just above the composer pill, so the menus open
@@ -1088,6 +1112,15 @@ impl Pickers {
                 "project-popover",
                 closing,
             ))
+            .when_some(branch_chip, |el, chip| {
+                el.child(attach_overlay(
+                    chip,
+                    &mut overlay,
+                    PickerKind::Branch,
+                    "branch-popover",
+                    closing,
+                ))
+            })
             .into_any_element()
     }
 
@@ -1101,9 +1134,32 @@ impl Pickers {
             .gap(px(8.0))
             .child(
                 div()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.text)
-                    .child(t!("conversation_transcript.usage.title")),
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .text_size(crate::typography::ui_rems(13.0))
+                            .text_color(theme.text_muted)
+                            .child(t!("conversation_transcript.usage.title")),
+                    )
+                    .child(
+                        div()
+                            .id("chat-usage-view-report")
+                            .debug_selector(|| "chat-usage-view-report".into())
+                            .text_size(crate::typography::ui_rems(12.5))
+                            .text_color(theme.text_muted)
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(theme.text))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(crate::shell::OpenContextUsageSection("".into())),
+                                    cx,
+                                );
+                            })
+                            .child(t!("conversation_transcript.usage.view_report")),
+                    ),
             )
             .child(
                 div()
@@ -1294,16 +1350,13 @@ impl Pickers {
             return Some(row().child(left).child(right).into_any_element());
         }
 
-        // New-session draft: the mode chip leads, then checkout + ref when the
-        // project has git (the project picker lives in the row above the pill).
-        // Non-git projects still get the row — the mode control is persistent.
+        // New-session draft: the mode chip leads, then the checkout chip when
+        // the project has git. The project and branch pickers live in the row
+        // above the pill (`render_target_selectors`). Non-git projects still
+        // get the row — the mode control is persistent.
         let git = space.as_ref().is_some_and(|s| s.git_detected);
         let closing = self.open.closing_since();
         let mut overlay: Option<(PickerKind, AnyElement)> = match self.mounted_kind() {
-            Some(PickerKind::Branch) if git => {
-                let content = self.render_branch_popover(cx);
-                Some((PickerKind::Branch, self.popover_frame(320.0, content, cx)))
-            }
             Some(PickerKind::Checkout) if git => {
                 let content = self.render_checkout_popover(cx);
                 Some((PickerKind::Checkout, self.popover_frame(224.0, content, cx)))
@@ -1312,8 +1365,8 @@ impl Pickers {
                 let content = self.render_mode_popover(cx);
                 Some((PickerKind::Mode, self.popover_frame(300.0, content, cx)))
             }
-            // The Space popover mounts on the target row above the pill
-            // (`render_target_selectors`), not here.
+            // The Space and Branch popovers mount on the target row above the
+            // pill (`render_target_selectors`), not here.
             _ => None,
         };
         let mode_chip = self.mode_chip(&theme, cx);
@@ -1329,19 +1382,7 @@ impl Pickers {
                 "mode-popover",
                 closing,
             ));
-        let mut right = div().flex().flex_row().items_center().min_w_0();
         if git {
-            // Refs feed the draft labels — eager + idempotent.
-            self.ensure_refs(false, cx);
-            let ref_label = self.ref_label();
-            let ref_chip = self.footer_chip(
-                PickerKind::Branch,
-                "picker-branch",
-                crate::icons::GIT_BRANCH,
-                ref_label,
-                &theme,
-                cx,
-            );
             let kind_icon = match self.config.checkout {
                 CheckoutKind::Local => crate::icons::FOLDER,
                 CheckoutKind::NewWorktree => crate::icons::FOLDER_WITH_FILES,
@@ -1361,15 +1402,9 @@ impl Pickers {
                 "checkout-popover",
                 closing,
             ));
-            right = right.child(attach_overlay_end(
-                ref_chip,
-                &mut overlay,
-                PickerKind::Branch,
-                "branch-popover",
-                closing,
-            ));
         }
-        Some(row().child(left).child(right).into_any_element())
+        // The branch chip moved to the target row above the pill.
+        Some(row().child(left).into_any_element())
     }
 }
 
@@ -1647,6 +1682,8 @@ mod tests {
                 id: ProviderId(id.into()),
                 name: id.into(),
                 configured: true,
+                base_url: None,
+                api: None,
             }],
             custom: false,
             logo: None,
@@ -1665,6 +1702,8 @@ mod tests {
             custom: false,
             context_window: None,
             image_capability: holt_proto::ImageCapability::Unknown,
+            max_output_tokens: None,
+            cost: None,
         }
     }
 

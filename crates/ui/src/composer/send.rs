@@ -41,6 +41,14 @@ fn failure_restore_text(parsed: &super::slash::Parsed, typed: String) -> Option<
     (!matches!(parsed, super::slash::Parsed::Compact)).then_some(typed)
 }
 
+pub(super) fn submission_error(method: &str, error: String) -> String {
+    if method == methods::CREATE_GOAL {
+        t!("composer_input.failure.goal_failed", error = error).into_owned()
+    } else {
+        t!("composer_input.failure.send_failed", error = error).into_owned()
+    }
+}
+
 impl Composer {
     pub(super) fn run_live(&self, cx: &App) -> bool {
         let s = self.state.read(cx);
@@ -216,7 +224,7 @@ impl Composer {
                 action: super::slash::GoalAction::Set(_),
             } => {}
             super::slash::Parsed::Goal { action } => {
-                self.goal_command(action, cx);
+                self.goal_command(action, text, cx);
                 return;
             }
             super::slash::Parsed::MalformedWorkflow => {
@@ -246,9 +254,10 @@ impl Composer {
     /// The control-only `/goal` forms (`off` / `pause` / `resume`,
     /// ADR-goal-mode-verified-loop-at-turn-settle) — `/goal <objective>` rides the send path instead. These
     /// need an existing chat: there is no loop to drive on the canvas.
-    pub(crate) fn goal_command(
+    fn goal_command(
         &mut self,
         action: super::slash::GoalAction,
+        typed: String,
         cx: &mut Context<Self>,
     ) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
@@ -263,45 +272,88 @@ impl Composer {
             cx.notify();
             return;
         };
-        let params = match &action {
-            super::slash::GoalAction::Set(text) => {
-                serde_json::json!({ "chatId": chat_id, "text": text })
-            }
-            super::slash::GoalAction::Clear => serde_json::json!({ "chatId": chat_id }),
-            super::slash::GoalAction::Pause => {
-                serde_json::json!({ "chatId": chat_id, "paused": true })
-            }
-            super::slash::GoalAction::Resume => {
-                serde_json::json!({ "chatId": chat_id, "paused": false })
-            }
-        };
-        let method = match action {
-            super::slash::GoalAction::Set(_) => methods::SET_GOAL,
-            super::slash::GoalAction::Clear => methods::CLEAR_GOAL,
-            _ => methods::SET_GOAL_PAUSED,
-        };
-        // Pause/clear also halt the turn chasing the old goal (issue
-        // #79): the goal RPC alone left the agent editing and prompting —
-        // the same interrupt the stop button drives lands here, and the
-        // run's cancellation settles any pending prompt as aborted.
-        if matches!(
-            action,
-            super::slash::GoalAction::Pause | super::slash::GoalAction::Clear
-        ) && self.run_live(cx)
-        {
-            self.interrupt(cx);
-        }
-        self.input.update(cx, |input, cx| input.set_text("", cx));
-        cx.spawn(async move |this, cx| {
-            if let Err(error) = engine.client().call(method, params).await {
-                tracing::warn!(error = %error, "/goal command failed");
-                let _ = this.update(cx, |this, cx| {
-                    this.failure =
-                        Some(t!("composer_input.failure.goal_failed", error = error).into());
-                    this.failure_key = Some(chat_id.clone());
+        use super::slash::GoalAction;
+        let state = self.state.read(cx);
+        let clear_target = match action {
+            GoalAction::Clear => {
+                let Some(target) = crate::goal::GoalTarget::selected(state) else {
+                    self.failure = Some(t!("composer_input.failure.goal_missing").into());
+                    self.failure_key = Some(chat_id);
                     cx.notify();
-                });
+                    return;
+                };
+                Some(target)
             }
+            _ => None,
+        };
+        let request = if matches!(action, GoalAction::Resume) {
+            state
+                .selected_chat_row()
+                .and_then(|chat| crate::goal::run_request_for_chat(chat, self.pickers.read(cx), cx))
+        } else {
+            None
+        };
+        let expected_generation = state
+            .selected_chat_row()
+            .and_then(|chat| chat.goal.as_ref().and_then(|goal| goal.generation.as_ref()));
+        let (method, params) = match action {
+            GoalAction::Clear => (
+                methods::CLEAR_GOAL,
+                serde_json::json!({ "chatId": chat_id, "expectedGeneration": expected_generation }),
+            ),
+            GoalAction::Pause | GoalAction::Resume => (
+                methods::SET_GOAL_PAUSED,
+                serde_json::json!({
+                    "chatId": chat_id,
+                    "paused": matches!(action, GoalAction::Pause),
+                    "request": request,
+                    "expectedGeneration": expected_generation,
+                }),
+            ),
+            GoalAction::Set(_) => return,
+        };
+        let window = cx.active_window();
+        cx.spawn(async move |this, cx| {
+            if let Some(target) = clear_target {
+                let Some(answer) = window.and_then(|window| {
+                    window
+                        .update(cx, |_, window, cx| crate::goal::confirm_clear(window, cx))
+                        .ok()
+                }) else {
+                    return;
+                };
+                if !answer.await
+                    || !this
+                        .update(cx, |this, cx| target.is_current(this.state.read(cx)))
+                        .unwrap_or(false)
+                {
+                    return;
+                }
+            }
+            let result = engine.client().call(method, params).await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(_) => {
+                        if this.current_key == chat_id && this.input.read(cx).text().trim() == typed
+                        {
+                            this.input.update(cx, |input, cx| input.set_text("", cx));
+                        }
+                        if this.failure_key.as_ref() == Some(&chat_id)
+                            && !this.failed_submissions.contains_key(&chat_id)
+                        {
+                            this.failure = None;
+                            this.failure_key = None;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "/goal command failed");
+                        this.failure =
+                            Some(t!("composer_input.failure.goal_failed", error = error).into());
+                        this.failure_key = Some(chat_id);
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -383,6 +435,15 @@ impl Composer {
         // path references do NOT travel alone — an ordinary send consumes
         // them into the prompt (spec: skills receive both reference forms).
         let mut slash = super::slash::parse(&text);
+        if is_new
+            && matches!(slash, super::slash::Parsed::Goal { .. })
+            && (self.plan_mode_draft || self.pickers.read(cx).provider_mode_draft)
+        {
+            self.failure = Some(t!("composer_input.failure.goal_conflicts_with_mode").into());
+            self.failure_key = None;
+            cx.notify();
+            return;
+        }
         // `/plan <task>` (ADR-plan-mode-is-an-independent-approval-checkpoint): the task IS the outgoing planning
         // input — an ordinary message — so the content is rewritten here
         // and the directive itself never reaches the model. The enter RPC
@@ -431,15 +492,9 @@ impl Composer {
             action: super::slash::GoalAction::Set(objective),
         } = &slash
         {
-            // `/goal <objective>` (ADR-goal-mode-verified-loop-at-turn-settle): the objective IS the first
-            // Turn's message; the SetGoal RPC rides the async block below
-            // (after createChat, before the queue) so the Turn settles into
-            // an armed loop. A failed SetGoal restores the ORIGINAL
-            // directive, never the bare objective — resubmitting that as an
-            // ordinary message would silently skip the goal. The queued
-            // message carries the goal marker block so the transcript lifts
-            // it back out as the 🎯 pill (the comments pipeline).
-            let objective = objective.clone();
+            // Keep the original directive for retry and order the prompt's
+            // marker ahead of its comment and reference trailers.
+            let objective = super::mentions::resolve_mentions(objective);
             restore_text = Some(text.clone());
             text = crate::goal::with_goal_block(&objective);
             slash = super::slash::Parsed::Plain;
@@ -729,82 +784,46 @@ impl Composer {
                 {
                     return Err(t!("composer_input.failure.provider_failed", error = err).into());
                 }
-                // `/goal <objective>` (ADR-goal-mode-verified-loop-at-turn-settle): armed after createChat,
-                // before the run is queued, so the first Turn settles into
-                // the loop. Fatal like the plan enter — a failed SetGoal
-                // restores the directive instead of sending the objective
-                // as an ordinary message.
-                if let Some(goal_text) = &goal_set
-                    && let Err(err) = attachments::call_with_timeout(
-                        &engine,
-                        cx.background_executor(),
-                        methods::SET_GOAL,
-                        serde_json::json!({ "chatId": chat_id, "text": goal_text }),
-                        std::time::Duration::from_secs(30),
-                    )
-                    .await
-                {
-                    return Err(t!("composer_input.failure.goal_failed", error = err).into());
-                }
-
-                let command = match &slash {
-                    // `/compact` rides the same queue as a typed command
-                    // (ADR-compaction-is-not-a-turn); the engine needs only the provider/model
-                    // resolution — its prompt is unused and the raw
-                    // directive never reaches the model. Every other parse
-                    // result is an ordinary run: inline `$` mentions ride
-                    // the prompt text and resolve at admission (ADR-skill-invocation-is-an-inline-mention).
-                    super::slash::Parsed::Compact => SessionCommandPayload::Compact {
-                        request: RunRequest {
-                            prompt: String::new(),
-                            provider: resolved.provider.clone().ok_or_else(|| {
-                                t!("composer_input.failure.configure_provider").into_owned()
-                            })?,
-                            model: resolved
-                                .model
-                                .clone()
-                                .ok_or_else(|| {
-                                    t!("composer_input.failure.choose_model").into_owned()
-                                })?,
-                            reasoning: resolved.reasoning,
-                            model_options: resolved.model_options.clone(),
-                            cwd,
-                            permission_mode,
-                            auto_approve: false,
-                            attachments: Vec::new(),
-                            worktree: run_worktree,
-                        },
-                        message_id: message_id.clone(),
+                let compact = matches!(slash, super::slash::Parsed::Compact);
+                let request = RunRequest {
+                    prompt: if compact {
+                        String::new()
+                    } else {
+                        crate::path_refs::append_references(&content, &references)
                     },
-                    _ => SessionCommandPayload::Run {
-                        request: RunRequest {
-                            // The attachment-area path list appends once, at
-                            // the very end of the prompt.
-                            prompt: crate::path_refs::append_references(&content, &references),
-                            provider: resolved.provider.clone().ok_or_else(|| {
-                                t!("composer_input.failure.configure_provider").into_owned()
-                            })?,
-                            model: resolved
-                                .model
-                                .clone()
-                                .ok_or_else(|| {
-                                    t!("composer_input.failure.choose_model").into_owned()
-                                })?,
-                            reasoning: resolved.reasoning,
-                            model_options: resolved.model_options.clone(),
-                            cwd,
-                            permission_mode,
-                            auto_approve: false,
-                            attachments: Vec::new(),
-                            worktree: run_worktree,
-                        },
-                        message_id: message_id.clone(),
-                    },
+                    provider: resolved.provider.clone().ok_or_else(|| {
+                        t!("composer_input.failure.configure_provider").into_owned()
+                    })?,
+                    model: resolved.model.clone().ok_or_else(|| {
+                        t!("composer_input.failure.choose_model").into_owned()
+                    })?,
+                    reasoning: resolved.reasoning,
+                    model_options: resolved.model_options.clone(),
+                    cwd,
+                    permission_mode,
+                    auto_approve: false,
+                    attachments: Vec::new(),
+                    worktree: run_worktree,
                 };
-                let command = serde_json::to_value(&command).map_err(|e| {
-                    t!("composer_input.failure.send_failed", error = e).into_owned()
-                })?;
-                let mut params = serde_json::json!({ "chatId": chat_id, "command": command });
+                let (method, mut params) = if let Some(goal_text) = &goal_set {
+                    (
+                        methods::CREATE_GOAL,
+                        crate::goal::create_params(&chat_id, goal_text, &message_id, Some(request)),
+                    )
+                } else {
+                    let command = if compact {
+                        SessionCommandPayload::Compact { request, message_id }
+                    } else {
+                        SessionCommandPayload::Run { request, message_id }
+                    };
+                    let command = serde_json::to_value(&command).map_err(|error| {
+                        submission_error(methods::QUEUE_COMMAND, error.to_string())
+                    })?;
+                    (
+                        methods::QUEUE_COMMAND,
+                        serde_json::json!({ "chatId": chat_id, "command": command }),
+                    )
+                };
                 // Every queued command carries a client-minted identity, so
                 // the durable-enqueue retry path covers ordinary messages,
                 // skill invocations, and Compaction alike.
@@ -814,6 +833,7 @@ impl Composer {
                         chat_id.clone(),
                         FailedSubmission {
                             text: submission_text.clone(),
+                            method,
                             params: params.clone(),
                             managed_refs: failed_managed_refs.clone(),
                         },
@@ -825,13 +845,13 @@ impl Composer {
                 attachments::call_with_timeout(
                     &engine,
                     cx.background_executor(),
-                    methods::QUEUE_COMMAND,
+                    method,
                     params,
                     std::time::Duration::from_secs(30),
                 )
                 .await
                 .map_err(|e| {
-                    t!("composer_input.failure.send_failed", error = e).into_owned()
+                    submission_error(method, e)
                 })?;
                 Ok(())
             }
@@ -1284,6 +1304,140 @@ mod tests {
             failure_restore_text(&parsed, "/init".into()),
             Some("/init".into())
         );
+    }
+
+    #[gpui::test]
+    fn slash_goal_starts_atomically_and_retries_the_same_request(cx: &mut gpui::TestAppContext) {
+        use holt_rpc::methods;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Engine {
+            calls: Mutex<Vec<(String, serde_json::Value)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl holt_rpc::RpcService for Engine {
+            async fn handle(
+                &self,
+                method: &str,
+                params: serde_json::Value,
+            ) -> Result<holt_rpc::RpcReply, holt_rpc::RpcError> {
+                if ![
+                    methods::CREATE_GOAL,
+                    methods::SET_GOAL_PAUSED,
+                    methods::QUEUE_COMMAND,
+                ]
+                .contains(&method)
+                {
+                    return Err(holt_rpc::RpcError::UnknownMethod(method.to_owned()));
+                }
+                let mut calls = self.calls.lock().unwrap();
+                calls.push((method.to_owned(), params));
+                if calls.len() == 1 {
+                    return Err(holt_rpc::RpcError::Coded {
+                        code: holt_rpc::RpcErrorCode::QueuePaused,
+                        message: "the queue is paused".into(),
+                    });
+                }
+                holt_rpc::RpcReply::value(&serde_json::json!({}))
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Arc::new(Engine::default());
+        let client = {
+            let _guard = runtime.enter();
+            holt_rpc::memory_client(engine.clone())
+        };
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| {
+            let mut state = crate::state::AppState::new();
+            state.chats.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "c", "deviceId": "d", "archived": false, "cwd": "/tmp",
+                    "createdAt": "2026-10-10T00:00:00Z",
+                "config": { "provider": "openai", "model": "openai/gpt-5.4" },
+                }))
+                .unwrap(),
+            );
+            state.selected_chat = Some("c".into());
+            state.begin_pending_send("c", "another-live-run", chrono::Utc::now());
+            state
+        });
+        state.update(cx, |state, cx| state.attach_test_engine(client, cx));
+        let composer = cx.new(|cx| Composer::new(state, cx));
+        composer.update(cx, |composer, cx| {
+            composer.path_refs.insert(
+                "c".into(),
+                vec![crate::path_refs::PathRef {
+                    id: "ref".into(),
+                    path: "/tmp/report.txt".into(),
+                    is_dir: false,
+                    managed: false,
+                }],
+            );
+            composer.input.update(cx, |input, cx| {
+                input.set_text("/goal finish the report", cx)
+            });
+            composer.on_submit(cx);
+        });
+        let drive = |cx: &mut gpui::TestAppContext| {
+            for _ in 0..8 {
+                runtime.block_on(tokio::task::yield_now());
+                cx.run_until_parked();
+            }
+        };
+        drive(cx);
+        composer.update(cx, |composer, cx| {
+            assert_eq!(composer.input.read(cx).text(), "/goal finish the report");
+            let failure = composer
+                .failure
+                .as_ref()
+                .expect("paused queue rejects the goal");
+            assert!(
+                failure.text.contains("the queue is paused"),
+                "failure was {}",
+                failure.text
+            );
+            composer.on_submit(cx);
+        });
+        drive(cx);
+        composer.update(cx, |composer, cx| {
+            assert!(composer.failure.is_none());
+            assert_eq!(composer.input.read(cx).text(), "");
+            composer.submit_text("/goal pause".into(), cx);
+        });
+        drive(cx);
+        let calls = engine.calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            3,
+            "both goal attempts and pause use one RPC each"
+        );
+        assert_eq!(calls[0].0, methods::CREATE_GOAL);
+        assert_eq!(
+            calls[0], calls[1],
+            "retry freezes the prompt and message id"
+        );
+        let create = &calls[0].1;
+        assert!(create.get("intent").is_none());
+        assert_eq!(create["chatId"], "c");
+        assert_eq!(create["text"], "finish the report");
+        assert_eq!(create["request"]["provider"], "openai");
+        assert!(
+            create["messageId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
+        let prompt = create["request"]["prompt"].as_str().unwrap();
+        assert!(prompt.starts_with(&crate::goal::with_goal_block("finish the report")));
+        assert!(prompt.contains("/tmp/report.txt"));
+        assert_eq!(calls[2].0, methods::SET_GOAL_PAUSED);
+        assert_eq!(calls[2].1["paused"], true);
     }
 
     #[test]

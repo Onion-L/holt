@@ -16,8 +16,10 @@ const STREAM_QUEUE_CAP: usize = 256;
 
 enum Pending {
     Call(oneshot::Sender<Result<serde_json::Value, RpcError>>),
-    Stream(mpsc::Sender<serde_json::Value>),
-    CheckedStream {
+    /// A stream's item queue. `ready` carries `subscribe_checked`'s
+    /// handshake until the server acknowledges — `None` for a plain stream,
+    /// and for a checked one once its items are under way.
+    Stream {
         items: mpsc::Sender<serde_json::Value>,
         ready: Option<oneshot::Sender<Result<(), RpcError>>>,
     },
@@ -25,6 +27,11 @@ enum Pending {
 
 struct Shared {
     pending: Mutex<HashMap<u64, Pending>>,
+    /// Cancellation frames on their way to the outbound queue. Unbounded,
+    /// and drained by a task on the client's runtime: a subscription can be
+    /// dropped from any thread, outside a runtime included, and with the
+    /// outbound queue full — neither may lose its cancel.
+    cancels: mpsc::UnboundedSender<String>,
 }
 
 impl Shared {
@@ -40,13 +47,17 @@ pub struct RpcClient {
     shared: Arc<Shared>,
     next_id: AtomicU64,
     reader: tokio::task::JoinHandle<()>,
+    /// Drains [`Shared::cancels`] into `out`. Aborted with the reader when
+    /// the client goes, so it does not hold the outbound queue open.
+    cancel_pump: tokio::task::JoinHandle<()>,
 }
 
-/// Checked stream receiver whose drop immediately cancels the server task.
+/// A stream receiver whose drop immediately cancels the server-side task —
+/// every [`RpcClient::subscribe`] and [`RpcClient::subscribe_checked`]
+/// stream arrives as one, so a stream never outlives the code reading it.
 pub struct RpcSubscription {
     id: u64,
     items: mpsc::Receiver<serde_json::Value>,
-    out: mpsc::Sender<String>,
     shared: Arc<Shared>,
 }
 
@@ -69,25 +80,29 @@ impl Drop for RpcSubscription {
         }) else {
             return;
         };
-        match self.out.try_send(frame) {
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
-            Err(mpsc::error::TrySendError::Full(frame)) => {
-                let out = self.out.clone();
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    runtime.spawn(async move {
-                        let _ = out.send(frame).await;
-                    });
-                }
-            }
-        }
+        // Handed to the pump rather than pushed straight at the outbound
+        // queue: that queue is bounded, and a drop must never wait for room
+        // — nor depend on a runtime handle being ambient where it runs.
+        // A closed pump means the client is gone and its connection with it.
+        let _ = self.shared.cancels.send(frame);
     }
 }
 
 impl RpcClient {
     /// Wrap an existing duplex: `out` carries client frames, `inbound` server frames.
     pub fn new(out: mpsc::Sender<String>, mut inbound: mpsc::Receiver<String>) -> Self {
+        let (cancels, mut cancel_queue) = mpsc::unbounded_channel::<String>();
         let shared = Arc::new(Shared {
             pending: Mutex::new(HashMap::new()),
+            cancels,
+        });
+        let pump_out = out.clone();
+        let cancel_pump = tokio::spawn(async move {
+            while let Some(frame) = cancel_queue.recv().await {
+                if pump_out.send(frame).await.is_err() {
+                    break; // the connection is gone
+                }
+            }
         });
         let reader_shared = shared.clone();
         let reader_out = out.clone();
@@ -118,12 +133,12 @@ impl RpcClient {
                     Pending::Call(tx) => {
                         let _ = tx.send(Err(RpcError::Closed));
                     }
-                    Pending::CheckedStream {
+                    Pending::Stream {
                         ready: Some(ready), ..
                     } => {
                         let _ = ready.send(Err(RpcError::Closed));
                     }
-                    Pending::Stream(_) | Pending::CheckedStream { ready: None, .. } => {}
+                    Pending::Stream { ready: None, .. } => {}
                 }
                 // Stream item receivers end by sender drop.
             }
@@ -133,6 +148,7 @@ impl RpcClient {
             shared,
             next_id: AtomicU64::new(1),
             reader,
+            cancel_pump,
         }
     }
 
@@ -170,26 +186,16 @@ impl RpcClient {
 
     /// Streaming request: items arrive on the receiver; it closes when the server sends
     /// `{done}` or `{err}`, or the connection drops. Dropping the receiver cancels the
-    /// stream server-side (the reader notices the dead channel and sends `{id, cancel}`).
+    /// stream server-side AT ONCE — it sends `{id, cancel}` from its own drop. Waiting
+    /// for the connection reader to notice a dead channel would only cancel at the
+    /// stream's next item, so an idle stream kept whatever the service held to serve
+    /// it (a filesystem watcher, a per-chat watch task) alive past its last reader.
     pub async fn subscribe(
         &self,
         method: &str,
         params: serde_json::Value,
-    ) -> Result<mpsc::Receiver<serde_json::Value>, RpcError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel(STREAM_QUEUE_CAP);
-        self.shared.lock().insert(id, Pending::Stream(tx));
-        self.send(ClientFrame {
-            id,
-            method: Some(method.into()),
-            params,
-            cancel: false,
-        })
-        .await
-        .inspect_err(|_| {
-            self.shared.lock().remove(&id);
-        })?;
-        Ok(rx)
+    ) -> Result<RpcSubscription, RpcError> {
+        self.open_stream(method, params, None).await
     }
 
     /// Streaming request with a server acknowledgement before returning.
@@ -201,14 +207,27 @@ impl RpcClient {
         method: &str,
         params: serde_json::Value,
     ) -> Result<RpcSubscription, RpcError> {
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let subscription = self.open_stream(method, params, Some(ready_tx)).await?;
+        ready_rx.await.map_err(|_| RpcError::Closed)??;
+        Ok(subscription)
+    }
+
+    /// Register a stream request and send its frame. `ready` is the
+    /// readiness handshake's sender, when the caller wants one.
+    async fn open_stream(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        ready: Option<oneshot::Sender<Result<(), RpcError>>>,
+    ) -> Result<RpcSubscription, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (items_tx, items_rx) = mpsc::channel(STREAM_QUEUE_CAP);
-        let (ready_tx, ready_rx) = oneshot::channel();
         self.shared.lock().insert(
             id,
-            Pending::CheckedStream {
+            Pending::Stream {
                 items: items_tx,
-                ready: Some(ready_tx),
+                ready,
             },
         );
         self.send(ClientFrame {
@@ -221,14 +240,11 @@ impl RpcClient {
         .inspect_err(|_| {
             self.shared.lock().remove(&id);
         })?;
-        let subscription = RpcSubscription {
+        Ok(RpcSubscription {
             id,
             items: items_rx,
-            out: self.out.clone(),
             shared: self.shared.clone(),
-        };
-        ready_rx.await.map_err(|_| RpcError::Closed)??;
-        Ok(subscription)
+        })
     }
 
     async fn send(&self, frame: ClientFrame) -> Result<(), RpcError> {
@@ -241,6 +257,7 @@ impl RpcClient {
 impl Drop for RpcClient {
     fn drop(&mut self) {
         self.reader.abort();
+        self.cancel_pump.abort();
     }
 }
 
@@ -252,12 +269,12 @@ async fn route_frame(shared: &Arc<Shared>, out: &mpsc::Sender<String>, frame: Se
             Some(Pending::Call(tx)) => {
                 let _ = tx.send(Err(error));
             }
-            Some(Pending::CheckedStream {
+            Some(Pending::Stream {
                 ready: Some(ready), ..
             }) => {
                 let _ = ready.send(Err(error));
             }
-            Some(Pending::Stream(_)) | Some(Pending::CheckedStream { ready: None, .. }) | None => {
+            Some(Pending::Stream { ready: None, .. }) | None => {
                 // Stream errored: the sender drop closes the receiver.
                 tracing::debug!(id, %error, "rpc: stream ended with error");
             }
@@ -270,7 +287,7 @@ async fn route_frame(shared: &Arc<Shared>, out: &mpsc::Sender<String>, frame: Se
             if let Some(Pending::Call(tx)) = pending.remove(&id) {
                 let _ = tx.send(Ok(value));
             }
-        } else if let Some(Pending::CheckedStream { ready, .. }) = pending.get_mut(&id)
+        } else if let Some(Pending::Stream { ready, .. }) = pending.get_mut(&id)
             && let Some(ready) = ready.take()
         {
             let _ = ready.send(Ok(()));
@@ -279,7 +296,7 @@ async fn route_frame(shared: &Arc<Shared>, out: &mpsc::Sender<String>, frame: Se
     }
     if let Some(item) = frame.item {
         let ready = match shared.lock().get_mut(&id) {
-            Some(Pending::CheckedStream { ready, .. }) => ready.take(),
+            Some(Pending::Stream { ready, .. }) => ready.take(),
             _ => None,
         };
         if let Some(ready) = ready {
@@ -288,8 +305,7 @@ async fn route_frame(shared: &Arc<Shared>, out: &mpsc::Sender<String>, frame: Se
         // Clone the sender out of the lock: the bounded send must await
         // (backpressure) without holding `shared`.
         let tx = match shared.lock().get(&id) {
-            Some(Pending::Stream(tx)) => Some(tx.clone()),
-            Some(Pending::CheckedStream { items, .. }) => Some(items.clone()),
+            Some(Pending::Stream { items, .. }) => Some(items.clone()),
             _ => None,
         };
         let dead = match tx {
@@ -311,7 +327,7 @@ async fn route_frame(shared: &Arc<Shared>, out: &mpsc::Sender<String>, frame: Se
         return;
     }
     if frame.done
-        && let Some(Pending::CheckedStream {
+        && let Some(Pending::Stream {
             ready: Some(ready), ..
         }) = shared.lock().remove(&id)
     {

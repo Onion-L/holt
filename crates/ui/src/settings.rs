@@ -189,13 +189,18 @@ fn flush_latest(cx: &mut App) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum SidebarOrganization {
-    /// Legacy persisted value. Project scope now belongs exclusively to the
-    /// project selector and is normalized to [`Self::InOneList`] on load.
-    ByProject,
-    /// Legacy persisted value. Device scope went away with multi-device and
-    /// is normalized to [`Self::InOneList`] on load.
-    ByDevice,
+    /// Sessions file under their project.
     #[default]
+    ByProject,
+    /// Sessions file under local-calendar recency buckets.
+    ByTimeline,
+    /// Sessions file under their attention state.
+    ByAttention,
+    /// Legacy persisted value. Device scope went away with multi-device and
+    /// is normalized to [`Self::ByProject`] on load.
+    ByDevice,
+    /// Legacy persisted value. The flat list predates grouped views and is
+    /// normalized to [`Self::ByProject`] on load.
     InOneList,
 }
 
@@ -256,7 +261,7 @@ pub struct UiSettings {
     /// Legacy: the grouped-by-project toggle predates spaces (which group by
     /// folder inherently). Kept for file compatibility; no longer read.
     pub sidebar_grouped: bool,
-    /// How active sessions are partitioned in the sidebar.
+    /// How active sessions are grouped in the sidebar.
     pub sidebar_organization: SidebarOrganization,
     /// Timestamp used to order active sessions (newest first), or the
     /// user's drag order.
@@ -275,11 +280,10 @@ pub struct UiSettings {
     /// The Home canvas's first-project hint (ADR-home-space-for-project-less-chats) was dismissed.
     #[serde(default)]
     pub home_hint_dismissed: bool,
-    /// The goal card renders open (ADR-goal-mode-verified-loop-at-turn-settle); by default it is the
-    /// collapsed capsule, so the loop's state never takes the user's view
-    /// until they ask. A new key on purpose: the retired
-    /// `goal_card_collapsed` (default open) is ignored, so every install
-    /// starts folded.
+    /// Whether the Chat Controls panel is open; by default only its Titlebar
+    /// icon is visible. The existing `goal_card_expanded` key is deliberately
+    /// reused so migrating from the old goal card never discards the user's
+    /// device-local choice. The retired `goal_card_collapsed` key stays ignored.
     #[serde(default, rename = "goal_card_expanded")]
     pub state_card_expanded: bool,
     /// Open session tabs in visual order (drag-reorder edits in place).
@@ -372,7 +376,7 @@ impl Default for UiSettings {
             sidebar_width: SIDEBAR_DEFAULT,
             sidebar_collapsed: false,
             sidebar_grouped: false,
-            sidebar_organization: SidebarOrganization::InOneList,
+            sidebar_organization: SidebarOrganization::ByProject,
             sidebar_sort: SidebarSort::LastUpdated,
             sidebar_order: Vec::new(),
             sidebar_show_pull_request: true,
@@ -848,9 +852,9 @@ impl UiSettings {
     pub fn clamped(mut self) -> Self {
         if matches!(
             self.sidebar_organization,
-            SidebarOrganization::ByProject | SidebarOrganization::ByDevice
+            SidebarOrganization::ByDevice | SidebarOrganization::InOneList
         ) {
-            self.sidebar_organization = SidebarOrganization::InOneList;
+            self.sidebar_organization = SidebarOrganization::ByProject;
         }
         self.sidebar_width = clamp_or(
             self.sidebar_width,
@@ -1078,7 +1082,7 @@ mod tests {
             sidebar_width: 300.0,
             sidebar_collapsed: true,
             sidebar_grouped: true,
-            sidebar_organization: SidebarOrganization::InOneList,
+            sidebar_organization: SidebarOrganization::ByTimeline,
             sidebar_sort: SidebarSort::Manual,
             sidebar_order: vec!["b".to_string(), "a".to_string()],
             sidebar_show_pull_request: false,
@@ -1122,6 +1126,24 @@ mod tests {
         };
         settings.save(dir.path()).unwrap();
         assert_eq!(UiSettings::load(dir.path()), settings);
+    }
+
+    #[test]
+    fn chat_controls_preference_defaults_closed_and_keeps_the_legacy_key() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!UiSettings::default().state_card_expanded);
+        std::fs::write(
+            UiSettings::path(dir.path()),
+            r#"{"goal_card_expanded":true,"sidebarWidth":300}"#,
+        )
+        .unwrap();
+        let loaded = UiSettings::load(dir.path());
+        assert!(loaded.state_card_expanded);
+        assert_eq!(loaded.sidebar_width, 300.0);
+        loaded.save(dir.path()).unwrap();
+        let saved = std::fs::read_to_string(UiSettings::path(dir.path())).unwrap();
+        assert!(saved.contains("\"goal_card_expanded\": true"));
+        assert!(UiSettings::load(dir.path()).state_card_expanded);
     }
 
     #[test]
@@ -1195,7 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_project_organization_normalizes_to_one_list() {
+    fn project_organization_survives_loading() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             UiSettings::path(dir.path()),
@@ -1205,12 +1227,26 @@ mod tests {
 
         assert_eq!(
             UiSettings::load(dir.path()).sidebar_organization,
-            SidebarOrganization::InOneList
+            SidebarOrganization::ByProject
         );
     }
 
     #[test]
-    fn legacy_device_organization_normalizes_to_one_list() {
+    fn attention_organization_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = UiSettings {
+            sidebar_organization: SidebarOrganization::ByAttention,
+            ..UiSettings::default()
+        };
+        settings.save(dir.path()).unwrap();
+        assert_eq!(
+            UiSettings::load(dir.path()).sidebar_organization,
+            SidebarOrganization::ByAttention
+        );
+    }
+
+    #[test]
+    fn legacy_device_organization_normalizes_to_projects() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             UiSettings::path(dir.path()),
@@ -1220,7 +1256,7 @@ mod tests {
 
         assert_eq!(
             UiSettings::load(dir.path()).sidebar_organization,
-            SidebarOrganization::InOneList
+            SidebarOrganization::ByProject
         );
     }
 

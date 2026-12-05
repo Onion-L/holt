@@ -2,7 +2,7 @@
 //! preview it, save or remove. Opened from the expanded panel's mark tile.
 
 use super::*;
-use gpui::{App, Focusable as _};
+use gpui::App;
 
 use crate::composer::ComposerInputEvent;
 use crate::provider_logos::{self, BrandMark};
@@ -551,13 +551,7 @@ pub(super) fn logo_dialog(
         .child(header)
         .child(tabs)
         .child(source_area)
-        .children(error.map(|message| {
-            div()
-                .mt(px(-6.0))
-                .text_size(crate::typography::ui_rems(11.5))
-                .text_color(theme.danger_muted.opacity(0.9))
-                .child(SharedString::from(message))
-        }))
+        .children(error.map(|message| widgets::error_strip(theme, message).mt(px(0.0))))
         .child(footer)
         .into_any_element()
 }

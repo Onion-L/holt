@@ -47,14 +47,21 @@ pub(super) struct ChatRowDrag {
 
 /// Live sidebar reorder: the dragged chat and the insertion slot
 /// (`0..=rows`) under the pointer — `None` while it is off the list.
+/// One rendered row's drag geometry: (chat id, content y, pinned, group key
+/// — `None` = the pinned flat section).
+pub(super) type SidebarDragGeometry = std::rc::Rc<Vec<(String, f32, bool, Option<String>)>>;
+
 pub(super) struct SidebarRowDragState {
     chat_id: String,
+    /// Insertion slot within the dragged row's OWN group (`0..=rows`) —
+    /// reordering is a within-group move by contract.
     slot: Option<usize>,
     /// Last drag-move position: the edge autoscroll re-reads it each tick,
     /// since a pointer held still at the edge sends no further moves.
     pointer: Point<Pixels>,
-    /// (chat id, height, pinned) per row as last rendered.
-    rows: std::rc::Rc<Vec<(String, f32, bool)>>,
+    /// (chat id, pinned) per rendered row, in on-screen order — the group
+    /// the row belongs to rides the geometry map.
+    rows: std::rc::Rc<Vec<String>>,
     /// Pending edge-autoscroll tick; dropped (cancelled) with the drag.
     scroll_task: Option<Task<()>>,
 }
@@ -85,7 +92,7 @@ impl Render for ChatRowGhost {
 }
 
 /// Top padding above the first sidebar row; drop math measures from below it.
-const SIDEBAR_LIST_TOP_INSET: f32 = 4.0;
+pub(super) const SIDEBAR_LIST_TOP_INSET: f32 = 4.0;
 
 /// Insertion slot (`0..=heights.len()`) for a pointer `y` px below the list's
 /// first row: the first row whose midpoint sits below the pointer.
@@ -98,6 +105,17 @@ pub fn row_drop_slot(heights: &[f32], gap: f32, y: f32) -> usize {
         top += height + gap;
     }
     heights.len()
+}
+
+/// A rendered row's group key (`None` = the pinned flat section).
+fn drag_group_of(
+    geometry: &[(String, f32, bool, Option<String>)],
+    chat_id: &str,
+) -> Option<String> {
+    geometry
+        .iter()
+        .find(|(id, _, _, _)| id == chat_id)
+        .and_then(|(_, _, _, group)| group.clone())
 }
 
 /// Move `chat_id` to insertion `slot` of the on-screen `visible` list and
@@ -144,12 +162,25 @@ fn sidebar_key_order_changed(old: &[(String, f32)], new: &[(String, f32)]) -> bo
 /// jump chip rides in the same slot so holding the modifier never reflows
 /// the rows.
 pub(super) const CHAT_ROW_CLUSTER_HEIGHT: f32 = 18.0;
+pub(super) const CHAT_ROW_ACTION_GAP: f32 = 4.0;
+pub(super) const COMPACT_CHAT_TAIL_WIDTH: f32 = 22.0;
+/// Timeline and Attention timestamps (`Mon 15:20`, `Dec 2, 2026`, `5m ago`)
+/// are wider than Project relative times (`5m`) and also fit the three hover
+/// actions (`18 + 4 + 18 + 4 + 18 = 62px`).
+pub(super) const DETAILED_CHAT_TAIL_WIDTH: f32 = 68.0;
+/// Pinned detailed rows show the pin at rest beside the timestamp, so the
+/// outer tail keeps that width on hover to prevent the title from reflowing.
+pub(super) const DETAILED_CHAT_PINNED_TAIL_WIDTH: f32 =
+    DETAILED_CHAT_TAIL_WIDTH + CHAT_ROW_CLUSTER_HEIGHT + CHAT_ROW_ACTION_GAP;
 
-/// Exact active-session row height: the 14px project line over the 18px
-/// identity/action line, with a 2px gap and 6px vertical padding. The FLIP
-/// resort and drop math measure from this constant; keeping it beside the
-/// renderer's metrics prevents drift between the two.
-pub(super) const CHAT_ROW_HEIGHT: f32 = CHAT_ROW_CLUSTER_HEIGHT + 14.0 + 2.0 + 12.0;
+/// Exact project-row height: one centered single-line row — the 18px
+/// identity/action cluster bounds it, with 8px of air above and below. The
+/// FLIP resort and drop math measure from this constant; keeping it beside
+/// the renderer's metrics prevents drift between the two.
+pub(super) const CHAT_ROW_HEIGHT: f32 = CHAT_ROW_CLUSTER_HEIGHT + 16.0;
+
+/// Detailed rows add a project/status line and use a tighter vertical inset.
+pub(super) const DETAILED_CHAT_ROW_HEIGHT: f32 = CHAT_ROW_CLUSTER_HEIGHT + 14.0 + 10.0;
 
 /// The hover card behind a session row: the title and space name again, then
 /// the folder path and branch.
@@ -328,7 +359,6 @@ fn settings_nav_label(section: SettingsSection) -> std::borrow::Cow<'static, str
         SettingsSection::Shortcuts => t!("sidebar_spaces.settings_nav.shortcuts"),
         SettingsSection::Skills => t!("sidebar_spaces.settings_nav.skills"),
         SettingsSection::Mcp => t!("sidebar_spaces.settings_nav.mcp"),
-        SettingsSection::Usage => t!("sidebar_spaces.settings_nav.usage"),
         SettingsSection::General => t!("sidebar_spaces.settings_nav.general"),
         SettingsSection::Archived => t!("sidebar_spaces.settings_nav.archived"),
     }
@@ -372,10 +402,65 @@ pub(super) fn sidebar_bottom_row(
         )
         .child(label)
 }
+
+// ---- the sidebar's "..." nav menu (Scheduled / Chat manager / Usage) ----
+
+/// The sidebar's nav menu (Scheduled / Chat manager / Usage), `Some` while
+/// open.
+///
+/// Key bindings dispatch BEFORE the card's `on_key_down` (gpui runs a matched
+/// binding first), so ⌘⇧R/⌘⇧M navigate with the card still focused and unable
+/// to intercept — every route-changing entry (`open_settings`, `open_chat`,
+/// `open_new_session`, `apply_nav`) closes the menu itself.
+pub(super) struct NavMenu {
+    /// Keyboard highlight within [`NAV_MENU_ROWS`] — `None` until ↑↓ is
+    /// pressed, so no row wears a wash on open without a hover.
+    active: Option<usize>,
+    /// Tracked on the card — the keyboard dispatch path while it holds focus.
+    focus: gpui::FocusHandle,
+}
+
+/// One row of the nav menu, in draw order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavMenuRow {
+    Scheduled,
+    ChatManager,
+    Usage,
+}
+
+const NAV_MENU_ROWS: [NavMenuRow; 3] = [
+    NavMenuRow::Scheduled,
+    NavMenuRow::ChatManager,
+    NavMenuRow::Usage,
+];
+
+impl NavMenuRow {
+    fn label(self) -> std::borrow::Cow<'static, str> {
+        match self {
+            NavMenuRow::Scheduled => t!("shell_chrome.nav_menu.scheduled"),
+            NavMenuRow::ChatManager => t!("shell_chrome.nav_menu.chat_manager"),
+            NavMenuRow::Usage => t!("shell_chrome.settings_section.usage"),
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            NavMenuRow::Scheduled => icons::CLOCK_CIRCLE,
+            NavMenuRow::ChatManager => icons::INBOX,
+            NavMenuRow::Usage => icons::CHART_COLUMN,
+        }
+    }
+}
+
 /// Provider/title geometry for the active multi-line cards: identity close
 /// on the standard 8px rhythm.
 pub(super) const SIDEBAR_ACTIVE_HARNESS_ICON_SIZE: f32 = 13.0;
 pub(super) const SIDEBAR_ACTIVE_HARNESS_TITLE_GAP: f32 = Theme::SPACE_SM;
+
+/// Session rows indent their content one beat past their space header's
+/// folder glyph (reference layout) — the row's hover wash still spans the
+/// full column; only the content moves.
+const SIDEBAR_ROW_GROUP_INDENT: f32 = 20.0;
 
 impl Shell {
     pub(super) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -387,7 +472,7 @@ impl Shell {
             Route::Settings(section) => self.render_settings_nav(section, &theme, cx),
             // The Chat manager keeps the session sidebar — it manages what
             // that sidebar lists.
-            Route::Chat | Route::ChatManager | Route::Scheduled => {
+            Route::Chat | Route::ChatManager | Route::Scheduled | Route::Usage => {
                 self.render_chat_sidebar(&theme, cx)
             }
         };
@@ -423,7 +508,6 @@ impl Shell {
             SettingsSection::Shortcuts => icons::KEYBOARD,
             SettingsSection::Skills => icons::WIDGET,
             SettingsSection::Mcp => icons::CUBE,
-            SettingsSection::Usage => icons::CHART_COLUMN,
             SettingsSection::General => icons::SETTINGS_MINIMALISTIC,
             SettingsSection::Archived => icons::ARCHIVE_MINIMALISTIC,
         };
@@ -528,12 +612,256 @@ impl Shell {
         .detach();
     }
 
-    /// One session row: the project name over the identity line — provider
-    /// mark, title, then routine marker, PR badge, pin/archive quick actions,
-    /// and relative time. Working swaps the mark for the pixel loader. Hover
-    /// reveals the quick actions and, after a delay, the identity card
-    /// anchored to the row's right edge. Click selects; right-click opens
-    /// the context menu.
+    // ---- the sidebar's "..." nav menu ----
+
+    /// Open the nav menu. No row is highlighted on open — the keyboard cursor
+    /// appears with the first ↑↓ (the current page's row carries the standing
+    /// selected wash instead).
+    pub(super) fn open_nav_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = cx.focus_handle();
+        self.nav_menu.open(NavMenu {
+            active: None,
+            focus: focus.clone(),
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// Close the nav menu through the exit animation (no-op when it isn't
+    /// open).
+    pub(super) fn close_nav_menu(&mut self, cx: &mut Context<Self>) {
+        if self.nav_menu.begin_close() {
+            popover::reap_popup(cx, |shell: &mut Self| &mut shell.nav_menu);
+            cx.notify();
+        }
+    }
+
+    fn activate_nav_menu_row(&mut self, row: NavMenuRow, cx: &mut Context<Self>) {
+        eprintln!("DBG activate row={row:?}");
+        self.close_nav_menu(cx);
+        match row {
+            // Re-entering the page already showing must not push a duplicate
+            // history entry (the old clock button was a no-op there).
+            NavMenuRow::Scheduled => {
+                if !matches!(self.route, Route::Scheduled) {
+                    self.open_scheduled(cx);
+                }
+            }
+            // The manager toggles: picking it on its own page walks back
+            // (the ⌘⇧M behavior).
+            NavMenuRow::ChatManager => self.open_chat_manager(cx),
+            NavMenuRow::Usage => {
+                if !matches!(self.route, Route::Usage) {
+                    self.open_usage(cx);
+                }
+            }
+        }
+    }
+
+    /// Card keys: ↑↓ navigate, ⏎ opens the highlighted page, esc closes.
+    fn nav_menu_key(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+        // The card stays mounted (and focused) through its exit animation —
+        // keys must not drive a dying card.
+        if !self.nav_menu.is_open() {
+            return;
+        }
+        let key = popover::classify_key(
+            event.keystroke.key.as_str(),
+            event.keystroke.modifiers.platform,
+            event.keystroke.modifiers.control,
+        );
+        match key {
+            popover::MenuKey::Escape => self.close_nav_menu(cx),
+            popover::MenuKey::Up | popover::MenuKey::Down => {
+                let delta = if key == popover::MenuKey::Up { -1 } else { 1 };
+                if let Some(menu) = self.nav_menu.open_mut() {
+                    menu.active = popover::menu_step(menu.active, NAV_MENU_ROWS.len(), delta);
+                }
+                cx.notify();
+            }
+            popover::MenuKey::Enter | popover::MenuKey::ModEnter => {
+                let row = self
+                    .nav_menu
+                    .get()
+                    .and_then(|menu| menu.active)
+                    .map(|active| NAV_MENU_ROWS[active]);
+                if let Some(row) = row {
+                    self.activate_nav_menu_row(row, cx);
+                }
+            }
+            popover::MenuKey::Backspace | popover::MenuKey::Other => {}
+        }
+    }
+
+    /// The nav menu's "..." trigger in the sidebar's Settings row. A Routine
+    /// run in flight still shows on the trigger — amber while one waits on
+    /// the user, the busy colour while one runs. The card opens UPWARD: the
+    /// trigger sits on the column's bottom edge.
+    pub(super) fn render_nav_menu_trigger(
+        &mut self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = self.nav_menu.is_open();
+        let live = {
+            let state = self.state.read(cx);
+            let outcomes = || {
+                state
+                    .routines
+                    .iter()
+                    .filter_map(|view| crate::scheduled::live_run(&view.routine))
+                    .map(|run| run.outcome)
+            };
+            if outcomes().any(|outcome| outcome == holt_proto::RunOutcome::Waiting) {
+                Some(theme.warning)
+            } else if outcomes().next().is_some() {
+                Some(theme.busy)
+            } else {
+                None
+            }
+        };
+        let fade_key = "sidebar-nav-menu";
+        let mut trigger = div()
+            .id("sidebar-nav-menu")
+            .debug_selector(|| "sidebar-nav-menu".into())
+            .size(px(24.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .text_color(theme.text_muted)
+            .bg(if open {
+                theme.glass_hover()
+            } else {
+                motion::hover_blend(
+                    fade_key,
+                    theme.glass_hover().opacity(0.0),
+                    theme.glass_hover(),
+                )
+            })
+            .on_hover(motion::hover_listener(fade_key))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, _| {
+                    window.prevent_default();
+                    this.nav_menu.note_trigger_press();
+                }),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                // A press that found the menu open closes it (the card's
+                // mouse-down-out already began the close) — never reopen.
+                if this.nav_menu.take_press_was_open() {
+                    this.close_nav_menu(cx);
+                } else {
+                    this.open_nav_menu(window, cx);
+                }
+            }))
+            .child(
+                icon(icons::MENU_DOTS)
+                    .size(px(16.0))
+                    .text_color(theme.text_muted),
+            );
+
+        if self.nav_menu.get().is_some() {
+            let closing = self.nav_menu.closing_since();
+            let card = self.render_nav_menu_card(theme, cx);
+            trigger = trigger.relative().child(popover::anchored_menu_below_gap(
+                "nav-menu-card",
+                card,
+                closing,
+                8.0,
+            ));
+        }
+
+        div()
+            .flex_none()
+            .relative()
+            .child(trigger)
+            .when_some(live, |el, color| {
+                el.child(
+                    div()
+                        .debug_selector(|| "sidebar-nav-live".into())
+                        .absolute()
+                        .top(px(3.0))
+                        .right(px(3.0))
+                        .size(px(5.0))
+                        .rounded_full()
+                        .bg(color),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The nav-menu card: one row per destination, the current page washed.
+    fn render_nav_menu_card(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some((active, focus)) = self
+            .nav_menu
+            .get()
+            .map(|menu| (menu.active, menu.focus.clone()))
+        else {
+            return div().into_any_element();
+        };
+        let rows = NAV_MENU_ROWS.into_iter().enumerate().map(|(ix, row)| {
+            let selected = match row {
+                NavMenuRow::Scheduled => matches!(self.route, Route::Scheduled),
+                NavMenuRow::ChatManager => matches!(self.route, Route::ChatManager),
+                NavMenuRow::Usage => matches!(self.route, Route::Usage),
+            };
+            popover::menu_row_nav(
+                theme,
+                selected,
+                active == Some(ix),
+                format!("nav-menu-row-{ix}"),
+            )
+            .id(("nav-menu-row", ix))
+            .debug_selector(move || format!("nav-menu-row-{ix}"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.activate_nav_menu_row(row, cx);
+            }))
+            .child(
+                icon(row.icon())
+                    .size(px(15.0))
+                    .flex_none()
+                    .text_color(theme.text_muted.opacity(0.8)),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(row.label()))
+            .into_any_element()
+        });
+
+        popover::popover_card(theme)
+            .w(px(200.0))
+            .track_focus(&focus)
+            .on_key_down(
+                cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| this.nav_menu_key(event, cx)),
+            )
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.close_nav_menu(cx);
+            }))
+            .child(div().flex().flex_col().gap(px(2.0)).children(rows))
+            .into_any_element()
+    }
+
+    pub(super) fn sidebar_row_height(&self) -> f32 {
+        if matches!(
+            self.settings.sidebar_organization,
+            SidebarOrganization::ByTimeline | SidebarOrganization::ByAttention
+        ) {
+            DETAILED_CHAT_ROW_HEIGHT
+        } else {
+            CHAT_ROW_HEIGHT
+        }
+    }
+
+    /// One session row: provider mark, title, then routine marker, PR badge,
+    /// pin/archive quick actions, and time. Timeline and Attention rows add a
+    /// project or status line above the title. Attention rows use colored status
+    /// dots; the other views keep the working spinner. Hover reveals the quick
+    /// actions and, after a delay, the identity card anchored to the row's right
+    /// edge. Click selects; right-click opens the context menu.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn render_chat_row(
         &self,
@@ -555,9 +883,13 @@ impl Shell {
         jump_label: Option<SharedString>,
         // A Routine's folded run row: its run count (the row is the latest).
         routine_runs: Option<usize>,
+        organization: SidebarOrganization,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let timeline = organization == SidebarOrganization::ByTimeline;
+        let attention = organization == SidebarOrganization::ByAttention;
+        let detailed = timeline || attention;
         // Activity, not position: the leading slot's mark animates while the
         // session runs. Send-truth overrides: a send unadopted past the
         // grace window is FAILED (explicit, with the transcript's retry
@@ -573,17 +905,62 @@ impl Shell {
         };
         let queued = queued && !undelivered;
         let working = status == holt_proto::ChatIndicator::Working && !queued && !undelivered;
+        let attention_status: Option<(SharedString, gpui::Hsla)> = if attention
+            && super::spaces::AttentionBucket::of(status)
+                == super::spaces::AttentionBucket::NeedsAttention
+        {
+            if undelivered {
+                Some((
+                    t!("sidebar_spaces.sidebar.status.failed").into(),
+                    theme.danger,
+                ))
+            } else if queued {
+                Some((
+                    t!("sidebar_spaces.sidebar.status.queued").into(),
+                    theme.warning,
+                ))
+            } else {
+                match status {
+                    holt_proto::ChatIndicator::Working => Some((
+                        t!("sidebar_spaces.sidebar.status.working").into(),
+                        theme.busy,
+                    )),
+                    holt_proto::ChatIndicator::AwaitingInput => Some((
+                        t!("sidebar_spaces.sidebar.status.input").into(),
+                        theme.warning,
+                    )),
+                    holt_proto::ChatIndicator::Errored => Some((
+                        t!("sidebar_spaces.sidebar.status.failed").into(),
+                        theme.danger,
+                    )),
+                    _ => None,
+                }
+            }
+        } else {
+            None
+        };
+        let needs_attention = attention_status.is_some();
         // The leading slot: the provider's brand mark rides with the title
         // (the same mark the session tab wears); Working swaps it for the
-        // composer-strip pixel loader. The row carries no status dot (user
-        // request).
+        // composer-strip pixel loader. Needs-attention rows use a status dot.
+        //
+        // The slot is a fixed column AND clips: a raster brand logo keeps its
+        // own aspect ratio, so a wide mark centred in a 13px box would paint
+        // past the row's left padding and read as a title column that shifts
+        // row to row (user report). Clipping pins the column, so every title
+        // starts on the same x whether the row wears a mark or not.
         let leading: AnyElement = div()
             .size(px(SIDEBAR_ACTIVE_HARNESS_ICON_SIZE))
             .flex_none()
+            .overflow_hidden()
             .flex()
             .items_center()
             .justify_center()
-            .when(working, |el| {
+            .when(needs_attention, |el| {
+                let color = attention_status.as_ref().unwrap().1;
+                el.child(div().size(px(8.0)).rounded_full().bg(color))
+            })
+            .when(!needs_attention && working, |el| {
                 el.child(loaders::mini_glyph_spinner(
                     format!("chat-working-{id}"),
                     2.0,
@@ -592,7 +969,7 @@ impl Shell {
                     cx,
                 ))
             })
-            .when(!working, |el| {
+            .when(!needs_attention && !working, |el| {
                 el.when_some(
                     provider
                         .as_ref()
@@ -608,9 +985,14 @@ impl Shell {
         let (hover, text) = (theme.glass_hover(), theme.text);
         let selected_wash = crate::theme::glass_selected_bg();
         let subline = theme.text_muted.opacity(0.5);
+        let (detail_label, detail_color) = attention_status
+            .as_ref()
+            .map(|(label, color)| (label.clone(), *color))
+            .unwrap_or_else(|| (space_name.clone(), subline));
         let select_id = id.clone();
         let menu_id = id.clone();
         let row_selector = id.clone();
+        let title_selector = id.clone();
         // Hover fades over transition-colors (holt session-row.tsx) — both
         // the wash and the title brighten ride the same 150ms blend.
         let fade_key = format!("chat-row-{id}");
@@ -639,6 +1021,9 @@ impl Shell {
         // buttons (18px) define the normal cluster, and the jump chip must
         // not shrink the row when it replaces them — a 1px reflow on every
         // modifier hold read as the list jittering (user report).
+        // Whether this row is the one under the pointer — the tail swaps
+        // the relative time for its "..." menu while the row is hovered.
+        let hovered = self.session_row_hover.chat_id.as_deref() == Some(id.as_str());
         let right: AnyElement = if let Some(label) = jump_label {
             // Cut to the sidebar PR badge's exact cloth (`pull_request_badge`,
             // Sidebar surface): pinned 16px, px 4, rounded 4, borderless
@@ -670,12 +1055,126 @@ impl Shell {
                 .into_any_element()
         } else {
             let hover_opacity = motion::hover_t(&fade_key);
-            div()
+            // Pin: pinned rows wear it permanently (glossary "Pinned (a
+            // chat)"); unpinned rows reveal it on hover. Click toggles —
+            // the same op the context menu's pin row drives.
+            let pin_button = {
+                let pin_id = id.clone();
+                let pin_click = id.clone();
+                div()
+                    .id(SharedString::from(format!("chat-pin-{id}")))
+                    .debug_selector(move || format!("chat-pin-{pin_id}"))
+                    .size(px(CHAT_ROW_CLUSTER_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .opacity(if pinned { 1.0 } else { hover_opacity })
+                    .hover(|s| s.bg(crate::theme::wash(0.12)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.set_chat_pinned(pin_click.clone(), !pinned, cx);
+                    }))
+                    .tooltip({
+                        let label: SharedString = if pinned {
+                            t!("sidebar_spaces.chat_menu.unpin").into()
+                        } else {
+                            t!("sidebar_spaces.chat_menu.pin").into()
+                        };
+                        move |_, cx| {
+                            cx.new(|_| crate::popover::TextTooltip(label.clone()))
+                                .into()
+                        }
+                    })
+                    .child(
+                        icon(icons::PIN)
+                            .size(px(SIDEBAR_ACTIVE_HARNESS_ICON_SIZE))
+                            .flex_none()
+                            .text_color(if pinned { theme.text_muted } else { subline }),
+                    )
+                    .into_any_element()
+            };
+            // Archive: hover-only quick action; it opens the same confirm
+            // dialog as the context menu's Archive row.
+            let archive_button = {
+                let archive_id = id.clone();
+                let archive_click = id.clone();
+                div()
+                    .id(SharedString::from(format!("chat-archive-{id}")))
+                    .debug_selector(move || format!("chat-archive-{archive_id}"))
+                    .size(px(CHAT_ROW_CLUSTER_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .opacity(hover_opacity)
+                    .hover(|s| s.bg(crate::theme::wash(0.12)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.request_archive_chat(archive_click.clone(), cx);
+                    }))
+                    .tooltip({
+                        let label: SharedString = t!("sidebar_spaces.chat_menu.archive").into();
+                        move |_, cx| {
+                            cx.new(|_| crate::popover::TextTooltip(label.clone()))
+                                .into()
+                        }
+                    })
+                    .child(
+                        icon(icons::ARCHIVE_MINIMALISTIC)
+                            .size(px(SIDEBAR_ACTIVE_HARNESS_ICON_SIZE))
+                            .flex_none()
+                            .text_color(subline),
+                    )
+                    .into_any_element()
+            };
+            let menu_button = hovered.then(|| {
+                let menu_open_id = id.clone();
+                let menu_selector = id.clone();
+                div()
+                    .id(SharedString::from(format!("chat-menu-{id}")))
+                    .debug_selector(move || format!("chat-menu-{menu_selector}"))
+                    .size(px(CHAT_ROW_CLUSTER_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .opacity(if detailed { hover_opacity } else { 1.0 })
+                    .hover(|s| s.bg(crate::theme::wash(0.12)))
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            let gpui::ClickEvent::Mouse(click) = event else {
+                                return;
+                            };
+                            this.open_chat_menu(
+                                menu_open_id.clone(),
+                                click.up.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(
+                        icon(icons::MENU_DOTS)
+                            .size(px(14.0))
+                            .flex_none()
+                            .text_color(theme.text_muted),
+                    )
+                    .into_any_element()
+            });
+            let right_row = div()
                 .h(px(CHAT_ROW_CLUSTER_HEIGHT))
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(CHAT_ROW_ACTION_GAP))
                 // A Routine's folded run row: the clock marks it, the count
                 // shows past the first run.
                 .when_some(routine_runs, |el, runs| {
@@ -704,90 +1203,114 @@ impl Shell {
                         crate::change_requests::ChangeRequestBadgeSurface::Sidebar,
                         theme,
                     ))
-                })
-                // Pin: pinned rows wear it permanently (glossary "Pinned (a
-                // chat)"); unpinned rows reveal it on hover. Click toggles —
-                // the same op the context menu's pin row drives.
-                .child({
-                    let pin_id = id.clone();
-                    let pin_click = id.clone();
+                });
+            if detailed {
+                // Detailed rows fit pin/archive/"..." inside the 68px timestamp
+                // slot on hover so the actions sit 4px apart instead of leaving
+                // a gap before "...". Unhovered pinned rows keep the pin to
+                // the left of the timestamp so the two never collide.
+                let (outside_pin, inside_pin) = if pinned && !hovered {
+                    (Some(pin_button), None)
+                } else {
+                    (None, Some(pin_button))
+                };
+                let menu_cell = if let Some(button) = menu_button {
+                    button
+                } else if hover_opacity > 0.0 {
                     div()
-                        .id(SharedString::from(format!("chat-pin-{id}")))
-                        .debug_selector(move || format!("chat-pin-{pin_id}"))
-                        .size(px(18.0))
+                        .size(px(CHAT_ROW_CLUSTER_HEIGHT))
                         .flex_none()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(5.0))
-                        .cursor_pointer()
-                        .opacity(if pinned { 1.0 } else { hover_opacity })
-                        .hover(|s| s.bg(crate::theme::wash(0.12)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.set_chat_pinned(pin_click.clone(), !pinned, cx);
-                        }))
-                        .tooltip({
-                            let label: SharedString = if pinned {
-                                t!("sidebar_spaces.chat_menu.unpin").into()
-                            } else {
-                                t!("sidebar_spaces.chat_menu.pin").into()
-                            };
-                            move |_, cx| {
-                                cx.new(|_| crate::popover::TextTooltip(label.clone()))
-                                    .into()
-                            }
-                        })
-                        .child(
-                            icon(icons::PIN)
-                                .size(px(SIDEBAR_ACTIVE_HARNESS_ICON_SIZE))
-                                .flex_none()
-                                .text_color(if pinned { theme.text_muted } else { subline }),
-                        )
-                })
-                // Archive: hover-only quick action; it opens the same confirm
-                // dialog as the context menu's Archive row.
-                .child({
-                    let archive_id = id.clone();
-                    let archive_click = id.clone();
-                    div()
-                        .id(SharedString::from(format!("chat-archive-{id}")))
-                        .debug_selector(move || format!("chat-archive-{archive_id}"))
-                        .size(px(18.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.0))
-                        .cursor_pointer()
                         .opacity(hover_opacity)
-                        .hover(|s| s.bg(crate::theme::wash(0.12)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.request_archive_chat(archive_click.clone(), cx);
-                        }))
-                        .tooltip({
-                            let label: SharedString = t!("sidebar_spaces.chat_menu.archive").into();
-                            move |_, cx| {
-                                cx.new(|_| crate::popover::TextTooltip(label.clone()))
-                                    .into()
-                            }
-                        })
                         .child(
-                            icon(icons::ARCHIVE_MINIMALISTIC)
-                                .size(px(SIDEBAR_ACTIVE_HARNESS_ICON_SIZE))
+                            icon(icons::MENU_DOTS)
+                                .size(px(14.0))
                                 .flex_none()
-                                .text_color(subline),
+                                .text_color(theme.text_muted),
                         )
-                })
-                .child(
+                        .into_any_element()
+                } else {
                     div()
+                        .size(px(CHAT_ROW_CLUSTER_HEIGHT))
                         .flex_none()
+                        .into_any_element()
+                };
+                let slot = div()
+                    .relative()
+                    .w(px(DETAILED_CHAT_TAIL_WIDTH))
+                    .h(px(CHAT_ROW_CLUSTER_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .when(!pinned || !hovered, |el| {
+                        el.child(
+                            div()
+                                .text_size(crate::typography::ui_rems(11.0))
+                                .text_color(subline)
+                                .whitespace_nowrap()
+                                .opacity(1.0 - hover_opacity)
+                                .child(time_ago),
+                        )
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(CHAT_ROW_ACTION_GAP))
+                            .children(inside_pin)
+                            .child(archive_button)
+                            .child(menu_cell),
+                    );
+                if pinned {
+                    right_row
+                        .child(
+                            div()
+                                .w(px(DETAILED_CHAT_PINNED_TAIL_WIDTH))
+                                .h(px(CHAT_ROW_CLUSTER_HEIGHT))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(CHAT_ROW_ACTION_GAP))
+                                .children(outside_pin)
+                                .child(slot),
+                        )
+                        .into_any_element()
+                } else {
+                    right_row.child(slot).into_any_element()
+                }
+            } else {
+                // Project rows keep pin/archive beside the compact 22px tail
+                // slot, which swaps the relative time for "..." on hover so
+                // the title column never reflows.
+                let tail = match menu_button {
+                    Some(button) => button,
+                    None => div()
                         .text_size(crate::typography::ui_rems(11.0))
                         .text_color(subline)
-                        .child(time_ago),
-                )
-                .into_any_element()
+                        .whitespace_nowrap()
+                        .child(time_ago)
+                        .into_any_element(),
+                };
+                right_row
+                    .child(pin_button)
+                    .child(archive_button)
+                    .child(
+                        div()
+                            .w(px(COMPACT_CHAT_TAIL_WIDTH))
+                            .flex_none()
+                            .flex()
+                            .justify_end()
+                            .child(tail),
+                    )
+                    .into_any_element()
+            }
         };
         let hover_fade = motion::hover_listener(fade_key.clone());
         let hover_id = id.clone();
@@ -803,11 +1326,18 @@ impl Shell {
             .debug_selector(move || format!("chat-{row_selector}"))
             .relative()
             .flex()
-            .flex_col()
-            .gap(px(2.0))
+            .flex_row()
+            .items_center()
+            .h(px(self.sidebar_row_height()))
             .rounded(px(8.0))
-            .px(px(Theme::SPACE_SM))
-            .py(px(6.0))
+            // Project rows indent past their group header's folder glyph;
+            // detailed rows align directly with their group heading.
+            .pl(px(if detailed {
+                Theme::SPACE_SM
+            } else {
+                Theme::SPACE_SM + SIDEBAR_ROW_GROUP_INDENT
+            }))
+            .pr(px(Theme::SPACE_SM))
             .text_color(motion::hover_blend(&fade_key, rest_text, text))
             .bg(motion::hover_blend(&fade_key, rest_bg, hover_bg))
             // No selection ring (user request) — the wash alone marks the
@@ -844,37 +1374,51 @@ impl Shell {
             .child(
                 div()
                     .w_full()
-                    .h(px(14.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(crate::typography::ui_rems(11.0))
-                            .line_height(px(14.0))
-                            .text_color(subline)
-                            .child(space_name),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(SIDEBAR_ACTIVE_HARNESS_TITLE_GAP))
-                    .child(leading)
+                    .when(
+                        !detailed || (timeline && working) || needs_attention,
+                        |el| el.child(leading),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_size(crate::typography::ui_rems(13.0))
-                            .line_height(px(17.0))
-                            .child(title),
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .when(detailed, |el| {
+                                el.child(
+                                    div()
+                                        .debug_selector({
+                                            let selector = title_selector.clone();
+                                            move || {
+                                                if needs_attention {
+                                                    format!("chat-status-{selector}")
+                                                } else {
+                                                    format!("chat-space-{selector}")
+                                                }
+                                            }
+                                        })
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(crate::typography::ui_rems(11.0))
+                                        .line_height(px(14.0))
+                                        .text_color(detail_color)
+                                        .child(detail_label),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("chat-title-{title_selector}"))
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(crate::typography::ui_rems(13.0))
+                                    .line_height(px(17.0))
+                                    .child(title),
+                            ),
                     )
                     .child(right),
             )
@@ -959,35 +1503,37 @@ impl Shell {
         }
         // (chat id, height, pinned) per row, top to bottom — the drop math's
         // geometry, and pinned rows only reorder among themselves.
-        let drag_rows: std::rc::Rc<Vec<(String, f32, bool)>> = {
-            let state = self.state.read(cx);
-            std::rc::Rc::new(
-                keyed
-                    .iter()
-                    .filter_map(|(key, height, _)| {
-                        let id = key.strip_prefix("c:")?;
-                        let pinned = state.chat_row(id).is_some_and(|chat| chat.pinned);
-                        Some((id.to_string(), *height, pinned))
-                    })
-                    .collect(),
-            )
-        };
+        // Drag geometry from the last render: (chat id, content y, pinned,
+        // group key) in on-screen order. The drop math is group-local — a
+        // session reorders only within its own space group.
+        let geometry = self.sidebar_drag_geometry.clone().unwrap_or_default();
+        let drag_rows: std::rc::Rc<Vec<String>> =
+            std::rc::Rc::new(geometry.iter().map(|(id, _, _, _)| id.clone()).collect());
         let dragging = self
             .sidebar_drag
             .as_ref()
             .map(|d| format!("c:{}", d.chat_id));
-        // The insertion line's y, hidden on slots that would leave the row
-        // where it is.
+        // The insertion line's y — inside the dragged row's own group, and
+        // hidden on slots that would leave the row where it is.
+        let row_height = self.sidebar_row_height();
         let drop_line_y = self.sidebar_drag.as_ref().and_then(|drag| {
             let slot = drag.slot?;
-            let from = drag_rows
+            let group_rows: Vec<&(String, f32, bool, Option<String>)> = geometry
                 .iter()
-                .position(|(id, _, _)| *id == drag.chat_id)?;
+                .filter(|row| row.3 == drag_group_of(&geometry, &drag.chat_id))
+                .collect();
+            let from = group_rows
+                .iter()
+                .position(|(id, _, _, _)| id == &drag.chat_id)?;
             if slot == from || slot == from + 1 {
                 return None;
             }
-            let above: f32 = drag_rows[..slot].iter().map(|(_, h, _)| h).sum();
-            Some(above + SIDEBAR_LIST_GAP * slot as f32 - SIDEBAR_LIST_GAP / 2.0)
+            let y = if slot < group_rows.len() {
+                group_rows[slot].1
+            } else {
+                group_rows.last()?.1 + row_height
+            };
+            Some(y - 1.0)
         });
 
         // Resort glide (§1.6 View Transitions parity): when the ORDER of a live
@@ -1154,33 +1700,52 @@ impl Shell {
             .when_some(self.render_connection_pill(theme, cx), |el, pill| {
                 el.child(pill)
             })
-            // Settings pinned to the column's bottom (user request: the
-            // navigation rail is gone) — the shared bottom-row cloth.
+            // Settings, an available update, and the "..." nav menu share
+            // the pinned bottom row. The row stretches its children
+            // vertically so the icon buttons are exactly as tall as the
+            // Settings row above/beside them.
             .child(
-                sidebar_bottom_row(
-                    "sidebar-settings",
-                    icons::SETTINGS_MINIMALISTIC,
-                    t!("sidebar_spaces.sidebar.settings").into(),
-                    theme,
-                )
-                .on_click(
-                    cx.listener(|this, _, _, cx| this.open_settings(SettingsSection::General, cx)),
-                ),
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .child(
+                        sidebar_bottom_row(
+                            "sidebar-settings",
+                            icons::SETTINGS_MINIMALISTIC,
+                            t!("sidebar_spaces.sidebar.settings").into(),
+                            theme,
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_settings(SettingsSection::General, cx)
+                        })),
+                    )
+                    .when_some(self.render_update_button(theme, cx), |el, button| {
+                        el.child(
+                            div()
+                                .mr(px(Theme::SPACE_SM))
+                                .mb(px(Theme::SPACE_MD))
+                                .flex_none()
+                                // The row stretches its children to the
+                                // Settings row's height; centre the disc in
+                                // that box so its middle matches the row's.
+                                .flex()
+                                .items_center()
+                                .child(button),
+                        )
+                    })
+                    .child(
+                        div()
+                            .mr(px(Theme::SPACE_SM))
+                            .mb(px(12.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .child(self.render_nav_menu_trigger(theme, cx)),
+                    ),
             )
-            // Holt notices are rendered as top-right overlays in
-            // `render_overlays`, so the sidebar column itself stays a pure
-            // nav surface with no in-flow feedback strip.
-            .when_some(self.render_update_button(theme, cx), |el, button| {
-                el.child(
-                    div()
-                        .px(px(Theme::SPACE_SM))
-                        .pb(px(12.0))
-                        .flex_none()
-                        .flex()
-                        .justify_end()
-                        .child(button),
-                )
-            })
             .into_any_element()
     }
 
@@ -1196,19 +1761,24 @@ impl Shell {
         let slot = bounds
             .contains(&drag.pointer)
             .then(|| {
-                let pinned = drag.rows.iter().find(|(id, _, _)| *id == drag.chat_id)?.2;
+                // The dragged row's own group, in on-screen order: the
+                // insertion slot is group-local, measured from the group's
+                // first row.
+                let geometry = self.sidebar_drag_geometry.as_ref()?;
+                let group = drag_group_of(geometry, &drag.chat_id)?;
+                let group_rows: Vec<&(String, f32, bool, Option<String>)> = geometry
+                    .iter()
+                    .filter(|row| row.3.as_deref() == Some(group.as_str()))
+                    .collect();
+
                 let y = f32::from(drag.pointer.y)
                     - f32::from(bounds.top())
                     - offset_y
                     - SIDEBAR_LIST_TOP_INSET;
-                let heights: Vec<f32> = drag.rows.iter().map(|(_, h, _)| *h).collect();
-                let pinned_count = drag.rows.iter().take_while(|row| row.2).count();
-                let (lo, hi) = if pinned {
-                    (0, pinned_count)
-                } else {
-                    (pinned_count, drag.rows.len())
-                };
-                Some(row_drop_slot(&heights, SIDEBAR_LIST_GAP, y).clamp(lo, hi))
+                let local_y = y - group_rows.first()?.1;
+                let heights: Vec<f32> = group_rows.iter().map(|row| row.1).collect();
+                let slot = row_drop_slot(&heights, SIDEBAR_LIST_GAP, local_y);
+                Some(slot.min(group_rows.len()))
             })
             .flatten();
         if drag.slot != slot {
@@ -1270,15 +1840,35 @@ impl Shell {
 
     /// Commit a session-row drop: the on-screen move lands in the stored
     /// manual order, and the sidebar switches to Manual sort.
+    /// Commit a session-row drop: the move applies within the dragged row's
+    /// own group, and the stored manual order is the whole on-screen
+    /// sequence with that group's ids replaced — Manual sort then renders
+    /// exactly what the drop line showed.
     fn drop_sidebar_row(&mut self, chat_id: &str, slot: usize, cx: &mut Context<Self>) {
-        let Some(order) = reorder_manual(
-            self.sidebar_order_for(None, cx),
-            self.sidebar_visible_order(cx),
-            chat_id,
-            slot,
-        ) else {
+        let Some(geometry) = self.sidebar_drag_geometry.clone() else {
             return;
         };
+        let group = drag_group_of(&geometry, chat_id);
+        let group_ids: Vec<String> = geometry
+            .iter()
+            .filter(|row| row.3 == group)
+            .map(|(id, _, _, _)| id.clone())
+            .collect();
+        let Some(new_group) = reorder_manual(group_ids.clone(), group_ids.clone(), chat_id, slot)
+        else {
+            return;
+        };
+        let mut next = new_group.into_iter();
+        let order: Vec<String> = geometry
+            .iter()
+            .map(|(id, _, _, row_group)| {
+                if *row_group == group {
+                    next.next().unwrap_or_else(|| id.clone())
+                } else {
+                    id.clone()
+                }
+            })
+            .collect();
         self.settings.sidebar_order = order;
         self.settings.sidebar_sort = SidebarSort::Manual;
         self.schedule_save(cx);
@@ -1296,10 +1886,469 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_row_height_matches_the_project_and_identity_lines() {
-        // The project line plus the identity/action line, gap, and vertical
-        // padding — the same geometry the FLIP resort and drop math use.
-        assert_eq!(CHAT_ROW_HEIGHT, 46.0);
+    fn sidebar_row_height_matches_the_single_line_row() {
+        // One centered identity/action line — the same geometry the FLIP
+        // resort and drop math use.
+        assert_eq!(CHAT_ROW_HEIGHT, 34.0);
+    }
+
+    struct GroupedSidebarHarness {
+        shell: Entity<Shell>,
+        _observe: Subscription,
+    }
+
+    impl Render for GroupedSidebarHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let theme = Theme::of(cx).clone();
+            self.shell
+                .update(cx, |shell, cx| shell.render_chat_sidebar(&theme, cx))
+        }
+    }
+
+    /// Sessions file under their space's collapsible header: one group per
+    /// space, rows between their group's header and the next one's.
+    #[gpui::test]
+    fn sessions_group_under_their_space_headers(cx: &mut gpui::TestAppContext) {
+        use holt_proto::Space;
+
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.spaces = vec![
+                Space {
+                    id: "space-a".into(),
+                    device_id: "d".into(),
+                    path: "/tmp/alpha".into(),
+                    name: Some("Alpha".into()),
+                    git_detected: false,
+                    git_checked_at: None,
+                    checkout_id: None,
+                    created_at: Utc::now(),
+                },
+                Space {
+                    id: "space-b".into(),
+                    device_id: "d".into(),
+                    path: "/tmp/beta".into(),
+                    name: Some("Beta".into()),
+                    git_detected: false,
+                    git_checked_at: None,
+                    checkout_id: None,
+                    created_at: Utc::now(),
+                },
+            ];
+            let mut one = chat_list_test_chat("c-1");
+            one.space_id = Some("space-a".into());
+            one.title = Some("Alpha session".into());
+            // One row wears a provider mark, the other does not — their title
+            // columns must still land on the same x.
+            one.config = Some(holt_proto::ChatConfig {
+                provider: holt_proto::ProviderId("anthropic".into()),
+                model: "claude".into(),
+                reasoning: None,
+                model_options: Default::default(),
+                permission_mode: Default::default(),
+                scope: Default::default(),
+            });
+            let mut two = chat_list_test_chat("c-2");
+            two.space_id = Some("space-b".into());
+            two.title = Some("Beta session".into());
+            state.chats = vec![one, two];
+            state
+        });
+        let shell = cx.new(|cx| {
+            Shell::new(
+                state.clone(),
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            )
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            shell.update(cx, |_, cx| cx.notify());
+            GroupedSidebarHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        // The disclosure body animates its height open — a parked test clock
+        // never finishes it; reduce motion completes on the first layout.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.run_until_parked();
+
+        let alpha = cx
+            .debug_bounds("sidebar-group-list:space-a")
+            .expect("alpha group header");
+        let beta = cx
+            .debug_bounds("sidebar-group-list:space-b")
+            .expect("beta group header");
+        let row_a = cx.debug_bounds("chat-c-1").expect("alpha row");
+        let row_b = cx.debug_bounds("chat-c-2").expect("beta row");
+        // The leading provider mark is a fixed, clipped column: a row with a
+        // mark and a row without one start their titles on the same x.
+        let title_a = cx
+            .debug_bounds("chat-title-c-1")
+            .expect("alpha title column");
+        let title_b = cx
+            .debug_bounds("chat-title-c-2")
+            .expect("beta title column");
+        assert_eq!(
+            title_a.left(),
+            title_b.left(),
+            "provider marks must not shift the title column"
+        );
+        // The two chats share one `created_at` instant in the test, so the
+        // groups' relative order is not fixed — assert the pairing, not
+        // which space sorts first.
+        let (top_group, bottom_group, top_row, bottom_row) = if alpha.top() < beta.top() {
+            (alpha, beta, row_a, row_b)
+        } else {
+            (beta, alpha, row_b, row_a)
+        };
+        assert!(top_group.bottom() <= top_row.top(), "row under its group");
+        assert!(
+            top_row.bottom() <= bottom_group.top(),
+            "groups do not interleave"
+        );
+        assert!(
+            bottom_group.bottom() <= bottom_row.top(),
+            "row under its group"
+        );
+
+        // The header's hover plus starts a session in that space: the
+        // new-session canvas targets it (no chat selected), without moving
+        // the sidebar's filter.
+        let plus = cx
+            .debug_bounds("group-new-session-space-a")
+            .expect("alpha plus");
+        cx.simulate_click(plus.center(), Default::default());
+        cx.run_until_parked();
+        state.update(&mut *cx, |state, _| {
+            assert_eq!(state.selected_space.as_deref(), Some("space-a"));
+            assert!(state.selected_chat.is_none(), "the canvas is a new session");
+        });
+    }
+
+    #[gpui::test]
+    fn timeline_groups_render_project_lines_and_taller_rows(cx: &mut gpui::TestAppContext) {
+        use holt_proto::Space;
+
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let now = Utc::now();
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.spaces = vec![
+                Space {
+                    id: "space-a".into(),
+                    device_id: "d".into(),
+                    path: "/tmp/alpha".into(),
+                    name: Some("Alpha".into()),
+                    git_detected: false,
+                    git_checked_at: None,
+                    checkout_id: None,
+                    created_at: now,
+                },
+                Space {
+                    id: "space-b".into(),
+                    device_id: "d".into(),
+                    path: "/tmp/beta".into(),
+                    name: Some("Beta".into()),
+                    git_detected: false,
+                    git_checked_at: None,
+                    checkout_id: None,
+                    created_at: now,
+                },
+            ];
+            let mut today = chat_list_test_chat("c-today");
+            today.space_id = Some("space-a".into());
+            today.title = Some("Today's session".into());
+            today.created_at = now;
+            today.last_message_at = Some(now);
+            let mut yesterday = chat_list_test_chat("c-yesterday");
+            yesterday.space_id = Some("space-b".into());
+            yesterday.title = Some("Yesterday's session".into());
+            yesterday.created_at = now - chrono::Duration::days(1);
+            yesterday.last_message_at = Some(now - chrono::Duration::days(1));
+            state.chats = vec![yesterday, today];
+            state
+        });
+        let shell = cx.new(|cx| {
+            Shell::new(
+                state.clone(),
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            )
+        });
+        shell.update(cx, |shell, cx| {
+            shell.settings.sidebar_organization = SidebarOrganization::ByTimeline;
+            cx.notify();
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            GroupedSidebarHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.run_until_parked();
+
+        let today = cx
+            .debug_bounds("sidebar-group-list:timeline:today")
+            .expect("today group header");
+        let yesterday = cx
+            .debug_bounds("sidebar-group-list:timeline:yesterday")
+            .expect("yesterday group header");
+        assert!(today.top() < yesterday.top());
+        assert!(cx.debug_bounds("chat-space-c-today").is_some());
+        assert!(cx.debug_bounds("chat-space-c-yesterday").is_some());
+        let row = cx.debug_bounds("chat-c-today").expect("timeline row");
+        let project = cx.debug_bounds("chat-space-c-today").expect("project line");
+        let title = cx.debug_bounds("chat-title-c-today").expect("title line");
+        assert!(project.bottom() <= title.top());
+        assert!(title.bottom() <= row.bottom());
+        assert_eq!(f32::from(row.size.height), DETAILED_CHAT_ROW_HEIGHT);
+        assert!(cx.debug_bounds("sidebar-group-list:space-a").is_none());
+    }
+
+    #[gpui::test]
+    fn attention_groups_render_status_lines_and_idle(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let now = Utc::now();
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.spaces = vec![holt_proto::Space {
+                id: "space-a".into(),
+                device_id: "d".into(),
+                path: "/tmp/alpha".into(),
+                name: Some("Alpha".into()),
+                git_detected: false,
+                git_checked_at: None,
+                checkout_id: None,
+                created_at: now,
+            }];
+            state.chats = [
+                ("c-working", 2),
+                ("c-awaiting", 5),
+                ("c-errored", 18),
+                ("c-completed", 12),
+                ("c-idle", 60),
+            ]
+            .into_iter()
+            .map(|(id, minutes)| {
+                let mut chat = chat_list_test_chat(id);
+                chat.space_id = Some("space-a".into());
+                chat.title = Some(id.into());
+                chat.created_at = now - chrono::Duration::days(1);
+                chat.last_message_at = Some(now - chrono::Duration::minutes(minutes));
+                if id == "c-idle" {
+                    chat.last_seen_at = Some(now);
+                }
+                chat
+            })
+            .collect();
+            state.sessions = [
+                ("c-working", holt_proto::SessionStatus::Working),
+                ("c-awaiting", holt_proto::SessionStatus::AwaitingInput),
+                ("c-errored", holt_proto::SessionStatus::Errored),
+            ]
+            .into_iter()
+            .map(|(chat_id, status)| holt_proto::Session {
+                chat_id: chat_id.into(),
+                device_id: "d".into(),
+                status,
+                started_at: Some(now),
+                updated_at: now,
+            })
+            .collect();
+            state
+        });
+        let shell = cx.new(|cx| {
+            Shell::new(
+                state.clone(),
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            )
+        });
+        shell.update(cx, |shell, cx| {
+            shell.settings.sidebar_organization = SidebarOrganization::ByAttention;
+            cx.notify();
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            GroupedSidebarHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.run_until_parked();
+
+        let needs = cx
+            .debug_bounds("sidebar-group-list:attention:needs-attention")
+            .expect("needs-attention group");
+        let finished = cx
+            .debug_bounds("sidebar-group-list:attention:recently-finished")
+            .expect("recently-finished group");
+        let idle = cx
+            .debug_bounds("sidebar-group-list:attention:idle")
+            .expect("idle group");
+        assert!(needs.top() < finished.top());
+        assert!(finished.top() < idle.top());
+        for selector in [
+            "chat-status-c-working",
+            "chat-status-c-awaiting",
+            "chat-status-c-errored",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some());
+        }
+        assert!(cx.debug_bounds("chat-space-c-completed").is_some());
+        assert!(cx.debug_bounds("chat-space-c-idle").is_some());
+        let row = cx.debug_bounds("chat-c-working").expect("attention row");
+        assert_eq!(f32::from(row.size.height), DETAILED_CHAT_ROW_HEIGHT);
+    }
+
+    #[gpui::test]
+    fn detailed_row_hover_packs_actions_without_reflowing_title(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let now = Utc::now();
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.spaces = vec![holt_proto::Space {
+                id: "space-a".into(),
+                device_id: "d".into(),
+                path: "/tmp/alpha".into(),
+                name: Some("Alpha".into()),
+                git_detected: false,
+                git_checked_at: None,
+                checkout_id: None,
+                created_at: now,
+            }];
+            let mut unpinned = chat_list_test_chat("c-unpinned");
+            unpinned.space_id = Some("space-a".into());
+            unpinned.title = Some("A sufficiently long session title to truncate cleanly".into());
+            unpinned.created_at = now - chrono::Duration::days(2);
+            unpinned.last_message_at = Some(now - chrono::Duration::hours(3));
+            unpinned.last_seen_at = Some(now);
+
+            let mut pinned = chat_list_test_chat("c-pinned");
+            pinned.space_id = Some("space-a".into());
+            pinned.pinned = true;
+            pinned.title = Some("Another long pinned session title for reflow checks".into());
+            pinned.created_at = now - chrono::Duration::days(1);
+            pinned.last_message_at = Some(now - chrono::Duration::minutes(15));
+            pinned.last_seen_at = Some(now);
+
+            state.chats = vec![pinned, unpinned];
+            state
+        });
+        let shell = cx.new(|cx| {
+            Shell::new(
+                state.clone(),
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            )
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            GroupedSidebarHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+
+        for organization in [
+            SidebarOrganization::ByTimeline,
+            SidebarOrganization::ByAttention,
+        ] {
+            shell.update(cx, |shell, cx| {
+                shell.settings.sidebar_organization = organization;
+                cx.notify();
+            });
+            cx.run_until_parked();
+
+            for (row_sel, title_sel, pin_sel, archive_sel, menu_sel) in [
+                (
+                    "chat-c-unpinned",
+                    "chat-title-c-unpinned",
+                    "chat-pin-c-unpinned",
+                    "chat-archive-c-unpinned",
+                    "chat-menu-c-unpinned",
+                ),
+                (
+                    "chat-c-pinned",
+                    "chat-title-c-pinned",
+                    "chat-pin-c-pinned",
+                    "chat-archive-c-pinned",
+                    "chat-menu-c-pinned",
+                ),
+            ] {
+                let row = cx.debug_bounds(row_sel).expect("detailed row");
+                let title_before = cx.debug_bounds(title_sel).expect("title before hover");
+                assert!(cx.debug_bounds(pin_sel).is_some());
+                assert!(cx.debug_bounds(menu_sel).is_none());
+
+                cx.simulate_mouse_move(row.center(), None, Default::default());
+                cx.run_until_parked();
+
+                let pin = cx.debug_bounds(pin_sel).expect("pin on hover");
+                let archive = cx.debug_bounds(archive_sel).expect("archive on hover");
+                let menu = cx.debug_bounds(menu_sel).expect("menu on hover");
+                let title_after = cx.debug_bounds(title_sel).expect("title on hover");
+
+                assert_eq!(title_after, title_before);
+                assert_eq!(archive.left() - pin.right(), px(CHAT_ROW_ACTION_GAP));
+                assert_eq!(menu.left() - archive.right(), px(CHAT_ROW_ACTION_GAP));
+                assert!(menu.right() <= row.right());
+
+                // Move pointer clear of the sidebar so hover leaves cleanly.
+                cx.simulate_mouse_move(
+                    gpui::point(row.right() + px(100.0), row.bottom() + px(100.0)),
+                    None,
+                    Default::default(),
+                );
+                cx.run_until_parked();
+                assert!(cx.debug_bounds(menu_sel).is_none());
+                assert_eq!(cx.debug_bounds(title_sel), Some(title_before));
+            }
+        }
+    }
+
+    fn chat_list_test_chat(id: &str) -> holt_proto::Chat {
+        holt_proto::Chat {
+            id: id.into(),
+            device_id: "d".into(),
+            title: None,
+            title_source: Default::default(),
+            title_task_started: false,
+            archived: false,
+            pinned: false,
+            cwd: None,
+            branch: None,
+            checkout_id: None,
+            source_context: None,
+            config: None,
+            last_message_preview: None,
+            last_message_at: None,
+            created_at: Utc::now(),
+            space_id: None,
+            last_seen_at: None,
+            room_gen: None,
+            compact_before_next_turn: false,
+            plan_mode: None,
+            worktree: None,
+            provider_mode: false,
+            routine_run: None,
+            goal: None,
+        }
     }
 
     #[test]

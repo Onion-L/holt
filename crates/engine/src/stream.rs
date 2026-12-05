@@ -222,6 +222,15 @@ async fn parent_cancelled(parent: &Option<CancellationToken>) {
     }
 }
 
+/// Await one backoff's retry-now token, or never resolve when the caller did
+/// not install one. Cancelling this token never cancels the Turn itself.
+async fn retry_now_cancelled(retry_now: &Option<Arc<CancellationToken>>) {
+    match retry_now {
+        Some(retry_now) => retry_now.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// A terminal event carrying `message`'s already-received content, so a
 /// synthetic failure does not discard streamed text or tool calls.
 fn synthetic_terminal(
@@ -338,18 +347,20 @@ async fn forward_with_stream_retry(
         let message = message.clone();
         retries += 1;
         let delay_ms = 1000 * 2u64.pow(retries - 1);
-        on_retry(
+        let retry_now = on_retry(
             retries,
             STREAM_MAX_RETRIES,
             delay_ms,
             message.error_message.as_deref().unwrap_or_default(),
         );
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+            biased;
             _ = parent_cancelled(&signal) => {
                 output.push(synthetic_terminal(message, StopReason::Aborted, "Request was aborted"));
                 return;
             }
+            _ = retry_now_cancelled(&retry_now) => {}
+            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
         }
         upstream = match inner(&model, &context, options.as_ref()) {
             Ok(upstream) => upstream,
@@ -611,6 +622,7 @@ mod tests {
     /// A transport replaying one scripted attempt per call (the last one
     /// repeats), plus a call counter and the `on_retry` notices it saw.
     type RetryNotices = Arc<Mutex<Vec<(u32, u64, String)>>>;
+    type RetryWakes = Arc<Mutex<Vec<Arc<CancellationToken>>>>;
 
     fn scripted_retry_stream(
         attempts: Vec<Attempt>,
@@ -618,6 +630,7 @@ mod tests {
         holt_core::agent::types::StreamFn,
         Arc<std::sync::atomic::AtomicUsize>,
         RetryNotices,
+        RetryWakes,
     ) {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
@@ -652,13 +665,18 @@ mod tests {
         });
         let notices = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&notices);
+        let wakes = Arc::new(Mutex::new(Vec::new()));
+        let wake_sink = Arc::clone(&wakes);
         let on_retry: holt_core::ai::types::OnRetryCallback =
             Arc::new(move |attempt, _, delay_ms, error| {
                 sink.lock()
                     .unwrap()
                     .push((attempt, delay_ms, error.to_string()));
+                let token = Arc::new(CancellationToken::new());
+                wake_sink.lock().unwrap().push(token.clone());
+                Some(token)
             });
-        (retry_stream_fn(raw, on_retry), calls, notices)
+        (retry_stream_fn(raw, on_retry), calls, notices, wakes)
     }
 
     const OVERLOADED: &str =
@@ -666,7 +684,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_content_free_mid_stream_failure_is_resent() {
-        let (stream_fn, calls, notices) = scripted_retry_stream(vec![
+        let (stream_fn, calls, notices, _) = scripted_retry_stream(vec![
             (true, None, Some(OVERLOADED)),
             (true, Some("answer"), None),
         ]);
@@ -688,7 +706,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn mid_stream_retries_stop_at_the_budget() {
-        let (stream_fn, calls, notices) =
+        let (stream_fn, calls, notices, _) =
             scripted_retry_stream(vec![(true, None, Some(OVERLOADED))]);
         let stream = stream_fn(&PiModel::default(), &PiContext::default(), None).unwrap();
 
@@ -713,7 +731,7 @@ mod tests {
             // Not transient.
             (true, None, Some("invalid x-api-key")),
         ] {
-            let (stream_fn, calls, notices) = scripted_retry_stream(vec![attempt]);
+            let (stream_fn, calls, notices, _) = scripted_retry_stream(vec![attempt]);
             let stream = stream_fn(&PiModel::default(), &PiContext::default(), None).unwrap();
 
             settle_stream(&stream).await;
@@ -725,8 +743,38 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn retry_now_skips_mid_stream_backoff_without_aborting() {
+        let (stream_fn, calls, _, wakes) = scripted_retry_stream(vec![
+            (true, None, Some(OVERLOADED)),
+            (true, Some("answer"), None),
+        ]);
+        let stream = stream_fn(&PiModel::default(), &PiContext::default(), None).unwrap();
+        let retry_now = loop {
+            if let Some(token) = wakes.lock().unwrap().first().cloned() {
+                break token;
+            }
+            tokio::task::yield_now().await;
+        };
+        let started = tokio::time::Instant::now();
+        retry_now.cancel();
+
+        let events = settle_stream(&stream).await;
+        let message = stream.result().await;
+        assert!(matches!(
+            events.last(),
+            Some(AssistantMessageEvent::Done { .. })
+        ));
+        assert_eq!(first_text(&message), "answer");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "Retry now skipped the one-second stream backoff"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn cancellation_during_the_backoff_aborts() {
-        let (stream_fn, calls, _) = scripted_retry_stream(vec![(true, None, Some(OVERLOADED))]);
+        let (stream_fn, calls, _, _) = scripted_retry_stream(vec![(true, None, Some(OVERLOADED))]);
         let cancel = CancellationToken::new();
         let mut options = SimpleStreamOptions::default();
         options.base.base.signal = Some(cancel.clone());

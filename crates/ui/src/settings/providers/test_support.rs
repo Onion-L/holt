@@ -25,6 +25,8 @@ pub(super) struct FakeProvidersEngine {
     pub(super) logo_calls: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
     /// RemoveCustomProvider params, in call order.
     pub(super) removed: std::sync::Mutex<Vec<serde_json::Value>>,
+    /// RemoveProviderKey params, in call order.
+    pub(super) removed_keys: std::sync::Mutex<Vec<serde_json::Value>>,
     /// The store RevealProviderKey reads (provider → key).
     pub(super) keys: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// Canned `PreviewFetchedModels` rows by id; an id without one gets the
@@ -39,6 +41,39 @@ pub(super) struct FakeProvidersEngine {
     pub(super) records_served: std::sync::Mutex<Vec<serde_json::Value>>,
     /// When set, `PreviewFetchedModels` fails with this message.
     pub(super) preview_error: std::sync::Mutex<Option<String>>,
+    /// Extra `custom` provider rows `ListProviders` appends after its two
+    /// builtins — the Configure dialog edits a definition only on one.
+    pub(super) custom_rows: std::sync::Mutex<Vec<serde_json::Value>>,
+}
+
+/// The fake's built-in provider rows: `SaveCustomProvider` refuses these
+/// the way the engine refuses a catalog id.
+const BUILTIN_PROVIDER_IDS: [&str; 2] = ["acme", "beta"];
+
+/// List one user-defined provider row — `configured` says whether it
+/// carries a stored key. The Configure dialog edits a definition only on a
+/// custom row, so the tests of that flow put one behind the page.
+pub(super) fn add_custom_row(
+    engine: &FakeProvidersEngine,
+    id: &str,
+    name: &str,
+    base_url: &str,
+    configured: bool,
+) {
+    engine.custom_rows.lock().unwrap().push(serde_json::json!({
+        "id": id,
+        "name": name,
+        "abbreviation": id[..2].to_ascii_uppercase(),
+        "configured": configured,
+        "variants": [{
+            "id": id,
+            "name": name,
+            "configured": configured,
+            "baseUrl": base_url,
+            "api": "openai-completions",
+        }],
+        "custom": true,
+    }));
 }
 
 #[async_trait::async_trait]
@@ -71,10 +106,12 @@ impl holt_rpc::RpcService for FakeProvidersEngine {
                     })
                 };
                 // Beta is an organization with a second (regional) variant.
-                RpcReply::value(&serde_json::json!([
+                let mut rows = vec![
                     provider("acme", "Acme", "A", &["acme"]),
                     provider("beta", "Beta Labs", "B", &["beta", "beta-cn"]),
-                ]))
+                ];
+                rows.extend(self.custom_rows.lock().unwrap().iter().cloned());
+                RpcReply::value(&serde_json::Value::Array(rows))
             }
             methods::LIST_MODELS => {
                 let provider = params["providerId"].as_str().unwrap_or_default();
@@ -184,11 +221,36 @@ impl holt_rpc::RpcService for FakeProvidersEngine {
                 RpcReply::value(&serde_json::Value::Array(rows))
             }
             methods::SAVE_CUSTOM_PROVIDER => {
+                // The engine's rule, mirrored: a definition never lands
+                // under a catalog id. A fake that took any id let a builtin's
+                // Base URL edit pass its test while the engine refused it.
+                let id = params["id"].as_str().unwrap_or_default();
+                if BUILTIN_PROVIDER_IDS.contains(&id) {
+                    return Err(RpcError::BadParams(
+                        "provider id already exists in the built-in catalog".into(),
+                    ));
+                }
                 self.custom_saves.lock().unwrap().push(params.clone());
+                // The engine's contract, mirrored: a key riding the
+                // definition is stored with it, under the provider's id.
+                if let Some(key) = params["key"].as_str().filter(|key| !key.trim().is_empty()) {
+                    self.keys.lock().unwrap().insert(
+                        params["id"].as_str().unwrap_or_default().to_string(),
+                        key.to_string(),
+                    );
+                }
                 RpcReply::value(&serde_json::json!({}))
             }
             methods::REMOVE_CUSTOM_PROVIDER => {
                 self.removed.lock().unwrap().push(params.clone());
+                RpcReply::value(&serde_json::json!({}))
+            }
+            methods::REMOVE_PROVIDER_KEY => {
+                self.removed_keys.lock().unwrap().push(params.clone());
+                self.keys
+                    .lock()
+                    .unwrap()
+                    .remove(params["providerId"].as_str().unwrap_or_default());
                 RpcReply::value(&serde_json::json!({}))
             }
             methods::SET_PROVIDER_LOGO | methods::REMOVE_PROVIDER_LOGO => {
@@ -243,23 +305,82 @@ pub(super) struct ProvidersHarness<'a> {
     pub(super) _dir: tempfile::TempDir,
 }
 
+/// A page over a real engine, driven the same way as [`ProvidersHarness`]:
+/// for the flows whose proof is the engine's own refusal or store — what a
+/// fake answers is only what the test wrote into it.
+pub(super) struct EngineHarness<'a> {
+    pub(super) page: Entity<ProvidersPage>,
+    pub(super) visual: &'a mut gpui::VisualTestContext,
+    pub(super) runtime: tokio::runtime::Runtime,
+    pub(super) _dir: tempfile::TempDir,
+}
+
+/// Let the runtime turn and the window settle: the engine's client answers
+/// on the runtime, then gpui drains what the reply queued.
+pub(super) fn pump(runtime: &tokio::runtime::Runtime, visual: &gpui::VisualTestContext) {
+    for _ in 0..8 {
+        runtime.block_on(async { tokio::task::yield_now().await });
+        visual.run_until_parked();
+    }
+}
+
+/// Click a rendered selector, then pump.
+pub(super) fn click(
+    runtime: &tokio::runtime::Runtime,
+    visual: &mut gpui::VisualTestContext,
+    selector: &'static str,
+) {
+    let bounds = visual
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} renders"));
+    visual.simulate_click(bounds.center(), Default::default());
+    pump(runtime, visual);
+}
+
+/// Drive the runtime and the window until `ready` holds or the budget
+/// runs out: an RPC round trip does not finish on a fixed count of
+/// turns. An expired budget is never a hang — the assertion waiting on
+/// the state is what reports it.
+pub(super) fn settle(
+    runtime: &tokio::runtime::Runtime,
+    visual: &mut gpui::VisualTestContext,
+    mut ready: impl FnMut(&mut gpui::VisualTestContext) -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        runtime.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(5)).await });
+        visual.run_until_parked();
+        if ready(visual) || std::time::Instant::now() >= deadline {
+            return;
+        }
+    }
+}
+
 impl ProvidersHarness<'_> {
     pub(super) fn pump(&self) {
-        for _ in 0..8 {
-            self.runtime
-                .block_on(async { tokio::task::yield_now().await });
-            self.visual.run_until_parked();
-        }
+        pump(&self.runtime, self.visual);
     }
 
     pub(super) fn click(&mut self, selector: &'static str) {
-        let bounds = self
-            .visual
-            .debug_bounds(selector)
-            .unwrap_or_else(|| panic!("{selector} renders"));
-        self.visual
-            .simulate_click(bounds.center(), Default::default());
-        self.pump();
+        click(&self.runtime, self.visual, selector);
+    }
+
+    pub(super) fn settle(&mut self, ready: impl FnMut(&mut gpui::VisualTestContext) -> bool) {
+        settle(&self.runtime, self.visual, ready);
+    }
+}
+
+impl EngineHarness<'_> {
+    pub(super) fn pump(&self) {
+        pump(&self.runtime, self.visual);
+    }
+
+    pub(super) fn click(&mut self, selector: &'static str) {
+        click(&self.runtime, self.visual, selector);
+    }
+
+    pub(super) fn settle(&mut self, ready: impl FnMut(&mut gpui::VisualTestContext) -> bool) {
+        settle(&self.runtime, self.visual, ready);
     }
 }
 
@@ -292,11 +413,13 @@ pub(super) fn providers_harness<'a>(cx: &'a mut gpui::TestAppContext) -> Provide
         keys: std::sync::Mutex::new(Default::default()),
         logo_calls: std::sync::Mutex::new(Vec::new()),
         removed: std::sync::Mutex::new(Vec::new()),
+        removed_keys: std::sync::Mutex::new(Vec::new()),
         preview_rows: std::sync::Mutex::new(Vec::new()),
         preview_reply: std::sync::Mutex::new(None),
         fetched_saves: std::sync::Mutex::new(Vec::new()),
         records_served: std::sync::Mutex::new(Vec::new()),
         preview_error: std::sync::Mutex::new(None),
+        custom_rows: std::sync::Mutex::new(Vec::new()),
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -319,6 +442,38 @@ pub(super) fn providers_harness<'a>(cx: &'a mut gpui::TestAppContext) -> Provide
         page,
         visual,
         engine,
+        runtime,
+        _dir: dir,
+    };
+    harness.pump();
+    harness
+}
+
+/// The page over a real engine on a caller-owned runtime, pumped once.
+pub(super) fn engine_harness<'a>(
+    cx: &'a mut gpui::TestAppContext,
+    runtime: tokio::runtime::Runtime,
+    engine: std::sync::Arc<holt_engine::LocalEngine>,
+) -> EngineHarness<'a> {
+    let client = {
+        let _guard = runtime.enter();
+        holt_rpc::memory_client(engine.clone())
+    };
+    let dir = tempfile::tempdir().unwrap();
+    cx.update(|cx| {
+        cx.set_global(Theme::default());
+        crate::settings::init(crate::settings::UiSettings::default(), dir.path(), cx);
+    });
+    let app_state = cx.new(|_| AppState::new());
+    app_state.update(cx, |state, cx| state.attach_test_engine(client, cx));
+    let (page, visual) =
+        cx.add_window_view(|_window, cx| ProvidersPage::new(app_state.clone(), cx));
+    // Tall enough for a click to reach a row at the end of the list.
+    visual.simulate_resize(gpui::size(px(1280.0), px(4000.0)));
+    visual.update(|_window, cx| cx.set_reduce_motion(true));
+    let harness = EngineHarness {
+        page,
+        visual,
         runtime,
         _dir: dir,
     };

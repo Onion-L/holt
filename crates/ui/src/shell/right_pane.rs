@@ -441,6 +441,46 @@ impl Shell {
         self.register_diff_surface(changes, cx);
     }
 
+    /// Chat Controls' Changes row click: open — or re-aim and activate —
+    /// THE canonical working-tree diff tab registered for this panel. Reuse
+    /// is keyed on the panel alone, never by scanning scopes: a scan would
+    /// hijack the `+` menu's fresh Working tree tabs, and the `+` menu and
+    /// the History/Commit pinned tabs never enter the registry so they are
+    /// never re-aimed. No checkout identity is stored either — the entity
+    /// re-resolves its content against the selected chat on its own, so a
+    /// session-worktree remount (which re-stamps `checkout_id`) re-aims the
+    /// same entity where destroying it would leave a dead tab and a
+    /// duplicate view.
+    pub(super) fn open_chat_controls_changes(&mut self, cx: &mut Context<Self>) {
+        // The row lives in the conversation column — the pane it opens into
+        // may still be closed.
+        if !self.right_pane_open(cx) {
+            self.toggle_right_pane(cx);
+        }
+        let key = self.panel_key(cx);
+        let registered = self
+            .worktree_diff_tabs
+            .get(&key)
+            .copied()
+            .filter(|id| self.diffs.contains_key(id));
+        match registered {
+            Some(id) => {
+                if let Some(changes) = self.diffs.get(&id).cloned() {
+                    // Pull a tab the user walked off the working-tree scope
+                    // back (the Git panel's click-to-diff move).
+                    changes.update(cx, |changes, cx| changes.view_working_tree(None, cx));
+                }
+                self.set_right_active(RightSurface::Diff(id), cx);
+            }
+            None => {
+                // A fresh entity defaults to the WorkingTree scope.
+                let changes = cx.new(|cx| Changes::new(self.state.clone(), cx));
+                let id = self.register_diff_surface(changes, cx);
+                self.worktree_diff_tabs.insert(key, id);
+            }
+        }
+    }
+
     /// A History row click: the commit opens as its own pinned diff tab
     /// (user request).
     pub(super) fn add_commit_diff_surface(
@@ -558,8 +598,9 @@ impl Shell {
                     cx,
                 );
             }
-            // The Turn change card's Review affordance (ADR-turn-change-sets-and-review ticket 04):
-            // open (or re-aim) the read-only review surface for that Turn.
+            // A Turn change card's file-row Review affordance
+            // (ADR-turn-change-sets-and-review ticket 04): open (or re-aim)
+            // the read-only review surface for that file.
             TranscriptEvent::ReviewTurnChanges {
                 chat_id,
                 message_id,
@@ -607,6 +648,9 @@ impl Shell {
                 text,
             } => {
                 self.plan_rewind(chat_id.clone(), message_id.clone(), text.clone(), cx);
+            }
+            TranscriptEvent::RetryTurnNow { chat_id, retry_id } => {
+                self.retry_turn_now(chat_id.clone(), *retry_id, cx);
             }
             TranscriptEvent::StopWorkflow { chat_id, call_id } => {
                 self.stop_workflow(chat_id.clone(), call_id.clone(), cx);
@@ -730,6 +774,54 @@ impl Shell {
                             });
                         this.push_holt_notice(HoltNoticeKind::Error, copy, cx);
                     }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// A retry banner's Retry now action, for the one backoff its notice
+    /// announced. The engine wakes only that sleep; an accepted click can
+    /// therefore retire the banner immediately instead of waiting for the
+    /// provider's first resumed frame — and only that banner: the reply to
+    /// a click drawn for an earlier backoff must not wipe a later one's.
+    pub(super) fn retry_turn_now(
+        &mut self,
+        chat_id: String,
+        retry_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.push_holt_notice(
+                HoltNoticeKind::Error,
+                crate::state::engine_not_connected().into(),
+                cx,
+            );
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(
+                    holt_rpc::methods::RETRY_TURN_NOW,
+                    serde_json::json!({ "chatId": chat_id.clone(), "retryId": retry_id }),
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(value)
+                    if value
+                        .get("accepted")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false) =>
+                {
+                    this.state.update(cx, |state, cx| {
+                        state.clear_turn_retry(&chat_id, retry_id);
+                        cx.notify();
+                    });
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    this.push_holt_notice(HoltNoticeKind::Error, error.to_string().into(), cx)
                 }
             });
         })
@@ -1000,6 +1092,11 @@ impl Shell {
                 // Dropping the entity tears down its diff watch.
                 self.diffs.remove(&id);
                 self.diff_subs.remove(&id);
+                // The canonical registration dies with its tab, so the next
+                // Chat Controls click opens a fresh tab instead of re-aiming
+                // a dead id.
+                self.worktree_diff_tabs
+                    .retain(|_, registered| *registered != id);
             }
             RightSurface::Git(id) => {
                 self.git_panels.remove(&id);

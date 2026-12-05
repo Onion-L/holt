@@ -10,6 +10,7 @@
 use super::*;
 use crate::i18n::t;
 use crate::pickers::{breadcrumbs, browser_rows, completion_prefix_len, parent_path};
+use chrono::{DateTime, Datelike as _, Local, NaiveDate};
 use gpui::FocusHandle;
 use holt_proto::{ChatIndicator, DriveEntry, DriveListing, FolderListing, Space};
 
@@ -54,15 +55,202 @@ struct ActiveChatRow {
     chat: holt_proto::Chat,
     folder: String,
     /// The space's absolute folder path — the hover card shows it under the
-    /// space name now that the row is a single line.
+    /// space name.
     space_path: Option<String>,
     branch: Option<String>,
     change_request: Option<holt_proto::ChangeRequestSummary>,
-    group: Option<(String, String)>,
 }
 
-/// Sidebar session groups: optional group key + its rows.
-type ChatGroups = Vec<(Option<(String, String)>, Vec<ActiveChatRow>)>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimelineBucket {
+    Today,
+    Yesterday,
+    ThisWeek,
+    Earlier,
+}
+
+impl TimelineBucket {
+    const ALL: [Self; 4] = [Self::Today, Self::Yesterday, Self::ThisWeek, Self::Earlier];
+
+    fn of(day: NaiveDate, today: NaiveDate) -> Self {
+        if day >= today {
+            return Self::Today;
+        }
+        if today - day == chrono::Duration::days(1) {
+            return Self::Yesterday;
+        }
+        let week_start =
+            today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
+        if day >= week_start {
+            Self::ThisWeek
+        } else {
+            Self::Earlier
+        }
+    }
+
+    fn rank(self) -> usize {
+        Self::ALL.iter().position(|bucket| *bucket == self).unwrap()
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Today => "today",
+            Self::Yesterday => "yesterday",
+            Self::ThisWeek => "this-week",
+            Self::Earlier => "earlier",
+        }
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::Today => t!("sidebar_spaces.sidebar.timeline_today").into(),
+            Self::Yesterday => t!("sidebar_spaces.sidebar.timeline_yesterday").into(),
+            Self::ThisWeek => t!("sidebar_spaces.sidebar.timeline_this_week").into(),
+            Self::Earlier => t!("sidebar_spaces.sidebar.timeline_earlier").into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AttentionBucket {
+    NeedsAttention,
+    RecentlyFinished,
+    Idle,
+}
+
+impl AttentionBucket {
+    const ALL: [Self; 3] = [Self::NeedsAttention, Self::RecentlyFinished, Self::Idle];
+
+    pub(super) fn of(status: ChatIndicator) -> Self {
+        match status {
+            ChatIndicator::Working | ChatIndicator::AwaitingInput | ChatIndicator::Errored => {
+                Self::NeedsAttention
+            }
+            ChatIndicator::Completed => Self::RecentlyFinished,
+            ChatIndicator::Idle => Self::Idle,
+        }
+    }
+
+    fn rank(self) -> usize {
+        Self::ALL.iter().position(|bucket| *bucket == self).unwrap()
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::NeedsAttention => "needs-attention",
+            Self::RecentlyFinished => "recently-finished",
+            Self::Idle => "idle",
+        }
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::NeedsAttention => t!("sidebar_spaces.sidebar.attention_needs").into(),
+            Self::RecentlyFinished => t!("sidebar_spaces.sidebar.attention_finished").into(),
+            Self::Idle => t!("sidebar_spaces.sidebar.attention_idle").into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SidebarGroup {
+    Project(String),
+    Timeline(TimelineBucket),
+    Attention(AttentionBucket),
+}
+
+impl SidebarGroup {
+    fn collapse_key(&self) -> String {
+        match self {
+            Self::Project(id) => format!("list:{id}"),
+            Self::Timeline(bucket) => format!("list:timeline:{}", bucket.key()),
+            Self::Attention(bucket) => format!("list:attention:{}", bucket.key()),
+        }
+    }
+}
+
+fn sidebar_recency(chat: &holt_proto::Chat) -> DateTime<Utc> {
+    chat.last_message_at.unwrap_or(chat.created_at)
+}
+
+fn format_timeline_timestamp<Tz: chrono::TimeZone>(at: DateTime<Tz>, today: NaiveDate) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    match TimelineBucket::of(at.date_naive(), today) {
+        TimelineBucket::Today | TimelineBucket::Yesterday => at.format("%H:%M").to_string(),
+        TimelineBucket::ThisWeek => at.format("%a %H:%M").to_string(),
+        TimelineBucket::Earlier if at.year() == today.year() => at.format("%b %-d").to_string(),
+        TimelineBucket::Earlier => at.format("%b %-d, %Y").to_string(),
+    }
+}
+
+fn format_attention_timestamp(
+    at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    status: ChatIndicator,
+) -> String {
+    let time = format_time_ago(at, now);
+    if time == "now" || AttentionBucket::of(status) == AttentionBucket::NeedsAttention {
+        time
+    } else {
+        t!("sidebar_spaces.sidebar.attention_time_ago", time = time).into_owned()
+    }
+}
+
+type SidebarChatRows = Vec<(ChatIndicator, holt_proto::Chat)>;
+type ChatGroups = Vec<(Option<SidebarGroup>, SidebarChatRows)>;
+
+/// Group one already-sorted list. Pinned chats keep their flat leading section;
+/// project groups retain first-row order, while timeline and attention buckets
+/// always use their defined order regardless of the row sort within them.
+fn group_sidebar_chats(
+    rows: SidebarChatRows,
+    organization: SidebarOrganization,
+    now: DateTime<Utc>,
+) -> ChatGroups {
+    let (pinned, rest): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(_, chat)| chat.pinned);
+    let today = now.with_timezone(&Local).date_naive();
+    let mut groups: ChatGroups = Vec::new();
+    if !pinned.is_empty() {
+        groups.push((None, pinned));
+    }
+    let timeline = organization == SidebarOrganization::ByTimeline;
+    let attention = organization == SidebarOrganization::ByAttention;
+    let mut grouped: ChatGroups = Vec::new();
+    for row in rest {
+        let group = {
+            let (status, chat) = &row;
+            if timeline {
+                SidebarGroup::Timeline(TimelineBucket::of(
+                    sidebar_recency(chat).with_timezone(&Local).date_naive(),
+                    today,
+                ))
+            } else if attention {
+                SidebarGroup::Attention(AttentionBucket::of(*status))
+            } else {
+                SidebarGroup::Project(chat.space_id.clone().unwrap_or_else(|| "unknown".into()))
+            }
+        };
+        if let Some((_, existing)) = grouped
+            .iter_mut()
+            .find(|(existing, _)| existing.as_ref() == Some(&group))
+        {
+            existing.push(row);
+        } else {
+            grouped.push((Some(group), vec![row]));
+        }
+    }
+    if timeline || attention {
+        grouped.sort_by_key(|(group, _)| match group {
+            Some(SidebarGroup::Timeline(bucket)) => bucket.rank(),
+            Some(SidebarGroup::Attention(bucket)) => bucket.rank(),
+            _ => 0,
+        });
+    }
+    groups.extend(grouped);
+    groups
+}
 
 /// `manual` ranks chat ids by [`UiSettings::sidebar_order`]; only
 /// [`SidebarSort::Manual`] reads it. Chats it has not ranked yet (new
@@ -89,10 +277,7 @@ fn compare_sidebar_chats(
     let by_created = || right.created_at.cmp(&left.created_at);
     let primary = match sort {
         SidebarSort::Created => by_created(),
-        SidebarSort::LastUpdated => right
-            .last_message_at
-            .unwrap_or(right.created_at)
-            .cmp(&left.last_message_at.unwrap_or(left.created_at)),
+        SidebarSort::LastUpdated => sidebar_recency(right).cmp(&sidebar_recency(left)),
         SidebarSort::Manual => {
             match (manual.get(left.id.as_str()), manual.get(right.id.as_str())) {
                 (Some(l), Some(r)) => l.cmp(r),
@@ -133,22 +318,24 @@ pub(super) struct SpacesMenu {
 /// than living in it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SidebarViewRow {
+    Organization(SidebarOrganization),
     Sort(SidebarSort),
-    ShowPullRequest,
 }
 
-const SIDEBAR_VIEW_ROWS: [SidebarViewRow; 4] = [
+const SIDEBAR_VIEW_ROWS: [SidebarViewRow; 6] = [
+    SidebarViewRow::Organization(SidebarOrganization::ByProject),
+    SidebarViewRow::Organization(SidebarOrganization::ByTimeline),
+    SidebarViewRow::Organization(SidebarOrganization::ByAttention),
     SidebarViewRow::Sort(SidebarSort::LastUpdated),
     SidebarViewRow::Sort(SidebarSort::Created),
     SidebarViewRow::Sort(SidebarSort::Manual),
-    SidebarViewRow::ShowPullRequest,
 ];
 
-/// Index into [`SIDEBAR_VIEW_ROWS`] where the Show section starts.
-const SIDEBAR_VIEW_SHOW_START: usize = 3;
+/// Index into [`SIDEBAR_VIEW_ROWS`] where the Sort section starts.
+const SIDEBAR_VIEW_SORT_START: usize = 3;
 
-/// The sidebar view-options dropdown (session sort order and which metadata a
-/// session row carries), `Some` while open.
+/// The sidebar view-options dropdown (project/timeline/attention grouping and
+/// session sort order), `Some` while open.
 pub(super) struct SidebarViewMenu {
     /// Keyboard highlight within [`SIDEBAR_VIEW_ROWS`].
     active: usize,
@@ -181,36 +368,80 @@ impl Render for SidebarTooltip {
 // larger project lists.
 const SPACES_MENU_LIST_MAX_HEIGHT: f32 = 336.0;
 // Sidebar rhythm: every first-level surface shares Theme's 8px inline edge;
-// list items stay tightly related at 2px, while section boundaries use 12px
-// (well over 2x the intra-list gap). Disclosure content gets a small 4px
-// handoff from its header without leaving dead space while collapsed.
-const SIDEBAR_SECTION_GAP: f32 = 12.0;
-const SIDEBAR_DISCLOSURE_HEADER_HEIGHT: f32 = 28.0;
+// list items stay tightly related at 2px, and group boundaries get one 8px
+// beat of air so a space's block reads at a glance (reference layout).
+// Disclosure content gets a small 4px handoff from its header without
+// leaving dead space while collapsed.
+const SIDEBAR_SECTION_GAP: f32 = 8.0;
+const SIDEBAR_DISCLOSURE_HEADER_HEIGHT: f32 = 30.0;
 const SIDEBAR_DISCLOSURE_BODY_INSET: f32 = 4.0;
 const SIDEBAR_DISCLOSURE_SECTION_HEIGHT: f32 =
     SIDEBAR_SECTION_GAP + SIDEBAR_DISCLOSURE_HEADER_HEIGHT;
 pub(super) const SIDEBAR_DISCLOSURE_TWEEN_GRACE: std::time::Duration =
     std::time::Duration::from_millis(120);
 
-fn sidebar_disclosure_header(theme: &Theme, label: SharedString, chevron: AnyElement) -> gpui::Div {
+/// A group's disclosure header: optional leading glyph, name, and count.
+/// Project groups swap the count for a new-session plus on hover. `group_key`
+/// scopes that swap so only this header reacts; the header carries the row's
+/// quiet hover wash.
+fn sidebar_disclosure_header(
+    theme: &Theme,
+    label: SharedString,
+    count: usize,
+    leading: Option<AnyElement>,
+    group_key: SharedString,
+    plus: Option<AnyElement>,
+) -> gpui::Div {
+    let wash = crate::theme::ink(0.04);
+    let hover_key = group_key.clone();
     div()
+        .group(group_key)
         .flex()
         .flex_row()
         .items_center()
         .gap(px(8.0))
         .h(px(SIDEBAR_DISCLOSURE_HEADER_HEIGHT))
         .px(px(Theme::SPACE_SM))
+        .rounded(px(Theme::CONTROL_RADIUS))
         .cursor_pointer()
+        .hover(move |el| el.bg(wash))
+        .when_some(leading, |el, leading| el.child(leading))
         .child(
             div()
-                .flex_none()
-                .text_size(crate::typography::ui_rems(12.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme.text_muted.opacity(0.5))
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(crate::typography::ui_rems(13.0))
+                .text_color(theme.text_muted)
                 .child(label),
         )
-        .child(div().h(px(1.0)).flex_1().bg(theme.border.opacity(0.6)))
-        .child(chevron)
+        .child(
+            div()
+                .relative()
+                .flex_none()
+                // One 20px slot for both states: the count and the plus
+                // stack in it, so the hover swap is a cross-fade and their
+                // glyphs share the slot's right edge (the count insets 4px
+                // to meet the plus's centered glyph).
+                .w(px(20.0))
+                .h(px(20.0))
+                .mr(px(-4.0))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .pr(px(4.0))
+                        .text_size(crate::typography::ui_rems(11.0))
+                        .text_color(theme.text_faint)
+                        .child(SharedString::from(count.to_string()))
+                        // The plus replaces the count under the pointer.
+                        .group_hover(hover_key, |el| el.opacity(0.0)),
+                )
+                .children(plus),
+        )
 }
 
 /// One row of the open dropdown, in display order.
@@ -219,6 +450,19 @@ pub(super) enum SpacesMenuRow {
     All,
     Space(String),
     AddSpace,
+}
+
+/// The sidebar filter bar and its "All projects" option use the 2x2 grid glyph
+/// instead of a folder so the filter trigger stays distinct from the project
+/// group headers directly beneath it.
+const SPACES_FILTER_ICON: &str = icons::WIDGET;
+
+fn spaces_menu_row_icon(row: &SpacesMenuRow) -> &'static str {
+    match row {
+        SpacesMenuRow::All => SPACES_FILTER_ICON,
+        SpacesMenuRow::Space(_) => icons::FOLDER,
+        SpacesMenuRow::AddSpace => icons::PLUS,
+    }
 }
 
 /// The add-space palette (a command-K surface, summoned by ⌘K): search bar
@@ -319,7 +563,7 @@ fn palette_key_hint_text(
         .gap(px(5.0))
         .child(
             popover::key_cap(theme)
-                .text_size(px(11.0))
+                .text_size(crate::typography::ui_rems(11.0))
                 .font_family(theme.font_mono.clone())
                 .text_color(theme.text_muted.opacity(0.7))
                 .child(cap),
@@ -421,46 +665,6 @@ impl Shell {
             .into_any_element()
     }
 
-    fn sidebar_disclosure_chevron(&self, key: &str, open: bool, theme: &Theme) -> AnyElement {
-        let resting_reveal = if open { 1.0 } else { 0.0 };
-        let chevron = icon(icons::ALT_ARROW_RIGHT)
-            .size(px(12.0))
-            .text_color(theme.text_muted.opacity(0.5));
-        if let Some(tween) = self
-            .sidebar_disclosure_motion
-            .get(key)
-            .copied()
-            .filter(|motion| motion.animating())
-        {
-            let denominator = tween.from.max(tween.to).max(1.0);
-            let from = (tween.from / denominator).clamp(0.0, 1.0);
-            let to = (tween.to / denominator).clamp(0.0, 1.0);
-            div()
-                .flex_none()
-                .size(px(12.0))
-                .child(chevron.with_animation(
-                    SharedString::from(format!("sidebar-chevron-{key}-{}", tween.epoch)),
-                    motion::COLLAPSE.animation(),
-                    move |el, t| {
-                        let reveal = motion::lerp(from, to, t);
-                        el.with_transformation(gpui::Transformation::rotate(gpui::percentage(
-                            reveal * 0.25,
-                        )))
-                    },
-                ))
-                .into_any_element()
-        } else {
-            div()
-                .flex_none()
-                .size(px(12.0))
-                .child(
-                    chevron.with_transformation(gpui::Transformation::rotate(gpui::percentage(
-                        resting_reveal * 0.25,
-                    ))),
-                )
-                .into_any_element()
-        }
-    }
     // ---- space filter ----
 
     /// Set the sidebar's session filter (`None` = All spaces). On the
@@ -493,6 +697,20 @@ impl Shell {
     pub(super) fn land_in_space(&mut self, space_id: String, cx: &mut Context<Self>) {
         self.route = Route::Chat;
         self.settings.space_filter = Some(space_id.clone());
+        self.settings.last_space_id = Some(space_id.clone());
+        self.state.update(cx, |s, cx| {
+            s.select_space(space_id, cx);
+            s.select_chat(None, cx);
+        });
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// A group header's plus: start a session in that space — the new-session
+    /// canvas targets it, without moving the sidebar's filter (the groups all
+    /// stay visible, unlike the add-flow's landing).
+    pub(super) fn new_session_in_space(&mut self, space_id: String, cx: &mut Context<Self>) {
+        self.route = Route::Chat;
         self.settings.last_space_id = Some(space_id.clone());
         self.state.update(cx, |s, cx| {
             s.select_space(space_id, cx);
@@ -628,97 +846,40 @@ impl Shell {
         }
     }
 
-    /// The sidebar's space-filter row: current filter ("All projects" or the
-    /// space's name) + chevron, the dropdown floating beneath while open.
-    /// Sits OUTSIDE the sidebar's scroll region so the float never clips.
-    pub(super) fn render_spaces_filter(
+    /// The view-options trigger's titlebar-row home: floats over the
+    /// sidebar's top-right corner, matching the reference's top nav row.
+    /// Hidden when the settings nav owns the column or the sidebar is
+    /// collapsed.
+    pub(super) fn render_sidebar_view_overlay(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if cfg!(target_os = "windows") || matches!(self.route, Route::Settings(_)) {
+            return div().into_any_element();
+        }
+        let width = self.eval_tween(self.sidebar_tween, self.sidebar_target());
+        if width < 160.0 {
+            return div().into_any_element();
+        }
+        let theme = Theme::of(cx).clone();
+        div()
+            .absolute()
+            .top(px(Theme::TITLEBAR_TOP_PAD))
+            .left(px(width - 29.0 - Theme::SPACE_SM))
+            .h(px(Theme::TITLEBAR_HEIGHT - Theme::TITLEBAR_TOP_PAD))
+            .flex()
+            .items_center()
+            .child(self.render_sidebar_view_trigger(&theme, cx))
+            .into_any_element()
+    }
+
+    /// Sidebar view-options entry: which sessions sort where, and which
+    /// metadata each row carries. Sits on the titlebar row over the
+    /// sidebar's right edge (reference layout). The card is right-aligned
+    /// to the trigger's right edge — a trailing sidebar control opens
+    /// leftward rather than out over the conversation.
+    pub(super) fn render_sidebar_view_trigger(
         &mut self,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let filter = self.settings.space_filter.clone();
-        let label: SharedString = {
-            let state = self.state.read(cx);
-            match filter.as_deref().and_then(|id| state.space_row(id)) {
-                Some(space) => space.display_name().to_string().into(),
-                None => t!("sidebar_spaces.spaces.filter.all_projects").into(),
-            }
-        };
-        let open = self.spaces_menu.is_open();
-
-        let trigger = div()
-            .id("spaces-filter")
-            .flex_1()
-            .min_w_0()
-            .h(px(29.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(Theme::SPACE_SM))
-            .rounded(px(8.0))
-            .px(px(Theme::SPACE_SM))
-            .text_size(crate::typography::ui_rems(13.0))
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(motion::hover_blend(
-                "spaces-filter",
-                theme.text.opacity(0.8),
-                theme.text,
-            ))
-            .bg(if open {
-                theme.glass_hover()
-            } else {
-                motion::hover_blend(
-                    "spaces-filter",
-                    theme.glass_hover().opacity(0.0),
-                    theme.glass_hover(),
-                )
-            })
-            .on_hover(motion::hover_listener("spaces-filter"))
-            .cursor_pointer()
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _, _, _| this.spaces_menu.note_trigger_press()),
-            )
-            .on_click(cx.listener(|this, _, window, cx| {
-                // A press that found the menu open closes it (the card's
-                // mouse-down-out already began the close) — never reopen.
-                if this.spaces_menu.take_press_was_open() {
-                    this.close_spaces_menu(cx);
-                } else {
-                    this.open_spaces_menu(window, cx);
-                }
-            }))
-            .child(
-                icon(icons::FOLDER)
-                    .size(px(16.0))
-                    .flex_none()
-                    .text_color(theme.text_muted),
-            )
-            // flex_1 pushes the caret to the trigger's right edge and gives
-            // long space names a bound to truncate against.
-            .child(div().flex_1().min_w_0().truncate().child(label))
-            .child(
-                icon(icons::ALT_ARROW_DOWN)
-                    .size(px(14.0))
-                    .flex_none()
-                    .text_color(theme.text_muted.opacity(0.6)),
-            );
-        let trigger = if self.spaces_menu.get().is_some() {
-            let closing = self.spaces_menu.closing_since();
-            let menu = self.render_spaces_menu(theme, cx);
-            trigger.relative().child(popover::anchored_menu_below(
-                "spaces-filter-menu",
-                menu,
-                closing,
-            ))
-        } else {
-            trigger
-        };
-
-        // Sidebar view-options entry: which sessions sort where, and which
-        // metadata each row carries. The card is right-aligned to the
-        // trigger's right edge — a trailing sidebar control opens leftward
-        // rather than out over the conversation.
         let view_focus = self.sidebar_view_trigger_focus.clone();
         let view_open = self.sidebar_view_menu.is_open();
         let view_trigger = div()
@@ -792,17 +953,160 @@ impl Shell {
             view_trigger
         };
 
-        div()
-            .flex_none()
+        view_trigger.into_any_element()
+    }
+
+    /// The sidebar's space-filter row: current filter ("All projects" or the
+    /// space's name) + chevron, the dropdown floating beneath while open.
+    /// Sits OUTSIDE the sidebar's scroll region so the float never clips.
+    /// The view options trigger lives on the titlebar row above the
+    /// sidebar's right edge; both cards float from their own trigger, and a
+    /// press that found its card open closes it.
+    pub(super) fn render_spaces_filter(
+        &mut self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = self.spaces_menu.is_open();
+
+        // The active filter's name: the picked project, else "All projects".
+        let filter_label: SharedString = {
+            let state = self.state.read(cx);
+            self.settings
+                .space_filter
+                .clone()
+                .filter(|id| state.space_row(id).is_some())
+                .and_then(|id| {
+                    state
+                        .space_row(&id)
+                        .map(|s| s.display_name().to_string().into())
+                })
+                .unwrap_or_else(|| t!("sidebar_spaces.spaces.filter.all_projects").into())
+        };
+
+        let trigger = div()
+            .id("spaces-filter")
+            .role(gpui::Role::Button)
+            .aria_label(t!("sidebar_spaces.spaces.filter.aria_label"))
+            .flex_1()
+            .min_w_0()
+            .h(px(32.0))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(8.0))
+            .px(px(8.0))
+            .rounded(px(8.0))
+            .cursor_pointer()
+            .text_color(theme.text_muted)
+            .hover(|el| el.text_color(theme.text))
+            .bg(if open {
+                theme.glass_hover()
+            } else {
+                motion::hover_blend(
+                    "spaces-filter",
+                    theme.glass_hover().opacity(0.0),
+                    theme.glass_hover(),
+                )
+            })
+            .on_hover(motion::hover_listener("spaces-filter"))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, _| this.spaces_menu.note_trigger_press()),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                // A press that found the menu open closes it (the card's
+                // mouse-down-out already began the close) — never reopen.
+                if this.spaces_menu.take_press_was_open() {
+                    this.close_spaces_menu(cx);
+                } else {
+                    this.open_spaces_menu(window, cx);
+                }
+            }))
+            .child(
+                icon(SPACES_FILTER_ICON)
+                    .size(px(16.0))
+                    .flex_none()
+                    .text_color(theme.text_muted),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(crate::typography::ui_rems(13.0))
+                    .child(filter_label),
+            )
+            .child(
+                icon(icons::ALT_ARROW_DOWN)
+                    .size(px(12.0))
+                    .flex_none()
+                    .text_color(theme.text_muted.opacity(0.5)),
+            );
+        let trigger = if self.spaces_menu.get().is_some() {
+            let closing = self.spaces_menu.closing_since();
+            let menu = self.render_spaces_menu(theme, cx);
+            trigger.relative().child(popover::anchored_menu_below(
+                "spaces-filter-menu",
+                menu,
+                closing,
+            ))
+        } else {
+            trigger
+        };
+
+        // The sidebar's top block (reference layout): the New chat row, then
+        // the project filter as a full-width row with its chevron on the
+        // right. The view-options trigger rides the titlebar row above the
+        // sidebar's right edge; Windows draws its chrome as a flow strip, so
+        // there it stays beside the filter.
+        let new_chat: SharedString = t!("sidebar_spaces.sidebar.new_chat").into();
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
             .px(px(Theme::SPACE_SM))
             .pt(px(8.0))
-            .pb(px(4.0))
-            .child(trigger)
-            .child(view_trigger)
+            .pb(px(6.0))
+            .gap(px(4.0))
+            .child(
+                div()
+                    .id("sidebar-new-chat")
+                    .debug_selector(|| "sidebar-new-chat".into())
+                    .h(px(32.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .text_color(theme.text)
+                    .hover(|el| el.bg(theme.glass_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_new_session(cx)))
+                    .child(
+                        icon(icons::PLUS)
+                            .size(px(16.0))
+                            .flex_none()
+                            .text_color(theme.text_muted),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::typography::ui_rems(13.0))
+                            .child(new_chat),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(trigger)
+                    .when(cfg!(target_os = "windows"), |row| {
+                        row.child(self.render_sidebar_view_trigger(theme, cx))
+                    }),
+            )
             .into_any_element()
     }
 
@@ -856,10 +1160,7 @@ impl Shell {
                     SpacesMenuRow::Space(id) => filter.as_deref() == Some(id.as_str()),
                     SpacesMenuRow::AddSpace => false,
                 };
-                let leading = match &row {
-                    SpacesMenuRow::AddSpace => icons::PLUS,
-                    _ => icons::FOLDER,
-                };
+                let leading = spaces_menu_row_icon(&row);
                 let menu_space = match &row {
                     SpacesMenuRow::Space(id) if id != holt_proto::HOME_SPACE_ID => Some(id.clone()),
                     _ => None,
@@ -954,14 +1255,14 @@ impl Shell {
     // ---- sidebar view options ----
 
     /// Open the view-options card, parking the keyboard cursor on the standing
-    /// sort row.
+    /// grouping row.
     fn open_sidebar_view_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The trigger row hosts two cards — only one may float beneath it.
         self.close_spaces_menu(cx);
         let active = SIDEBAR_VIEW_ROWS
             .iter()
             .position(|row| {
-                matches!(row, SidebarViewRow::Sort(sort) if *sort == self.settings.sidebar_sort)
+                matches!(row, SidebarViewRow::Organization(organization) if *organization == self.settings.sidebar_organization)
             })
             .unwrap_or(0);
         let focus = cx.focus_handle();
@@ -982,20 +1283,26 @@ impl Shell {
         }
     }
 
-    /// Whether a row reads as chosen: the standing sort, or the shown PR
-    /// badge.
+    /// Whether a row reads as chosen: the standing grouping or sort.
     fn sidebar_view_row_selected(&self, row: SidebarViewRow) -> bool {
         match row {
+            SidebarViewRow::Organization(organization) => {
+                organization == self.settings.sidebar_organization
+            }
             SidebarViewRow::Sort(sort) => sort == self.settings.sidebar_sort,
-            SidebarViewRow::ShowPullRequest => self.settings.sidebar_show_pull_request,
         }
     }
 
-    /// Apply a row. A sort pick is a single choice, so the card closes onto the
-    /// reordered list; a Show row is a toggle, so the card stays up for the
-    /// next one.
+    /// Apply a single-choice grouping or sort row, closing onto the rearranged
+    /// list.
     fn activate_sidebar_view_menu_row(&mut self, row: SidebarViewRow, cx: &mut Context<Self>) {
         match row {
+            SidebarViewRow::Organization(organization) => {
+                self.settings.sidebar_organization = organization;
+                self.sidebar_drag = None;
+                self.schedule_save(cx);
+                self.close_sidebar_view_menu(cx);
+            }
             SidebarViewRow::Sort(sort) => {
                 // A first Manual pick starts from the list as it stands, so
                 // switching to it never jumps rows around.
@@ -1005,16 +1312,6 @@ impl Shell {
                 self.settings.sidebar_sort = sort;
                 self.schedule_save(cx);
                 self.close_sidebar_view_menu(cx);
-            }
-            SidebarViewRow::ShowPullRequest => {
-                let visible = !self.settings.sidebar_show_pull_request;
-                self.settings.sidebar_show_pull_request = visible;
-                // The coupling boot applies, kept live: hidden badges mean no
-                // watch, instead of fetching what the sidebar never paints.
-                self.state.update(cx, |state, cx| {
-                    state.set_change_requests_visible(visible, cx)
-                });
-                self.schedule_save(cx);
             }
         }
         cx.notify();
@@ -1056,8 +1353,7 @@ impl Shell {
         }
     }
 
-    /// The view-options card: Sort (single choice) over Show (toggles), each
-    /// section under a menu heading.
+    /// The view-options card: Group by and Sort, each under a menu heading.
     fn render_sidebar_view_menu(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some((active, focus)) = self
             .sidebar_view_menu
@@ -1067,22 +1363,34 @@ impl Shell {
             return div().into_any_element();
         };
 
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(SIDEBAR_VIEW_ROWS.len() + 2);
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(SIDEBAR_VIEW_ROWS.len() + 3);
         for (ix, row) in SIDEBAR_VIEW_ROWS.into_iter().enumerate() {
             if ix == 0 {
                 rows.push(
-                    popover::menu_heading(theme, &t!("sidebar_spaces.spaces.view.sort"))
+                    popover::menu_heading(theme, &t!("sidebar_spaces.spaces.view.group_by"))
                         .into_any_element(),
                 );
-            } else if ix == SIDEBAR_VIEW_SHOW_START {
+            } else if ix == SIDEBAR_VIEW_SORT_START {
                 rows.push(popover::menu_separator().into_any_element());
                 rows.push(
-                    popover::menu_heading(theme, &t!("sidebar_spaces.spaces.view.show"))
+                    popover::menu_heading(theme, &t!("sidebar_spaces.spaces.view.sort"))
                         .into_any_element(),
                 );
             }
             let selected = self.sidebar_view_row_selected(row);
             let label: SharedString = match row {
+                SidebarViewRow::Organization(SidebarOrganization::ByProject) => {
+                    t!("sidebar_spaces.spaces.view.project").into()
+                }
+                SidebarViewRow::Organization(SidebarOrganization::ByTimeline) => {
+                    t!("sidebar_spaces.spaces.view.timeline").into()
+                }
+                SidebarViewRow::Organization(SidebarOrganization::ByAttention) => {
+                    t!("sidebar_spaces.spaces.view.attention").into()
+                }
+                SidebarViewRow::Organization(_) => {
+                    unreachable!("legacy organizations normalize on load")
+                }
                 SidebarViewRow::Sort(SidebarSort::LastUpdated) => {
                     t!("sidebar_spaces.spaces.view.last_updated").into()
                 }
@@ -1091,9 +1399,6 @@ impl Shell {
                 }
                 SidebarViewRow::Sort(SidebarSort::Manual) => {
                     t!("sidebar_spaces.spaces.view.manual").into()
-                }
-                SidebarViewRow::ShowPullRequest => {
-                    t!("sidebar_spaces.spaces.view.pull_request").into()
                 }
             };
             rows.push(
@@ -1144,26 +1449,27 @@ impl Shell {
     /// [`Self::sidebar_visible_order`] under an explicit space filter —
     /// `None` is every space, the list a manual reorder is stored against.
     pub(super) fn sidebar_order_for(&self, filter: Option<&str>, cx: &App) -> Vec<String> {
+        let now = Utc::now();
         let state = self.state.read(cx);
-        let mut chats: Vec<holt_proto::Chat> = state
-            .sidebar_chats(Utc::now(), filter)
+        let mut chats: SidebarChatRows = state
+            .sidebar_chats(now, filter)
             .into_iter()
-            .map(|(_, chat)| chat.clone())
+            .map(|(status, chat)| (status, chat.clone()))
             .collect();
         let manual = manual_ranks(&self.settings.sidebar_order);
         chats.sort_by(|left, right| {
-            compare_sidebar_chats(self.settings.sidebar_sort, &manual, left, right)
+            compare_sidebar_chats(self.settings.sidebar_sort, &manual, &left.1, &right.1)
         });
-        // The pinned section leads the list (glossary "Pinned (a chat)") —
-        // the user's sort applies inside each partition, so jump chips and
-        // ⌘-cycling read the exact on-screen order.
-        let (pinned, rest): (Vec<_>, Vec<_>) = chats.into_iter().partition(|chat| chat.pinned);
-        pinned.into_iter().chain(rest).map(|chat| chat.id).collect()
+        group_sidebar_chats(chats, self.settings.sidebar_organization, now)
+            .into_iter()
+            .flat_map(|(_, rows)| rows)
+            .map(|(_, chat)| chat.id)
+            .collect()
     }
 
     /// The sidebar's Sessions list: every session (idle included) of the
-    /// filter space — or all spaces under "All" — attention-sorted. Rows are
-    /// keyed for the FLIP resort glide.
+    /// filter space — or all spaces under "All" — sorted and grouped by the
+    /// selected view. Rows are keyed for the FLIP resort glide.
     pub(super) fn render_active_rows(
         &mut self,
         theme: &Theme,
@@ -1171,9 +1477,9 @@ impl Shell {
     ) -> Vec<(String, f32, AnyElement)> {
         let now = Utc::now();
         let filter = self.settings.space_filter.clone();
-        let mut rows: Vec<ActiveChatRow> = {
+        let groups = {
             let state = self.state.read(cx);
-            let mut chats: Vec<_> = state
+            let mut chats: SidebarChatRows = state
                 .sidebar_chats(now, filter.as_deref())
                 .into_iter()
                 .map(|(status, chat)| (status, chat.clone()))
@@ -1182,56 +1488,10 @@ impl Shell {
             chats.sort_by(|left, right| {
                 compare_sidebar_chats(self.settings.sidebar_sort, &manual, &left.1, &right.1)
             });
-            chats
-                .into_iter()
-                .map(|(status, chat)| {
-                    // The space identity — name on the hover card's first
-                    // row, absolute folder under it (the row itself is a
-                    // single line now; hover carries the card).
-                    let (folder, space_path) = match state.space_for_chat(&chat) {
-                        Some(space) => (space.display_name().to_string(), Some(space.path.clone())),
-                        None => ("?".to_string(), None),
-                    };
-                    // The branch shows whenever the engine has stamped one —
-                    // main-checkout sessions included, not just worktrees.
-                    let branch = crate::change_requests::conversation_branch(&chat, &state.spaces)
-                        .map(str::trim)
-                        .filter(|b| !b.is_empty())
-                        .map(str::to_string);
-                    let change_request = state.change_request_for_chat(&chat).cloned();
-                    let group = None;
-                    ActiveChatRow {
-                        status,
-                        chat: chat.clone(),
-                        folder,
-                        space_path,
-                        branch,
-                        change_request,
-                        group,
-                    }
-                })
-                .collect()
+            group_sidebar_chats(chats, self.settings.sidebar_organization, now)
         };
-        if !self.settings.sidebar_show_pull_request {
-            for row in &mut rows {
-                row.change_request = None;
-            }
-        }
-
-        // Pinned chats simply lead the list (glossary "Pinned (a chat)") —
-        // no section header; the user's sort applies inside the partition.
-        let (pinned, rest): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.chat.pinned);
-        let mut groups: ChatGroups = Vec::new();
-        if !pinned.is_empty() {
-            groups.push((None, pinned));
-        }
-        for row in rest {
-            if let Some((_, existing)) = groups.iter_mut().find(|(group, _)| group == &row.group) {
-                existing.push(row);
-            } else {
-                groups.push((row.group.clone(), vec![row]));
-            }
-        }
+        let organization = self.settings.sidebar_organization;
+        let row_height = self.sidebar_row_height();
 
         let selected = self.state.read(cx).selected_chat.clone();
         // Re-checked at render so the chips drop the FRAME a popover opens,
@@ -1243,8 +1503,51 @@ impl Shell {
         // chip always names the key that opens its row.
         let mut slot = 0usize;
         let mut rendered = Vec::new();
-        for (group, rows) in groups {
+        // Drag geometry: each visible row's content y (from the list's top
+        // inset), pinned flag, and group key — the drop math reads it instead
+        // of assuming a flat list, since group chrome offsets the rows.
+        let mut drag_cursor = SIDEBAR_LIST_TOP_INSET;
+        let mut drag_geometry: Vec<(String, f32, bool, Option<String>)> = Vec::new();
+        for (group, chats) in groups {
+            let rows: Vec<ActiveChatRow> = {
+                let state = self.state.read(cx);
+                chats
+                    .into_iter()
+                    .map(|(status, chat)| {
+                        let (folder, space_path) = match state.space_for_chat(&chat) {
+                            Some(space) => (
+                                if space.id == holt_proto::HOME_SPACE_ID {
+                                    t!("sidebar_spaces.sidebar.home_group").into_owned()
+                                } else {
+                                    space.display_name().to_string()
+                                },
+                                Some(space.path.clone()),
+                            ),
+                            None => ("?".to_string(), None),
+                        };
+                        let branch =
+                            crate::change_requests::conversation_branch(&chat, &state.spaces)
+                                .map(str::trim)
+                                .filter(|branch| !branch.is_empty())
+                                .map(str::to_string);
+                        let change_request = if self.settings.sidebar_show_pull_request {
+                            state.change_request_for_chat(&chat).cloned()
+                        } else {
+                            None
+                        };
+                        ActiveChatRow {
+                            status,
+                            chat,
+                            folder,
+                            space_path,
+                            branch,
+                            change_request,
+                        }
+                    })
+                    .collect()
+            };
             let mut rendered_rows = Vec::with_capacity(rows.len());
+            let mut row_ids: Vec<(String, bool)> = Vec::with_capacity(rows.len());
             for row in rows {
                 let ActiveChatRow {
                     status,
@@ -1253,13 +1556,22 @@ impl Shell {
                     space_path,
                     branch,
                     change_request,
-                    group: _,
                 } = row;
-                let time_ago: SharedString =
-                    format_time_ago(chat.last_message_at.unwrap_or(chat.created_at), now).into();
+                let recency = sidebar_recency(&chat);
+                let time_label: SharedString = match organization {
+                    SidebarOrganization::ByTimeline => format_timeline_timestamp(
+                        recency.with_timezone(&Local),
+                        now.with_timezone(&Local).date_naive(),
+                    )
+                    .into(),
+                    SidebarOrganization::ByAttention => {
+                        format_attention_timestamp(recency, now, status).into()
+                    }
+                    _ => format_time_ago(recency, now).into(),
+                };
                 let is_selected = selected.as_deref() == Some(chat.id.as_str());
                 let provider = chat.config.as_ref().map(|c| c.provider.clone());
-                let height = super::CHAT_ROW_HEIGHT;
+                let height = row_height;
                 // Only rows a jump slot can reach wear a chip; row 10 onward
                 // keeps its time-ago.
                 let jump_label: Option<SharedString> = if jump_hints {
@@ -1280,7 +1592,7 @@ impl Shell {
                             t!("sidebar_spaces.spaces.rows.new_session").into()
                         }))
                         .into(),
-                        time_ago,
+                        time_label,
                         folder.into(),
                         space_path,
                         branch.map(SharedString::from),
@@ -1291,17 +1603,23 @@ impl Shell {
                         chat.pinned,
                         jump_label,
                         routine_runs,
+                        organization,
                         theme,
                         cx,
                     );
                 rendered_rows.push((format!("c:{}", chat.id), height, element));
+                row_ids.push((chat.id.clone(), chat.pinned));
             }
 
-            let Some((key, label)) = group else {
+            let Some(group) = group else {
+                for (id, pinned) in &row_ids {
+                    drag_geometry.push((id.clone(), drag_cursor, *pinned, None));
+                    drag_cursor += row_height + SIDEBAR_LIST_GAP;
+                }
                 rendered.extend(rendered_rows);
                 continue;
             };
-            let collapse_key = format!("list:{key}");
+            let collapse_key = group.collapse_key();
             let motion_key = format!("group:{collapse_key}");
             let collapsed = self.sidebar_collapsed_groups.contains(&collapse_key);
             let row_count = rendered_rows.len();
@@ -1318,30 +1636,103 @@ impl Shell {
                 .pt(px(SIDEBAR_DISCLOSURE_BODY_INSET))
                 .gap(px(SIDEBAR_LIST_GAP))
                 .children(rendered_rows.into_iter().map(|(_, _, row)| row));
-            let visible_label: SharedString = if collapsed {
-                format!("{label} ({row_count})").into()
-            } else {
-                label.into()
+            // Project headers lead with a folder and offer a new-session
+            // button; timeline and attention headers are just label and count.
+            let (label, project_id): (SharedString, Option<String>) = match &group {
+                SidebarGroup::Project(id) => {
+                    let state = self.state.read(cx);
+                    let label = state
+                        .space_row(id)
+                        .map(|space| {
+                            if space.id == holt_proto::HOME_SPACE_ID {
+                                t!("sidebar_spaces.sidebar.home_group").into_owned()
+                            } else {
+                                space.display_name().to_string()
+                            }
+                        })
+                        .unwrap_or_else(|| t!("sidebar_spaces.sidebar.home_group").into_owned());
+                    (label.into(), (id != "unknown").then(|| id.clone()))
+                }
+                SidebarGroup::Timeline(bucket) => (bucket.label(), None),
+                SidebarGroup::Attention(bucket) => (bucket.label(), None),
             };
-            let chevron = self.sidebar_disclosure_chevron(&motion_key, !collapsed, theme);
+            let leading = matches!(group, SidebarGroup::Project(_)).then(|| {
+                div()
+                    .flex_none()
+                    .size(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        icon(icons::FOLDER)
+                            .size(px(16.0))
+                            .text_color(theme.text_muted),
+                    )
+                    .into_any_element()
+            });
             let toggle_key = collapse_key.clone();
             let toggle_motion_key = motion_key.clone();
-            let header = sidebar_disclosure_header(theme, visible_label, chevron)
-                .id(SharedString::from(format!("sidebar-group-{collapse_key}")))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let was_open = !this.sidebar_collapsed_groups.contains(&toggle_key);
-                    this.begin_sidebar_disclosure_motion(
-                        &toggle_motion_key,
-                        if was_open { body_height } else { 0.0 },
-                        if was_open { 0.0 } else { body_height },
-                    );
-                    if was_open {
-                        this.sidebar_collapsed_groups.insert(toggle_key.clone());
-                    } else {
-                        this.sidebar_collapsed_groups.remove(&toggle_key);
-                    }
-                    cx.notify();
-                }));
+            // The header's hover swap is scoped to this group; the plus
+            // replaces the count and starts a session in the space. The
+            // dangling-id fallback ("unknown") has no space to target.
+            let hover_group = SharedString::from(format!("group-header-{collapse_key}"));
+            let plus = project_id.map(|space_id| {
+                let selector_key = space_id.clone();
+                div()
+                    .id(SharedString::from(format!(
+                        "group-new-session-{collapse_key}"
+                    )))
+                    .debug_selector(move || format!("group-new-session-{selector_key}"))
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .opacity(0.0)
+                    .group_hover(hover_group.clone(), |el| el.opacity(1.0))
+                    .hover(|el| el.bg(crate::theme::wash(0.12)))
+                    .tooltip(|_, cx| {
+                        cx.new(|_| {
+                            crate::popover::TextTooltip(
+                                t!("sidebar_spaces.spaces.rows.new_session").into(),
+                            )
+                        })
+                        .into()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.new_session_in_space(space_id.clone(), cx);
+                    }))
+                    .child(
+                        icon(icons::PLUS)
+                            .size(px(12.0))
+                            .text_color(theme.text_muted),
+                    )
+                    .into_any_element()
+            });
+            let header =
+                sidebar_disclosure_header(theme, label, row_count, leading, hover_group, plus)
+                    .id(SharedString::from(format!("sidebar-group-{collapse_key}")))
+                    .debug_selector({
+                        let selector_key = collapse_key.clone();
+                        move || format!("sidebar-group-{selector_key}")
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let was_open = !this.sidebar_collapsed_groups.contains(&toggle_key);
+                        this.begin_sidebar_disclosure_motion(
+                            &toggle_motion_key,
+                            if was_open { body_height } else { 0.0 },
+                            if was_open { 0.0 } else { body_height },
+                        );
+                        if was_open {
+                            this.sidebar_collapsed_groups.insert(toggle_key.clone());
+                        } else {
+                            this.sidebar_collapsed_groups.remove(&toggle_key);
+                        }
+                        cx.notify();
+                    }));
             let body = self.render_sidebar_disclosure_body(
                 &motion_key,
                 !collapsed,
@@ -1350,6 +1741,18 @@ impl Shell {
             );
             let height =
                 SIDEBAR_DISCLOSURE_SECTION_HEIGHT + if collapsed { 0.0 } else { body_height };
+            if !collapsed {
+                // Rows sit under the group's header, offset by its chrome.
+                let mut row_y = drag_cursor
+                    + SIDEBAR_SECTION_GAP
+                    + SIDEBAR_DISCLOSURE_HEADER_HEIGHT
+                    + SIDEBAR_DISCLOSURE_BODY_INSET;
+                for (id, pinned) in &row_ids {
+                    drag_geometry.push((id.clone(), row_y, *pinned, Some(collapse_key.clone())));
+                    row_y += row_height + SIDEBAR_LIST_GAP;
+                }
+            }
+            drag_cursor += height + SIDEBAR_LIST_GAP;
             let element = div()
                 .w_full()
                 .flex()
@@ -1360,6 +1763,7 @@ impl Shell {
                 .into_any_element();
             rendered.push((format!("g:{collapse_key}"), height, element));
         }
+        self.sidebar_drag_geometry = Some(std::rc::Rc::new(drag_geometry));
         rendered
     }
 
@@ -2198,21 +2602,12 @@ impl Shell {
                 .px(px(14.0))
                 .py(px(10.0))
                 .child(
-                    div()
+                    popover::retry_button(&theme, t!("sidebar_spaces.add_space.retry"))
                         .id("add-space-retry")
-                        .px(px(Theme::SPACE_SM))
-                        .py(px(3.0))
-                        .rounded(px(Theme::CONTROL_RADIUS))
-                        .border_1()
-                        .border_color(theme.border)
-                        .text_color(theme.text)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.element_hover))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let path = this.add_space.as_ref().and_then(|f| f.browser_path.clone());
                             this.load_space_folders(path, cx);
-                        }))
-                        .child(t!("sidebar_spaces.add_space.retry")),
+                        })),
                 )
                 .into_any_element()
         } else if rows.is_empty() {
@@ -2719,7 +3114,7 @@ mod tests {
     use chrono::{TimeZone as _, Utc};
 
     use super::*;
-    use crate::settings::SidebarSort;
+    use crate::settings::{SidebarOrganization, SidebarSort};
 
     fn chat(id: &str) -> holt_proto::Chat {
         holt_proto::Chat {
@@ -2768,6 +3163,143 @@ mod tests {
         chats.sort_by(|l, r| compare_sidebar_chats(SidebarSort::Manual, &manual, l, r));
         let ids: Vec<&str> = chats.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["fresh", "b", "a"]);
+    }
+
+    #[test]
+    fn timeline_buckets_follow_local_calendar_weeks() {
+        let today = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap(); // Thursday
+        let day = |days: i64| today - chrono::Duration::days(days);
+        assert_eq!(TimelineBucket::of(day(-1), today), TimelineBucket::Today);
+        assert_eq!(TimelineBucket::of(today, today), TimelineBucket::Today);
+        assert_eq!(TimelineBucket::of(day(1), today), TimelineBucket::Yesterday);
+        assert_eq!(TimelineBucket::of(day(3), today), TimelineBucket::ThisWeek);
+        assert_eq!(TimelineBucket::of(day(4), today), TimelineBucket::Earlier);
+
+        // On Monday there is no earlier day in the current week: Saturday
+        // belongs to Earlier, not This week.
+        let monday = NaiveDate::from_ymd_opt(2026, 10, 5).unwrap();
+        assert_eq!(
+            TimelineBucket::of(monday - chrono::Duration::days(2), monday),
+            TimelineBucket::Earlier
+        );
+    }
+
+    #[test]
+    fn timeline_timestamps_match_their_bucket() {
+        let today = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+        let at = |year, month, day, hour, minute| {
+            Utc.with_ymd_and_hms(year, month, day, hour, minute, 0)
+                .unwrap()
+        };
+        assert_eq!(
+            format_timeline_timestamp(at(2026, 10, 1, 9, 24), today),
+            "09:24"
+        );
+        assert_eq!(
+            format_timeline_timestamp(at(2026, 9, 30, 21, 30), today),
+            "21:30"
+        );
+        assert_eq!(
+            format_timeline_timestamp(at(2026, 9, 28, 14, 20), today),
+            "Mon 14:20"
+        );
+        assert_eq!(
+            format_timeline_timestamp(at(2026, 6, 12, 8, 0), today),
+            "Jun 12"
+        );
+        assert_eq!(
+            format_timeline_timestamp(at(2025, 12, 31, 8, 0), today),
+            "Dec 31, 2025"
+        );
+    }
+
+    #[test]
+    fn timeline_groups_stay_chronological_under_creation_sort() {
+        let now = Utc::now();
+        let recent = chat_at("recent", now.timestamp(), now.timestamp());
+        let yesterday = now - chrono::Duration::days(1);
+        let older = chat_at("older", yesterday.timestamp(), now.timestamp());
+        let earlier = now - chrono::Duration::days(40);
+        let earliest = chat_at("earliest", earlier.timestamp(), earlier.timestamp());
+        // Creation order is the reverse of the timeline order. The grouping
+        // function preserves that row order within a bucket, not across buckets.
+        let rows = vec![
+            (ChatIndicator::Idle, earliest),
+            (ChatIndicator::Idle, older),
+            (ChatIndicator::Idle, recent),
+        ];
+        let groups = group_sidebar_chats(rows, SidebarOrganization::ByTimeline, now);
+        let keys: Vec<String> = groups
+            .iter()
+            .map(|(group, _)| group.as_ref().unwrap().collapse_key())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "list:timeline:today",
+                "list:timeline:yesterday",
+                "list:timeline:earlier"
+            ]
+        );
+        let ids: Vec<&str> = groups
+            .iter()
+            .flat_map(|(_, rows)| rows)
+            .map(|(_, chat)| chat.id.as_str())
+            .collect();
+        assert_eq!(ids, ["recent", "older", "earliest"]);
+    }
+
+    #[test]
+    fn attention_timestamps_only_suffix_finished_and_idle_rows() {
+        let _guard = crate::i18n::tests::locale_lock();
+        let now = Utc.with_ymd_and_hms(2026, 10, 1, 12, 0, 0).unwrap();
+        let earlier = now - chrono::Duration::minutes(12);
+        assert_eq!(
+            format_attention_timestamp(earlier, now, ChatIndicator::Working),
+            "12m"
+        );
+        assert_eq!(
+            format_attention_timestamp(earlier, now, ChatIndicator::Completed),
+            "12m ago"
+        );
+        assert_eq!(
+            format_attention_timestamp(earlier, now, ChatIndicator::Idle),
+            "12m ago"
+        );
+        assert_eq!(
+            format_attention_timestamp(now, now, ChatIndicator::Idle),
+            "now"
+        );
+    }
+
+    #[test]
+    fn attention_groups_keep_every_status_in_a_fixed_order() {
+        let rows = vec![
+            (ChatIndicator::Working, chat("working")),
+            (ChatIndicator::Completed, chat("completed")),
+            (ChatIndicator::Idle, chat("idle")),
+            (ChatIndicator::AwaitingInput, chat("awaiting")),
+            (ChatIndicator::Errored, chat("errored")),
+        ];
+        let groups = group_sidebar_chats(rows, SidebarOrganization::ByAttention, Utc::now());
+        let keys: Vec<String> = groups
+            .iter()
+            .map(|(group, _)| group.as_ref().unwrap().collapse_key())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "list:attention:needs-attention",
+                "list:attention:recently-finished",
+                "list:attention:idle"
+            ]
+        );
+        let ids: Vec<&str> = groups
+            .iter()
+            .flat_map(|(_, rows)| rows)
+            .map(|(_, chat)| chat.id.as_str())
+            .collect();
+        assert_eq!(ids, ["working", "awaiting", "errored", "completed", "idle"]);
     }
 
     #[test]
@@ -2877,7 +3409,7 @@ mod tests {
         });
 
         let created = cx
-            .debug_bounds("sidebar-view-row-1")
+            .debug_bounds("sidebar-view-row-4")
             .expect("the card is up")
             .center();
         cx.simulate_click(created, Default::default());
@@ -2899,10 +3431,8 @@ mod tests {
         });
     }
 
-    /// Show rows are toggles: keyboard and mouse both flip one, the card stays
-    /// up, and each flip reaches the persisted record.
     #[gpui::test]
-    fn view_menu_show_rows_toggle_and_stay_open(cx: &mut gpui::TestAppContext) {
+    fn view_menu_switches_to_timeline_and_persists(cx: &mut gpui::TestAppContext) {
         let (_, shell, _dir) = view_menu_shell(cx);
         let (_, cx) = cx.add_window_view(|window, cx| {
             let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
@@ -2914,35 +3444,80 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // ↓↓↓ from the cursor's start (the sort row) lands on "Pull request".
-        cx.simulate_keystrokes("down down down enter");
-        cx.run_until_parked();
-        shell.read_with(cx, |shell, _| {
-            assert!(!shell.settings.sidebar_show_pull_request);
-            assert!(shell.sidebar_view_menu.closing_since().is_none());
-        });
-
-        let pull_request = cx
-            .debug_bounds("sidebar-view-row-3")
-            .expect("the card is up")
+        let timeline = cx
+            .debug_bounds("sidebar-view-row-1")
+            .expect("the timeline row is rendered")
             .center();
-        cx.simulate_click(pull_request, Default::default());
+        cx.simulate_click(timeline, Default::default());
         cx.run_until_parked();
+
         shell.read_with(cx, |shell, _| {
-            assert!(shell.settings.sidebar_show_pull_request);
-            assert!(shell.sidebar_view_menu.closing_since().is_none());
+            assert_eq!(
+                shell.settings.sidebar_organization,
+                SidebarOrganization::ByTimeline
+            );
+            assert!(shell.sidebar_view_menu.closing_since().is_some());
         });
         cx.update(|_, cx| {
-            let current = crate::settings::current(cx);
-            assert!(current.sidebar_show_pull_request);
+            assert_eq!(
+                crate::settings::current(cx).sidebar_organization,
+                SidebarOrganization::ByTimeline
+            );
         });
+    }
 
-        // Esc closes — re-opened first, since a mouse pick does not re-focus
-        // the card.
-        cx.update(|window, cx| {
-            shell.update(cx, |shell, cx| shell.open_sidebar_view_menu(window, cx))
+    #[gpui::test]
+    fn view_menu_switches_to_attention_and_persists(cx: &mut gpui::TestAppContext) {
+        let (_, shell, _dir) = view_menu_shell(cx);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            shell.update(cx, |shell, cx| shell.open_sidebar_view_menu(window, cx));
+            ViewMenuHarness {
+                shell: shell.clone(),
+                _observe,
+            }
         });
         cx.run_until_parked();
+
+        let attention = cx
+            .debug_bounds("sidebar-view-row-2")
+            .expect("the attention row is rendered")
+            .center();
+        cx.simulate_click(attention, Default::default());
+        cx.run_until_parked();
+
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(
+                shell.settings.sidebar_organization,
+                SidebarOrganization::ByAttention
+            );
+            assert!(shell.sidebar_view_menu.closing_since().is_some());
+        });
+        cx.update(|_, cx| {
+            assert_eq!(
+                crate::settings::current(cx).sidebar_organization,
+                SidebarOrganization::ByAttention
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn view_menu_has_only_grouping_and_sort_rows(cx: &mut gpui::TestAppContext) {
+        let (_, shell, _dir) = view_menu_shell(cx);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            shell.update(cx, |shell, cx| shell.open_sidebar_view_menu(window, cx));
+            ViewMenuHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("sidebar-view-row-0").is_some());
+        assert!(cx.debug_bounds("sidebar-view-row-5").is_some());
+        assert!(cx.debug_bounds("sidebar-view-row-6").is_none());
+
         cx.simulate_keystrokes("escape");
         shell.read_with(cx, |shell, _| {
             assert!(shell.sidebar_view_menu.closing_since().is_some())
@@ -3266,5 +3841,24 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("chat-run-3").is_some());
         assert!(cx.debug_bounds("chat-runs-run-3").is_none());
+    }
+
+    #[test]
+    fn spaces_filter_icon_distinguishes_filter_from_project_folders() {
+        use gpui::AssetSource as _;
+
+        assert_ne!(SPACES_FILTER_ICON, icons::FOLDER);
+        assert_eq!(spaces_menu_row_icon(&SpacesMenuRow::All), icons::WIDGET);
+        assert_eq!(
+            spaces_menu_row_icon(&SpacesMenuRow::Space("space-1".into())),
+            icons::FOLDER
+        );
+        assert_eq!(spaces_menu_row_icon(&SpacesMenuRow::AddSpace), icons::PLUS);
+        assert!(
+            icons::Assets
+                .load(SPACES_FILTER_ICON)
+                .expect("asset lookup")
+                .is_some()
+        );
     }
 }

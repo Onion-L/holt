@@ -201,22 +201,16 @@ impl FileImageSurface {
     fn chip(
         id: &'static str,
         tooltip: Cow<'static, str>,
+        theme: &Theme,
         child: impl IntoElement,
     ) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(id)
+        let hover_bg = theme.element_hover;
+        crate::settings::widgets::small_icon_button_frame(id)
             .debug_selector(|| id.to_string())
             .role(gpui::Role::Button)
             .aria_label(tooltip.clone())
-            .flex_none()
-            .size(px(26.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .text_size(px(11.0))
-            .cursor_pointer()
-            .hover(|el| el.bg(crate::theme::ink(0.10)))
+            .text_size(crate::typography::ui_rems(11.0))
+            .hover(move |el| el.bg(hover_bg))
             .tooltip(move |_, cx| {
                 cx.new(|_| crate::popover::TextTooltip(tooltip.clone().into()))
                     .into()
@@ -256,6 +250,7 @@ impl FileImageSurface {
                         Self::chip(
                             "file-image-zoom-out",
                             t!("files_sidebar.image.zoom_out"),
+                            &theme,
                             glyph(crate::icons::WINDOW_MINIMIZE),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -267,9 +262,13 @@ impl FileImageSurface {
                         Self::chip(
                             "file-image-100",
                             t!("files_sidebar.image.actual_size"),
+                            &theme,
                             div().text_color(theme.text_muted).child(zoom_label),
                         )
-                        .w(px(44.0))
+                        .w_auto()
+                        .min_w(crate::typography::ui_rems(44.0))
+                        .px(px(6.0))
+                        .whitespace_nowrap()
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.zoom_100(cx);
@@ -279,6 +278,7 @@ impl FileImageSurface {
                         Self::chip(
                             "file-image-zoom-in",
                             t!("files_sidebar.image.zoom_in"),
+                            &theme,
                             glyph(crate::icons::PLUS),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -290,11 +290,15 @@ impl FileImageSurface {
                         Self::chip(
                             "file-image-fit",
                             t!("files_sidebar.image.fit_to_pane"),
+                            &theme,
                             div()
                                 .text_color(theme.text_muted)
                                 .child(t!("files_sidebar.image.fit")),
                         )
-                        .w(px(36.0))
+                        .w_auto()
+                        .min_w(crate::typography::ui_rems(36.0))
+                        .px(px(6.0))
+                        .whitespace_nowrap()
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.zoom_fit(cx);
@@ -433,7 +437,7 @@ impl Render for FileImageSurface {
                             // keeps this at 360px and overflows narrow panes.
                             .w_full()
                             .max_w(px(360.0))
-                            .text_size(px(12.5))
+                            .text_size(crate::typography::ui_rems(12.5))
                             .text_color(theme.text_muted)
                             .text_center()
                             .child(cause.clone()),
@@ -444,56 +448,37 @@ impl Render for FileImageSurface {
                             .items_center()
                             .gap(px(8.0))
                             .child(
-                                div()
-                                    .id("file-image-retry")
-                                    .debug_selector(|| "file-image-retry".into())
-                                    .role(gpui::Role::Button)
-                                    .aria_label(t!("files_sidebar.image.retry_aria"))
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(8.0))
-                                    .bg(crate::theme::ink(0.08))
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text)
-                                    .cursor_pointer()
-                                    .hover(|el| el.bg(crate::theme::ink(0.14)))
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.emit(FileImageSurfaceEvent::Retry);
-                                    }))
-                                    .child(t!("files_sidebar.image.retry")),
+                                crate::settings::widgets::state_action_button(
+                                    "file-image-retry",
+                                    &theme,
+                                )
+                                .debug_selector(|| "file-image-retry".into())
+                                .role(gpui::Role::Button)
+                                .aria_label(t!("files_sidebar.image.retry_aria"))
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(FileImageSurfaceEvent::Retry);
+                                }))
+                                .child(t!("files_sidebar.image.retry")),
                             )
                             .child(
-                                div()
-                                    .id("file-image-open-external")
-                                    .debug_selector(|| "file-image-open-external".into())
-                                    .role(gpui::Role::Button)
-                                    .aria_label(t!("files_sidebar.common.open_externally"))
-                                    .h(px(28.0))
-                                    .px(px(10.0))
-                                    .rounded(px(6.0))
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .cursor_pointer()
-                                    .hover(|el| el.bg(crate::theme::wash(0.06)))
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.emit(FileImageSurfaceEvent::OpenExternal);
-                                    }))
-                                    .child(
-                                        crate::icons::icon(crate::icons::ARROW_UP_RIGHT)
-                                            .size(px(12.0))
-                                            .text_color(theme.text_muted),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(theme.text)
-                                            .child(t!("files_sidebar.common.open_externally")),
-                                    ),
+                                crate::settings::widgets::state_action_button(
+                                    "file-image-open-external",
+                                    &theme,
+                                )
+                                .debug_selector(|| "file-image-open-external".into())
+                                .role(gpui::Role::Button)
+                                .aria_label(t!("files_sidebar.common.open_externally"))
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(FileImageSurfaceEvent::OpenExternal);
+                                }))
+                                .child(
+                                    crate::icons::icon(crate::icons::ARROW_UP_RIGHT)
+                                        .size(px(12.0))
+                                        .text_color(theme.text_muted),
+                                )
+                                .child(t!("files_sidebar.common.open_externally")),
                             ),
                     ),
             ),

@@ -1125,12 +1125,16 @@ fn same_path(left: &Path, right: &Path) -> bool {
 /// Canonical checkout identity (ADR-git-hangs-off-spaces-no-repo-registry): `sha256(deviceId ‖ NUL ‖ git_dir)`,
 /// hex-encoded. `git_dir` is the checkout's OWN git dir — a linked worktree's
 /// `.git/worktrees/<name>`, not the common dir — so two worktrees of one
-/// repository never collide.
+/// repository never collide. It hashes in component form whatever spelling
+/// the caller holds (ADR-one-checkout-identity-for-frames-spaces-and-chats):
+/// libgit2 keeps a trailing separator on `Repository::path()`, and hashing
+/// that raw gave diff frames an id no space, chat or source context ever
+/// carried.
 pub(crate) fn checkout_identity(device_id: &str, git_dir: &Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(device_id.as_bytes());
     hasher.update([0]);
-    hasher.update(git_dir.display().to_string().as_bytes());
+    hasher.update(normalize(git_dir).display().to_string().as_bytes());
     hex(&hasher.finalize())
 }
 
@@ -1393,14 +1397,25 @@ pub(crate) fn commit_capture(
     let mut find = git2::DiffFindOptions::new();
     find.renames(true);
     let _ = diff.find_similar(Some(&mut find));
-    Ok(diff_to_payload(
+    let mut payload = diff_to_payload(
         repo,
         &mut diff,
         device_id,
         "commit",
         "",
         &commit.id().to_string(),
-    ))
+    );
+    // The pinned commit keys ONLY the checksum; the identity labels stay
+    // paired to the CHECKOUT's HEAD, per the field contract (branch is the
+    // current shorthand, headSha the HEAD's peeled sha). A peel failure
+    // (unusual, but the repo may be mid-operation) leaves `None` — never a
+    // sha describing a different commit than `branch`.
+    payload.head_sha = repo
+        .head()
+        .ok()
+        .and_then(|head| head.peel_to_commit().ok())
+        .map(|head| head.id().to_string());
+    Ok(payload)
 }
 
 /// Turn a prepared diff into the wire `CheckoutDiff`: summaries, counts,
@@ -1433,6 +1448,12 @@ fn diff_to_payload(
         patch,
         files,
         truncated,
+        // Read-only identity labels for the summary surfaces. The null-oid
+        // stand-in (`EMPTY_HEAD`, an unborn HEAD) maps to `None`, so
+        // `branch: None` + `head_sha: Some` is detached and both `None` is
+        // unborn (ADR-checkout-diff-carries-head-identity).
+        branch: current_branch(repo),
+        head_sha: (head_sha != EMPTY_HEAD).then(|| head_sha.to_string()),
         updated_at: chrono::Utc::now(),
     }
 }
@@ -2046,6 +2067,10 @@ fn turn_capture(
         patch,
         files,
         truncated,
+        // Same identity mapping as every other capture: the EMPTY_HEAD
+        // stand-in (unborn HEAD) is `None`, not a sha.
+        branch: current_branch(repo),
+        head_sha: (current_head != EMPTY_HEAD).then(|| current_head.clone()),
         updated_at: chrono::Utc::now(),
     })
 }
@@ -2509,6 +2534,31 @@ mod tests {
         assert_ne!(
             checkout_identity("ab", std::path::Path::new("c/.git")),
             checkout_identity("a", std::path::Path::new("bc/.git"))
+        );
+    }
+
+    /// libgit2 keeps a trailing separator on `Repository::path()`. An
+    /// identity stamped off that path — every diff frame's — must be the one
+    /// a space minted through `discover_git_dir`, or no chat resolves its
+    /// checkout by id.
+    #[test]
+    fn checkout_identity_is_one_however_the_git_dir_spelled() {
+        let dir = tempfile::TempDir::new().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        let repo = git2::Repository::discover(dir.path()).unwrap();
+        assert_ne!(
+            repo.path().display().to_string(),
+            repo.path()
+                .components()
+                .collect::<std::path::PathBuf>()
+                .display()
+                .to_string(),
+            "premise: libgit2's git dir carries a trailing separator"
+        );
+        let stamped = checkout_identity("device", repo.path());
+        assert_eq!(
+            stamped,
+            checkout_identity("device", &super::discover_git_dir(dir.path()).unwrap())
         );
     }
 

@@ -59,8 +59,12 @@ settings_providers_usage:
       en-US: Remove
     remove_confirm_title:
       en-US: "Remove %{name}?"
+    remove_confirm_body:
+      en-US: "Removes this server from mcp.json and closes its connection. Future turns won't see its tools. This can't be undone."
     test_failed:
       en-US: "Test failed: %{reason}"
+    test_failed_default:
+      en-US: the probe failed
     cancel:
       en-US: Cancel
     import:
@@ -138,14 +142,52 @@ settings_providers_usage:
     import_entry_failed:
       en-US: "%{name}: %{error}"
   providers:
+    save_success:
+      en-US: Provider settings saved
     page_title:
       en-US: Providers
     page_subtitle:
-      en-US: "Configure API keys for the providers Holt can use. Organizations with several endpoints are configured per endpoint."
+      en-US: Coding providers and accounts on this device.
     status_configured:
       en-US: Configured
     status_not_configured:
       en-US: Not configured
+    model_providers_label:
+      en-US: Model providers
+    available_providers_label:
+      en-US: Available providers
+    configure:
+      en-US: Configure
+    configure_subtitle:
+      en-US: Connection and model access
+    models_selected:
+      en-US: "%{count} of %{total} selected"
+    advanced_label:
+      en-US: Advanced
+    base_url_label:
+      en-US: Base URL
+    logo_label:
+      en-US: Logo
+    models_in_picker:
+      en-US: "%{picker_count} of %{total} in picker"
+    not_in_picker:
+      en-US: Not in picker
+    stay_in_catalog:
+      en-US: "%{count} stay in the catalog"
+    col_model:
+      en-US: Model
+    col_context:
+      en-US: Context
+    col_max_out:
+      en-US: Max out
+    col_cost_in:
+      en-US: "$ /M in"
+    col_cost_out:
+      en-US: "$ /M out"
+    col_input:
+      en-US: Input
+    col_picker:
+      en-US: Picker
     save:
       en-US: Save
     test:
@@ -154,6 +196,8 @@ settings_providers_usage:
       en-US: API key
     remove_key:
       en-US: Remove key
+    remove_key_armed:
+      en-US: Confirm remove key
     models_label:
       en-US: Models
     fetch_models:
@@ -170,6 +214,8 @@ settings_providers_usage:
       en-US: API key is required
     remove:
       en-US: Remove
+    delete:
+      en-US: Delete
     cancel:
       en-US: Cancel
     probe:
@@ -183,10 +229,10 @@ settings_providers_usage:
         en-US: The endpoint rejected this key — replace it and save
       unverifiable:
         en-US: "Could not verify — %{error}"
-    reset_to_catalog:
-      en-US: Reset to catalog
-    reset_confirm:
-      en-US: "Confirm reset — drops this provider's user-written entries"
+    reset:
+      en-US: Reset
+    reset_armed:
+      en-US: Confirm Reset
     remove_provider:
       en-US: Remove provider
     remove_dialog_title:
@@ -203,19 +249,21 @@ settings_providers_usage:
       en-US: "Logo not saved: %{error}"
     add_dialog:
       add_provider:
-        en-US: Add Provider
+        en-US: Add provider
+      description:
+        en-US: Connect a custom model endpoint to Holt.
       reset_all_providers:
-        en-US: Reset all providers
+        en-US: Reset
       logo_optional:
         en-US: Logo (optional)
       choose_image:
         en-US: Choose image…
       logo_hint:
-        en-US: PNG, JPG, WebP, or SVG (tinted to the theme)
+        en-US: PNG, JPG, WebP, or SVG
       clear:
         en-US: Clear
       field_provider_id:
-        en-US: Provider id
+        en-US: Provider ID
       field_display_name:
         en-US: Display name
       field_base_url:
@@ -225,9 +273,9 @@ settings_providers_usage:
       field_api_key:
         en-US: API key (optional)
       save_provider:
-        en-US: Save provider
+        en-US: Add provider
       placeholder_provider_id:
-        en-US: "Provider id (e.g. acme)"
+        en-US: "Provider ID (e.g. acme)"
       placeholder_display_name:
         en-US: Display name
       placeholder_base_url:
@@ -239,9 +287,9 @@ settings_providers_usage:
       error_base_url_scheme:
         en-US: Base URL must start with http:// or https://
       error_id_required:
-        en-US: Provider id is required
+        en-US: Provider ID is required
       error_id_slash:
-        en-US: "Provider id cannot contain '/'"
+        en-US: "Provider ID cannot contain '/'"
       error_api_required:
         en-US: Default API dialect is required
     logo_dialog:
@@ -278,6 +326,16 @@ settings_providers_usage:
     record_form:
       title:
         en-US: Add model record
+      description:
+        en-US: Register a model for your custom provider.
+      pricing_section:
+        en-US: Token limits & pricing
+      costs_hint:
+        en-US: Costs per million tokens
+      advanced_options:
+        en-US: Advanced options
+      advanced_hint:
+        en-US: Cache pricing and custom JSON (optional)
       api_dialect_label:
         en-US: API dialect
       field_model_id:
@@ -300,8 +358,6 @@ settings_providers_usage:
         en-US: Reasoning
       image_input:
         en-US: Image input
-      advanced_json:
-        en-US: Advanced JSON
       save_record:
         en-US: Save record
       fetch_title:
@@ -385,8 +441,6 @@ settings_providers_usage:
   skills:
     page_title:
       en-US: Skills
-    page_subtitle:
-      en-US: "Every skill discovered across your project, personal, and Holt roots — referenced in place, never copied. Nearest root wins on name collisions; broken entries explain themselves here."
     version_skew:
       en-US: Skills aren't available — the engine doesn't support them yet
     empty:
@@ -403,13 +457,31 @@ settings_providers_usage:
       en-US: "shadowed by %{root}"
     status_invalid:
       en-US: invalid
+    status_shadowed_short:
+      en-US: shadowed
+    filter_placeholder:
+      en-US: Filter skills...
+    mode_auto:
+      en-US: auto
+    field_root:
+      en-US: Root
+    field_mode:
+      en-US: Mode
+    field_path:
+      en-US: Path
+    enabled_count:
+      en-US: "%{enabled} of %{total} enabled"
+    no_matches:
+      en-US: No skills match.
+    shadowed_detail:
+      en-US: This entry is shadowed by the %{root} root — the nearer skill of the same name wins.
   usage:
     page_title:
       en-US: Usage
-    page_description:
-      en-US: Model token usage
     header_count:
       en-US: "%{chats} chats · last %{days} days"
+    range_days:
+      en-US: "%{days}d"
     version_skew:
       en-US: Usage stats aren't available — the engine doesn't support them yet
     error_title:
@@ -458,6 +530,12 @@ settings_providers_usage:
       en-US: By model
     by_project:
       en-US: By project
+    column_model:
+      en-US: Model
+    column_project:
+      en-US: Project
+    share:
+      en-US: Share
     others:
       en-US: Others
     deleted_chats:

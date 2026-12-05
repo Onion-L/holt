@@ -3,7 +3,7 @@
 //! model-row cache keyboard nav and jump slots walk, and the tabbed popover
 //! with its pinned traits tray.
 
-use gpui::{AnyElement, App, Context, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, SharedString, div, prelude::*, px};
 
 use holt_proto::{ChatConfig, Model, Provider, ProviderId, ReasoningLevel};
 use holt_rpc::methods;
@@ -19,27 +19,6 @@ use super::{
     PROVIDER_TOOLTIP_DELAY, PickerKind, clamp_reasoning, default_reasoning, offered_providers,
     reasoning_label,
 };
-
-struct ProviderNameTooltip {
-    name: SharedString,
-}
-
-impl Render for ProviderNameTooltip {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(cx);
-        div()
-            .px(px(8.0))
-            .py(px(6.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(theme.border_strong)
-            .bg(theme.surface_raised)
-            .shadow_md()
-            .text_size(crate::typography::ui_rems(11.0))
-            .text_color(theme.text)
-            .child(self.name.clone())
-    }
-}
 
 /// Which pane the provider/model picker's icon rail is showing (t3code
 /// ModelPickerContent `selectedInstanceId | "provider catalog"`). `Provider` means
@@ -494,10 +473,8 @@ impl Pickers {
                         cx.notify();
                     }))
                     .tooltip(move |_, cx| {
-                        cx.new(|_| ProviderNameTooltip {
-                            name: provider_name.clone(),
-                        })
-                        .into()
+                        cx.new(|_| popover::TextTooltip(provider_name.clone()))
+                            .into()
                     })
                     .tooltip_show_delay(PROVIDER_TOOLTIP_DELAY)
                     .child(brand_mark)
@@ -1066,6 +1043,8 @@ mod tests {
             custom: false,
             context_window: None,
             image_capability: holt_proto::ImageCapability::Unknown,
+            max_output_tokens: None,
+            cost: None,
         }
     }
 

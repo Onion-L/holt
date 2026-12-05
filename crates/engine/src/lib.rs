@@ -20,8 +20,8 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use holt_proto::{Chat, HOME_SPACE_ID, Space};
 pub use holt_proto::{EngineInfo, WorkspaceScope};
-use holt_proto::{HOME_SPACE_ID, Space};
 use tokio::sync::watch;
 
 mod agent;
@@ -275,6 +275,22 @@ impl LocalEngine {
         if adopted {
             store::persist_chats(&config.data_dir, &chats)?;
         }
+        // Lazy checkout-identity inheritance (ADR-one-checkout-identity-for-frames-spaces-and-chats): a chat minted while
+        // its space carried no identity — the folder was not a repository
+        // yet — takes the space's now, as a chat created there today would.
+        let stamped = {
+            let spaces = spaces
+                .read()
+                .map_err(|_| EngineError::Other("spaces lock poisoned".into()))?;
+            let mut stamped = false;
+            for chat in &mut chats {
+                stamped |= inherit_checkout_id(chat, &spaces);
+            }
+            stamped
+        };
+        if stamped {
+            store::persist_chats(&config.data_dir, &chats)?;
+        }
         let retired: Vec<String> = chats
             .iter()
             .filter(|chat| {
@@ -470,6 +486,27 @@ fn backfill_checkout_ids(device_id: &str, spaces: &mut [Space]) -> bool {
         }
     }
     changed
+}
+
+/// Give a chat that carries no checkout identity its space's — the row a
+/// chat created in that space today would have
+/// (ADR-one-checkout-identity-for-frames-spaces-and-chats). A chat that has
+/// one keeps it: a session-worktree chat's is the worktree's own. Returns
+/// whether the row changed.
+pub(crate) fn inherit_checkout_id(chat: &mut Chat, spaces: &[Space]) -> bool {
+    if chat.checkout_id.is_some() {
+        return false;
+    }
+    let Some(checkout_id) = chat
+        .space_id
+        .as_deref()
+        .and_then(|space_id| spaces.iter().find(|space| space.id == space_id))
+        .and_then(|space| space.checkout_id.clone())
+    else {
+        return false;
+    };
+    chat.checkout_id = Some(checkout_id);
+    true
 }
 
 #[cfg(test)]

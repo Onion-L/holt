@@ -164,15 +164,20 @@ struct GroupDrag {
 
 impl Render for GroupDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx);
         div()
             .w(gpui::px(112.))
             .h_6()
             .px_2()
             .flex()
             .items_center()
-            .bg(Theme::of(cx).surface_raised)
-            .text_color(Theme::of(cx).text)
+            .rounded(gpui::px(Theme::CONTROL_RADIUS))
+            .bg(theme.surface_raised)
+            .border_1()
+            .border_color(theme.border_strong)
+            .text_color(theme.text)
             .text_xs()
+            .opacity(0.85)
             .child(div().truncate().child(self.title.clone()))
     }
 }
@@ -687,25 +692,12 @@ pub(super) fn tool(
     title: Cow<'static, str>,
     cx: &App,
 ) -> gpui::Stateful<gpui::Div> {
-    let theme = Theme::of(cx);
-    div()
-        .id(id)
-        .size_7()
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_sm()
-        .hover(|s| s.bg(theme.element_hover))
-        .tooltip(move |_, cx| {
-            cx.new(|_| crate::popover::TextTooltip(title.clone().into()))
-                .into()
-        })
-        .child(
-            crate::icons::icon(icon)
-                .size_4()
-                .text_color(theme.text_muted),
-        )
+    crate::settings::widgets::small_icon_button(
+        SharedString::from(id),
+        icon,
+        title.into(),
+        Theme::of(cx),
+    )
 }
 
 impl Render for TerminalPanel {

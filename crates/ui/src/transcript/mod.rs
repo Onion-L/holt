@@ -408,10 +408,9 @@ pub enum TranscriptEvent {
         title: String,
         frozen: bool,
     },
-    /// A Turn change card's Review affordance (ADR-turn-change-sets-and-review ticket 04): open —
-    /// or re-aim — the read-only review surface for that Turn. `path`
-    /// targets one file when a specific row was clicked; `None` (the card
-    /// header's Review) selects the Turn's first file.
+    /// A Turn change card row's Review affordance (ADR-turn-change-sets-and-review ticket 04):
+    /// open — or re-aim — the read-only review surface for that Turn. `path`
+    /// targets one file; `None` selects the Turn's first file.
     ReviewTurnChanges {
         chat_id: String,
         message_id: String,
@@ -453,6 +452,11 @@ pub enum TranscriptEvent {
         message_id: String,
         text: String,
     },
+    /// A provider retry banner's Retry now action: skip only the backoff
+    /// the banner announced, leaving the running Turn and its retry budget
+    /// intact. The id travels with the click so a late one cannot skip the
+    /// next backoff instead.
+    RetryTurnNow { chat_id: String, retry_id: u64 },
     /// A running workflow row's Stop (ADR-workflows-run-scripts-in-the-background-and-report-by-continuation).
     StopWorkflow { chat_id: String, call_id: String },
 }
@@ -2708,11 +2712,10 @@ mod tests {
         assert!(!Transcript::should_restick(50.0, 50.0));
     }
 
-    /// The card's Review/Open affordances (ticket 04): a file row emits the
-    /// review event for ITS path, the row's Open button emits the open event
-    /// without also firing the row's review (stop-propagation), the header's
-    /// Review picks no specific path, and a deleted file offers Review only —
-    /// no Open affordance exists to click.
+    /// The card's row affordances (ticket 04): a file row emits the review
+    /// event for ITS path, the row's Open button emits the open event without
+    /// also firing the row's review (stop-propagation), and a deleted file
+    /// offers Review only — no Open affordance exists to click.
     #[gpui::test]
     fn change_card_affordances_emit_review_and_open(cx: &mut gpui::TestAppContext) {
         use std::{cell::RefCell, rc::Rc};
@@ -2811,18 +2814,153 @@ mod tests {
             events.borrow()
         );
 
-        // The header's Review targets the Turn, not a specific file.
-        let header = cx.debug_bounds("turn-card-review").expect("header drawn");
-        cx.simulate_click(header.center(), Default::default());
+        // The header has no separate Review button; file rows open the review.
+        assert!(cx.debug_bounds("turn-card-review").is_none());
+    }
+
+    /// The retry banner keeps the raw provider error behind Details and its
+    /// primary action names the backoff it announced — not a Turn cancel,
+    /// and not a wake any later backoff could answer to.
+    #[gpui::test]
+    fn retry_banner_expands_details_and_emits_retry_now(cx: &mut gpui::TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        use gpui::AppContext as _;
+        cx.update(|cx| cx.set_global(crate::theme::Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let (transcript, cx) = cx.add_window_view(|_, cx| Transcript::new(state.clone(), cx));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&transcript, move |_, event: &TranscriptEvent, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+        });
+
+        state.update(cx, |s, cx| {
+            s.selected_chat = Some("chat-1".into());
+            s.transcript = vec![holt_doc::SessionMessageEntry {
+                id: "a-1".into(),
+                role: holt_doc::MessageRole::Assistant,
+                parts: vec![holt_doc::MessagePart::Text {
+                    id: "t0".into(),
+                    text: "working".into(),
+                }],
+                created_at: 0,
+                device_id: "dev".into(),
+                status: Some(holt_doc::MessageStatus::Streaming),
+                continuation_of: None,
+            }];
+            s.transcript_replayed = true;
+            s.apply_turn_retry(holt_rpc::retries::TurnRetryNotice {
+                chat_id: "chat-1".into(),
+                retry_id: 41,
+                attempt: 8,
+                max_retries: 10,
+                delay_ms: 30_000,
+                retry_at_ms: chrono::Utc::now().timestamp_millis() + 30_000,
+                error: r#"429 {"error":{"message":"usage limit reached"}}"#.into(),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let banner = cx.debug_bounds("retry-banner").expect("banner drawn");
+        assert!(f32::from(banner.size.height) >= 113.0);
+        let countdown = cx
+            .debug_bounds("retry-countdown")
+            .expect("countdown ring drawn");
+        assert_eq!(f32::from(countdown.size.width), 44.0);
+        assert_eq!(f32::from(countdown.size.height), 44.0);
+        assert!(cx.debug_bounds("retry-error-summary").is_some());
+        assert!(cx.debug_bounds("retry-error-details").is_none());
+        let toggle = cx
+            .debug_bounds("retry-details-toggle")
+            .expect("details toggle drawn");
+        cx.simulate_click(toggle.center(), Default::default());
+        cx.run_until_parked();
+        let payload = cx
+            .debug_bounds("retry-error-details")
+            .expect("full-width raw payload drawn");
+        let row = cx
+            .debug_bounds("retry-banner-row")
+            .expect("banner row drawn");
+        assert_eq!(payload.origin.x, row.origin.x);
+        assert_eq!(payload.size.width, row.size.width);
+        assert!(payload.top() >= row.bottom());
+        let expanded = cx.debug_bounds("retry-banner").expect("expanded banner");
+        assert!(expanded.size.height > banner.size.height);
+
+        let retry = cx.debug_bounds("retry-now").expect("Retry now drawn");
+        cx.simulate_click(retry.center(), Default::default());
         assert!(
             matches!(
                 events.borrow().last(),
-                Some(TranscriptEvent::ReviewTurnChanges { chat_id, message_id, path })
-                    if chat_id == "chat-1" && message_id == "m-1" && path.is_none()
+                Some(TranscriptEvent::RetryTurnNow { chat_id, retry_id })
+                    if chat_id == "chat-1" && *retry_id == 41
             ),
             "{:?}",
             events.borrow()
         );
+    }
+
+    /// Error toast Details exposes the untouched part without a dismiss action.
+    #[gpui::test]
+    fn error_toast_expands_without_deleting_the_part(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        cx.update(|cx| cx.set_global(crate::theme::Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let (_, cx) = cx.add_window_view(|_, cx| Transcript::new(state.clone(), cx));
+        let message = "The provider stopped responding: no event arrived for 300000 ms, so the request was closed";
+        state.update(cx, |s, cx| {
+            s.selected_chat = Some("chat-1".into());
+            s.transcript = vec![holt_doc::SessionMessageEntry {
+                id: "a-1".into(),
+                role: holt_doc::MessageRole::Assistant,
+                parts: vec![holt_doc::MessagePart::Error {
+                    id: "e0".into(),
+                    message: message.into(),
+                }],
+                created_at: 7,
+                device_id: "dev".into(),
+                status: Some(holt_doc::MessageStatus::Complete),
+                continuation_of: None,
+            }];
+            s.transcript_replayed = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let toast = cx.debug_bounds("error-toast").expect("error toast drawn");
+        assert!(f32::from(toast.size.height) <= 40.0);
+        // The toast spans the transcript's content column (MAX_CONTENT_WIDTH),
+        // not a narrower chip beside dead space.
+        assert_eq!(f32::from(toast.size.width), 736.0);
+        assert!(cx.debug_bounds("error-summary").is_some());
+        assert!(cx.debug_bounds("error-detail").is_some());
+        assert!(cx.debug_bounds("error-details").is_none());
+        assert!(cx.debug_bounds("error-dismiss").is_none());
+        let toggle = cx
+            .debug_bounds("error-details-toggle")
+            .expect("Details action drawn");
+        cx.simulate_click(toggle.center(), Default::default());
+        cx.run_until_parked();
+        let details = cx
+            .debug_bounds("error-details")
+            .expect("raw diagnostic drawn");
+        let row = cx
+            .debug_bounds("error-toast-row")
+            .expect("toast summary row drawn");
+        assert_eq!(details.origin.x, row.origin.x);
+        assert_eq!(details.size.width, row.size.width);
+        assert!(details.top() >= row.bottom());
+
+        cx.update(|_, cx| {
+            assert!(matches!(
+                state.read(cx).transcript[0].parts.first(),
+                Some(holt_doc::MessagePart::Error { message: actual, .. }) if actual == message
+            ));
+        });
     }
 
     /// A skill invocation's "Open SKILL.md" affordance emits the
@@ -2883,6 +3021,105 @@ mod tests {
             ),
             "{:?}",
             events.borrow()
+        );
+    }
+
+    /// Only an ordinary latest user message offers the generic edit. The
+    /// opening Goal Run keeps its objective immutable even after admission.
+    #[gpui::test]
+    fn latest_message_edit_hides_the_first_goal_run(cx: &mut gpui::TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        use gpui::AppContext as _;
+        cx.update(|cx| cx.set_global(crate::theme::Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let (transcript, cx) = cx.add_window_view(|_, cx| Transcript::new(state.clone(), cx));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&transcript, move |_, event: &TranscriptEvent, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+        });
+        let user_entry = |text: String| SessionMessageEntry {
+            id: "m-1".into(),
+            role: holt_doc::MessageRole::User,
+            parts: vec![holt_doc::MessagePart::Text {
+                id: "t0".into(),
+                text,
+            }],
+            created_at: 0,
+            device_id: "dev".into(),
+            status: None,
+            continuation_of: None,
+        };
+
+        state.update(cx, |s, cx| {
+            s.selected_chat = Some("chat-1".into());
+            s.transcript = vec![user_entry("ordinary prompt".into())];
+            s.transcript_replayed = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let lane = cx.debug_bounds("meta-strip-m-1").expect("user strip lane");
+        cx.simulate_mouse_move(lane.center(), None, Default::default());
+        cx.run_until_parked();
+        let edit = cx
+            .debug_bounds("edit-message-m-1")
+            .expect("an ordinary latest message is editable");
+        cx.simulate_click(edit.center(), Default::default());
+        assert!(
+            matches!(
+                events.borrow().as_slice(),
+                [TranscriptEvent::EditLastMessage { chat_id, message_id, text }]
+                    if chat_id == "chat-1" && message_id == "m-1" && text == "ordinary prompt"
+            ),
+            "{:?}",
+            events.borrow()
+        );
+
+        state.update(cx, |s, cx| {
+            s.chats = vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "chat-1", "deviceId": "dev", "archived": false,
+                    "cwd": "/tmp", "createdAt": "2026-10-10T00:00:00Z",
+                    "goal": {
+                        "text": "original objective", "status": "active", "iteration": 0,
+                        "generation": "goal-generation", "noProgress": 0, "evalFailures": 0,
+                        "startedAt": "2026-10-10T00:00:00Z"
+                    }
+                }))
+                .unwrap(),
+            ];
+            s.message_queue = Some(holt_proto::MessageQueue {
+                active_message_id: Some("m-1".into()),
+                goal_activity: Some(holt_proto::GoalActivity {
+                    generation: Some("goal-generation".into()),
+                    phase: holt_proto::GoalActivityPhase::Working,
+                }),
+                ..Default::default()
+            });
+            s.transcript = vec![user_entry(crate::goal::with_goal_block(
+                "original objective",
+            ))];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("edit-message-m-1").is_none(),
+            "the admitted opening Goal Run has no generic Edit entry"
+        );
+
+        state.update(cx, |s, cx| {
+            s.chats.clear();
+            s.message_queue = None;
+            s.transcript = vec![user_entry("ordinary again".into())];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("edit-message-m-1").is_some(),
+            "hiding a Goal opening does not disable ordinary edits"
         );
     }
 
@@ -3065,10 +3302,7 @@ mod tests {
         cx.simulate_click(less.center(), Default::default());
         assert!(cx.debug_bounds("turn-card-file-f8.rs").is_none());
 
-        // The header folds the whole list; Review inside it does not.
-        let review = cx.debug_bounds("turn-card-review").expect("review drawn");
-        cx.simulate_click(review.center(), Default::default());
-        assert!(cx.debug_bounds("turn-card-file-f0.rs").is_some());
+        // The header folds the whole list.
         let toggle = cx.debug_bounds("turn-card-toggle").expect("toggle drawn");
         cx.simulate_click(toggle.center(), Default::default());
         assert!(cx.debug_bounds("turn-card-file-f0.rs").is_none());

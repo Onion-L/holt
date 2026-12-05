@@ -680,6 +680,7 @@ async fn provider_retry_notifies_on_retry_before_each_backoff() {
                 sink.lock()
                     .unwrap()
                     .push((attempt, max_retries, delay_ms, error.to_string()));
+                None
             })),
             max_retries: Some(3),
             ..Default::default()
@@ -711,6 +712,55 @@ async fn provider_retry_notifies_on_retry_before_each_backoff() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn provider_retry_now_skips_backoff_without_aborting_the_request() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let task_calls = Arc::clone(&calls);
+    let wake = Arc::new(Mutex::new(None));
+    let callback_wake = Arc::clone(&wake);
+    let started = tokio::time::Instant::now();
+    let task = tokio::spawn(async move {
+        retry_provider_request(
+            || {
+                let calls = Arc::clone(&task_calls);
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err::<String, _>(provider_error(Some(503), &[]))
+                    } else {
+                        Ok("ok".to_string())
+                    }
+                }
+            },
+            ProviderRetryOptions {
+                on_retry: Some(Arc::new(move |_, _, _, _| {
+                    let token = Arc::new(CancellationToken::new());
+                    *callback_wake.lock().unwrap() = Some(token.clone());
+                    Some(token)
+                })),
+                max_retries: Some(3),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+
+    let retry_now = loop {
+        if let Some(token) = wake.lock().unwrap().clone() {
+            break token;
+        }
+        tokio::task::yield_now().await;
+    };
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    retry_now.cancel();
+
+    assert_eq!(task.await.unwrap().unwrap(), "ok");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(375),
+        "Retry now skipped the sleep instead of waiting for the shortest jittered backoff"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn provider_retry_does_not_notify_without_a_retry_or_on_non_retryable() {
     let notices: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&notices);
@@ -720,6 +770,7 @@ async fn provider_retry_does_not_notify_without_a_retry_or_on_non_retryable() {
         ProviderRetryOptions {
             on_retry: Some(Arc::new(move |attempt, _, _, _| {
                 sink.lock().unwrap().push(attempt);
+                None
             })),
             max_retries: Some(3),
             ..Default::default()
@@ -737,6 +788,7 @@ async fn provider_retry_does_not_notify_without_a_retry_or_on_non_retryable() {
         ProviderRetryOptions {
             on_retry: Some(Arc::new(move |attempt, _, _, _| {
                 sink.lock().unwrap().push(attempt);
+                None
             })),
             max_retries: Some(3),
             ..Default::default()
@@ -816,6 +868,7 @@ async fn http_retry(
             on_retry: notices.map(|sink| {
                 Arc::new(move |_: u32, _: u32, _: u64, error: &str| {
                     sink.lock().unwrap().push(error.to_string());
+                    None
                 }) as holt_core::ai::types::OnRetryCallback
             }),
             ..Default::default()

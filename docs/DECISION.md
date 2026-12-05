@@ -21,22 +21,22 @@ in the same commit.
 
 | Page | Entries |
 | --- | --- |
-| [run-loop](subsystems/run-loop.md) | [turn-completion-is-an-engine-owned-event](#turn-completion-is-an-engine-owned-event) · [agent-core-is-a-holt-owned-workspace-crate](#agent-core-is-a-holt-owned-workspace-crate) · [foreign-thinking-is-dropped-not-replayed-as-text](#foreign-thinking-is-dropped-not-replayed-as-text) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [context-report-captures-the-main-request](#context-report-captures-the-main-request) · [context-report-falls-back-to-a-next-request-preview](#context-report-falls-back-to-a-next-request-preview) · [context-preview-loads-mcp-independently](#context-preview-loads-mcp-independently) · [context-preview-targets-the-queue-head](#context-preview-targets-the-queue-head) · [mcp-connections-are-per-server-single-flight](#mcp-connections-are-per-server-single-flight) |
+| [run-loop](subsystems/run-loop.md) | [turn-completion-is-an-engine-owned-event](#turn-completion-is-an-engine-owned-event) · [agent-core-is-a-holt-owned-workspace-crate](#agent-core-is-a-holt-owned-workspace-crate) · [foreign-thinking-is-dropped-not-replayed-as-text](#foreign-thinking-is-dropped-not-replayed-as-text) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [context-report-captures-the-main-request](#context-report-captures-the-main-request) · [context-report-falls-back-to-a-next-request-preview](#context-report-falls-back-to-a-next-request-preview) · [context-preview-loads-mcp-independently](#context-preview-loads-mcp-independently) · [context-preview-targets-the-queue-head](#context-preview-targets-the-queue-head) · [mcp-connections-are-per-server-single-flight](#mcp-connections-are-per-server-single-flight) · [retry-now-wakes-only-the-current-backoff](#retry-now-wakes-only-the-current-backoff) · [retry-now-names-the-backoff-it-answers](#retry-now-names-the-backoff-it-answers) |
 | [persistence](subsystems/persistence.md) | [history-is-a-separate-persisted-record](#history-is-a-separate-persisted-record) · [transcript-append-only-log-per-chat-lock](#transcript-append-only-log-per-chat-lock) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) |
-| [toolset-mechanics](subsystems/toolset-mechanics.md) | [in-process-ripgrep-for-content-search](#in-process-ripgrep-for-content-search) · [web-tools-full-text-ungated-pluggable-search](#web-tools-full-text-ungated-pluggable-search) · [agents-read-chats-through-validated-chat-links](#agents-read-chats-through-validated-chat-links) · [mcp-servers-join-as-engine-clients-behind-the-gate](#mcp-servers-join-as-engine-clients-behind-the-gate) · [mcp-tool-schemas-defer-through-a-loader](#mcp-tool-schemas-defer-through-a-loader) · [todo-card-is-the-record](#todo-card-is-the-record) · [agent-commands-run-under-git-bash-on-windows](#agent-commands-run-under-git-bash-on-windows) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
-| [provider-transport](subsystems/provider-transport.md) | [three-layer-provider-catalog](#three-layer-provider-catalog) · [custom-providers-accept-plaintext-http](#custom-providers-accept-plaintext-http) · [fetched-models-carry-the-dialogs-reasoning-flag](#fetched-models-carry-the-dialogs-reasoning-flag) · [compiled-model-catalog-refreshes-from-models-dev](#compiled-model-catalog-refreshes-from-models-dev) · [retired-models-leave-the-compiled-catalog](#retired-models-leave-the-compiled-catalog) · [provider-overlay-carries-overrides-not-a-snapshot](#provider-overlay-carries-overrides-not-a-snapshot) · [released-boot-snapshots-are-pinned-by-content](#released-boot-snapshots-are-pinned-by-content) · [fetched-models-adopt-the-catalogs-record](#fetched-models-adopt-the-catalogs-record) |
+| [toolset-mechanics](subsystems/toolset-mechanics.md) | [in-process-ripgrep-for-content-search](#in-process-ripgrep-for-content-search) · [web-tools-full-text-ungated-pluggable-search](#web-tools-full-text-ungated-pluggable-search) · [agents-read-chats-through-validated-chat-links](#agents-read-chats-through-validated-chat-links) · [mcp-servers-join-as-engine-clients-behind-the-gate](#mcp-servers-join-as-engine-clients-behind-the-gate) · [mcp-tool-schemas-defer-through-a-loader](#mcp-tool-schemas-defer-through-a-loader) · [todo-card-is-the-record](#todo-card-is-the-record) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [model-facing-time-is-pulled-not-embedded](#model-facing-time-is-pulled-not-embedded) · [agent-commands-run-under-git-bash-on-windows](#agent-commands-run-under-git-bash-on-windows) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
+| [provider-transport](subsystems/provider-transport.md) | [three-layer-provider-catalog](#three-layer-provider-catalog) · [custom-providers-accept-plaintext-http](#custom-providers-accept-plaintext-http) · [fetched-models-carry-the-dialogs-reasoning-flag](#fetched-models-carry-the-dialogs-reasoning-flag) · [compiled-model-catalog-refreshes-from-models-dev](#compiled-model-catalog-refreshes-from-models-dev) · [retired-models-leave-the-compiled-catalog](#retired-models-leave-the-compiled-catalog) · [provider-overlay-carries-overrides-not-a-snapshot](#provider-overlay-carries-overrides-not-a-snapshot) · [released-boot-snapshots-are-pinned-by-content](#released-boot-snapshots-are-pinned-by-content) · [fetched-models-adopt-the-catalogs-record](#fetched-models-adopt-the-catalogs-record) · [provider-definition-and-key-land-as-one-operation](#provider-definition-and-key-land-as-one-operation) |
 | [subagents](subsystems/subagents.md) | [subagents-use-independent-history-and-foreground-results](#subagents-use-independent-history-and-foreground-results) · [agent-fan-out-is-one-call-with-display-only-item-parts](#agent-fan-out-is-one-call-with-display-only-item-parts) · [subagent-spend-is-visible-not-bounded](#subagent-spend-is-visible-not-bounded) · [workflows-run-scripts-in-the-background-and-report-by-continuation](#workflows-run-scripts-in-the-background-and-report-by-continuation) · [workflow-runs-declare-their-plan-up-front](#workflow-runs-declare-their-plan-up-front) |
 | [prompts-skills](subsystems/prompts-skills.md) | [skills-referenced-in-place-from-standard-roots](#skills-referenced-in-place-from-standard-roots) · [metadata-only-skill-advertising](#metadata-only-skill-advertising) · [skill-invocation-is-an-inline-mention](#skill-invocation-is-an-inline-mention) · [skill-listing-scales-with-context-window](#skill-listing-scales-with-context-window) · [available-tools-block-names-the-mounted-builtins](#available-tools-block-names-the-mounted-builtins) |
 | [permission-gate](subsystems/permission-gate.md) | [permission-modes-gate-mutations-no-os-sandbox](#permission-modes-gate-mutations-no-os-sandbox) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
-| [modes](subsystems/modes.md) | [plan-mode-is-an-independent-approval-checkpoint](#plan-mode-is-an-independent-approval-checkpoint) · [model-setup-applies-stored-proposals](#model-setup-applies-stored-proposals) · [model-setup-scoped-chat-agent-never-applies](#model-setup-scoped-chat-agent-never-applies) · [api-keys-collected-through-key-requests](#api-keys-collected-through-key-requests) · [provider-mode-is-a-chat-mode](#provider-mode-is-a-chat-mode) |
-| [goals-routines](subsystems/goals-routines.md) | [routines-fire-in-process-and-coalesce-missed-fires](#routines-fire-in-process-and-coalesce-missed-fires) · [agent-schedules-routines-through-a-tool](#agent-schedules-routines-through-a-tool) · [goal-mode-verified-loop-at-turn-settle](#goal-mode-verified-loop-at-turn-settle) · [goal-card-drops-the-steps-checklist](#goal-card-drops-the-steps-checklist) |
+| [modes](subsystems/modes.md) | [plan-mode-is-an-independent-approval-checkpoint](#plan-mode-is-an-independent-approval-checkpoint) · [model-setup-applies-stored-proposals](#model-setup-applies-stored-proposals) · [model-setup-scoped-chat-agent-never-applies](#model-setup-scoped-chat-agent-never-applies) · [api-keys-collected-through-key-requests](#api-keys-collected-through-key-requests) · [provider-mode-is-a-chat-mode](#provider-mode-is-a-chat-mode) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) |
+| [goals-routines](subsystems/goals-routines.md) | [routines-fire-in-process-and-coalesce-missed-fires](#routines-fire-in-process-and-coalesce-missed-fires) · [agent-schedules-routines-through-a-tool](#agent-schedules-routines-through-a-tool) · [goal-mode-verified-loop-at-turn-settle](#goal-mode-verified-loop-at-turn-settle) · [goal-card-drops-the-steps-checklist](#goal-card-drops-the-steps-checklist) · [goal-state-and-work-share-the-queue-journal](#goal-state-and-work-share-the-queue-journal) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) |
 | [conversation-policy](subsystems/conversation-policy.md) | [attended-sends-run-through-a-paused-queue](#attended-sends-run-through-a-paused-queue) · [steer-starts-a-new-turn](#steer-starts-a-new-turn) · [last-message-edit-restarts-a-turn](#last-message-edit-restarts-a-turn) · [compaction-is-not-a-turn](#compaction-is-not-a-turn) · [automatic-titles-run-outside-pi-hooks](#automatic-titles-run-outside-pi-hooks) · [ask-user-is-a-question-card](#ask-user-is-a-question-card) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [rewind-confirmation-is-bound-and-recovery-is-fenced](#rewind-confirmation-is-bound-and-recovery-is-fenced) |
 | [terminals](subsystems/terminals.md) | [terminals-belong-to-chats-and-end-with-the-app](#terminals-belong-to-chats-and-end-with-the-app) |
 | [background-processes](subsystems/background-processes.md) | [background-processes-are-chat-owned](#background-processes-are-chat-owned) · [background-exit-notices-ride-the-user-message](#background-exit-notices-ride-the-user-message) · [workflow-runs-ride-the-background-list](#workflow-runs-ride-the-background-list) |
-| [workspace-git](subsystems/workspace-git.md) | [git2-as-the-git-backend](#git2-as-the-git-backend) · [git-hangs-off-spaces-no-repo-registry](#git-hangs-off-spaces-no-repo-registry) · [branch-is-live-working-tree-state](#branch-is-live-working-tree-state) · [ui-driven-git-writes-agent-surface-stays-read-only](#ui-driven-git-writes-agent-surface-stays-read-only) · [turn-diff-net-change-baseline](#turn-diff-net-change-baseline) · [turn-change-sets-and-review](#turn-change-sets-and-review) · [turn-restore-from-change-records](#turn-restore-from-change-records) · [session-worktrees-are-chat-owned-isolation](#session-worktrees-are-chat-owned-isolation) · [session-worktree-branches-use-readable-stable-names](#session-worktree-branches-use-readable-stable-names) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [step-checkpoints-are-bounded-per-chat](#step-checkpoints-are-bounded-per-chat) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
+| [workspace-git](subsystems/workspace-git.md) | [git2-as-the-git-backend](#git2-as-the-git-backend) · [git-hangs-off-spaces-no-repo-registry](#git-hangs-off-spaces-no-repo-registry) · [branch-is-live-working-tree-state](#branch-is-live-working-tree-state) · [ui-driven-git-writes-agent-surface-stays-read-only](#ui-driven-git-writes-agent-surface-stays-read-only) · [turn-diff-net-change-baseline](#turn-diff-net-change-baseline) · [turn-change-sets-and-review](#turn-change-sets-and-review) · [turn-restore-from-change-records](#turn-restore-from-change-records) · [session-worktrees-are-chat-owned-isolation](#session-worktrees-are-chat-owned-isolation) · [session-worktree-branches-use-readable-stable-names](#session-worktree-branches-use-readable-stable-names) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [step-checkpoints-are-bounded-per-chat](#step-checkpoints-are-bounded-per-chat) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [checkout-diff-carries-head-identity](#checkout-diff-carries-head-identity) · [checkout-diff-watch-gates-on-head-identity-too](#checkout-diff-watch-gates-on-head-identity-too) · [checkout-diff-watch-gates-on-the-summaries-too](#checkout-diff-watch-gates-on-the-summaries-too) · [checkout-diff-watch-retires-an-unreadable-checkout](#checkout-diff-watch-retires-an-unreadable-checkout) · [one-checkout-identity-for-frames-spaces-and-chats](#one-checkout-identity-for-frames-spaces-and-chats) · [checkout-diff-watch-probes-root-presence](#checkout-diff-watch-probes-root-presence) · [checkout-diff-watch-opens-on-one-read](#checkout-diff-watch-opens-on-one-read) |
 | [workspace-files](subsystems/workspace-files.md) | [file-editing-state-belongs-to-spaces](#file-editing-state-belongs-to-spaces) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
-| [shell-registry](subsystems/shell-registry.md) | [home-space-for-project-less-chats](#home-space-for-project-less-chats) · [self-update-trust-is-per-platform](#self-update-trust-is-per-platform) · [self-update-swaps-the-install-in-place-from-a-release-manifest](#self-update-swaps-the-install-in-place-from-a-release-manifest) |
-| UI, no page | [gpui-kit-owns-the-gpui-stack](#gpui-kit-owns-the-gpui-stack) · [own-send-holds-in-place-when-there-is-reply-room](#own-send-holds-in-place-when-there-is-reply-room) · [main-transcript-is-top-anchored](#main-transcript-is-top-anchored) · [nested-scroll-containers-isolate-wheel-events](#nested-scroll-containers-isolate-wheel-events) · [urls-wrap-after-slashes-never-before](#urls-wrap-after-slashes-never-before) · [ui-strings-live-in-a-compile-time-catalog](#ui-strings-live-in-a-compile-time-catalog) |
+| [shell-registry](subsystems/shell-registry.md) | [home-space-for-project-less-chats](#home-space-for-project-less-chats) · [self-update-trust-is-per-platform](#self-update-trust-is-per-platform) · [self-update-swaps-the-install-in-place-from-a-release-manifest](#self-update-swaps-the-install-in-place-from-a-release-manifest) · [chat-controls-changes-reuse-one-canonical-working-tree-tab](#chat-controls-changes-reuse-one-canonical-working-tree-tab) · [stream-receiver-drop-cancels-server-side-at-once](#stream-receiver-drop-cancels-server-side-at-once) |
+| UI, no page | [gpui-kit-owns-the-gpui-stack](#gpui-kit-owns-the-gpui-stack) · [own-send-holds-in-place-when-there-is-reply-room](#own-send-holds-in-place-when-there-is-reply-room) · [main-transcript-is-top-anchored](#main-transcript-is-top-anchored) · [nested-scroll-containers-isolate-wheel-events](#nested-scroll-containers-isolate-wheel-events) · [urls-wrap-after-slashes-never-before](#urls-wrap-after-slashes-never-before) · [ui-strings-live-in-a-compile-time-catalog](#ui-strings-live-in-a-compile-time-catalog) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) |
 
 ---
 
@@ -515,6 +515,8 @@ developer's environment (`PI_TEST_LIVE` opts in — a deliberate deviation
 from upstream's skipIf).
 
 ## goal-mode-verified-loop-at-turn-settle
+
+The registry storage and implicit Turn association were superseded by [goal-state-and-work-share-the-queue-journal](#goal-state-and-work-share-the-queue-journal).
 
 `bd5e9ae`, amended `179cbca`. The verifier runs inside the settled Turn's
 driver iteration, judged from evidence (tool calls, results, the frozen
@@ -1369,3 +1371,404 @@ prefix and make the preview's prompt change once MCP finishes loading.
 Rejected: a hand-maintained list (it drifts, and its replacement shipped as
 an unfilled placeholder) and rendering every mounted tool including MCP
 servers (prompt bloat and a prefix re-key on every MCP change).
+## retry-now-wakes-only-the-current-backoff
+
+Amended for how a click names its backoff by
+[retry-now-names-the-backoff-it-answers](#retry-now-names-the-backoff-it-answers):
+the weak token alone did not keep a late click from the next retry.
+
+`RetryTurnNow` shortens the wait the retry banner is actually showing, not
+the Turn's lifecycle. Each `on_retry` callback arms a fresh token before it
+publishes the notice; core races that token against only the current backoff
+sleep, while the chat runtime keeps a weak reference and answers false once
+the sleep has dropped it. Request-layer and content-free mid-stream retries
+share the same rule, and repeated clicks on one live sleep are idempotent.
+Rejected: cancelling and re-queueing the Turn (loses in-flight work and
+changes queue semantics); a decorative button that waits for the original
+deadline; and a chat-scoped persistent wake flag or attempt number (a late
+click could skip a later backoff after the advertised one had already ended).
+A strong per-chat token was rejected for the same stale-click reason.
+
+## goal-state-and-work-share-the-queue-journal
+
+Chat Controls requires creation, pause/resume, and stop/restart to agree
+about which objective each Turn belongs to. `queues/<chatId>.json` now commits
+the goal and its work together. The queue's optional goal record supersedes
+the registry field at boot and carries a record even after Clear, so a stale
+registry copy cannot restore an objective. Each newly started or resumed
+objective gets a fresh generation. Generated work persists that identity
+through admission, and a verifier can apply a verdict only to its own Active
+generation. Pause and Clear journal the stop before signalling cancellation.
+In-place objective editing is rejected: Stop followed by a new Composer
+`/goal` keeps one atomic creation path.
+
+Considered keeping the goal in `chats.json` and compensating if the queue
+write failed. A crash or concurrent admission between the writes could
+expose Active without its first Run or admit work for an objective whose
+generation had already been retired. One queue journal replacement makes
+either complete version recoverable and keeps `WatchChats` as the UI
+projection.
+
+## chat-controls-consolidate-created-chat-live-state
+
+Created Chats project active Plan/Provider Mode, the current Goal and the
+current Todo list through one Titlebar icon trigger and non-modal Chat
+Controls panel. The closed trigger is only an icon between the external-app
+opener and terminal toggle: no conversation-column surface, compact live
+summary or Goal-blocked badge. The open panel orders Mode, Goal and Todo
+without stacking independent cards. Transcript Goal/Todo parts remain the
+history, Composer remains the only Goal/Mode-draft input surface, and the panel
+calls only the existing Exit/Pause/Resume/confirmed-Stop paths. The open choice
+reuses the device-local `goal_card_expanded` setting, while diff takeover and
+narrow-layout avoidance are render-only and feed the same visibility
+calculation as the trigger's active state.
+
+Rejected: retaining the independent state card and Todo capsule (two lifecycle
+and dismissal models, with stacked or mutually-suppressing surfaces); putting
+compact Mode/Goal/Todo summaries or a blocked badge in the closed trigger
+(recreates the status-card stack in Titlebar chrome); a modal panel (live
+status should not block the conversation); Goal/Todo forms in the panel
+(duplicates Composer and the stateless Transcript record); and resetting or
+rewriting the open preference on every status/layout update (loses the user's
+explicit choice across Chats and restarts).
+
+## checkout-diff-carries-head-identity
+
+Partially superseded for how the watch re-keys by
+[checkout-diff-watch-gates-on-head-identity-too](#checkout-diff-watch-gates-on-head-identity-too).
+
+Every `CheckoutDiff` capture now carries two optional identity labels:
+`branch` (the checkout's current branch shorthand, `None` when HEAD carries
+no branch) and `headSha` (the peeled HEAD commit sha, `None` for an unborn
+HEAD — the null-oid stand-in maps to `None`, so `branch: None` +
+`headSha: Some` is detached and both `None` is an empty repository). The
+Chat Controls' read-only Changes summary renders its branch line and
+detached short SHA straight off these fields, on the frames the
+`WatchCheckoutDiffs` stream already delivers: the watch covers `.git/HEAD`
+at the space root and folds HEAD into the checksum, so a terminal-side
+branch switch or detach necessarily re-keys the capture and frames the new
+identity — one subscription supplies branch and statistics with a single
+freshness model.
+
+Rejected: `Chat.branch` (restamped at every run acceptance, stale between
+runs — not the live branch); `ListRefs`' `current` marker (a one-shot RPC
+with the picker's own invalidation model, and both detached HEAD and an
+empty repository render as "no current row", indistinguishable and SHA-less);
+`ConversationSourceContext` (stamped at run acceptance too, and pinned to
+the conversation's source, not the live HEAD); `ListGitHistory`'s head sha
+(a second one-shot RPC beside the watch — two freshness models for one
+label); adding `branch` without `headSha` (cannot show a detached short SHA
+nor tell detached from unborn); and a dedicated `GetChatStatus` RPC (a new
+engine method surface for one read-only label).
+
+The fields are `#[serde(default)]`, so an old payload decodes with both
+absent. That absence can only mean "no identity", never "detached", because
+engine and UI assemble in one binary over the in-memory transport — there is
+no peer that ships the old shape. A future out-of-process engine with
+version skew would need an explicit shim (as `changes/sync.rs` carries for
+error codes) and its own decision.
+
+## chat-controls-changes-reuse-one-canonical-working-tree-tab
+
+The Chat Controls Changes entry opens — or re-aims and re-activates — one
+canonical working-tree diff tab per panel key, tracked in a Shell-side
+registry (`panel key → diff id`) that dies with its tab. Reuse is keyed on
+the panel alone; the registry stores no checkout identity, because the
+`Changes` entity already re-resolves its content against the selected chat
+(`checkout_id` first), so a session-worktree remount re-aims the same
+entity where a destroy-and-recreate would leave a dead tab and a duplicate
+view. Opening the pane for the diff rides the existing in-memory
+`SessionPanels` flag and never writes the device-persisted Chat Controls
+open preference.
+
+Rejected: reusing by scanning the open diffs for a WorkingTree scope (the
+`+` menu's fresh tabs start on WorkingTree too — the first click would
+hijack a tab the user deliberately opened separately); storing checkout
+identity in the registry and rebuilding on mismatch (same dead-tab +
+duplicate outcome after a worktree remount); an `is_canonical` flag on the
+`Changes` entity (pushes a Shell bookkeeping concern into the entity); and
+letting the canonical tab's own subscription feed the summary (the summary
+must show statistics with no tab open).
+
+## checkout-diff-watch-gates-on-head-identity-too
+
+Partially superseded for what else the gate reads by
+[checkout-diff-watch-gates-on-the-summaries-too](#checkout-diff-watch-gates-on-the-summaries-too).
+
+`WatchCheckoutDiffs` frames a checkout when its content checksum OR its head
+identity (`branch`, `headSha`) moved — not on the checksum alone. The
+checksum stays content-only (`sha256(keying_sha ‖ NUL ‖ mode ‖ baseRef ‖
+patch_bytes)`): it keys the UI's parsed diff, the Changes row keys, and the
+file-text staleness checks, none of which a renamed HEAD moves. A
+same-commit switch (`git switch -c`, a sibling branch sitting at HEAD,
+`git switch --detach HEAD`) rewrites `.git/HEAD` and nothing else, so under a
+checksum-only gate the frame was dropped and every label that reads off
+frames — Chat Controls' branch line, its detached short SHA — kept the old
+branch until the next content change. The coverage is a real subscription
+(`watch_frames_a_same_commit_branch_switch_and_detach`), which times out
+under the old gate; the one-off `GetCheckoutDiff` read the identity labels
+first shipped with says nothing about what the stream delivers.
+
+Rejected: folding `branch` into the checksum (a label rename becomes a new
+content key, so every checksum-keyed parse, row key and scoped re-fetch
+redoes work whose result did not change, and `stale` reports a content
+change that never happened); emitting on every re-capture (a frame for
+every fs event or poll, changed or not); and a separate identity stream (a
+second subscription and freshness model for labels that ride the diff frame
+anyway).
+
+## checkout-diff-watch-retires-an-unreadable-checkout
+
+Extended for how the first failing read is triggered by
+[checkout-diff-watch-probes-root-presence](#checkout-diff-watch-probes-root-presence).
+
+A `WatchCheckoutDiffs` checkout that stops being readable — its directory
+moved away, its `.git` removed — leaves the stream instead of leaving its
+last frame standing. One failed capture only schedules a deciding second
+read; when that fails too, the stream carries a replace-all list of what
+remains, built from fresh captures of every checkout the watch still counts
+as live (one that cannot be read for that list leaves with it, a re-check
+queued, so the list and the watch's own bookkeeping agree). Consumers fold
+a list as replace-all, so the stale statistics, the branch line and the
+clickable entry all go — an inaccessible folder is a named state (PRD
+§6.4/§8) — and the checkout returns as an ordinary frame if it reads again.
+
+Rejected: skipping failed captures (what the watch did — the space row's
+`git_detected` is stamped only at space creation, boot and Turn admission,
+so nothing else would ever tell the summary); a tombstone frame type (a new
+wire shape for one transition, where the contract's list frame already
+means "this is everything"); retiring on the first failure (a repository can
+be mid-operation for a single read, and the summary would blank and stay
+blank until the next event under that root); and the UI probing the
+filesystem at render (the workspace filesystem is the engine's, and a
+missing directory is only one of the ways a checkout stops being readable).
+
+## stream-receiver-drop-cancels-server-side-at-once
+
+Every stream the `RpcClient` opens — `subscribe` and `subscribe_checked`
+alike — arrives as a receiver (`RpcSubscription`) that sends `{id, cancel}`
+from its own drop, so the server aborts the stream's task the moment its
+last reader goes. `subscribe` used to return a bare channel receiver whose
+cancellation was lazy: the connection reader noticed the dead channel only
+when it next tried to forward an item, so an idle stream kept its
+server-side task alive — and with it whatever the service held to serve it.
+For `WatchCheckoutDiffs` that defeated the shared watcher's whole economy:
+closing the Chat Controls panel (or the Changes pane) left the engine's
+notify watcher armed until the checkout next changed, the opposite of
+"stops with its last subscriber".
+
+Rejected: keeping the lazy cancel and fixing only the checkout-diff watch
+(the same leak sat behind every replaced per-chat watch — transcript, queue,
+change set, usage — on every chat switch); detecting the closed receiver
+from the reader without a frame (a futures channel sender cannot report its
+receiver's liveness without sending to it); and a connection-level
+unsubscribe call (the cancel frame already exists — a guard on the receiver
+makes "dropped means done" true by construction).
+
+## checkout-diff-watch-gates-on-the-summaries-too
+
+The `WatchCheckoutDiffs` gate reads the checkout's summaries as well as its
+content checksum and head identity: the per-file summaries, the addition and
+deletion totals, and the `truncated` flag. The patch caps at 3 MiB, cut
+between file sections, and the checksum is taken over the capped text — so a
+file added past the cut (one sorting after a change big enough to fill the
+cap) leaves the patch byte-for-byte the same while the summaries move. Under
+the earlier gate that frame was swallowed, and the Changes summary kept
+showing the first state's file count and totals. The checksum itself stays
+content-only, for the reasons the head-identity entry gives: it keys the
+parsed diff and the staleness checks, and an unseen file moves neither.
+
+Rejected: folding the summaries into the checksum (a statistics-only change
+becomes a new content key — every checksum-keyed parse and row key redoes
+work whose result did not change, and `stale` reports a content change that
+never happened); raising or dropping the patch cap (the cap is the memory
+bound that makes a huge diff servable at all); and letting the UI poll
+`GetCheckoutDiff` for fresh counts (a second freshness model beside the
+stream the summary already reads).
+
+The same review pass fixed the retirement list's bookkeeping: a capture the
+replace-all list publishes now becomes that checkout's last frame, so a
+checkout that changed unseen, was published by the list, and reverted before
+its own next read still frames the revert instead of being filtered as a
+duplicate of a frame the UI never got.
+
+## one-checkout-identity-for-frames-spaces-and-chats
+
+The checkout identity `sha256(deviceId ‖ NUL ‖ git_dir)` hashes the git dir
+in component form, and every carrier mints it the same way: a `CheckoutDiff`
+frame (watch or one-off), its space, the space's chats and the
+`ConversationSourceContext`. That makes the Changes resolution's first key —
+`checkout_id` — the one that reaches a chat whose project folder sits inside
+a repository (the `frontend/` of a monorepo): its frames' `cwd` is the
+workdir root, which neither cwd key can equal. A chat that carries no
+identity inherits its space's at boot and whenever the space's identity is
+minted — the row `create_chat` would write for that space today.
+
+Rejected: hashing libgit2's `Repository::path()` raw, which is what the
+frames did — it keeps a trailing separator, so no frame ever carried a
+space's or a chat's id and the key was dead on every checkout, unnoticed
+because a project folder that is the workdir root still resolves by `cwd`;
+stamping frames with the addressed space path as `cwd` instead (threads the
+request path through the capture, changes what `cwd` means on every frame,
+and two spaces on one repository would still upsert into one frame by id);
+and the UI matching a chat's `cwd` by prefix against the frames' workdir
+roots (a path heuristic in the UI for what the engine already knows as an
+identity, and wrong for a nested repository).
+
+## retry-now-names-the-backoff-it-answers
+
+`RetryTurnNow` takes `{chatId, retryId}`, and every `TurnRetryNotice`
+carries the `retryId` of the one backoff it announces — a process-wide id,
+never reused, because a chat's own counter would start over with a reloaded
+chat runtime. The runtime wakes a backoff only when its id matches, so a
+click drawn for one sleep and landing after the next failure armed another
+reaches nothing. A request without the id is `BadParams`, not a wake.
+
+The earlier entry held that a weak token alone kept a late click from waking
+a later retry. It did not: the weakness only outlived the sleep. Between a
+banner's draw and its click's landing, that sleep could end and the next
+failure arm a new one under the same chat, and a chat-scoped wake cut short
+a wait the user never asked to skip. The UI now clears only the banner whose
+backoff accepted the click, for the same reason in reverse — the reply to an
+older click must not wipe a newer backoff's banner.
+
+Rejected: waking whatever backoff is current (the race above); keying the
+notice on `attempt` (it counts from 1 again for every request and every
+Turn); and a per-chat counter (not unique across a reloaded chat runtime).
+
+## checkout-diff-watch-probes-root-presence
+
+Every watched root's presence is probed — one `stat` — at the polling
+cadence, fs-covered or not, and a probe that finds a root arrived, gone, or
+replaced makes its capture due at once. A root found gone or replaced also
+loses the coverage the map recorded: it joins the polling fallback, and the
+watch possibly still on its path is torn down by the sync batch that
+re-attaches the directory standing there now.
+
+The retirement entry's second failing read assumed the first one would be
+triggered — by an fs event on a covered root, by a poll on an uncovered one.
+Neither happens when the watcher's own root moves away on Windows: notify's
+backend completes the pending read with an error it never forwards, re-arms
+a read that fails on the dead handle, and reports nothing, so the map still
+believes the root covered and its last frame stands until an unrelated event
+arrives. The subscription test that retires a moved-away checkout was green
+on macOS and Linux and timed out on Windows.
+
+That a directory still stands is not the whole question, though. Between two
+probes a checkout can leave and another take its path, and a probe asking
+only that calls the root steady while the watch on its path still belongs to
+the directory that left — on Windows, dead with it. So the probe compares
+identity: birth time with device and inode on Unix; the birth time alone on
+Windows, where std's stable metadata carries no file id — which leaves one
+hole it cannot close, where NTFS's tunneling hands a re-created directory
+the birth time of the one it replaced. The first sight of a standing root is
+no move (nothing was attached to another), and a repeated answer moves
+nothing.
+
+Rejected: treating a notify error as the signal (none is reported on this
+path); a slow re-read of every covered root (a capture per checkout per
+cadence, where a `stat` answers the only question — is the root still
+there); retiring on the probe (the probe knows the directory, not the
+repository: one bad capture still blanks nothing, and the two failed reads
+stay the rule); re-attaching without an `unwatch` (FSEvents appends the
+path again rather than replacing it, and Windows keeps the dead handle);
+asking only whether a directory stands (a swap that completes between two
+probes is then never told apart); watching each root's parent for the
+replace (a watch per root under a watcher already rooted above it, for an
+event whose shape is each backend's own — and the Windows silence this probe
+exists for is an event not delivered); and the `windows_by_handle` file id
+(an unstable std feature is not a dependency to take).
+
+## checkout-diff-watch-opens-on-one-read
+
+The list a `WatchCheckoutDiffs` subscriber opens on is the loop's own read.
+The watch loop captures every checkout, folds each capture into the
+bookkeeping that gates later frames, and hands the subscriber a frame
+receiver subscribed the moment the read finished — no await between the two.
+One read serves both, so a checkout the list carried is one the loop
+carries: its leaving is a failed read the loop itself schedules the deciding
+second for, and the frames that follow a list are exactly the changes
+processed after it.
+
+Read by the subscriber and then seeded into the watcher, the list and that
+bookkeeping were two reads of one disk. A checkout moved away right after
+its first frame was in the list and carried by nothing: no watcher was on it
+yet to report the move, the map held no last frame for the probe's re-check
+to retire, and the frame the list carried stood for good. The subscription
+tests slept 400 ms before mutating to stay clear of the gap.
+
+The opening read is read for everyone. Its list makes each capture the
+checkout's last frame, so a change it finds — an edit whose event is still
+inside the debounce, a checkout the map has just gained — would be told to
+the subscriber that opened last and to nobody else: the recompute path's
+own read then finds nothing to send. The capture goes out to the
+subscribers already on the stream as well. A capture that fails is the
+other way round: it clears nothing, or nothing is left for the deciding
+read to retire and the earlier subscribers keep the frame of a checkout
+that left for good — it queues the deciding read and leaves the frame on
+record, and the retirement's replace-all list reaches them all.
+
+Rejected: the subscriber reading its own first frame and asking the loop to
+arm the watcher afterwards (the two reads above); buffering events while an
+independent opening read runs (the watcher would be attached before the read
+it must follow, and a frame replayed against a last frame recorded later is
+out of order); keeping the fixed waits in the tests (they made the race
+rare and proved nothing — the tests now mutate with no pause, on the
+premise that the opening list is the watch's own record); leaving the
+opening list private to its subscriber (the swallow above); and clearing the
+frame when an opening read fails, as the replace-all list does (that list is
+published to everyone; the opening list is not).
+
+## provider-definition-and-key-land-as-one-operation
+
+A user-defined provider's definition and its key are saved in one
+operation, under one lock. `SaveCustomProvider {id, name, baseUrl,
+defaultApi, key?}` lands the definition, then the key, and when the key's
+write fails on an endpoint the call moved, restores the previous definition
+before it reports. A stored key must never stay beside an endpoint it was
+not saved for — the next request, or Test, would send it to that host. An
+endpoint that did not move keeps the edit beside the key it already had.
+
+One operation was not enough on its own: the definition is published before
+the key is written, and every other reader of the pair — a probe from
+another surface, a run's admission, the model-setup tool's probe, a title
+task — runs in its own task and reads the two stores itself. Holding the
+Settings page's own Test button back closed none of that. So one lock in
+`ProviderAdapter` covers the operation, the restore included, and every
+read that pairs an endpoint with a key: a reader sees both halves from
+before a save or both from after it, and a save waits for the readers in
+front of it. The Configure dialog still starts no probe and no second write
+over its own save, as a matter of not reporting on a pair the user has not
+seen land; the lock is what holds everyone else.
+
+A definition new to the store takes no key it did not bring. A key filed
+under its id belongs to a definition that is gone — a provider removed
+since, or every custom definition a reset dropped — and was saved for that
+one's endpoint. With a key typed and its write failing, the definition is
+withdrawn rather than left beside it; with no key typed, the old one goes
+before the definition lands, since nothing fails on that path to reveal
+the mismatch. A new provider with no such key filed keeps its keyless
+definition when its key will not write (it is simply unconfigured).
+
+The Configure dialog used to make two calls and compensate for neither: the
+definition landed, then `SaveProviderKey` failed, and the new endpoint stood
+with the old key. The two files are separate by design — the live layer
+holds no secret — so no single atomic write covers both, and the engine is
+the only one positioned to put them back: the server runs each request as
+its own task, so the restore happens whatever becomes of the caller.
+
+Rejected: the UI restoring the endpoint itself (a caller that drops the
+call mid-flight strands the pair — two writes with compensation, what
+[goal-state-and-work-share-the-queue-journal](#goal-state-and-work-share-the-queue-journal)
+rejected for the goal record: a crash or a drop between the writes exposes
+the half-applied pair); writing the key first (a refused definition then
+leaves a key saved for an endpoint that never landed — sent to the old host
+instead, the same mismatch mirrored); a transactional store spanning the
+two files (the live layer would hold the secret, or the credential store
+the definition); documenting the window instead (every save that moved an
+endpoint and failed its key wrote it); holding the page's probes back while
+a save is in flight (the engine's other readers are not the page's to
+hold); locking both stores across the save without the readers (a reader's
+two reads can straddle the write — only a guard the reader holds makes them
+one version); and treating a key stored behind a new definition as that
+provider's (it was saved for an endpoint nobody can name).

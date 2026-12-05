@@ -317,18 +317,11 @@ fn icon_button(
     let (wash, hover_fg) = if danger {
         (theme.danger.opacity(0.12), theme.danger)
     } else {
-        (ink(0.08), theme.text)
+        (theme.element_hover, theme.text)
     };
-    div()
-        .id(name.clone())
-        .group(name.clone())
-        .flex_none()
+    widgets::small_icon_button_frame(name.clone())
         .size(px(24.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .cursor_pointer()
+        .group(name.clone())
         .hover(move |s| s.bg(wash))
         .child(
             icon(path)

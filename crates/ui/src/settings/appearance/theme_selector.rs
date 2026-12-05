@@ -235,7 +235,7 @@ impl AppearancePage {
         );
         let open = self.theme_menu(appearance_kind).is_open();
 
-        let mut trigger = div()
+        let mut trigger = widgets::dropdown_trigger(theme, 218.0, open)
             .id(SharedString::from(format!(
                 "{}-theme-selector",
                 if appearance_kind.is_light() {
@@ -244,26 +244,6 @@ impl AppearancePage {
                     "dark"
                 }
             )))
-            .relative()
-            .flex_none()
-            .w(px(218.0))
-            .h(px(34.0))
-            .px(px(10.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(if open {
-                theme.border_strong
-            } else {
-                theme.border
-            })
-            .bg(theme.surface_raised.opacity(if open { 0.75 } else { 0.42 }))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .cursor_pointer()
-            .when(!open, |el| {
-                el.hover(|style| style.bg(theme.surface_raised_hover))
-            })
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _, _, _| {

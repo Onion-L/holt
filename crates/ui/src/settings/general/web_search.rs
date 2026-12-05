@@ -15,8 +15,8 @@ use holt_proto::{WebSearchBackendOption, WebSearchEntryView, WebSearchSettingsSt
 use holt_rpc::methods;
 
 use super::{
-    CONTROL_HEIGHT, CONTROL_WIDTH, GROUP_GAP, KeyField, control_with_actions, group_header,
-    group_row, group_rows, remove_button, row_text, save_button,
+    CONTROL_WIDTH, GROUP_GAP, KeyField, control_with_actions, group_header, group_row, group_rows,
+    remove_button, row_text, save_button,
 };
 use crate::{
     composer::{ComposerInput, ComposerInputEvent},
@@ -481,28 +481,9 @@ impl WebSearchGroup {
         menu: AnyElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        div()
+        widgets::dropdown_trigger(theme, CONTROL_WIDTH, self.menu.is_open())
             .id("web-search-service")
             .debug_selector(|| "web-search-service".into())
-            .relative()
-            .flex_none()
-            .w(px(CONTROL_WIDTH))
-            .h(px(CONTROL_HEIGHT))
-            .px(px(10.0))
-            .rounded(px(Theme::CONTROL_RADIUS))
-            .bg(if self.menu.is_open() {
-                theme.ink(0.09)
-            } else {
-                theme.ink(0.05)
-            })
-            .when(!self.menu.is_open(), |el| {
-                el.hover(|style| style.bg(crate::theme::ink(0.07)))
-            })
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|group, _, _, _| group.menu.note_trigger_press()),
@@ -541,7 +522,7 @@ impl WebSearchGroup {
             .debug_selector(|| "web-search-key-field".into())
             .flex_none()
             .w(px(CONTROL_WIDTH))
-            .h(px(CONTROL_HEIGHT))
+            .h(px(widgets::CONTROL_HEIGHT))
             .pl(px(10.0))
             .pr(px(2.0))
             .flex()

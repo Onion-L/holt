@@ -23,8 +23,36 @@ conversation_transcript:
   retry:
     label:
       zh-CN: "重试中 · 第 %{attempt}/%{max} 次尝试"
-    in:
-      zh-CN: "%{secs} 秒后"
+    seconds:
+      zh-CN: "%{secs} 秒"
+    now:
+      zh-CN: 立即重试
+    view_details:
+      zh-CN: 查看详情
+    hide_details:
+      zh-CN: 收起详情
+  error:
+    provider_timed_out:
+      zh-CN: Provider 响应超时
+    details:
+      zh-CN: 详情
+    hide_details:
+      zh-CN: 收起详情
+    no_response_minutes:
+      one:
+        zh-CN: "%{count} 分钟无响应，请求已关闭。"
+      other:
+        zh-CN: "%{count} 分钟无响应，请求已关闭。"
+    no_response_seconds:
+      one:
+        zh-CN: "%{count} 秒无响应，请求已关闭。"
+      other:
+        zh-CN: "%{count} 秒无响应，请求已关闭。"
+    no_response_milliseconds:
+      one:
+        zh-CN: "%{count} 毫秒无响应，请求已关闭。"
+      other:
+        zh-CN: "%{count} 毫秒无响应，请求已关闭。"
   question:
     label:
       zh-CN: 问题
@@ -120,13 +148,11 @@ conversation_transcript:
   turn_card:
     edited_files:
       one:
-        zh-CN: "编辑了 %{count} 个文件"
+        zh-CN: "%{count} 个文件变更"
       other:
-        zh-CN: "编辑了 %{count} 个文件"
+        zh-CN: "%{count} 个文件变更"
     undo:
       zh-CN: 撤销
-    review_changes:
-      zh-CN: 查看变更
     show_more:
       zh-CN: 再显示 %{count} 个
     show_less:
@@ -235,6 +261,8 @@ conversation_transcript:
       zh-CN: "展开"
     collapse:
       zh-CN: "收起"
+    drag_hint:
+      zh-CN: "拖动平移 / %{zoom}%"
     step_waiting:
       zh-CN: "等待中"
     step_skipped:
@@ -349,6 +377,8 @@ conversation_transcript:
       sha:
         zh-CN: SHA
   usage:
+    view_report:
+      zh-CN: 查看报告
     title:
       zh-CN: 上下文用量
     full:
@@ -437,12 +467,8 @@ conversation_transcript:
     window_unknown:
       zh-CN: · 窗口未知
     note:
-      estimated_unknown:
-        zh-CN: "由历史记录估算；窗口大小未知。"
       estimated:
         zh-CN: 在下一条回复报告用量之前，此数值由历史记录估算。
-      window_unknown:
-        zh-CN: 上下文窗口大小未知。
   user_row:
     open_skill:
       zh-CN: 打开 SKILL.md

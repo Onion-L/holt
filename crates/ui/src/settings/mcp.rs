@@ -20,7 +20,7 @@ use crate::{
     popover::{self, Loadable},
     settings::widgets,
     state::AppState,
-    theme::{Theme, ink},
+    theme::Theme,
 };
 
 /// One server as the Get reply shapes it — the flat, hand-editable entry
@@ -252,7 +252,7 @@ enum ProbeView {
         at: std::time::Instant,
     },
     Failed {
-        reason: String,
+        reason: Option<String>,
     },
 }
 
@@ -335,12 +335,18 @@ pub struct McpPage {
     /// so loads and reloads never replay every knob slide at once (the
     /// Skills page's pattern).
     toggle_flip: Option<(String, std::time::Instant)>,
-    /// The server name awaiting remove confirmation.
-    confirm_remove: Option<String>,
+    /// The server awaiting remove confirmation in a modal dialog.
+    confirm_remove: Option<RemoveConfirm>,
     /// One slot per in-flight RPC: a dropped gpui `Task` cancels its
     /// future, so concurrent actions (a probe plus an enabled toggle)
     /// must not evict each other.
     tasks: Vec<Task<()>>,
+}
+
+struct RemoveConfirm {
+    name: String,
+    focus: gpui::FocusHandle,
+    focus_pending: bool,
 }
 
 impl McpPage {
@@ -488,10 +494,7 @@ impl McpPage {
                     }
                 } else {
                     ProbeView::Failed {
-                        reason: value["reason"]
-                            .as_str()
-                            .unwrap_or("the probe failed")
-                            .to_string(),
+                        reason: value["reason"].as_str().map(str::to_string),
                     }
                 };
                 let succeeded = matches!(view, ProbeView::Ok { .. });
@@ -756,35 +759,19 @@ impl McpPage {
             .gap(px(8.0))
             .pb(px(4.0))
             .child(
-                div()
+                widgets::outlined_action(theme)
                     .id("mcp-open-add")
-                    .h(px(30.0))
-                    .px(px(12.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .rounded(px(Theme::CONTROL_RADIUS))
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_size(crate::typography::ui_rems(12.0))
                     .text_color(theme.text)
-                    .cursor_pointer()
                     .hover(move |style| widgets::ghost_hover(&add_theme, style))
                     .on_click(cx.listener(|page, _, _, cx| {
                         page.open_editor(None, cx);
                     }))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                crate::icons::icon(crate::icons::PLUS)
-                                    .size(px(13.0))
-                                    .text_color(theme.text_muted),
-                            )
-                            .child(t!("settings_providers_usage.mcp.add_server")),
-                    ),
+                        crate::icons::icon(crate::icons::PLUS)
+                            .size(px(13.0))
+                            .text_color(theme.text_muted),
+                    )
+                    .child(t!("settings_providers_usage.mcp.add_server")),
             )
             .into_any_element()
     }
@@ -815,14 +802,7 @@ impl McpPage {
         };
         // The row: name + transport summary, the enabled toggle, and three
         // quiet text actions.
-        let mut row = div()
-            .w_full()
-            .px(px(12.0))
-            .py(px(10.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(12.0))
+        let mut row = widgets::list_row()
             .child(
                 div()
                     .flex_1()
@@ -928,10 +908,12 @@ impl McpPage {
         ] {
             let action_theme = theme.clone();
             let action_name = name.clone();
+            let selector_name = name.clone();
             let danger = slug == "remove";
             row = row.child(
                 widgets::ghost_action(theme)
                     .id(SharedString::from(format!("mcp-{slug}-{name}")))
+                    .debug_selector(move || format!("mcp-{slug}-{selector_name}"))
                     .text_color(if danger {
                         theme.danger_muted
                     } else {
@@ -951,7 +933,11 @@ impl McpPage {
                                 page.open_editor(server.as_ref(), cx);
                             }
                             _ => {
-                                page.confirm_remove = Some(action_name.clone());
+                                page.confirm_remove = Some(RemoveConfirm {
+                                    name: action_name.clone(),
+                                    focus: cx.focus_handle(),
+                                    focus_pending: true,
+                                });
                                 page.editor = None;
                                 cx.notify();
                             }
@@ -961,65 +947,16 @@ impl McpPage {
             );
         }
         let mut column = div().flex().flex_col().gap(px(6.0)).child(row);
-        // The remove confirmation — one short question, two quiet answers.
-        if self.confirm_remove.as_deref() == Some(server.name.as_str()) {
-            let confirm_theme = theme.clone();
-            let confirm_name = name.clone();
-            let cancel_theme = theme.clone();
-            column = column.child(
-                div()
-                    .id(SharedString::from(format!("mcp-remove-confirm-{name}")))
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(crate::typography::ui_rems(12.0))
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(
-                                t!(
-                                    "settings_providers_usage.mcp.remove_confirm_title",
-                                    name = server.name.as_str()
-                                )
-                                .into_owned(),
-                            )),
-                    )
-                    .child(
-                        widgets::ghost_action(theme)
-                            .id(SharedString::from(format!("mcp-remove-yes-{name}")))
-                            .text_color(theme.danger)
-                            .hover(move |style| widgets::ghost_hover(&confirm_theme, style))
-                            .on_click(cx.listener(move |page, _, _, cx| {
-                                page.remove(cx, confirm_name.clone());
-                            }))
-                            .child(t!("settings_providers_usage.mcp.remove")),
-                    )
-                    .child(
-                        widgets::ghost_action(theme)
-                            .id(SharedString::from(format!("mcp-remove-no-{name}")))
-                            .hover(move |style| widgets::ghost_hover(&cancel_theme, style))
-                            .on_click(cx.listener(move |page, _, _, cx| {
-                                page.confirm_remove = None;
-                                cx.notify();
-                            }))
-                            .child(t!("settings_providers_usage.mcp.cancel")),
-                    ),
-            );
-        }
         // Only a failure earns a line — the reason is the one thing the
         // compact slot cannot carry.
         if let Some(ProbeView::Failed { reason }) = self.probe.get(&server.name) {
+            // The fallback stays a render-time read, so a language switch
+            // re-translates a reasonless failure with everything else.
+            let fallback = t!("settings_providers_usage.mcp.test_failed_default");
+            let reason = reason.as_deref().unwrap_or(fallback.as_ref());
             column = column.child(widgets::error_strip(
                 theme,
-                t!(
-                    "settings_providers_usage.mcp.test_failed",
-                    reason = reason.as_str()
-                ),
+                t!("settings_providers_usage.mcp.test_failed", reason = reason),
             ));
         }
         column.into_any_element()
@@ -1090,15 +1027,16 @@ impl McpPage {
                         )))
                         .rounded(px(8.0))
                         .border_1()
-                        .border_color(if selected {
-                            theme.border_strong
-                        } else {
-                            theme.border
-                        })
+                        .border_color(if selected { theme.accent } else { theme.border })
                         .when(selected, |button| {
-                            button.bg(ink(0.06)).text_color(theme.text)
+                            button
+                                .bg(theme.accent_wash)
+                                .text_color(theme.accent)
+                                .font_weight(gpui::FontWeight::MEDIUM)
                         })
-                        .hover(move |style| widgets::ghost_hover(&button_theme, style))
+                        .when(!selected, |button| {
+                            button.hover(move |style| widgets::ghost_hover(&button_theme, style))
+                        })
                         .on_click(cx.listener(move |page, _, _, cx| {
                             if let Some(editor) = page.editor.as_mut() {
                                 editor.mode = option;
@@ -1157,15 +1095,16 @@ impl McpPage {
                         )))
                         .rounded(px(8.0))
                         .border_1()
-                        .border_color(if selected {
-                            theme.border_strong
-                        } else {
-                            theme.border
-                        })
+                        .border_color(if selected { theme.accent } else { theme.border })
                         .when(selected, |button| {
-                            button.bg(ink(0.06)).text_color(theme.text)
+                            button
+                                .bg(theme.accent_wash)
+                                .text_color(theme.accent)
+                                .font_weight(gpui::FontWeight::MEDIUM)
                         })
-                        .hover(move |style| widgets::ghost_hover(&button_theme, style))
+                        .when(!selected, |button| {
+                            button.hover(move |style| widgets::ghost_hover(&button_theme, style))
+                        })
                         .on_click(cx.listener(move |page, _, _, cx| {
                             if let Some(editor) = page.editor.as_mut() {
                                 editor.transport = option;
@@ -1388,6 +1327,82 @@ impl McpPage {
             .into_any_element();
         popover::modal("mcp-editor-dialog", viewport, card)
     }
+
+    fn render_remove_dialog(
+        &mut self,
+        theme: &Theme,
+        viewport: gpui::Size<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(confirm) = self.confirm_remove.as_mut() else {
+            return div().into_any_element();
+        };
+        if std::mem::take(&mut confirm.focus_pending) {
+            window.focus(&confirm.focus, cx);
+        }
+        let name = confirm.name.clone();
+        let focus = confirm.focus.clone();
+        let card = popover::dialog_card(theme)
+            .id("mcp-remove-card")
+            .debug_selector(|| "mcp-remove-card".into())
+            .track_focus(&focus)
+            .on_mouse_down_out(cx.listener(|page, _, _, cx| {
+                page.confirm_remove = None;
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|page, ev: &gpui::KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    page.confirm_remove = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
+            .child(popover::dialog_title(
+                theme,
+                &t!(
+                    "settings_providers_usage.mcp.remove_confirm_title",
+                    name = name.as_str()
+                ),
+            ))
+            .child(div().mt(px(6.0)).child(popover::dialog_body(
+                theme,
+                t!("settings_providers_usage.mcp.remove_confirm_body"),
+            )))
+            .child(
+                div()
+                    .mt(px(16.0))
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        popover::btn_ghost(
+                            theme,
+                            &t!("settings_providers_usage.mcp.cancel"),
+                            "mcp-remove-cancel",
+                        )
+                        .id("mcp-remove-cancel")
+                        .debug_selector(|| "mcp-remove-cancel".into())
+                        .on_click(cx.listener(|page, _, _, cx| {
+                            page.confirm_remove = None;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        popover::btn_danger(theme, &t!("settings_providers_usage.mcp.remove"))
+                            .id("mcp-remove-confirm")
+                            .debug_selector(|| "mcp-remove-confirm".into())
+                            .on_click(cx.listener(move |page, _, _, cx| {
+                                page.confirm_remove = None;
+                                page.remove(cx, name.clone());
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element();
+        popover::modal("mcp-remove-dialog", viewport, card)
+    }
 }
 
 impl Render for McpPage {
@@ -1443,6 +1458,10 @@ impl Render for McpPage {
         let viewport = window.viewport_size();
         if self.editor.is_some() {
             let dialog = self.render_editor_dialog(&theme, viewport, cx);
+            return div().child(page).child(dialog).into_any_element();
+        }
+        if self.confirm_remove.is_some() {
+            let dialog = self.render_remove_dialog(&theme, viewport, window, cx);
             return div().child(page).child(dialog).into_any_element();
         }
         page.into_any_element()
@@ -1634,5 +1653,131 @@ mod tests {
                 .unwrap_err()
                 .contains("command")
         );
+    }
+
+    struct FakeMcpEngine {
+        servers: std::sync::Mutex<Vec<serde_json::Value>>,
+        removed: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeMcpEngine {
+        fn snapshot(&self) -> serde_json::Value {
+            let servers = self.servers.lock().unwrap().clone();
+            serde_json::json!({
+                "servers": servers,
+                "validationError": null,
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl holt_rpc::RpcService for FakeMcpEngine {
+        async fn handle(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+        ) -> Result<holt_rpc::RpcReply, holt_rpc::RpcError> {
+            match method {
+                methods::GET_MCP_SETTINGS => holt_rpc::RpcReply::value(&self.snapshot()),
+                methods::REMOVE_MCP_SERVER => {
+                    let name = params["name"].as_str().unwrap().to_string();
+                    self.removed.lock().unwrap().push(name.clone());
+                    self.servers
+                        .lock()
+                        .unwrap()
+                        .retain(|entry| entry["name"].as_str() != Some(name.as_str()));
+                    holt_rpc::RpcReply::value(&self.snapshot())
+                }
+                _ => Err(holt_rpc::RpcError::UnknownMethod(method.to_string())),
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn removing_a_server_asks_in_a_confirm_dialog(cx: &mut gpui::TestAppContext) {
+        let engine = std::sync::Arc::new(FakeMcpEngine {
+            servers: std::sync::Mutex::new(vec![serde_json::json!({
+                "name": "dashboard-icons",
+                "command": "npx",
+                "args": ["-y", "mcp-remote", "https://dashboardicons.com/api/mcp"],
+                "enabled": true,
+            })]),
+            removed: std::sync::Mutex::new(Vec::new()),
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.set_reduce_motion(true);
+            crate::settings::init(crate::settings::UiSettings::default(), dir.path(), cx);
+        });
+        let state = cx.new(|_| AppState::new());
+        let client = {
+            let _guard = runtime.enter();
+            holt_rpc::memory_client(engine.clone())
+        };
+        state.update(cx, |state, cx| state.attach_test_engine(client, cx));
+        let (page, visual) = cx.add_window_view(|_window, cx| McpPage::new(state, cx));
+
+        let pump = |visual: &mut gpui::VisualTestContext| {
+            for _ in 0..6 {
+                runtime.block_on(async { tokio::task::yield_now().await });
+                visual.run_until_parked();
+            }
+        };
+        pump(visual);
+
+        let remove_btn = visual
+            .debug_bounds("mcp-remove-dashboard-icons")
+            .expect("row remove action")
+            .center();
+        visual.simulate_click(remove_btn, Default::default());
+        pump(visual);
+        assert!(visual.debug_bounds("mcp-remove-card").is_some());
+        assert!(engine.removed.lock().unwrap().is_empty());
+
+        // Cancel dismisses without removing.
+        let cancel_btn = visual
+            .debug_bounds("mcp-remove-cancel")
+            .expect("dialog cancel button")
+            .center();
+        visual.simulate_click(cancel_btn, Default::default());
+        pump(visual);
+        assert!(visual.debug_bounds("mcp-remove-card").is_none());
+        assert!(engine.removed.lock().unwrap().is_empty());
+
+        // Escape dismisses without removing.
+        visual.simulate_click(remove_btn, Default::default());
+        pump(visual);
+        assert!(visual.debug_bounds("mcp-remove-card").is_some());
+        visual.simulate_keystrokes("escape");
+        pump(visual);
+        assert!(visual.debug_bounds("mcp-remove-card").is_none());
+        assert!(engine.removed.lock().unwrap().is_empty());
+
+        // Confirm closes the modal and removes the server.
+        visual.simulate_click(remove_btn, Default::default());
+        pump(visual);
+        let confirm_btn = visual
+            .debug_bounds("mcp-remove-confirm")
+            .expect("dialog confirm button")
+            .center();
+        visual.simulate_click(confirm_btn, Default::default());
+        pump(visual);
+
+        assert!(visual.debug_bounds("mcp-remove-card").is_none());
+        assert_eq!(*engine.removed.lock().unwrap(), vec!["dashboard-icons"]);
+        assert!(visual.debug_bounds("mcp-remove-dashboard-icons").is_none());
+        page.read_with(visual, |page, _| {
+            assert!(page.confirm_remove.is_none());
+            assert!(
+                page.servers
+                    .ready()
+                    .is_some_and(|servers| servers.is_empty())
+            );
+        });
     }
 }

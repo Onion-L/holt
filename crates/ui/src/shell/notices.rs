@@ -54,7 +54,7 @@ fn holt_notice_palette(kind: HoltNoticeKind, theme: &Theme) -> (gpui::Hsla, gpui
 
 /// Icon glyph for each notice kind. Warning and error share the triangle
 /// so the *color* — not the shape — carries the severity distinction
-/// (matches the rest of the app, e.g. provider_error).
+/// (matches the rest of the app).
 fn holt_notice_icon(kind: HoltNoticeKind) -> &'static str {
     match kind {
         HoltNoticeKind::Plain => icons::INFO_CIRCLE,
@@ -142,10 +142,10 @@ impl Shell {
         }
     }
 
-    /// Render one stacked top-right notice chip. Color and icon are
-    /// driven by `notice.kind` so success / error / etc. read at a glance.
-    /// Returns `AnyElement` — the outer caller wraps it in
-    /// `motion::dialog_in` for the per-chip entrance animation.
+    /// Render one stacked top-right toast in the reference's shape: a
+    /// raised card with the tone-marked icon at the left, the message as a
+    /// bold title, and a close button at the top right. Clicking anywhere
+    /// on the card dismisses it.
     pub(super) fn render_holt_notice(
         &self,
         notice: &HoltNotice,
@@ -153,56 +153,96 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = notice.id;
-        let (accent, text) = holt_notice_palette(notice.kind, theme);
-        let glyph = holt_notice_icon(notice.kind);
+        let (accent, _text) = holt_notice_palette(notice.kind, theme);
         div()
             .id(("holt-notice-card", id))
             .occlude()
             .flex()
             .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .max_w(px(420.0))
-            .pl(px(14.0))
-            .pr(px(8.0))
-            .py(px(8.0))
+            .items_start()
+            .gap(px(12.0))
+            .w(px(340.0))
+            .p(px(14.0))
             .rounded(px(12.0))
             .border_1()
-            .border_color(accent.opacity(0.35))
-            .bg(theme.surface_dialog)
+            .border_color(theme.border)
+            .bg(theme.surface_raised)
             .shadow_lg()
-            .text_size(crate::typography::ui_rems(12.5))
-            .text_color(text)
+            .cursor_pointer()
+            .text_color(theme.text)
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 this.set_holt_notice_hover(id, *hovered, cx);
             }))
-            .child(icon(glyph).size(px(15.0)).flex_none().text_color(accent))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.dismiss_holt_notice(id, cx);
+            }))
+            .child(
+                // The icon rides a fixed slot so a triangle and a circle
+                // both centre on the title's first line.
+                div()
+                    .flex_none()
+                    .h(px(20.0))
+                    .flex()
+                    .items_center()
+                    .child(notice_glyph(notice.kind, accent)),
+            )
             // min_w(0) beats flex `min-width: auto` — gpui measures text
             // min-content as the full unwrapped width, so without it a long
-            // unbreakable URL cannot shrink and overflows past the chip.
+            // unbreakable URL cannot shrink and overflows past the card.
             .child(
                 div()
+                    .flex_1()
                     .min_w(px(0.0))
                     .overflow_hidden()
+                    .text_size(crate::typography::ui_rems(13.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .line_height(px(19.0))
                     .child(notice.message.clone()),
             )
             .child(
                 div()
                     .id(("holt-notice-dismiss", id))
                     .flex_none()
-                    .cursor_pointer()
-                    .p(px(4.0))
+                    .size(px(20.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .rounded(px(6.0))
+                    .cursor_pointer()
                     .hover(|style| style.bg(crate::theme::ink(0.08)))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
                         this.dismiss_holt_notice(id, cx);
                     }))
                     .child(
                         icon(icons::CLOSE)
-                            .size(px(12.0))
+                            .size(px(13.0))
                             .text_color(theme.text_muted),
                     ),
             )
             .into_any_element()
+    }
+}
+
+/// The tone glyph inside a toast: the reference circles the check mark, and
+/// the remaining tones keep their own circled / triangle mark at full size.
+fn notice_glyph(kind: HoltNoticeKind, accent: gpui::Hsla) -> AnyElement {
+    match kind {
+        HoltNoticeKind::Success => div()
+            .size(px(18.0))
+            .flex_none()
+            .rounded_full()
+            .border_1()
+            .border_color(accent)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(icons::CHECK).size(px(10.0)).text_color(accent))
+            .into_any_element(),
+        _ => icon(holt_notice_icon(kind))
+            .size(px(18.0))
+            .flex_none()
+            .text_color(accent)
+            .into_any_element(),
     }
 }

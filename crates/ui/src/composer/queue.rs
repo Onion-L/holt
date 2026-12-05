@@ -18,11 +18,18 @@ use crate::theme::Theme;
 /// otherwise snap to the post-tween target without the easing curve).
 const QUEUE_DISCLOSURE_TWEEN_GRACE: Duration = Duration::from_millis(120);
 
-/// The header's Resume control: automatic execution is paused with work
-/// waiting. A queue-level error is not an unreadable queue and must not
-/// hide the control (ADR-attended-sends-run-through-a-paused-queue).
+/// Continue automatic execution when work waits, an error can be cleared,
+/// or a parked Goal requires an explicit Continue before it can Resume.
 pub(super) fn queue_resume_visible(queue: &holt_proto::MessageQueue) -> bool {
-    queue.paused && !queue.pending.is_empty()
+    queue.paused
+        && (!queue.pending.is_empty()
+            || queue.error.is_some()
+            || queue.goal_activity.as_ref().is_some_and(|activity| {
+                matches!(
+                    activity.phase,
+                    holt_proto::GoalActivityPhase::Paused | holt_proto::GoalActivityPhase::Blocked
+                )
+            }))
 }
 
 /// Keep long queues from taking over the composer; `uniform_list` scrolls the
@@ -32,7 +39,7 @@ const QUEUE_LIST_MAX_HEIGHT: f32 = 240.0;
 /// How long a pending-only queue stays invisible on an otherwise healthy,
 /// unpaused, idle queue. A just-sent message parks in `pending` for one
 /// driver task hop plus a credentials resolve before `queue.start` admits
-/// it; rendering that window immediately flashes "Queued (1)" on every
+/// it; rendering that window immediately flashes the queue panel on every
 /// ordinary send. Real states — a pause, an error, a Turn holding the
 /// execution channel, a parked refusal — render with no grace.
 const QUEUE_PENDING_GRACE: Duration = Duration::from_millis(300);
@@ -131,7 +138,7 @@ impl Composer {
         let Some(failed) = self.failed_submissions.get(&chat_id).cloned() else {
             return;
         };
-        let (text, params) = (failed.text, failed.params);
+        let (text, method, params) = (failed.text, failed.method, failed.params);
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
         };
@@ -141,7 +148,7 @@ impl Composer {
             let result = crate::attachments::call_with_timeout(
                 &engine,
                 cx.background_executor(),
-                methods::QUEUE_COMMAND,
+                method,
                 params,
                 std::time::Duration::from_secs(30),
             )
@@ -167,8 +174,7 @@ impl Composer {
                         }
                     }
                     Err(error) => {
-                        this.failure =
-                            Some(t!("composer_input.failure.send_failed", error = error).into());
+                        this.failure = Some(super::send::submission_error(method, error).into());
                         this.failure_key = Some(chat_id);
                     }
                 }
@@ -194,9 +200,9 @@ impl Composer {
             }) else {
                 return;
             };
-            // A pending Compaction has no edit affordance — never open an
-            // editor against its (unused) prompt.
-            let Some(split) = split_pending_prompt(item) else {
+            // A first Goal Run cannot be edited independently of its
+            // objective. Stop the Goal and submit a new `/goal` instead.
+            let Some(split) = split_pending_prompt(item).filter(|_| !first_goal_run(item)) else {
                 return;
             };
             split
@@ -445,7 +451,7 @@ impl Composer {
                 self.queue_edit = None;
             }
         }
-        if queue.pending.is_empty() && queue.error.is_none() {
+        if queue.pending.is_empty() && queue.error.is_none() && !queue_resume_visible(&queue) {
             self.queue_pending_since = None;
             self.queue_pending_grace_task = None;
             return div().into_any_element();
@@ -453,9 +459,9 @@ impl Composer {
         // The transient window: nothing is wrong and nothing is running —
         // the only content is work the driver is seconds away from
         // admitting. Hold the panel back for the grace period so an
-        // ordinary send never flashes "Queued (1)"; anything that genuinely
-        // needs attention (pause, error, an executing Turn, a parked
-        // refusal) renders immediately.
+        // ordinary send never flashes the queue panel; anything that
+        // genuinely needs attention (pause, error, an executing Turn, a
+        // parked refusal) renders immediately.
         let settled = queue.paused
             || queue.error.is_some()
             || queue.active_message_id.is_some()
@@ -510,11 +516,11 @@ impl Composer {
             .error
             .clone()
             .or_else(|| pending.first().and_then(|item| item.error.clone()));
-        let header = if queue.paused {
-            t!("composer_input.queue.paused_count", count = count)
-        } else {
-            t!("composer_input.queue.queued_count", count = count)
-        };
+        // Only a pause names itself: the rows below already show what is
+        // waiting, and nothing else about a running queue needs a label.
+        let header = queue
+            .paused
+            .then(|| t!("composer_input.queue.paused_count", count = count));
         let expanded = self.queue_expanded;
         // Body height for the expand/collapse tween: the list viewport (the
         // rows beyond the cap scroll inside `uniform_list`) plus the error
@@ -600,6 +606,12 @@ impl Composer {
                                 // sent bubbles.
                                 let (title, references) = split_pending_prompt(item)
                                     .unwrap_or_else(|| ("/compact".to_string(), Vec::new()));
+                                let first_goal_run = first_goal_run(item);
+                                let title = if first_goal_run {
+                                    crate::badges::split(&title).0
+                                } else {
+                                    title
+                                };
                                 // A `/goal` arming or `/workflow` send queues
                                 // the text plus a marker line: the row shows
                                 // the text only, like its sent bubble.
@@ -697,12 +709,16 @@ impl Composer {
                                                         }),
                                                     );
                                                 }
-                                                if !references.is_empty() {
+                                                if first_goal_run || !references.is_empty() {
                                                     cell = cell.child(
-                                                        crate::icons::icon(crate::icons::PAPERCLIP)
-                                                            .size(px(12.0))
-                                                            .flex_none()
-                                                            .text_color(theme.text_muted),
+                                                        crate::icons::icon(if first_goal_run {
+                                                            crate::icons::TARGET
+                                                        } else {
+                                                            crate::icons::PAPERCLIP
+                                                        })
+                                                        .size(px(12.0))
+                                                        .flex_none()
+                                                        .text_color(theme.text_muted),
                                                     );
                                                 }
                                                 // A references-only message's
@@ -854,24 +870,29 @@ impl Composer {
                                                 }
                                             },
                                         ))
-                                        .child(queue_row_action(
-                                            format!("queue-edit-{}", item.message_id),
-                                            t!("composer_input.queue.edit_aria"),
-                                            crate::icons::PEN,
-                                            theme.glass_hover(),
-                                            theme.text_muted,
-                                            {
-                                                let composer = composer.clone();
-                                                let message_id = item.message_id.clone();
-                                                move |_, _, cx| {
-                                                    composer
-                                                        .update(cx, |this, cx| {
-                                                            this.open_queue_edit(&message_id, cx)
-                                                        })
-                                                        .ok();
-                                                }
-                                            },
-                                        ))
+                                        .when(!first_goal_run, |el| {
+                                            el.child(queue_row_action(
+                                                format!("queue-edit-{}", item.message_id),
+                                                t!("composer_input.queue.edit_aria"),
+                                                crate::icons::PEN,
+                                                theme.glass_hover(),
+                                                theme.text_muted,
+                                                {
+                                                    let composer = composer.clone();
+                                                    let message_id = item.message_id.clone();
+                                                    move |_, _, cx| {
+                                                        composer
+                                                            .update(cx, |this, cx| {
+                                                                this.open_queue_edit(
+                                                                    &message_id,
+                                                                    cx,
+                                                                )
+                                                            })
+                                                            .ok();
+                                                    }
+                                                },
+                                            ))
+                                        })
                                         .child(delete),
                                 )
                             })
@@ -971,6 +992,7 @@ impl Composer {
             .child(
                 div()
                     .id("message-queue-header")
+                    .debug_selector(|| "message-queue-header".into())
                     .role(gpui::Role::Button)
                     .aria_label(if expanded {
                         t!("composer_input.queue.collapse_aria")
@@ -981,15 +1003,26 @@ impl Composer {
                     .flex()
                     .items_center()
                     .justify_between()
+                    // `justify_between` sends a lone child to the left edge, so a
+                    // header without a label pins its controls to the right.
+                    .when(header.is_none(), |el| el.justify_end())
                     .gap_2()
                     .px(px(4.0))
                     .py(px(2.0))
-                    .child(div().text_color(theme.text_muted).child(header))
+                    .when_some(header, |el, header| {
+                        el.child(
+                            div()
+                                .debug_selector(|| "message-queue-label".into())
+                                .text_color(theme.text_muted)
+                                .child(header),
+                        )
+                    })
                     // When the queue is paused with work waiting, the header carries the
                     // Resume control; it stops propagation so the header's own
                     // collapse toggle does not fire.
                     .child(
                         div()
+                            .debug_selector(|| "message-queue-toggle".into())
                             .flex()
                             .items_center()
                             .gap(px(2.0))
@@ -1076,6 +1109,12 @@ fn split_pending_prompt(
     }
 }
 
+fn first_goal_run(item: &holt_proto::PendingMessage) -> bool {
+    // Ordinary work inherits the active goal's generation; only the
+    // engine-marked continuation with no round is the opening Goal Run.
+    item.goal_continuation && item.goal_generation.is_some() && item.goal_round.is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1149,6 +1188,107 @@ mod tests {
         );
     }
 
+    /// The header names only a pause: unpaused, the rows already say what is
+    /// waiting. With no label the controls are the header's lone child, and
+    /// `justify_between` alone would swing them to its left edge.
+    #[gpui::test]
+    fn an_unpaused_queue_header_keeps_its_controls_at_the_right_edge(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+
+        struct QueueView {
+            composer: Entity<Composer>,
+        }
+
+        impl Render for QueueView {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .justify_end()
+                        .child(
+                            self.composer
+                                .update(cx, |this, cx| this.render_message_queue(window, cx)),
+                        ),
+                )
+            }
+        }
+
+        let state = cx.new(|_| AppState::new());
+        let (view, visual) = cx.add_window_view(|_window, cx| QueueView {
+            composer: cx.new(|cx| Composer::new(state.clone(), cx)),
+        });
+        // A Turn holds the channel while one more message waits.
+        visual.update(|_, cx| {
+            state.update(cx, |state, _| {
+                state.message_queue = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "pending": [{
+                            "messageId": "m-1", "kind": "ordinary", "submittedAt": 0,
+                            "request": {
+                                "prompt": "hello", "provider": "openai",
+                                "model": "openai/gpt-5.4", "cwd": "/tmp"
+                            },
+                        }],
+                        "paused": false,
+                        "activeMessageId": "m-0"
+                    }))
+                    .unwrap(),
+                );
+            })
+        });
+        // Force the first frame: a window only paints after a notify.
+        view.update_in(&mut *visual, |_, _, cx| cx.notify());
+        visual.run_until_parked();
+
+        let header = visual
+            .debug_bounds("message-queue-header")
+            .expect("the queue renders its header");
+        let toggle = visual
+            .debug_bounds("message-queue-toggle")
+            .expect("the header keeps its toggle");
+        assert!(
+            visual.debug_bounds("message-queue-label").is_none(),
+            "an unpaused queue is not labelled"
+        );
+        // Only the header's 4px inline padding separates the two right edges.
+        assert_eq!(
+            toggle.right(),
+            header.right() - px(4.0),
+            "the toggle stays at the right edge"
+        );
+
+        // A pause is the one state the header still names, and the toggle
+        // does not move when the label returns beside it.
+        visual.update(|_, cx| {
+            state.update(cx, |state, _| {
+                state.message_queue.as_mut().unwrap().paused = true;
+            })
+        });
+        view.update_in(&mut *visual, |_, _, cx| cx.notify());
+        visual.run_until_parked();
+
+        let label = visual
+            .debug_bounds("message-queue-label")
+            .expect("a paused queue is labelled");
+        let toggle = visual
+            .debug_bounds("message-queue-toggle")
+            .expect("the paused header keeps its toggle");
+        let header = visual
+            .debug_bounds("message-queue-header")
+            .expect("the paused queue renders its header");
+        assert_eq!(
+            toggle.right(),
+            header.right() - px(4.0),
+            "the toggle stays at the right edge"
+        );
+        assert!(label.left() > header.left() && label.right() < toggle.left());
+    }
+
     #[gpui::test]
     fn the_queue_editor_edits_the_body_not_the_path_trailer(cx: &mut gpui::TestAppContext) {
         let cx = cx.add_empty_window();
@@ -1215,6 +1355,69 @@ mod tests {
             !queue_resume_visible(&queue(true, &[])),
             "nothing parked: no control"
         );
+    }
+
+    #[test]
+    fn paused_empty_queue_can_continue_before_goal_resume() {
+        let parked = holt_proto::MessageQueue {
+            paused: true,
+            goal_activity: Some(holt_proto::GoalActivity {
+                generation: Some("parked".into()),
+                phase: holt_proto::GoalActivityPhase::Paused,
+            }),
+            ..Default::default()
+        };
+        assert!(queue_resume_visible(&parked));
+    }
+
+    #[gpui::test]
+    fn an_ordinary_pending_message_with_a_goal_generation_stays_editable(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let composer = cx.new(|cx| Composer::new(state.clone(), cx));
+        state.update(cx, |state, _| {
+            state.message_queue = Some(
+                serde_json::from_value(serde_json::json!({
+                    "pending": [{
+                        "messageId": "ordinary-goal-context", "kind": "ordinary", "submittedAt": 0,
+                        "goalGeneration": "goal-1",
+                        "request": {
+                            "prompt": "ordinary queued message", "provider": "openai",
+                            "model": "openai/gpt-5.4", "cwd": "/tmp"
+                        },
+                    }],
+                    "paused": true
+                }))
+                .unwrap(),
+            );
+        });
+        composer.update(cx, |this, cx| {
+            this.open_queue_edit("ordinary-goal-context", cx)
+        });
+        composer.update(cx, |this, _| assert!(this.queue_edit.is_some()));
+    }
+
+    #[test]
+    fn only_a_goal_continuation_without_a_round_is_the_first_goal_run() {
+        let item = |continuation| {
+            serde_json::from_value(serde_json::json!({
+                "messageId": "m-goal", "kind": "ordinary", "submittedAt": 0,
+                "goalGeneration": "goal-1", "goalContinuation": continuation,
+                "request": {
+                    "prompt": "message", "provider": "openai",
+                    "model": "openai/gpt-5.4", "cwd": "/tmp"
+                },
+            }))
+            .unwrap()
+        };
+        assert!(
+            !first_goal_run(&item(false)),
+            "ordinary work can carry the active goal's generation"
+        );
+        assert!(first_goal_run(&item(true)));
     }
 
     #[test]

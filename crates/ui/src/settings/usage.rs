@@ -1,39 +1,30 @@
 //! The Usage settings page (usage-overview spec, tickets 02+): the
 //! device-level usage aggregate from one unary `UsageStats` call, read
 //! fresh on every entry. The page reads top-down: the header's count
-//! line and range switcher; the Total tokens hero with the model
-//! toggle chips beside it; the Daily usage stacked bar chart; the six
-//! metric tiles; the year-long Activity heatmap; and the By model /
-//! By project Breakdown donut, which folds its list to the top four
-//! rows plus an "Others" row — the row itself, not a switch beside it,
-//! opens the tail it groups.
+//! line and range switcher; the Total tokens hero with the metric card
+//! beside it; the Daily usage bar chart; the year-long Activity
+//! heatmap; and the By model / By project Breakdown table.
 //! Everything on the page is read-only: the only controls that touch
-//! the engine reload the same aggregate, and the legibility state —
-//! the chart legend's visibility toggles and fold, the Breakdown's
-//! fold — is ephemeral page state that a reload resets. Reloads never
-//! blank the page: a range switch or refresh dims the stale view under
-//! a header spinner until the fresh reply lands; only a first load
-//! drops to skeletons.
+//! the engine reload the same aggregate. Reloads never blank the page:
+//! a range switch or refresh dims the stale view under a header
+//! spinner until the fresh reply lands; only a first load drops to
+//! skeletons.
 //!
 //! The chart is gpui self-drawn over the shared day axis: one bar per
-//! day, the visible models stacked bottom-to-top in rank order with
-//! square edges, over one hairline
-//! gridline per Y rung (the git graph's palette, so legend chips and
-//! bar segments share one color per rank). Hovering a day washes its
-//! column and pins the day readout inside the plot over that day's
-//! own slot — instant, and it never escapes over the gutter or the
-//! content below. The heatmap is the same readout idea over a DOM
-//! grid of cells: every day is its own hover target.
+//! day in the accent hue, over one hairline gridline per Y rung.
+//! Hovering a day washes its column and pins the day readout inside the
+//! plot over that day's own slot — instant, and it never escapes over
+//! the gutter or the content below. The heatmap is the same readout
+//! idea over a DOM grid of cells: every day is its own hover target.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Datelike;
 use gpui::{
-    AnyElement, Bounds, Context, Entity, Hsla, IntoElement, PathBuilder, Render, SharedString,
-    Task, Window, canvas, div, point, prelude::*, px, size,
+    AnyElement, Bounds, Context, Entity, Hsla, IntoElement, Render, SharedString, Task, Window,
+    canvas, div, point, prelude::*, px, size,
 };
 use holt_proto::UsageStatsReply;
 use holt_rpc::methods;
@@ -55,9 +46,12 @@ pub(crate) const RANGES: [u32; 3] = [7, 30, 90];
 pub(crate) const DEFAULT_RANGE: u32 = 30;
 
 /// The chart block's fixed height; the day columns and the canvas share it.
-/// Tall enough that a stacked day reads as a column, not a splinter — the
+/// Tall enough that a day reads as a column, not a splinter — the
 /// reference chart's proportions.
 const CHART_HEIGHT: f32 = 260.0;
+/// Vertical rhythm between the page's top-level sections (Daily usage,
+/// Activity, Breakdown).
+const SECTION_GAP: f32 = 32.0;
 /// Day tooltips appear faster than the 350ms hover cards: scanning across
 /// thirty columns should read each day without slowing to a crawl.
 const DAY_TOOLTIP_DELAY: Duration = Duration::from_millis(150);
@@ -83,19 +77,9 @@ fn header_count_text(chat_count: u64, days: u32) -> String {
     .into_owned()
 }
 
-/// The hero Total's caption: the exact count, comma-separated, so the
-/// headline's precision is on the page (the compact value never shows
-/// past three significant figures) instead of a hover away.
-fn exact_tokens(tokens: u64) -> String {
-    let digits = tokens.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, ch) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
+/// A range switch's label: the compact day unit, per the catalog.
+fn range_days_text(days: u32) -> String {
+    t!("settings_providers_usage.usage.range_days", days = days).into_owned()
 }
 
 /// The Y scale's rung step: the smallest of 1/2/2.5/5 × 10^k that clears
@@ -137,93 +121,14 @@ fn label_stride(days: usize) -> usize {
     }
 }
 
-/// The title row: the chart icon, the page name at headline size, and the
-/// description riding the same line — the reference design's masthead.
-fn title_row(theme: &Theme) -> gpui::Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(10.0))
-        .child(
-            icons::icon(icons::CHART_COLUMN)
-                .size(px(17.0))
-                .text_color(theme.text_muted),
-        )
-        .child(
-            div()
-                .text_size(crate::typography::ui_rems(20.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.text)
-                .child(t!("settings_providers_usage.usage.page_title")),
-        )
-        .child(
-            div()
-                .text_size(crate::typography::ui_rems(13.0))
-                .text_color(theme.text_muted)
-                .child(t!("settings_providers_usage.usage.page_description")),
-        )
-}
-
-/// A bordered pill holding switch segments — the range switcher and the
-/// Breakdown tabs share this one shape.
-fn segmented_control(children: Vec<AnyElement>, theme: &Theme) -> gpui::Div {
-    div()
-        .flex_none()
-        .h(px(26.0))
-        .px(px(3.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(2.0))
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.ink(0.03))
-        .children(children)
-}
-
-/// One segment inside a [`segmented_control`]: the active option carries
-/// a wash fill and full-weight text, the rest are quiet switches. The
-/// caller attaches `.on_click` to the inactive ones.
-fn segment(
-    id: SharedString,
-    selector: String,
-    label: SharedString,
-    active: bool,
-    theme: &Theme,
-) -> gpui::Stateful<gpui::Div> {
-    let hover_text = theme.text;
-    let mut chip = div()
-        .id(id)
-        .debug_selector(move || selector)
-        .flex_none()
-        .h(px(20.0))
-        .px(px(8.0))
-        .flex()
-        .items_center()
-        .rounded(px(5.0))
-        .text_size(crate::typography::ui_rems(11.5))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(if active { theme.text } else { theme.text_muted });
-    if active {
-        chip = chip.bg(theme.ink(0.12));
-    } else {
-        chip = chip
-            .cursor_pointer()
-            .hover(move |state| state.text_color(hover_text));
-    }
-    chip.child(label)
-}
-
 // ---------------------------------------------------------------------------
 // The summary model: the reply folded into what the summary area prints
 // ---------------------------------------------------------------------------
 
-/// One model's chart-ready series. `id` is the legend's key, `tokens` the
-/// range total, `per_day` the gross tokens per day — aligned with
-/// [`Summary::dates`] by construction (padded or truncated there, so a
-/// lagging series can never skew the stack).
+/// One model's chart-ready series. `id` names the model in the readout,
+/// `tokens` is the range total, `per_day` the gross tokens per day —
+/// aligned with [`Summary::dates`] by construction (padded or truncated
+/// there, so a lagging series can never skew a day total).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChartSeries {
     id: String,
@@ -233,8 +138,7 @@ struct ChartSeries {
 
 /// The summary area's whole input, folded once per render: the grand
 /// total, the shared day axis, and the series in the reply's own order —
-/// total descending, which is both the legend's order and the stack's
-/// bottom-to-top order.
+/// total descending, which is the readout's row order.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Summary {
     grand_total: u64,
@@ -243,44 +147,32 @@ struct Summary {
 }
 
 impl Summary {
-    /// The visible series with their reply ranks — the rank is what ties a
-    /// legend row and its area layer to one color.
-    fn visible(&self, hidden: &BTreeSet<String>) -> Vec<(usize, &ChartSeries)> {
+    /// One day's total — the number the bar height and the readout's
+    /// Total row both print, so the readout always matches the picture.
+    fn day_total(&self, day: usize) -> u64 {
         self.series
             .iter()
-            .enumerate()
-            .filter(|(_, series)| !hidden.contains(&series.id))
-            .collect()
-    }
-
-    /// One day's visible total — the number the readout's Total row and
-    /// the stack height both print, so the readout always matches the
-    /// picture.
-    fn day_total(&self, hidden: &BTreeSet<String>, day: usize) -> u64 {
-        self.visible(hidden)
-            .iter()
-            .map(|(_, series)| series.per_day.get(day).copied().unwrap_or(0))
+            .map(|series| series.per_day.get(day).copied().unwrap_or(0))
             .sum()
     }
 
-    /// The Y scale's input: the tallest visible stacked day total.
-    /// Floored at 1 so an all-zero window still divides.
-    fn peak_day(&self, hidden: &BTreeSet<String>) -> u64 {
+    /// The Y scale's input: the tallest day total. Floored at 1 so an
+    /// all-zero window still divides.
+    fn peak_day(&self) -> u64 {
         (0..self.dates.len())
-            .map(|day| self.day_total(hidden, day))
+            .map(|day| self.day_total(day))
             .max()
             .unwrap_or(0)
             .max(1)
     }
 
-    /// The tooltip's rows for one day: visible models with their day tokens,
-    /// in stack order.
-    fn day_rows(&self, hidden: &BTreeSet<String>, day: usize) -> Vec<(usize, String, u64)> {
-        self.visible(hidden)
-            .into_iter()
-            .map(|(rank, series)| {
+    /// The readout's rows for one day: models with their day tokens, in
+    /// the reply's total-descending order.
+    fn day_rows(&self, day: usize) -> Vec<(String, u64)> {
+        self.series
+            .iter()
+            .map(|series| {
                 (
-                    rank,
                     series.id.clone(),
                     series.per_day.get(day).copied().unwrap_or(0),
                 )
@@ -328,42 +220,6 @@ fn fold_summary(reply: &UsageStatsReply) -> Summary {
         grand_total,
         dates,
         series,
-    }
-}
-
-/// A series color: the git graph's hue set (accent, success, warning,
-/// danger, muted), at full saturation — bar fills read at a different
-/// weight than that chart's thin lanes, so history's desaturation stays
-/// there. `busy` is left out: it is accent-derived and collapses into the
-/// first slot in accent-themed builds. The legend checkbox and the bar
-/// segments take the same color, which is what ties them together; past
-/// the palette the hues cycle.
-fn series_color(rank: usize, theme: &Theme) -> Hsla {
-    const PALETTE: [fn(&Theme) -> Hsla; 5] = [
-        |theme| theme.accent,
-        |theme| theme.success,
-        |theme| theme.warning,
-        |theme| theme.danger,
-        |theme| theme.text_muted,
-    ];
-    PALETTE[rank % PALETTE.len()](theme)
-}
-
-/// The legend's fold threshold: past this many models the rest hide
-/// behind a "+N more" chip — about two rows of chips, so the hero row
-/// keeps its height no matter how many models the range saw.
-const LEGEND_VISIBLE: usize = 6;
-
-/// Hide or restore one model's bars. The last visible model refuses to
-/// hide: a chart of nothing is not a view of the data.
-fn toggle_hidden(hidden: &mut BTreeSet<String>, summary: &Summary, id: &str) {
-    if !hidden.contains(id) {
-        if summary.visible(hidden).len() <= 1 {
-            return;
-        }
-        hidden.insert(id.to_string());
-    } else {
-        hidden.remove(id);
     }
 }
 
@@ -584,171 +440,55 @@ enum BreakdownTab {
     Projects,
 }
 
-/// The Breakdown donut's geometry: a 224px ring drawn thick like the
-/// reference (thickness ≈ 0.22 of the size), with a 2px margin between
-/// the ring's outer edge and the canvas bounds so anti-aliasing never
-/// clips. Segments run clockwise from 12 o'clock in engine order,
-/// separated by a constant-width gap (in px, so each seam's edges stay
-/// parallel instead of converging on the hole); a hairline minimum
-/// keeps tiny shares visible, like the reference chart's slivers.
-const DONUT_SIZE: f32 = 224.0;
-const DONUT_THICKNESS: f32 = 50.0;
-const DONUT_MARGIN: f32 = 2.0;
-const DONUT_GAP: f32 = 4.0;
-const DONUT_MIN_SLIVER: f32 = 0.02;
-
-/// One legend/donut entry of the Breakdown card: the engine's
-/// total-descending order, colors from the chart's rank palette.
-#[derive(Debug, Clone)]
+/// One Breakdown table row: the engine's total-descending order, with the
+/// three token columns the table prints beside the aggregate.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct BreakdownEntry {
-    color: Hsla,
     name: String,
+    input: u64,
+    cache_read: u64,
+    output: u64,
     tokens: u64,
 }
 
-/// The Breakdown's fold threshold: past this many entries the tail
-/// collapses into one "Others" row, so a long model list never stretches
-/// the card.
-const BREAKDOWN_VISIBLE: usize = 4;
-
-/// How the card is drawn from the entries the active tab folded: the
-/// donut's slices and the tail the Others slice groups.
-#[derive(Debug, Clone, Default)]
-struct BreakdownFold {
-    /// What the donut draws and the legend lists: the top
-    /// [`BREAKDOWN_VISIBLE`] entries, plus one Others entry standing in
-    /// for the tail when there is one.
-    slices: Vec<BreakdownEntry>,
-    /// The entries the Others slice groups, in engine order. Empty when
-    /// the reply is short enough to print whole — then the last slice is
-    /// a real entry and no row folds anything.
-    tail: Vec<BreakdownEntry>,
-}
-
-impl BreakdownFold {
-    /// The Others slice's index, when the fold has a tail to group.
-    fn others(&self) -> Option<usize> {
-        (!self.tail.is_empty()).then(|| self.slices.len() - 1)
-    }
-}
-
-/// How one legend row reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BreakdownRowKind {
-    /// A slice of the donut, in its own color.
-    Slice,
-    /// The fold's disclosure: the Others slice's row, which folds and
-    /// unfolds the tail under itself.
-    Others,
-    /// A tail entry itemized under the Others row: indented, in the
-    /// group's own gray.
-    Child,
-}
-
-impl BreakdownRowKind {
-    fn is_child(self) -> bool {
-        matches!(self, Self::Child)
-    }
-}
-
-/// One legend row's place in the card: the id it is addressed by, the
-/// donut slice it speaks for, and the shape it reads in.
-struct BreakdownRow {
-    id: String,
-    slice: usize,
-    kind: BreakdownRowKind,
-}
+/// One fixed table track: the numeric columns line up header-to-row, while
+/// the name column takes the remaining width.
+const TABLE_NUM_WIDTH: f32 = 92.0;
 
 /// Fold the active tab's rows once per render. Zero-total rows drop out —
-/// a slice and a legend row for nothing would both read as a glitch.
-/// Model entries reuse the chart's per-rank colors (looked up through the
-/// summary's series ranks) so a model reads as the same hue in both
-/// charts; projects have no chart counterpart and take the palette in
-/// order.
-fn fold_breakdown(
-    reply: &UsageStatsReply,
-    summary: &Summary,
-    tab: BreakdownTab,
-    theme: &Theme,
-) -> Vec<BreakdownEntry> {
+/// a row of nothing would read as a glitch.
+fn fold_breakdown(reply: &UsageStatsReply, tab: BreakdownTab) -> Vec<BreakdownEntry> {
     match tab {
         BreakdownTab::Models => reply
             .by_model
             .iter()
-            .enumerate()
-            .filter_map(|(index, row)| {
-                if row.total == 0 {
-                    return None;
-                }
-                let name = format!("{}/{}", row.provider, row.model);
-                let rank = summary
-                    .series
-                    .iter()
-                    .position(|series| series.id == name)
-                    .unwrap_or(index);
-                Some(BreakdownEntry {
-                    color: series_color(rank, theme),
-                    name,
-                    tokens: row.total,
-                })
+            .filter(|row| row.total > 0)
+            .map(|row| BreakdownEntry {
+                name: format!("{}/{}", row.provider, row.model),
+                input: row.input,
+                cache_read: row.cache_read,
+                output: row.output,
+                tokens: row.total,
             })
             .collect(),
         BreakdownTab::Projects => reply
             .by_project
             .iter()
-            .enumerate()
-            .filter_map(|(index, group)| {
-                if group.total == 0 {
-                    return None;
-                }
-                Some(BreakdownEntry {
-                    color: series_color(index, theme),
-                    name: group.path.clone().unwrap_or_else(|| {
-                        t!("settings_providers_usage.usage.deleted_chats").into_owned()
-                    }),
-                    tokens: group.total,
-                })
+            .filter(|group| group.total > 0)
+            .map(|group| BreakdownEntry {
+                name: group.path.clone().unwrap_or_else(|| {
+                    t!("settings_providers_usage.usage.deleted_chats").into_owned()
+                }),
+                input: group.input,
+                cache_read: group.cache_read,
+                output: group.output,
+                tokens: group.total,
             })
             .collect(),
     }
 }
 
-/// The rows the card draws: the top [`BREAKDOWN_VISIBLE`] entries as-is,
-/// with the rest summed into one muted "Others" slice and kept beside it
-/// as the tail that slice groups. The donut and the legend share the
-/// slices, so a hovered row index means the same slice in both, and the
-/// ring's shares stay true — the fold groups slices, it never drops them,
-/// and it never changes the ring's shape: opening the fold itemizes the
-/// tail in the legend, the donut draws the same slices either way.
-fn breakdown_fold(entries: &[BreakdownEntry], theme: &Theme) -> BreakdownFold {
-    if entries.len() <= BREAKDOWN_VISIBLE {
-        return BreakdownFold {
-            slices: entries.to_vec(),
-            tail: Vec::new(),
-        };
-    }
-    let mut slices = entries[..BREAKDOWN_VISIBLE].to_vec();
-    // The tail keeps the group's own color: an itemized row is part of the
-    // Others slice, and a rank hue there would point at a slice that
-    // doesn't exist.
-    let color = theme.text_faint;
-    let tail: Vec<BreakdownEntry> = entries[BREAKDOWN_VISIBLE..]
-        .iter()
-        .cloned()
-        .map(|mut entry| {
-            entry.color = color;
-            entry
-        })
-        .collect();
-    slices.push(BreakdownEntry {
-        color,
-        name: t!("settings_providers_usage.usage.others").into_owned(),
-        tokens: tail.iter().map(|entry| entry.tokens).sum(),
-    });
-    BreakdownFold { slices, tail }
-}
-
-/// The legend's integer share, rounded like the reference chart — tiny
+/// The table's integer share, rounded like the reference chart — tiny
 /// shares read as "0%", never a decimal.
 fn breakdown_percent(tokens: u64, grand: u64) -> u64 {
     if grand == 0 {
@@ -763,25 +503,10 @@ pub struct UsagePage {
     days: u32,
     stats: Loadable<UsageStatsReply>,
     task: Option<Task<()>>,
-    /// Hidden models' series ids — the legend's click-to-hide state. Page
-    /// -local and ephemeral: every reload clears it.
-    hidden: BTreeSet<String>,
-    /// The legend's "+N more" expansion. Ephemeral like the visibility
-    /// state: a reload re-folds the legend.
-    legend_expanded: bool,
-    /// The Breakdown block's tab. Unlike the legend's visibility this
-    /// survives a reload: the tab is a view preference, and flipping back
-    /// to By model on every refresh would fight the reader.
+    /// The Breakdown block's tab. It survives a reload: the tab is a view
+    /// preference, and flipping back to By model on every refresh would
+    /// fight the reader.
     breakdown_tab: BreakdownTab,
-    /// The Breakdown legend's fold: closed prints the top
-    /// [`BREAKDOWN_VISIBLE`] rows plus the Others row, open itemizes the
-    /// tail under that row. Ephemeral like the chart legend's fold — a
-    /// reload re-folds it.
-    breakdown_expanded: bool,
-    /// The hovered Breakdown legend row — dims the donut's other slices
-    /// and swaps the center readout to that entry. Cleared on tab switch
-    /// (the index means a different entry there).
-    hover_slice: Option<usize>,
     /// The hovered day column — pins the readout card over its slot and
     /// washes the column. Ephemeral; a reload can leave it past the axis,
     /// so render filters it against the day count.
@@ -803,11 +528,7 @@ impl UsagePage {
             days: DEFAULT_RANGE,
             stats: Loadable::Idle,
             task: None,
-            hidden: BTreeSet::new(),
-            legend_expanded: false,
             breakdown_tab: BreakdownTab::default(),
-            breakdown_expanded: false,
-            hover_slice: None,
             hover_day: None,
             reloading: false,
             loaded_days: DEFAULT_RANGE,
@@ -820,9 +541,7 @@ impl UsagePage {
     /// entry, range switch, refresh — runs through here and drops the
     /// previous call. A reload over existing data keeps that data on
     /// screen dimmed until the fresh reply lands — only a first load (or
-    /// a retry off an error) drops to skeletons. Series visibility resets
-    /// when the reply lands: the new reply is a new view, not a filter
-    /// over the old one.
+    /// a retry off an error) drops to skeletons.
     fn load(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.stats, Loadable::Ready(_)) {
             self.stats = Loadable::Loading;
@@ -842,9 +561,6 @@ impl UsagePage {
             this.update(cx, |page, cx| {
                 page.reloading = false;
                 page.loaded_days = days;
-                page.hidden.clear();
-                page.legend_expanded = false;
-                page.breakdown_expanded = false;
                 page.stats = match result {
                     Ok(value) => serde_json::from_value(value)
                         .map(Loadable::Ready)
@@ -877,19 +593,10 @@ impl UsagePage {
         self.load(cx);
     }
 
-    /// Hide or restore one legend row's bars. The last visible model
-    /// refuses: [`toggle_hidden`] is the policy, the page just redraws.
-    fn toggle_model(&mut self, id: String, cx: &mut Context<Self>) {
-        let summary = self.stats.ready().map(fold_summary).unwrap_or_default();
-        toggle_hidden(&mut self.hidden, &summary, &id);
-        cx.notify();
-    }
-
     /// Switch the Breakdown card.
     fn set_breakdown_tab(&mut self, tab: BreakdownTab, cx: &mut Context<Self>) {
         if self.breakdown_tab != tab {
             self.breakdown_tab = tab;
-            self.hover_slice = None;
             cx.notify();
         }
     }
@@ -927,12 +634,12 @@ impl UsagePage {
                         self.loaded_days,
                     ))),
             )
-            .child(segmented_control(
+            .child(widgets::segmented_control(
+                &theme,
                 RANGES
                     .map(|days| self.range_chip(&theme, days, cx))
                     .into_iter()
                     .collect(),
-                &theme,
             ))
             .child(
                 div()
@@ -975,13 +682,13 @@ impl UsagePage {
     /// carries the fill; the others are quiet switches.
     fn range_chip(&self, theme: &Theme, days: u32, cx: &Context<Self>) -> gpui::AnyElement {
         let active = self.days == days;
-        let mut chip = segment(
-            SharedString::from(format!("usage-range-{days}")),
-            format!("usage-range-{days}"),
-            SharedString::from(format!("{days}d")),
-            active,
+        let mut chip = widgets::segment(
             theme,
-        );
+            format!("usage-range-{days}"),
+            range_days_text(days),
+            active,
+        )
+        .debug_selector(move || format!("usage-range-{days}"));
         if !active {
             chip = chip.on_click(cx.listener(move |page, _, _, cx| page.set_days(days, cx)));
         }
@@ -1011,12 +718,8 @@ impl UsagePage {
                     .child(SharedString::from(error.to_string())),
             )
             .child(
-                widgets::ghost_action(&theme)
-                    .id("usage-retry")
+                widgets::state_action_button("usage-retry", &theme)
                     .debug_selector(|| "usage-retry".into())
-                    .border_1()
-                    .border_color(theme.border)
-                    .hover(|style| widgets::ghost_hover(&theme, style))
                     .on_click(cx.listener(|page, _, _, cx| page.refresh(cx)))
                     .child(t!("settings_providers_usage.usage.retry")),
             )
@@ -1048,8 +751,7 @@ impl UsagePage {
     }
 
     /// The Daily usage section under the hero: the section label over
-    /// the stacked bar chart. The model toggle chips live in the hero
-    /// beside the Total.
+    /// the bar chart.
     fn render_summary(
         &self,
         reply: &UsageStatsReply,
@@ -1057,12 +759,11 @@ impl UsagePage {
     ) -> gpui::Stateful<gpui::Div> {
         let theme = Theme::of(cx).clone();
         let summary = Arc::new(fold_summary(reply));
-        let hidden = Arc::new(self.hidden.clone());
-        let rungs = Arc::new(scale_rungs(summary.peak_day(&hidden)));
+        let rungs = Arc::new(scale_rungs(summary.peak_day()));
         div()
             .id("usage-summary")
             .debug_selector(|| "usage-summary".into())
-            .mt(px(20.0))
+            .mt(px(SECTION_GAP))
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -1070,166 +771,16 @@ impl UsagePage {
                 &theme,
                 t!("settings_providers_usage.usage.daily_usage"),
             ))
-            .child(self.render_chart(&summary, &hidden, rungs, &theme, cx))
+            .child(self.render_chart(&summary, rungs, &theme, cx))
     }
 
-    /// The chart's legend, the hero row's right side: one toggle chip
-    /// per model — checkbox filled with the series color while its
-    /// bars show, hollow when hidden — plus the model's range total.
-    /// Chips wrap beside the Total; past [`LEGEND_VISIBLE`] the rest
-    /// fold behind a "+N more" chip so a long model list never
-    /// stretches the hero row. A hidden chip reads dimmed.
-    fn render_legend(
-        &self,
-        summary: &Arc<Summary>,
-        theme: &Theme,
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let total = summary.series.len();
-        let collapsed = !self.legend_expanded && total > LEGEND_VISIBLE;
-        let shown = if collapsed { LEGEND_VISIBLE } else { total };
-        div()
-            .id("usage-legend")
-            .debug_selector(|| "usage-legend".into())
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(24.0))
-            .gap_y(px(8.0))
-            .children(
-                summary
-                    .series
-                    .iter()
-                    .take(shown)
-                    .enumerate()
-                    .map(|(rank, series)| self.legend_item(series, rank, theme, cx)),
-            )
-            .when(total > LEGEND_VISIBLE, |legend| {
-                legend.child(self.legend_fold_chip(collapsed, total - LEGEND_VISIBLE, theme, cx))
-            })
-    }
-
-    /// The legend's fold disclosure: "+N more" when collapsed, "Show
-    /// less" once expanded — a quiet text switch next to the chips.
-    fn legend_fold_chip(
-        &self,
-        collapsed: bool,
-        folded: usize,
-        theme: &Theme,
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let (tag, label) = if collapsed {
-            (
-                "more",
-                t!("settings_providers_usage.usage.more", count = folded).into_owned(),
-            )
-        } else {
-            (
-                "less",
-                t!("settings_providers_usage.usage.show_less").into_owned(),
-            )
-        };
-        div()
-            .id(SharedString::from(format!("usage-legend-{tag}")))
-            .debug_selector(move || format!("usage-legend-{tag}"))
-            .flex_none()
-            .h(px(20.0))
-            .px(px(8.0))
-            .flex()
-            .items_center()
-            .rounded(px(5.0))
-            .text_size(crate::typography::ui_rems(11.5))
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(theme.text_muted)
-            .cursor_pointer()
-            .hover(|chip| chip.text_color(theme.text).bg(theme.ink(0.05)))
-            .on_click(cx.listener(|page, _, _, cx| {
-                page.legend_expanded = !page.legend_expanded;
-                cx.notify();
-            }))
-            .child(label)
-    }
-
-    fn legend_item(
-        &self,
-        series: &ChartSeries,
-        rank: usize,
-        theme: &Theme,
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let color = series_color(rank, theme);
-        let is_hidden = self.hidden.contains(&series.id);
-        let id = series.id.clone();
-        div()
-            .id(SharedString::from(format!("usage-legend-{rank}")))
-            .debug_selector(move || format!("usage-legend-{rank}"))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            // A real hover target: the wash rides a slightly padded pill
-            // whose negative margins cancel the padding, so the item's text
-            // stays on the line's grid while the hover has breathing room.
-            .rounded(px(6.0))
-            .px(px(6.0))
-            .py(px(2.0))
-            .mx(px(-6.0))
-            .my(px(-2.0))
-            .cursor_pointer()
-            .hover(|item| item.bg(theme.ink(0.05)))
-            .when(is_hidden, |item| item.opacity(0.55))
-            .on_click(cx.listener(move |page, _, _, cx| page.toggle_model(id.clone(), cx)))
-            .child(if is_hidden {
-                div()
-                    .flex_none()
-                    .size(px(14.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(theme.border_strong)
-                    .bg(theme.ink(0.02))
-            } else {
-                div()
-                    .flex_none()
-                    .size(px(14.0))
-                    .rounded(px(4.0))
-                    .bg(color)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        icons::icon(icons::CHECK)
-                            .size(px(10.0))
-                            .text_color(theme.on_solid),
-                    )
-            })
-            .child(
-                div()
-                    .max_w(px(160.0))
-                    .truncate()
-                    .text_size(crate::typography::ui_rems(11.5))
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(series.id.clone())),
-            )
-            .child(
-                div()
-                    .text_size(crate::typography::ui_rems(12.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.text)
-                    .child(SharedString::from(compact_tokens(series.tokens))),
-            )
-    }
-
-    /// The stacked bar chart: the canvas, one hover column per day, and
-    /// the hovered day's pinned readout, over a shared Y gutter, with one
+    /// The bar chart: the canvas, one hover column per day, and the
+    /// hovered day's pinned readout, over a shared Y gutter, with one
     /// date label under its own day slot. A range with no usage anywhere
     /// renders as one quiet placeholder instead of an empty grid.
     fn render_chart(
         &self,
         summary: &Arc<Summary>,
-        hidden: &Arc<BTreeSet<String>>,
         rungs: Arc<Vec<u64>>,
         theme: &Theme,
         cx: &Context<Self>,
@@ -1295,7 +846,7 @@ impl UsagePage {
                             .relative()
                             .flex_1()
                             .h(px(CHART_HEIGHT))
-                            .child(bar_chart(summary, hidden, rungs, theme))
+                            .child(bar_chart(summary, rungs, theme))
                             .child(
                                 div()
                                     .absolute()
@@ -1306,7 +857,7 @@ impl UsagePage {
                             // The pinned readout rides ABOVE the hover
                             // columns, but carries no interaction handlers,
                             // so it never steals their pointer.
-                            .children(self.day_readout_overlay(summary, hidden, days, theme)),
+                            .children(self.day_readout_overlay(summary, days, theme)),
                     ),
             )
             .child(
@@ -1383,7 +934,6 @@ impl UsagePage {
     fn day_readout_overlay(
         &self,
         summary: &Arc<Summary>,
-        hidden: &Arc<BTreeSet<String>>,
         days: usize,
         theme: &Theme,
     ) -> Option<AnyElement> {
@@ -1396,7 +946,7 @@ impl UsagePage {
             .right(gpui::relative(1.0 - (day + 1) as f32 / days as f32))
             .flex()
             .items_start()
-            .child(self.day_readout(summary, hidden, day, theme));
+            .child(self.day_readout(summary, day, theme));
         slot = if day == 0 {
             slot.justify_start()
         } else if day == days - 1 {
@@ -1408,16 +958,10 @@ impl UsagePage {
     }
 
     /// The pinned day readout: the date, one row per model with usage that
-    /// day (zero days drop out), and the day's Total — the same series
-    /// colors as the bars beneath. Compact counts, unlike the tooltip this
-    /// replaces: a raw "72659522" reads as noise at a glance.
-    fn day_readout(
-        &self,
-        summary: &Arc<Summary>,
-        hidden: &Arc<BTreeSet<String>>,
-        day: usize,
-        theme: &Theme,
-    ) -> AnyElement {
+    /// day (zero days drop out), and the day's Total. Compact counts,
+    /// unlike the tooltip this replaces: a raw "72659522" reads as noise
+    /// at a glance.
+    fn day_readout(&self, summary: &Arc<Summary>, day: usize, theme: &Theme) -> AnyElement {
         let date = summary.dates.get(day).cloned().unwrap_or_default();
         // flex_none is load-bearing: the card is a flex child of a slot as
         // narrow as one day, and without it flex-shrink crushes the card
@@ -1437,8 +981,8 @@ impl UsagePage {
                     .text_color(theme.text)
                     .child(SharedString::from(short_date(&date))),
             );
-        let rows = summary.day_rows(hidden, day);
-        for (rank, id, tokens) in rows.iter().filter(|(_, _, tokens)| *tokens > 0) {
+        let rows = summary.day_rows(day);
+        for (id, tokens) in rows.iter().filter(|(_, tokens)| *tokens > 0) {
             card = card.child(
                 div()
                     .debug_selector(move || format!("usage-dayrow-{id}"))
@@ -1446,13 +990,6 @@ impl UsagePage {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(6.0))
-                            .rounded_full()
-                            .bg(series_color(*rank, theme)),
-                    )
                     .child(
                         div()
                             .flex_1()
@@ -1485,18 +1022,15 @@ impl UsagePage {
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(theme.text)
                     .child(t!("settings_providers_usage.usage.total"))
-                    .child(SharedString::from(compact_tokens(
-                        summary.day_total(hidden, day),
-                    ))),
+                    .child(SharedString::from(compact_tokens(summary.day_total(day)))),
             );
         }
         crate::layer::glass_layer(card).into_any_element()
     }
 
     /// The hero block above the chart: Total tokens as the big number
-    /// over the exact comma-separated count on the left, the model
-    /// toggle chips wrapping on the right. The numbers are range
-    /// facts: the chips' visibility toggles never touch them.
+    /// over the exact comma-separated count on the left, the range metric
+    /// card on the right.
     fn render_total_hero(
         &self,
         reply: &UsageStatsReply,
@@ -1505,15 +1039,15 @@ impl UsagePage {
         let theme = Theme::of(cx).clone();
         let totals = &reply.totals;
         let total = totals.input + totals.output + totals.cache_read + totals.cache_write;
-        let summary = Arc::new(fold_summary(reply));
+        let tiles = metric_tiles(reply);
         div()
             .id("usage-hero")
             .debug_selector(|| "usage-hero".into())
-            .mt(px(20.0))
+            .mt(px(24.0))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(40.0))
+            .gap(px(32.0))
             .child(
                 div()
                     .flex_none()
@@ -1533,58 +1067,27 @@ impl UsagePage {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.text)
                             .child(SharedString::from(compact_tokens(total))),
-                    )
-                    .child(
-                        div()
-                            .text_size(crate::typography::ui_rems(11.0))
-                            .text_color(theme.text_faint)
-                            .child(SharedString::from(
-                                t!(
-                                    "settings_providers_usage.usage.tokens_count",
-                                    count = exact_tokens(total)
-                                )
-                                .into_owned(),
-                            )),
                     ),
             )
-            .child(self.render_legend(&summary, &theme, cx))
-    }
-
-    /// The six metric tiles below the chart: one card split into six
-    /// cells by hairline dividers — compact values on the cells, exact
-    /// counts on hover.
-    fn render_metrics(
-        &self,
-        reply: &UsageStatsReply,
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let theme = Theme::of(cx).clone();
-        div()
-            .id("usage-metrics")
-            .debug_selector(|| "usage-metrics".into())
-            .mt(px(20.0))
-            .flex()
-            .flex_row()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(theme.border)
-            .children(
-                metric_tiles(reply)
-                    .iter()
-                    .enumerate()
-                    .map(|(index, tile)| self.metric_cell(tile, index > 0, &theme)),
+            .child(
+                div()
+                    .id("usage-metrics")
+                    .debug_selector(|| "usage-metrics".into())
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .overflow_hidden()
+                    .children(tiles.iter().map(|tile| self.metric_cell(tile, &theme))),
             )
     }
 
     /// One metric tile: the muted label over the compact value, a finer
-    /// compact count on hover. `divided` draws the hairline separating
-    /// the cell from the one on its left.
-    fn metric_cell(
-        &self,
-        tile: &MetricTile,
-        divided: bool,
-        theme: &Theme,
-    ) -> gpui::Stateful<gpui::Div> {
+    /// compact count on hover.
+    fn metric_cell(&self, tile: &MetricTile, theme: &Theme) -> gpui::Stateful<gpui::Div> {
         // The slug is the tile's stable id — the label translates, the
         // id must not (tests and debug selectors address it).
         let slug = tile.id;
@@ -1596,10 +1099,9 @@ impl UsagePage {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .px(px(14.0))
-            .py(px(12.0))
-            .when(divided, |cell| cell.border_l_1().border_color(theme.border))
+            .gap(px(6.0))
+            .px(px(20.0))
+            .py(px(14.0))
             .cursor_default()
             .hover(|cell| cell.bg(theme.ink(0.03)))
             .tooltip(move |_, cx| {
@@ -1642,7 +1144,7 @@ impl UsagePage {
         div()
             .id("usage-heatmap")
             .debug_selector(|| "usage-heatmap".into())
-            .mt(px(28.0))
+            .mt(px(SECTION_GAP))
             .flex()
             .flex_col()
             .gap(px(6.0))
@@ -1786,25 +1288,19 @@ impl UsagePage {
             .tooltip_show_delay(DAY_TOOLTIP_DELAY)
     }
 
-    /// The Breakdown block: a donut + legend card over the reply's own
-    /// by-model / by-project rows — the engine hands them total-
-    /// descending, the donut draws them clockwise from 12 o'clock and the
-    /// legend lists the same order with integer share percentages and
-    /// compact counts. Model entries carry the same color dot as their
-    /// chart counterparts. Past [`BREAKDOWN_VISIBLE`] rows the tail folds
-    /// into the Others slice, whose own legend row is the disclosure —
-    /// closed by default.
+    /// The Breakdown block: a table over the reply's own by-model /
+    /// by-project rows — the engine hands them total-descending, and the
+    /// table prints one row each with its token columns and integer
+    /// share.
     fn render_breakdown(
         &self,
         reply: &UsageStatsReply,
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let theme = Theme::of(cx).clone();
-        let summary = fold_summary(reply);
-        let entries = fold_breakdown(reply, &summary, self.breakdown_tab, &theme);
-        let fold = breakdown_fold(&entries, &theme);
+        let entries = fold_breakdown(reply, self.breakdown_tab);
         let grand: u64 = entries.iter().map(|entry| entry.tokens).sum();
-        let body = if grand == 0 {
+        let body = if entries.is_empty() {
             div()
                 .debug_selector(|| "usage-breakdown-empty".into())
                 .mt(px(10.0))
@@ -1813,30 +1309,13 @@ impl UsagePage {
                 .child(t!("settings_providers_usage.usage.no_usage_range"))
                 .into_any_element()
         } else {
-            div()
-                .debug_selector(|| "usage-breakdown-card".into())
-                .mt(px(10.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(56.0))
-                .rounded(px(12.0))
-                .border_1()
-                .border_color(theme.border)
-                .p(px(24.0))
-                .child(self.donut_block(
-                    &fold.slices,
-                    grand,
-                    self.hover_slice.filter(|hover| *hover < fold.slices.len()),
-                    &theme,
-                ))
-                .child(self.breakdown_legend(&fold, grand, &theme, cx))
+            self.breakdown_table(&entries, grand, &theme)
                 .into_any_element()
         };
         div()
             .id("usage-breakdown")
             .debug_selector(|| "usage-breakdown".into())
-            .mt(px(28.0))
+            .mt(px(SECTION_GAP))
             .flex()
             .flex_col()
             .child(
@@ -1852,259 +1331,167 @@ impl UsagePage {
                         .flex_1()
                         .min_w_0(),
                     )
-                    .child(segmented_control(
+                    .child(widgets::segmented_control(
+                        &theme,
                         vec![
                             self.breakdown_chip(BreakdownTab::Models, &theme, cx),
                             self.breakdown_chip(BreakdownTab::Projects, &theme, cx),
                         ],
-                        &theme,
                     )),
             )
             .child(body)
     }
 
-    /// The donut: a fixed-size square canvas with the readout riding the
-    /// hole — the grand total over the muted "tokens" unit at rest, the
-    /// hovered entry's compact count over its truncated name on hover.
-    fn donut_block(
-        &self,
-        entries: &[BreakdownEntry],
-        grand: u64,
-        hover: Option<usize>,
-        theme: &Theme,
-    ) -> gpui::Div {
-        let (value, label) = match hover.and_then(|index| entries.get(index)) {
-            Some(entry) => (compact_tokens(entry.tokens), Some(entry.name.clone())),
-            None => (compact_tokens(grand), None),
+    /// The table: the uppercase column header, then one row per entry.
+    fn breakdown_table(&self, entries: &[BreakdownEntry], grand: u64, theme: &Theme) -> gpui::Div {
+        let name_label = match self.breakdown_tab {
+            BreakdownTab::Models => t!("settings_providers_usage.usage.column_model"),
+            BreakdownTab::Projects => t!("settings_providers_usage.usage.column_project"),
         };
-        div()
-            .debug_selector(|| "usage-breakdown-donut".into())
-            .flex_none()
-            .size(px(DONUT_SIZE))
-            .relative()
-            .child(donut_chart(entries, grand, hover))
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .debug_selector(|| "usage-breakdown-total".into())
-                            .text_size(crate::typography::ui_rems(18.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text)
-                            .child(SharedString::from(value)),
-                    )
-                    .child(
-                        div()
-                            // A name rides the hole on hover: clamped to
-                            // the inner diameter, truncated, never pushing
-                            // the hole's text wider than the ring.
-                            .max_w(px(100.0))
-                            .truncate()
-                            .text_size(crate::typography::ui_rems(11.0))
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(label.unwrap_or_else(|| {
-                                t!("settings_providers_usage.usage.donut_tokens").into_owned()
-                            }))),
-                    ),
-            )
-    }
-
-    /// The legend: one row per entry — dot, name, integer share on the
-    /// first line; the compact count indented under the name on the
-    /// second; a hairline between rows, none after the last. A tail ends
-    /// the list with the Others row, whose own rows itemize under it
-    /// while the fold is open. Hovering a row washes it, dims the donut
-    /// down to its slice, and swaps the center readout to that entry.
-    fn breakdown_legend(
-        &self,
-        fold: &BreakdownFold,
-        grand: u64,
-        theme: &Theme,
-        cx: &Context<Self>,
-    ) -> gpui::Div {
-        let others = fold.others();
-        let mut legend = div().flex_1().min_w_0().flex().flex_col();
-        for (index, entry) in fold.slices.iter().enumerate() {
-            let kind = if others == Some(index) {
-                BreakdownRowKind::Others
-            } else {
-                BreakdownRowKind::Slice
-            };
-            // The Others row keeps its hairline while its tail is
-            // itemized below it; every other row's rule separates it from
-            // the row under it, and the list's own last row carries none.
-            let rule = index + 1 < fold.slices.len()
-                || (kind == BreakdownRowKind::Others && self.breakdown_expanded);
-            let row = BreakdownRow {
-                id: format!("usage-breakdown-row-{index}"),
-                slice: index,
-                kind,
-            };
-            legend = legend.child(self.ruled(
-                self.breakdown_row(&row, entry, grand, theme, cx),
-                rule,
+        let header = div()
+            .debug_selector(|| "usage-breakdown-header".into())
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(36.0))
+            .px(px(20.0))
+            .border_b_1()
+            .border_color(theme.border)
+            .child(self.table_header_cell(name_label, None, theme))
+            .child(self.table_header_cell(
+                t!("settings_providers_usage.usage.metric_input"),
+                Some(TABLE_NUM_WIDTH),
+                theme,
+            ))
+            .child(self.table_header_cell(
+                t!("settings_providers_usage.usage.metric_cache_read"),
+                Some(TABLE_NUM_WIDTH),
+                theme,
+            ))
+            .child(self.table_header_cell(
+                t!("settings_providers_usage.usage.metric_output"),
+                Some(TABLE_NUM_WIDTH),
+                theme,
+            ))
+            .child(self.table_header_cell(
+                t!("settings_providers_usage.usage.total"),
+                Some(TABLE_NUM_WIDTH),
+                theme,
+            ))
+            .child(self.table_header_cell(
+                t!("settings_providers_usage.usage.share"),
+                Some(72.0),
                 theme,
             ));
-        }
-        if self.breakdown_expanded {
-            for (index, entry) in fold.tail.iter().enumerate() {
-                let row = BreakdownRow {
-                    id: format!("usage-breakdown-child-{index}"),
-                    slice: others.unwrap_or_default(),
-                    kind: BreakdownRowKind::Child,
-                };
-                legend = legend.child(self.ruled(
-                    self.breakdown_row(&row, entry, grand, theme, cx),
-                    index + 1 < fold.tail.len(),
-                    theme,
-                ));
-            }
-        }
-        legend
-    }
-
-    /// Hang the row's hairline under it: every row but the list's last
-    /// carries one.
-    fn ruled(
-        &self,
-        row: gpui::Stateful<gpui::Div>,
-        rule: bool,
-        theme: &Theme,
-    ) -> gpui::Stateful<gpui::Div> {
-        if rule {
-            row.border_b_1().border_color(theme.border)
-        } else {
-            row
-        }
-    }
-
-    /// One legend row: dot, name, integer share on the first line; the
-    /// compact count indented under the name on the second. Hovering
-    /// washes the row, dims the donut down to the row's slice and swaps
-    /// the center readout to that entry. The Others row is also the
-    /// fold's control: it carries the caret and takes the click, and the
-    /// rows it folds ([`BreakdownRowKind::Child`]) are indented under it.
-    fn breakdown_row(
-        &self,
-        row: &BreakdownRow,
-        entry: &BreakdownEntry,
-        grand: u64,
-        theme: &Theme,
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let id = row.id.clone();
-        let slice = row.slice;
-        let is_others = row.kind == BreakdownRowKind::Others;
-        let indent = if row.kind.is_child() { 19.0 } else { 0.0 };
-        let caret = if self.breakdown_expanded {
-            icons::ALT_ARROW_DOWN
-        } else {
-            icons::ALT_ARROW_RIGHT
-        };
-        let debug_id = id.clone();
-        let row = div()
-            .id(SharedString::from(id))
-            .debug_selector(move || debug_id)
+        let mut table = div()
+            .debug_selector(|| "usage-breakdown-table".into())
+            .mt(px(10.0))
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .py(px(12.0))
-            // The hover wash rides a slightly padded pill whose negative
-            // margins cancel the padding, keeping the hairline grid and
-            // text alignment untouched.
-            .rounded(px(6.0))
-            .px(px(8.0))
-            .mx(px(-8.0))
-            .cursor_default()
-            .hover(|row| row.bg(theme.ink(0.04)))
-            .on_hover(cx.listener(move |page, hovered: &bool, _, cx| {
-                if *hovered {
-                    page.hover_slice = Some(slice);
-                } else if page.hover_slice == Some(slice) {
-                    page.hover_slice = None;
-                }
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .pl(px(indent))
-                    .child(
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(theme.border)
+            .child(header);
+        for (index, entry) in entries.iter().enumerate() {
+            let id = format!("usage-breakdown-row-{index}");
+            let debug_id = id.clone();
+            let row = div()
+                .id(SharedString::from(id))
+                .debug_selector(move || debug_id)
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(px(52.0))
+                .px(px(20.0))
+                .when(index + 1 < entries.len(), |row| {
+                    row.border_b_1().border_color(theme.border)
+                })
+                .child(
+                    div().flex_1().min_w_0().flex().child(
                         div()
-                            .flex_none()
-                            .size(px(9.0))
-                            .rounded_full()
-                            .bg(entry.color),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
                             .min_w_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(crate::typography::ui_rems(12.5))
-                                    .text_color(theme.text)
-                                    .child(SharedString::from(entry.name.clone())),
-                            )
-                            // The Others row's fold caret rides after the
-                            // name, so the dot and share columns stay on
-                            // the other rows' grid.
-                            .when(is_others, |name| {
-                                name.child(
-                                    icons::icon(caret)
-                                        .flex_none()
-                                        .size(px(11.0))
-                                        .text_color(theme.text_faint),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
+                            .truncate()
                             .text_size(crate::typography::ui_rems(12.5))
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(format!(
-                                "{}%",
-                                breakdown_percent(entry.tokens, grand)
-                            ))),
+                            .text_color(theme.text)
+                            .child(SharedString::from(entry.name.clone())),
                     ),
-            )
-            .child(
-                div()
-                    .pl(px(19.0 + indent))
-                    .text_size(crate::typography::ui_rems(11.5))
-                    .text_color(theme.text_faint)
-                    .child(SharedString::from(
-                        t!(
-                            "settings_providers_usage.usage.tokens_count",
-                            count = compact_tokens(entry.tokens)
-                        )
-                        .into_owned(),
-                    )),
-            );
-        if !is_others {
-            return row;
+                )
+                .child(self.table_num_cell(
+                    compact_tokens(entry.input),
+                    TABLE_NUM_WIDTH,
+                    false,
+                    theme,
+                ))
+                .child(self.table_num_cell(
+                    compact_tokens(entry.cache_read),
+                    TABLE_NUM_WIDTH,
+                    false,
+                    theme,
+                ))
+                .child(self.table_num_cell(
+                    compact_tokens(entry.output),
+                    TABLE_NUM_WIDTH,
+                    false,
+                    theme,
+                ))
+                .child(self.table_num_cell(
+                    compact_tokens(entry.tokens),
+                    TABLE_NUM_WIDTH,
+                    true,
+                    theme,
+                ))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(72.0))
+                        .flex()
+                        .justify_end()
+                        .text_size(crate::typography::ui_rems(12.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(format!(
+                            "{}%",
+                            breakdown_percent(entry.tokens, grand)
+                        ))),
+                );
+            table = table.child(row);
         }
-        row.cursor_pointer().on_click(cx.listener(|page, _, _, cx| {
-            page.breakdown_expanded = !page.breakdown_expanded;
-            cx.notify();
-        }))
+        table
+    }
+
+    /// One column header: uppercase, faint, right-aligned for a numeric
+    /// track and left-aligned for the flexible name column.
+    fn table_header_cell(
+        &self,
+        label: Cow<'static, str>,
+        width: Option<f32>,
+        theme: &Theme,
+    ) -> gpui::Div {
+        let mut cell = div().text_size(crate::typography::ui_rems(10.5));
+        cell = match width {
+            Some(width) => cell.flex_none().w(px(width)).flex().justify_end(),
+            None => cell.flex_1().min_w_0().flex(),
+        };
+        cell.text_color(theme.text_faint)
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .child(SharedString::from(label.to_uppercase()))
+    }
+
+    /// One numeric cell of a body row. `strong` carries the aggregate's
+    /// column, the one number a row is read for.
+    fn table_num_cell(&self, value: String, width: f32, strong: bool, theme: &Theme) -> gpui::Div {
+        let mut cell = div()
+            .flex_none()
+            .w(px(width))
+            .flex()
+            .justify_end()
+            .text_size(crate::typography::ui_rems(12.0));
+        cell = if strong {
+            cell.font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.text)
+        } else {
+            cell.text_color(theme.text_muted)
+        };
+        cell.child(SharedString::from(value))
     }
 
     /// One of the two section segments — the range switcher's shape.
@@ -2119,13 +1506,8 @@ impl UsagePage {
             BreakdownTab::Projects => ("project", t!("settings_providers_usage.usage.by_project")),
         };
         let active = self.breakdown_tab == tab;
-        let mut chip = segment(
-            SharedString::from(format!("usage-bd-tab-{tag}")),
-            format!("usage-bd-tab-{tag}"),
-            SharedString::from(label),
-            active,
-            theme,
-        );
+        let mut chip = widgets::segment(theme, format!("usage-bd-tab-{tag}"), label, active)
+            .debug_selector(move || format!("usage-bd-tab-{tag}"));
         if !active {
             chip =
                 chip.on_click(cx.listener(move |page, _, _, cx| page.set_breakdown_tab(tab, cx)));
@@ -2134,116 +1516,16 @@ impl UsagePage {
     }
 }
 
-/// The Breakdown donut's paint pass: filled annular sectors (gpui paths
-/// have no arc primitive), one per entry, clockwise from 12 o'clock in
-/// engine order. Each segment gives up its share of a constant-width
-/// gap so slices read as slices, clamped to a hairline minimum so tiny
-/// shares stay visible; a single-entry
-/// donut closes its circle without a gap. A two-slice donut instead
-/// centers its smaller slice at 12 o'clock, so the two seams mirror
-/// across the vertical axis — one axis-aligned seam beside a data-angle
-/// seam reads as crooked, a mirrored pair reads as balanced.
-fn donut_chart(entries: &[BreakdownEntry], grand: u64, hover: Option<usize>) -> AnyElement {
-    let grand = grand.max(1) as f32;
-    let gap = if entries.len() > 1 { DONUT_GAP } else { 0.0 };
-    let mut start = -std::f32::consts::FRAC_PI_2;
-    if entries.len() == 2 {
-        // Entries are total-descending, so slice 1 is the smaller one;
-        // its center rides at start + sweep0 + sweep1/2.
-        let sweep0 = entries[0].tokens as f32 / grand * std::f32::consts::TAU;
-        start -= sweep0 + (std::f32::consts::TAU - sweep0) / 2.0;
-    }
-    // Segments carry their nominal boundaries; the gap trim happens
-    // per radius in the paint pass.
-    let mut segments: Vec<(Hsla, f32, f32)> = Vec::with_capacity(entries.len());
-    for (index, entry) in entries.iter().enumerate() {
-        let sweep = entry.tokens as f32 / grand * std::f32::consts::TAU;
-        // Hover dims the ring down to the hovered slice.
-        let color = match hover {
-            Some(hovered) if hovered != index => entry.color.opacity(0.3),
-            _ => entry.color,
-        };
-        segments.push((color, start, start + sweep));
-        start += sweep;
-    }
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let center = bounds.center();
-            // The margin keeps the ring's outer edge clear of the canvas
-            // bounds — an edge touching them clips its anti-aliasing.
-            let outer = DONUT_SIZE / 2.0 - DONUT_MARGIN;
-            let inner = outer - DONUT_THICKNESS;
-            for (color, start, end) in &segments {
-                let sweep = end - start;
-                let mid = (start + end) / 2.0;
-                // Each seam is a constant-width strip, not an angular
-                // wedge: a slice edge is the chord parallel to the seam's
-                // radial line at half the gap from it, so the trim angle
-                // grows toward the hole — asin((gap/2) / r) — and the
-                // slit's two edges stay parallel.
-                let edge = |radius: f32| {
-                    let trim = if gap == 0.0 {
-                        0.0
-                    } else {
-                        (gap / 2.0 / radius).asin()
-                    };
-                    let drawn = (sweep - 2.0 * trim).max(DONUT_MIN_SLIVER);
-                    (mid - drawn / 2.0, mid + drawn / 2.0)
-                };
-                let (outer_start, outer_end) = edge(outer);
-                let (inner_start, inner_end) = edge(inner);
-                // 96 chords per full circle: the chord error at ring size
-                // is a fraction of a pixel — the polyline reads as an arc.
-                let span = (outer_end - outer_start).max(inner_end - inner_start);
-                let steps = ((span / std::f32::consts::TAU) * 96.0).ceil().max(2.0) as usize;
-                let at = |radius: f32, from: f32, to: f32, i: usize| {
-                    let theta = from + (to - from) * (i as f32 / steps as f32);
-                    point(
-                        center.x + px(radius * theta.cos()),
-                        center.y + px(radius * theta.sin()),
-                    )
-                };
-                // A filled annular sector — outer arc, inner arc, close —
-                // not a stroked arc: a stroke's butt cap cuts perpendicular
-                // to the last chord, which reads as a slanted wedge at ring
-                // thickness, while a fill's cut follows the seam's edge.
-                let mut builder = PathBuilder::fill();
-                builder.move_to(at(outer, outer_start, outer_end, 0));
-                for i in 1..=steps {
-                    builder.line_to(at(outer, outer_start, outer_end, i));
-                }
-                for i in (0..=steps).rev() {
-                    builder.line_to(at(inner, inner_start, inner_end, i));
-                }
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, *color);
-                }
-            }
-        },
-    )
-    .absolute()
-    .inset_0()
-    .into_any_element()
-}
-
-/// The chart's paint pass: one hairline per Y rung, then one bar per day —
-/// the visible models stacked bottom-to-top in rank order, with square
-/// edges on every segment. `rungs` is the shared Y scale bottom-up;
+/// The chart's paint pass: one hairline per Y rung, then one accent bar per
+/// day — the day's total tokens. `rungs` is the shared Y scale bottom-up;
 /// its last value is the ceiling every bar and gridline divides by.
-fn bar_chart(
-    summary: &Arc<Summary>,
-    hidden: &Arc<BTreeSet<String>>,
-    rungs: Arc<Vec<u64>>,
-    theme: &Theme,
-) -> AnyElement {
+fn bar_chart(summary: &Arc<Summary>, rungs: Arc<Vec<u64>>, theme: &Theme) -> AnyElement {
     let grid = theme.ink(0.08);
-    let visible: Vec<(Hsla, Vec<u64>)> = summary
-        .visible(hidden)
-        .into_iter()
-        .map(|(rank, series)| (series_color(rank, theme), series.per_day.clone()))
+    let color = theme.accent;
+    let totals: Vec<f32> = (0..summary.dates.len())
+        .map(|day| summary.day_total(day) as f32)
         .collect();
-    let days = summary.dates.len();
+    let days = totals.len();
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -2264,30 +1546,37 @@ fn bar_chart(
             if days == 0 {
                 return;
             }
-            // One slot per day; the bar takes the reference's share of its
-            // slot, capped so a short range paints bars, not slabs.
+            // One slot per day; the bar takes three quarters of its slot,
+            // so adjacent days read as separate columns.
             let slot = width / days as f32;
-            let bar_w = (slot * 0.55).min(28.0);
-            for day in 0..days {
-                let segments: Vec<(Hsla, f32)> = visible
-                    .iter()
-                    .map(|(color, per_day)| (*color, per_day.get(day).copied().unwrap_or(0) as f32))
-                    .collect();
-                let x0 = left + slot * (day as f32 + 0.5) - bar_w / 2.0;
-                let mut below = 0.0f32;
-                for (color, tokens) in &segments {
-                    if *tokens <= 0.0 {
-                        continue;
-                    }
-                    let seg_h = height * (tokens / top);
-                    let y = baseline - below - seg_h;
-                    let quad = gpui::fill(
-                        Bounds::new(point(px(x0), px(y)), size(px(bar_w), px(seg_h))),
-                        *color,
-                    );
-                    window.paint_quad(quad);
-                    below += seg_h;
+            let bar_w = slot * 0.75;
+            for (day, tokens) in totals.iter().enumerate() {
+                let tokens = *tokens;
+                if tokens <= 0.0 {
+                    continue;
                 }
+                let x0 = left + slot * (day as f32 + 0.5) - bar_w / 2.0;
+                let bar_h = height * (tokens / top);
+                // Rounded top, square base: the cap radius never exceeds
+                // half the bar's height, so a one-pixel day still reads as
+                // a tick instead of a blob.
+                let radius = (bar_w / 2.0).min(3.0).min(bar_h / 2.0);
+                window.paint_quad(gpui::quad(
+                    Bounds::new(
+                        point(px(x0), px(baseline - bar_h)),
+                        size(px(bar_w), px(bar_h)),
+                    ),
+                    gpui::Corners {
+                        top_left: px(radius),
+                        top_right: px(radius),
+                        bottom_right: px(0.0),
+                        bottom_left: px(0.0),
+                    },
+                    color,
+                    px(0.0),
+                    gpui::transparent_black(),
+                    gpui::BorderStyle::default(),
+                ));
             }
         },
     )
@@ -2325,7 +1614,6 @@ impl Render for UsagePage {
                         .child(self.render_header(reply, cx))
                         .child(self.render_total_hero(reply, cx))
                         .child(self.render_summary(reply, cx))
-                        .child(self.render_metrics(reply, cx))
                         .child(self.render_heatmap(reply, cx))
                         .child(self.render_breakdown(reply, cx))
                         .into_any_element()
@@ -2336,7 +1624,15 @@ impl Render for UsagePage {
             .id("usage-page")
             .size_full()
             .overflow_y_scroll()
-            .child(widgets::page_column().child(title_row(&theme)).child(body))
+            .child(
+                widgets::wide_page_column()
+                    .child(widgets::page_header(
+                        &theme,
+                        &t!("settings_providers_usage.usage.page_title"),
+                        None,
+                    ))
+                    .child(body),
+            )
     }
 }
 
@@ -2627,13 +1923,12 @@ mod tests {
         assert_eq!(header_count_text(3, 30), "3 chats · last 30 days");
         assert_eq!(header_count_text(12, 7), "12 chats · last 7 days");
         assert_eq!(header_count_text(1, 90), "1 chats · last 90 days");
+        assert_eq!(range_days_text(7), "7d");
+        assert_eq!(range_days_text(30), "30d");
+        assert_eq!(range_days_text(90), "90d");
         assert_eq!(
             t!("settings_providers_usage.usage.page_title").as_ref(),
             "Usage"
-        );
-        assert_eq!(
-            t!("settings_providers_usage.usage.page_description").as_ref(),
-            "Model token usage"
         );
         assert_eq!(
             t!("settings_providers_usage.usage.error_title").as_ref(),
@@ -2787,7 +2082,7 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // Ticket 03 — the summary area: Total, legend, chart, metric tiles
+    // Ticket 03 — the summary area: Total, metric card, chart
     // -------------------------------------------------------------------
 
     /// A two-model reply over a three-day axis. Openai carries 300 tokens
@@ -2831,7 +2126,7 @@ mod tests {
         assert_eq!(summary.series.len(), 2);
         assert_eq!(summary.dates, ["2026-09-14", "2026-09-15", "2026-09-16"]);
         // Series keep the reply's order (total descending) and sum their
-        // own days into the legend's counts.
+        // own days into the range total.
         assert_eq!(summary.series[0].id, "openai/gpt-5.4");
         assert_eq!(summary.series[0].tokens, 300);
         assert_eq!(summary.series[0].per_day, vec![200, 50, 50]);
@@ -2840,7 +2135,7 @@ mod tests {
         assert_eq!(summary.grand_total, 400);
 
         // A series shorter than the axis is padded with zeroes, so it can
-        // never skew the stack or the alignment.
+        // never skew a day total or the alignment.
         let mut short = decode_reply(summary_reply_json());
         short.models[1].days.pop();
         let summary = fold_summary(&short);
@@ -2849,61 +2144,33 @@ mod tests {
     }
 
     #[test]
-    fn hidden_models_leave_the_day_readout_and_the_scale() {
+    fn the_day_totals_and_scale_follow_the_series() {
         let summary = fold_summary(&decode_reply(summary_reply_json()));
-        let mut hidden = BTreeSet::new();
 
-        // All visible: the tooltip rows list both models, the day Total is
-        // their sum, and the Y scale tops at the tallest stacked day.
-        assert_eq!(summary.day_rows(&hidden, 1).len(), 2);
-        assert_eq!(summary.day_total(&hidden, 1), 110);
-        assert_eq!(summary.peak_day(&hidden), 200);
+        // Both series' rows, the day Total as their sum, and the Y scale
+        // topping out at the tallest day.
+        assert_eq!(summary.day_rows(1).len(), 2);
+        assert_eq!(summary.day_total(1), 110);
+        assert_eq!(summary.day_total(0), 200);
+        assert_eq!(summary.peak_day(), 200);
 
-        // Hiding openai drops its tokens from the day total, the rows, and
-        // the Y scale — the readout always matches the picture.
-        hidden.insert("openai/gpt-5.4".into());
-        assert_eq!(summary.day_total(&hidden, 1), 60);
-        assert_eq!(summary.day_total(&hidden, 0), 0);
-        assert_eq!(
-            summary.peak_day(&hidden),
-            60,
-            "the scale follows the visible bars"
-        );
-        let rows = summary.day_rows(&hidden, 1);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1, "anthropic/claude-opus");
-        assert_eq!(rows[0].2, 60);
-    }
+        let rows = summary.day_rows(1);
+        assert_eq!(rows[0].0, "openai/gpt-5.4");
+        assert_eq!(rows[0].1, 50);
+        assert_eq!(rows[1].0, "anthropic/claude-opus");
+        assert_eq!(rows[1].1, 60);
 
-    #[test]
-    fn the_last_visible_model_refuses_to_hide() {
-        let summary = fold_summary(&decode_reply(summary_reply_json()));
-        let mut hidden = BTreeSet::new();
-
-        toggle_hidden(&mut hidden, &summary, "anthropic/claude-opus");
-        assert_eq!(hidden.len(), 1);
-        // One visible model left: hiding it is refused.
-        toggle_hidden(&mut hidden, &summary, "openai/gpt-5.4");
-        assert!(!hidden.contains("openai/gpt-5.4"));
-        // And the hidden one comes back on a second click.
-        toggle_hidden(&mut hidden, &summary, "anthropic/claude-opus");
-        assert!(hidden.is_empty());
-    }
-
-    #[test]
-    fn the_hero_caption_prints_the_exact_count() {
-        assert_eq!(exact_tokens(0), "0");
-        assert_eq!(exact_tokens(999), "999");
-        assert_eq!(exact_tokens(1_000), "1,000");
-        assert_eq!(exact_tokens(858_392_112), "858,392,112");
+        // A day outside the axis reads as zero rather than panicking.
+        assert_eq!(summary.day_total(9), 0);
     }
 
     #[gpui::test]
-    fn the_hero_sits_above_the_chart(cx: &mut gpui::TestAppContext) {
+    fn the_hero_carries_the_metric_card_beside_the_total(cx: &mut gpui::TestAppContext) {
         let mut harness = harness(cx, vec![], summary_reply());
 
-        // The hero block rides above the Daily usage chart, the six
-        // tiles in the strip below the chart.
+        // The hero block rides above the Daily usage chart, and the metric
+        // card rides inside the hero, right of the Total block — not as a
+        // strip below the chart.
         assert!(harness.present("usage-hero"));
         assert!(harness.present("usage-total"), "the hero total renders");
         assert!(harness.present("usage-metrics"));
@@ -2913,22 +2180,17 @@ mod tests {
             hero.bottom() <= chart.origin.y,
             "the hero rides above the chart: {hero:?} vs {chart:?}"
         );
-        // The model toggle chips ride inside the hero, right of the
-        // Total block.
         let total = harness.bounds("usage-total");
-        let legend = harness.bounds("usage-legend");
-        assert!(
-            legend.left() >= total.right(),
-            "the legend sits right of the total: {legend:?} vs {total:?}"
-        );
-        assert!(
-            legend.origin.y >= hero.origin.y && legend.bottom() <= hero.bottom(),
-            "the legend stays inside the hero row: {legend:?} vs {hero:?}"
-        );
         let metrics = harness.bounds("usage-metrics");
         assert!(
-            metrics.origin.y >= chart.bottom(),
-            "the metrics strip sits below the chart"
+            metrics.left() >= total.right(),
+            "the metric card sits right of the total: {metrics:?} vs {total:?}"
+        );
+        assert!(
+            metrics.origin.y >= hero.origin.y
+                && metrics.origin.y <= hero.origin.y + px(8.0)
+                && metrics.bottom() <= hero.bottom(),
+            "the metric card stays inside the hero row: {metrics:?} vs {hero:?}"
         );
         for slug in [
             "input",
@@ -2943,11 +2205,6 @@ mod tests {
                 "the {slug} tile renders"
             );
         }
-
-        // The hero is a range fact: hiding a model from the chart leaves
-        // it untouched.
-        harness.click("usage-legend-1");
-        assert!(harness.present("usage-total"));
     }
 
     #[test]
@@ -3029,26 +2286,8 @@ mod tests {
         );
     }
 
-    /// The legend dot, the area layer, and the day-readout dot all take
-    /// `series_color(rank)` — the one-to-one tie the ticket requires. The
-    /// palette is distinct across the first ranks and cycles past itself,
-    /// which is what keeps the tie unambiguous for small model counts.
-    #[test]
-    fn series_colors_are_distinct_per_rank_until_the_palette_cycles() {
-        let theme = Theme::default();
-        let ranks: Vec<Hsla> = (0..5).map(|rank| series_color(rank, &theme)).collect();
-        for (i, color) in ranks.iter().enumerate() {
-            for other in ranks.iter().skip(i + 1) {
-                assert_ne!(color, other, "ranks {i} and beyond share a color");
-            }
-        }
-        assert_eq!(series_color(5, &theme), series_color(0, &theme));
-        assert_eq!(series_color(0, &theme), theme.accent);
-        assert_eq!(series_color(1, &theme), theme.success);
-    }
-
     #[gpui::test]
-    fn the_summary_paints_the_legend_line_and_day_columns(cx: &mut gpui::TestAppContext) {
+    fn the_summary_paints_the_day_columns(cx: &mut gpui::TestAppContext) {
         let mut harness = harness(cx, vec![], summary_reply());
         assert!(harness.present("usage-summary"));
         assert!(harness.present("usage-total"));
@@ -3062,89 +2301,8 @@ mod tests {
         assert!(harness.present("usage-day-2"));
         assert!(!harness.present("usage-day-3"));
 
-        // The legend line carries one checkbox item per model.
-        assert!(harness.present("usage-legend-0"));
-        assert!(harness.present("usage-legend-1"));
-    }
-
-    #[gpui::test]
-    fn legend_clicks_toggle_bars_and_a_reload_resets_them(cx: &mut gpui::TestAppContext) {
-        let mut harness = harness(cx, vec![], summary_reply());
-        let shows = |harness: &Harness<'_>, id: &str| {
-            harness
-                .visual
-                .read(|cx| !harness.page.read(cx).hidden.contains(id))
-        };
-        assert!(shows(&harness, "anthropic/claude-opus"));
-
-        // A click hides one model's bars — its day readout and its stack
-        // layer.
-        harness.click("usage-legend-1");
-        assert!(!shows(&harness, "anthropic/claude-opus"));
-        // The last visible model refuses to hide.
-        harness.click("usage-legend-0");
-        assert!(shows(&harness, "openai/gpt-5.4"), "the last curve stays");
-        // And the hidden one restores on a second click.
-        harness.click("usage-legend-1");
-        assert!(shows(&harness, "anthropic/claude-opus"));
-
-        // A reload resets visibility: the new reply is a new view.
-        harness.click("usage-legend-1");
-        assert!(!shows(&harness, "anthropic/claude-opus"));
-        harness.click("usage-range-7");
-        harness.pump();
-        assert!(
-            shows(&harness, "anthropic/claude-opus"),
-            "a reload restores every series"
-        );
-        assert!(harness.present("usage-day-0"), "back on the ready state");
-    }
-
-    #[gpui::test]
-    fn the_legend_folds_extra_models_behind_a_more_chip(cx: &mut gpui::TestAppContext) {
-        // Eight models: the first six show, the rest fold behind a
-        // "+2 more" chip, so the hero row keeps its height.
-        let models: Vec<serde_json::Value> = (0..8)
-            .map(|index| {
-                serde_json::json!({
-                    "provider": "p",
-                    "model": format!("m{index}"),
-                    "days": [{"date": "2026-09-16", "tokens": (8 - index) * 10}],
-                })
-            })
-            .collect();
-        let reply = Scripted::Ok(serde_json::json!({
-            "chatCount": 1, "days": 30,
-            "totals": { "input": 10, "output": 10, "cacheRead": 0,
-                        "cacheWrite": 0, "cacheHit": null, "activeDays": 1 },
-            "models": models, "byModel": [], "byProject": [], "heatmap": [],
-        }));
-        let mut harness = harness(cx, vec![], reply);
-
-        assert!(harness.present("usage-legend-5"));
-        assert!(
-            !harness.present("usage-legend-6"),
-            "the seventh model folds away"
-        );
-        assert!(harness.present("usage-legend-more"));
-
-        harness.click("usage-legend-more");
-        harness.repaint();
-        assert!(harness.present("usage-legend-7"));
-        assert!(harness.present("usage-legend-less"));
-        assert!(!harness.present("usage-legend-more"));
-
-        harness.click("usage-legend-less");
-        harness.repaint();
-        assert!(!harness.present("usage-legend-6"));
-
-        // A reload re-folds the legend, like the visibility toggles.
-        harness.click("usage-legend-more");
-        harness.repaint();
-        harness.click("usage-refresh");
-        harness.pump();
-        assert!(harness.present("usage-legend-more"));
-        assert!(!harness.present("usage-legend-6"));
+        // The chart is one accent series per day: no model legend line.
+        assert!(!harness.present("usage-legend"));
     }
 
     #[gpui::test]
@@ -3160,7 +2318,6 @@ mod tests {
             !harness.present("usage-day-0"),
             "no hover columns without data"
         );
-        assert!(!harness.present("usage-legend-0"));
     }
 
     #[gpui::test]
@@ -3487,7 +2644,7 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // Ticket 05 — the Breakdown card (donut + legend)
+    // Ticket 05 — the Breakdown table
     // -------------------------------------------------------------------
 
     /// Three model rows, three project groups (same-basename directories,
@@ -3535,97 +2692,6 @@ mod tests {
         Scripted::Ok(breakdown_reply_json())
     }
 
-    /// Seven model rows — past the four-row fold — over nothing else: the
-    /// fold's own fixture. Totals run 700 down to 100, so the folded tail
-    /// (the last three rows) sums to 600.
-    fn folded_breakdown_reply_json() -> serde_json::Value {
-        let models: Vec<serde_json::Value> = (1..=7)
-            .map(|rank| {
-                serde_json::json!({
-                    "provider": "openai",
-                    "model": format!("gpt-{rank}"),
-                    "input": (8 - rank) * 100,
-                    "output": 0,
-                    "cacheRead": 0,
-                    "total": (8 - rank) * 100,
-                })
-            })
-            .collect();
-        serde_json::json!({
-            "chatCount": 7,
-            "days": 30,
-            "totals": {
-                "input": 2800, "output": 0, "cacheRead": 0, "cacheWrite": 0,
-                "cacheHit": 0.0, "activeDays": 7,
-            },
-            "models": [], "heatmap": [],
-            "byModel": models,
-            "byProject": [],
-        })
-    }
-
-    #[test]
-    fn the_breakdown_folds_its_tail_into_one_others_slice() {
-        // The assertions pin the English fold name: hold the lock and pin
-        // the locale.
-        let _guard = crate::i18n::tests::locale_lock();
-        crate::i18n::tests::reset_locale();
-        let reply = decode_reply(folded_breakdown_reply_json());
-        let summary = fold_summary(&reply);
-        let theme = Theme::default();
-        let entries = fold_breakdown(&reply, &summary, BreakdownTab::Models, &theme);
-        assert_eq!(entries.len(), 7);
-
-        // The top four in engine order, then one Others slice carrying the
-        // tail — the ring keeps its true shares because nothing leaves the
-        // list, and the tail's own gray is the slice's.
-        let fold = breakdown_fold(&entries, &theme);
-        let others = t!("settings_providers_usage.usage.others").into_owned();
-        let names: Vec<&str> = fold
-            .slices
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "openai/gpt-1",
-                "openai/gpt-2",
-                "openai/gpt-3",
-                "openai/gpt-4",
-                others.as_str()
-            ]
-        );
-        assert_eq!(fold.slices[4].tokens, 600, "the tail's own sum");
-        assert_eq!(fold.others(), Some(4), "the Others row's own slice");
-        assert_eq!(
-            fold.tail
-                .iter()
-                .map(|entry| entry.name.as_str())
-                .collect::<Vec<_>>(),
-            ["openai/gpt-5", "openai/gpt-6", "openai/gpt-7"],
-            "the tail stays in engine order"
-        );
-        assert!(
-            fold.tail
-                .iter()
-                .all(|entry| entry.color == fold.slices[4].color),
-            "an itemized row wears the group's own gray, not a rank hue"
-        );
-        assert_eq!(
-            fold.slices.iter().map(|entry| entry.tokens).sum::<u64>(),
-            entries.iter().map(|entry| entry.tokens).sum::<u64>(),
-            "the fold groups slices, it never drops them"
-        );
-
-        // A short reply prints whole: no Others row, no tail, so nothing
-        // folds — the boundary is inclusive.
-        let fits = breakdown_fold(&entries[..BREAKDOWN_VISIBLE], &theme);
-        assert_eq!(fits.slices.len(), BREAKDOWN_VISIBLE);
-        assert_eq!(fits.others(), None);
-        assert!(fits.tail.is_empty());
-    }
-
     #[test]
     fn deleted_chat_subtotals_sum_to_the_group_entry() {
         let reply = decode_reply(breakdown_reply_json());
@@ -3642,18 +2708,16 @@ mod tests {
     }
 
     #[test]
-    fn the_breakdown_folds_engine_order_and_drops_zero_rows() {
+    fn the_breakdown_rows_follow_engine_order_and_drop_zero_rows() {
         // The catch-all's English name is pinned under the lock.
         let _guard = crate::i18n::tests::locale_lock();
         crate::i18n::tests::reset_locale();
         let reply = decode_reply(breakdown_reply_json());
-        let summary = fold_summary(&reply);
-        let theme = Theme::default();
 
-        // By model: engine order (total-descending); the zero-total model
-        // never becomes a row, so the shares stay meaningful.
-        let models = fold_breakdown(&reply, &summary, BreakdownTab::Models, &theme);
-        let names: Vec<&str> = models.iter().map(|e| e.name.as_str()).collect();
+        // By model: engine order (total-descending) and the zero-total
+        // model never becomes a row, so the shares stay meaningful.
+        let models = fold_breakdown(&reply, BreakdownTab::Models);
+        let names: Vec<&str> = models.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(
             names,
             [
@@ -3663,18 +2727,20 @@ mod tests {
             ]
         );
         assert_eq!(models[0].tokens, 300);
-        assert_eq!(models.iter().map(|e| e.tokens).sum::<u64>(), 450);
-        // Distinct colors per rank, tied to the chart's palette.
-        assert_ne!(models[0].color, models[1].color);
+        assert_eq!(models[0].input, 200);
+        assert_eq!(models[0].cache_read, 40);
+        assert_eq!(models[0].output, 60);
 
-        // By project: the catch-all folds under its fixed name.
-        let projects = fold_breakdown(&reply, &summary, BreakdownTab::Projects, &theme);
+        // By project: the catch-all folds under its fixed name and keeps
+        // the group's own token columns.
+        let projects = fold_breakdown(&reply, BreakdownTab::Projects);
         assert_eq!(projects.len(), 4);
         assert_eq!(
             projects[2].name,
             t!("settings_providers_usage.usage.deleted_chats")
         );
         assert_eq!(projects[2].tokens, 60);
+        assert_eq!(projects[2].input, 40);
     }
 
     #[test]
@@ -3691,23 +2757,26 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_breakdown_opens_on_by_model_in_engine_order(cx: &mut gpui::TestAppContext) {
+    fn the_breakdown_table_opens_on_by_model_in_engine_order(cx: &mut gpui::TestAppContext) {
         let mut harness = harness(cx, vec![], breakdown_reply());
 
-        // Default tab: By model — legend rows in the engine's total-
-        // descending order (300 then 100 then 50), the zero-total model
-        // dropped, the donut riding beside them with the total in its hole.
+        // Default tab: By model — rows in the engine's total-descending
+        // order (300 then 100 then 50), the zero-total model dropped, with
+        // the column header above the first row.
+        assert!(harness.present("usage-breakdown-table"));
+        assert!(harness.present("usage-breakdown-header"));
         assert!(harness.present("usage-breakdown-row-0"));
         assert!(harness.present("usage-breakdown-row-1"));
         assert!(harness.present("usage-breakdown-row-2"));
         assert!(!harness.present("usage-breakdown-row-3"));
+        let header = harness.bounds("usage-breakdown-header");
         let first = harness.bounds("usage-breakdown-row-0");
         let second = harness.bounds("usage-breakdown-row-1");
+        assert!(header.origin.y < first.origin.y, "the header leads");
         assert!(first.origin.y < second.origin.y, "largest total first");
-        assert!(harness.present("usage-breakdown-donut"));
-        assert!(harness.present("usage-breakdown-total"));
 
-        // Switching tabs swaps the entries in place.
+        // Switching tabs swaps the rows in place: the projects fixture has
+        // four groups (including deleted chats and the long path).
         harness.click("usage-bd-tab-project");
         harness.pump();
         assert!(harness.present("usage-breakdown-row-0"));
@@ -3716,109 +2785,6 @@ mod tests {
             "deleted chats row"
         );
         assert!(harness.present("usage-breakdown-row-3"), "long path row");
-    }
-
-    #[gpui::test]
-    fn the_breakdown_opens_folded_under_its_others_row(cx: &mut gpui::TestAppContext) {
-        let mut harness = harness(cx, vec![], Scripted::Ok(folded_breakdown_reply_json()));
-
-        // Closed by default: the four biggest models, then the Others row
-        // that groups the rest — the tail itself is not on the page, and
-        // no card in the reply is short enough to need a fold.
-        assert!(harness.present("usage-breakdown-row-3"));
-        assert!(harness.present("usage-breakdown-row-4"), "the Others row");
-        assert!(!harness.present("usage-breakdown-child-0"));
-
-        // The Others row IS the disclosure: the switch sits past the test
-        // window's fold (1080px tall), so the viewport grows before any
-        // click, then the click itemizes the tail under it.
-        harness
-            .visual
-            .simulate_resize(gpui::size(px(1920.0), px(1600.0)));
-        harness.pump();
-        harness.click("usage-breakdown-row-4");
-        harness.pump();
-        assert!(harness.present("usage-breakdown-child-0"));
-        assert!(harness.present("usage-breakdown-child-2"));
-        let others = harness.bounds("usage-breakdown-row-4");
-        let child = harness.bounds("usage-breakdown-child-0");
-        assert!(
-            others.origin.y < child.origin.y,
-            "the tail itemizes under the row that groups it"
-        );
-        assert_eq!(
-            child.origin.x, others.origin.x,
-            "a grouped row is the list's own row shape, not a nested panel"
-        );
-
-        // Clicking the row again folds the tail back away.
-        harness.click("usage-breakdown-row-4");
-        harness.pump();
-        assert!(!harness.present("usage-breakdown-child-0"));
-
-        // Grouped or not, every row of the group speaks for the Others
-        // slice: hovering an itemized row dims the ring to it.
-        harness.click("usage-breakdown-row-4");
-        harness.pump();
-        let child = harness.bounds("usage-breakdown-child-1");
-        harness
-            .visual
-            .simulate_mouse_move(gpui::point(px(0.0), px(0.0)), None, Default::default());
-        harness.repaint();
-        harness
-            .visual
-            .simulate_mouse_move(child.center(), None, Default::default());
-        harness.repaint();
-        assert_eq!(
-            harness.visual.read(|cx| harness.page.read(cx).hover_slice),
-            Some(4),
-            "an itemized row points at the slice that groups it"
-        );
-    }
-
-    #[gpui::test]
-    fn hovering_a_legend_row_highlights_its_slice(cx: &mut gpui::TestAppContext) {
-        let mut harness = harness(cx, vec![], breakdown_reply());
-        let hovered =
-            |harness: &Harness<'_>| harness.visual.read(|cx| harness.page.read(cx).hover_slice);
-        assert_eq!(hovered(&harness), None);
-
-        // Hover row 0: its slice is the highlighted one.
-        let row = harness.bounds("usage-breakdown-row-0");
-        harness
-            .visual
-            .simulate_mouse_move(row.center(), None, Default::default());
-        harness.repaint();
-        assert_eq!(hovered(&harness), Some(0));
-
-        // Moving to another row moves the highlight, even if the leave
-        // events land out of order.
-        let row = harness.bounds("usage-breakdown-row-1");
-        harness
-            .visual
-            .simulate_mouse_move(row.center(), None, Default::default());
-        harness.repaint();
-        assert_eq!(hovered(&harness), Some(1));
-
-        // Off the legend, the highlight clears.
-        let header = harness.bounds("usage-refresh");
-        harness
-            .visual
-            .simulate_mouse_move(header.center(), None, Default::default());
-        harness.repaint();
-        assert_eq!(hovered(&harness), None);
-
-        // A tab switch clears a stale highlight: the index means a
-        // different entry there.
-        let row = harness.bounds("usage-breakdown-row-0");
-        harness
-            .visual
-            .simulate_mouse_move(row.center(), None, Default::default());
-        harness.repaint();
-        assert_eq!(hovered(&harness), Some(0));
-        harness.click("usage-bd-tab-project");
-        harness.pump();
-        assert_eq!(hovered(&harness), None);
     }
 
     #[gpui::test]

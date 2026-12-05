@@ -116,6 +116,115 @@ intuition — three strikes is the only gate.
   one another while the full UI suite passed; their natural height was 60px,
   so the fixed frame and the cache were removed (user screenshot).
   Seen 1× (2026-11-27).
+- A claim that a stream "necessarily" picks up a change is tested through
+  that stream, on the case that moves the least. The checkout's identity
+  labels shipped green on a one-off `GetCheckoutDiff` read and a decision
+  sentence saying a branch switch always re-keys the watch — true only for
+  the switches tried, where HEAD's sha moved; a same-commit switch
+  (`git switch -c`, `--detach HEAD`) leaves the checksum still, the watch
+  dropped the frame, and the Changes summary kept the old branch (user
+  report; ADR-checkout-diff-watch-gates-on-head-identity-too).
+  Seen 1× (2026-12-04).
+- An edge case the PRD names is exercised as a transition out of the happy
+  state, never only as an opening state. "The working directory goes away"
+  was tested as an opening snapshot without the checkout; with a frame
+  already on screen the watch skipped the failed capture, and the summary
+  kept stale statistics and a clickable entry (review;
+  ADR-checkout-diff-watch-retires-an-unreadable-checkout).
+  Seen 1× (2026-12-04).
+- A claim that a resource stops with its last user is verified on the
+  resource's side, never by the client dropping its own handle. "A hidden
+  panel runs no background capture" was pinned by the UI's bookkeeping
+  while the in-memory transport kept the idle stream — and the engine's
+  watcher — alive until its next frame; a live subscriber count on the
+  fake engine failed on its first run (review;
+  ADR-stream-receiver-drop-cancels-server-side-at-once).
+  Seen 1× (2026-12-04).
+- A change gate is tested against every field its consumers read, with a
+  case that moves only that field. The diff watch's gate was keyed on the
+  checksum; a same-commit branch switch got it widened to head identity,
+  then a file added past the patch cap — identical capped patch, moved
+  summaries — got it widened again, and the summary had been stuck at the
+  first frame's counts in between (review, twice;
+  ADR-checkout-diff-watch-gates-on-the-summaries-too).
+  Seen 1× (2026-12-04).
+- An integration test that rests on a timing premise proves that premise
+  through an observable the alternative cannot produce, or reports that the
+  premise failed. "The probes flushed the post-attach pass" was true only
+  once the fs watcher had attached; under suite load the probe frames came
+  from the 2 s polling fallback instead, and the two-checkout retirement
+  test passed vacuously in two runs out of two while printing nothing a
+  green run shows — the probes now have to answer faster than a poll can,
+  and the test prints `premise void` and skips its assertions otherwise
+  (author's own catch during review fixes;
+  TASK-05-final-acceptance §8).
+  Seen 1× (2026-12-04).
+- A reaction to a filesystem loss that waits on an fs event is verified on
+  the platform whose watcher reports nothing when its own root is lost. The
+  unreadable-checkout retirement was green on macOS and Linux and timed out
+  on Windows CI: notify's Windows backend completes the read with an error
+  it never forwards, so no event reached the loop and the covered root never
+  polled — its last frame stood (run 47363439884;
+  ADR-checkout-diff-watch-probes-root-presence).
+  Seen 1× (2026-12-05).
+- A flow whose outcome is the engine's refusal is tested against the engine,
+  never a fake that accepts everything. The builtin Base URL edit passed a
+  test whose fake took any id in `SaveCustomProvider` while the engine
+  refuses a catalog id — and the fake's own builtins were the ids the
+  add-dialog tests created their "custom" providers under (review).
+  Seen 1× (2026-12-05).
+- A save that orders two writes is tested with the first one failing. The
+  Configure dialog's comment said a definition error never paired with a key
+  write; the key write ran whatever the definition's save had said, and no
+  test made the definition fail (review).
+  Seen 1× (2026-12-05).
+- Two writes that must agree are tested with each one failing in turn, and
+  the recovery from the second failing belongs to the engine. Ordering the
+  Configure dialog's writes fixed the first one's failure and left the
+  second's: the key's write failed after the definition had landed, and the
+  new endpoint stood beside the old key, ready to receive it (review, a
+  second fix to the same save;
+  ADR-provider-definition-and-key-land-as-one-operation).
+  Seen 1× (2026-12-05).
+- A form's close retires every draft it holds. The Configure dialog's Cancel
+  only re-masked the key field, so a cancelled draft stayed behind — masked,
+  passing for the stored key on reopen, and riding the next save (review).
+  Seen 1× (2026-12-05).
+- A test that waits a fixed time before acting is hiding the window it
+  should exercise. The watch subscription tests slept 400 ms before mutating
+  so that the first frame and the watcher's seed — two reads of one disk —
+  agreed; a checkout moved away inside that window was in the list, carried
+  by nothing, and its frame stood for good (review;
+  ADR-checkout-diff-watch-opens-on-one-read).
+  Seen 1× (2026-12-05).
+- A guard's test is run once with the guard removed before it is trusted.
+  Two of this round's guards passed their tests with the fix gone: one
+  asserted on a fake's call log that a task not yet run never reaches, the
+  other exercised a writer that does not share the slot under test — and a
+  pause meant to expose a half-applied save held the credential lock, which
+  made the stale key unreadable, so every reader queued behind it and read
+  the new one (author's own catch during review fixes).
+  Seen 1× (2026-12-05).
+- A window between two writes is closed for every reader, not for the one
+  in front of the author. The one-operation save left the definition
+  published before its key was written, and the Settings page's own guard
+  held back only its own Test; a probe, an admission or a title task in
+  another task read the new endpoint beside the old key (review;
+  ADR-provider-definition-and-key-land-as-one-operation).
+  Seen 1× (2026-12-05).
+- A branch for something new to the store is tested against an id the store
+  has seen before. The failure branch assumed a definition with no
+  predecessor had no stored key to strand; a removed provider leaves one,
+  and the rebuilt definition stood beside it (review;
+  ADR-provider-definition-and-key-land-as-one-operation).
+  Seen 1× (2026-12-05).
+- A read that updates bookkeeping shared with other consumers delivers what
+  it found to all of them. The opening list made its capture the checkout's
+  last frame and showed it to one subscriber, and the debounce then had
+  nothing to send the rest; fixing that direction found its twin, a failed
+  opening read clearing the frame the deciding read needed to retire
+  (review; ADR-checkout-diff-watch-opens-on-one-read).
+  Seen 1× (2026-12-05).
 
 ## Moved
 

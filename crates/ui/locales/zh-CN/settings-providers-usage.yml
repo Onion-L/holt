@@ -59,8 +59,12 @@ settings_providers_usage:
       zh-CN: 移除
     remove_confirm_title:
       zh-CN: "移除 %{name}？"
+    remove_confirm_body:
+      zh-CN: 将从 mcp.json 中移除此服务器并断开其连接。之后的对话轮次将不再加载它的工具。此操作无法撤销。
     test_failed:
       zh-CN: "测试失败：%{reason}"
+    test_failed_default:
+      zh-CN: 探测失败
     cancel:
       zh-CN: 取消
     import:
@@ -138,6 +142,8 @@ settings_providers_usage:
     import_entry_failed:
       zh-CN: "%{name}：%{error}"
   providers:
+    save_success:
+      zh-CN: 提供商设置已保存
     page_title:
       zh-CN: 提供商
     page_subtitle:
@@ -146,6 +152,42 @@ settings_providers_usage:
       zh-CN: 已配置
     status_not_configured:
       zh-CN: 未配置
+    model_providers_label:
+      zh-CN: 模型提供商
+    available_providers_label:
+      zh-CN: 可用提供商
+    configure:
+      zh-CN: 配置
+    configure_subtitle:
+      zh-CN: 连接与模型访问
+    models_selected:
+      zh-CN: 已选 %{count} / %{total}
+    advanced_label:
+      zh-CN: 高级
+    base_url_label:
+      zh-CN: Base URL
+    logo_label:
+      zh-CN: Logo
+    models_in_picker:
+      zh-CN: 选择器中 %{picker_count} / %{total}
+    not_in_picker:
+      zh-CN: 未在选择器中
+    stay_in_catalog:
+      zh-CN: "%{count} 个保留在目录中"
+    col_model:
+      zh-CN: 模型
+    col_context:
+      zh-CN: 上下文
+    col_max_out:
+      zh-CN: 最大输出
+    col_cost_in:
+      zh-CN: 输入 $/M
+    col_cost_out:
+      zh-CN: 输出 $/M
+    col_input:
+      zh-CN: 输入
+    col_picker:
+      zh-CN: 选择器
     save:
       zh-CN: 保存
     test:
@@ -154,6 +196,8 @@ settings_providers_usage:
       zh-CN: API 密钥
     remove_key:
       zh-CN: 移除密钥
+    remove_key_armed:
+      zh-CN: 确认移除密钥
     models_label:
       zh-CN: 模型
     fetch_models:
@@ -170,6 +214,8 @@ settings_providers_usage:
       zh-CN: 需要填写 API 密钥
     remove:
       zh-CN: 移除
+    delete:
+      zh-CN: 删除
     cancel:
       zh-CN: 取消
     probe:
@@ -183,10 +229,10 @@ settings_providers_usage:
         zh-CN: 端点拒绝了此密钥 — 请更换后保存
       unverifiable:
         zh-CN: "无法验证 — %{error}"
-    reset_to_catalog:
-      zh-CN: 重置为目录
-    reset_confirm:
-      zh-CN: "确认重置 — 将丢弃你为此提供商手动添加的条目"
+    reset:
+      zh-CN: 重置
+    reset_armed:
+      zh-CN: 确认重置
     remove_provider:
       zh-CN: 移除提供商
     remove_dialog_title:
@@ -204,14 +250,16 @@ settings_providers_usage:
     add_dialog:
       add_provider:
         zh-CN: 添加提供商
+      description:
+        zh-CN: 将自定义模型端点连接到 Holt。
       reset_all_providers:
-        zh-CN: 重置所有提供商
+        zh-CN: 重置
       logo_optional:
         zh-CN: 徽标（可选）
       choose_image:
         zh-CN: 选择图片…
       logo_hint:
-        zh-CN: PNG、JPG、WebP 或 SVG（将按主题着色）
+        zh-CN: PNG、JPG、WebP 或 SVG
       clear:
         zh-CN: 清除
       field_provider_id:
@@ -278,6 +326,16 @@ settings_providers_usage:
     record_form:
       title:
         zh-CN: 添加模型记录
+      description:
+        zh-CN: 为自定义提供商注册模型。
+      pricing_section:
+        zh-CN: Token 限制与定价
+      costs_hint:
+        zh-CN: 费用按每百万 Token 计
+      advanced_options:
+        zh-CN: 高级选项
+      advanced_hint:
+        zh-CN: 缓存定价与自定义 JSON（可选）
       api_dialect_label:
         zh-CN: API 方言
       field_model_id:
@@ -300,8 +358,6 @@ settings_providers_usage:
         zh-CN: 推理
       image_input:
         zh-CN: 图片输入
-      advanced_json:
-        zh-CN: 高级 JSON
       save_record:
         zh-CN: 保存记录
       fetch_title:
@@ -385,8 +441,6 @@ settings_providers_usage:
   skills:
     page_title:
       zh-CN: 技能
-    page_subtitle:
-      zh-CN: "在你的项目、个人与 Holt 根目录中发现的所有技能 — 就地引用，从不复制。同名冲突时最近的根目录优先；损坏的条目会在这里说明原因。"
     version_skew:
       zh-CN: 技能不可用 — 引擎尚不支持该功能
     empty:
@@ -403,13 +457,31 @@ settings_providers_usage:
       zh-CN: "被 %{root} 遮蔽"
     status_invalid:
       zh-CN: 无效
+    status_shadowed_short:
+      zh-CN: 已遮蔽
+    filter_placeholder:
+      zh-CN: 过滤技能…
+    mode_auto:
+      zh-CN: 自动
+    field_root:
+      zh-CN: 根目录
+    field_mode:
+      zh-CN: 模式
+    field_path:
+      zh-CN: 路径
+    enabled_count:
+      zh-CN: "已启用 %{enabled} / %{total}"
+    no_matches:
+      zh-CN: 没有匹配的技能。
+    shadowed_detail:
+      zh-CN: 该条目被 %{root} 根目录遮蔽 — 更近的同名技能优先。
   usage:
     page_title:
       zh-CN: 用量
-    page_description:
-      zh-CN: 模型 token 用量
     header_count:
       zh-CN: "%{chats} 个会话 · 最近 %{days} 天"
+    range_days:
+      zh-CN: "%{days} 天"
     version_skew:
       zh-CN: 用量统计不可用 — 引擎尚不支持该功能
     error_title:
@@ -458,6 +530,12 @@ settings_providers_usage:
       zh-CN: 按模型
     by_project:
       zh-CN: 按项目
+    column_model:
+      zh-CN: 模型
+    column_project:
+      zh-CN: 项目
+    share:
+      zh-CN: 占比
     others:
       zh-CN: 其他
     deleted_chats:

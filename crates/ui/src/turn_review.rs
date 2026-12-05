@@ -603,7 +603,7 @@ impl Render for TurnReview {
                 ))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(crate::typography::ui_rems(12.0))
                         .text_color(theme.text_muted)
                         .child(t!("changes_git.review.loading", path = path)),
                 )
@@ -622,27 +622,17 @@ impl Render for TurnReview {
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(crate::typography::ui_rems(12.0))
                         .text_color(theme.text_muted)
                         .child(error.clone()),
                 )
                 .child(
-                    div()
-                        .id("turn-review-retry")
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(theme.border)
-                        .text_size(px(11.0))
-                        .text_color(theme.text_muted)
-                        .cursor_pointer()
-                        .hover(|el| el.bg(crate::theme::wash(0.06)))
-                        .child(t!("changes_git.review.retry"))
+                    crate::settings::widgets::state_action_button("turn-review-retry", &theme)
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.retry(cx);
-                        })),
+                        }))
+                        .child(t!("changes_git.review.retry")),
                 )
                 .into_any_element(),
             ReviewLoad::Loaded {
@@ -677,7 +667,7 @@ impl Render for TurnReview {
                             div()
                                 .flex_none()
                                 .font_family(theme.font_mono.clone())
-                                .text_size(px(11.0))
+                                .text_size(crate::typography::ui_rems(11.0))
                                 .text_color(status_color(file.status, &theme))
                                 .child(status_letter(file.status)),
                         )
@@ -687,7 +677,7 @@ impl Render for TurnReview {
                                 .flex_1()
                                 .truncate()
                                 .font_family(theme.font_mono.clone())
-                                .text_size(px(12.0))
+                                .text_size(crate::typography::ui_rems(12.0))
                                 .text_color(theme.text_dim)
                                 .child(SharedString::from(match &file.old_path {
                                     Some(old) => format!("{old} → {}", file.path),
@@ -704,7 +694,7 @@ impl Render for TurnReview {
                             el.child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(10.0))
+                                    .text_size(crate::typography::ui_rems(10.0))
                                     .text_color(theme.text_faint)
                                     .child(t!("changes_git.review.content_truncated")),
                             )
@@ -716,9 +706,11 @@ impl Render for TurnReview {
                                     .id("turn-review-restore-file")
                                     .debug_selector(|| "turn-review-restore-file".into())
                                     .flex_none()
+                                    // The card row's chip geometry (px7 / r5),
+                                    // as `transcript/render/turn_card.rs` sets it.
                                     .px(px(7.0))
                                     .rounded(px(5.0))
-                                    .text_size(px(11.0))
+                                    .text_size(crate::typography::ui_rems(11.0))
                                     .text_color(theme.text_muted)
                                     .cursor_pointer()
                                     .hover(|el| el.bg(crate::theme::wash(0.06)))
@@ -789,7 +781,7 @@ impl Render for TurnReview {
                         .py(px(6.0))
                         .border_b_1()
                         .border_color(theme.border)
-                        .text_size(px(11.5))
+                        .text_size(crate::typography::ui_rems(11.5))
                         .text_color(theme.text_dim),
                 )
             })
@@ -808,8 +800,8 @@ fn centered_note(message: &str, theme: &Theme) -> AnyElement {
             div()
                 .max_w(px(320.0))
                 .text_center()
-                .text_size(px(12.0))
-                .line_height(px(17.0))
+                .text_size(crate::typography::ui_rems(12.0))
+                .line_height(crate::typography::ui_rems(17.0))
                 .text_color(theme.text_muted.opacity(0.9))
                 .child(SharedString::from(message)),
         )
@@ -838,7 +830,7 @@ fn count(count: u32, added: bool, theme: &Theme) -> gpui::Div {
     div()
         .flex_none()
         .font_family(theme.font_mono.clone())
-        .text_size(px(11.0))
+        .text_size(crate::typography::ui_rems(11.0))
         .text_color(if added {
             theme.diff_add
         } else {

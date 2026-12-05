@@ -648,6 +648,8 @@ mod tests {
             custom: false,
             context_window: None,
             image_capability: holt_proto::ImageCapability::Unknown,
+            max_output_tokens: None,
+            cost: None,
         }
     }
 
@@ -736,6 +738,8 @@ mod tests {
             id: ProviderId(id.into()),
             name: id.into(),
             configured,
+            base_url: None,
+            api: None,
         };
         let row = |id: &str, variants: Vec<ProviderVariant>| Provider {
             id: ProviderId(id.into()),
@@ -767,6 +771,8 @@ mod tests {
             id: ProviderId(id.into()),
             name: id.into(),
             configured,
+            base_url: None,
+            api: None,
         };
         let org = Provider {
             id: ProviderId("minimax".into()),

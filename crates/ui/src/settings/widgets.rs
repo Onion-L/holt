@@ -1,9 +1,9 @@
-//! Shared scaffolding for the settings pages — the original's page rhythm
-//! (`mx-auto max-w-3xl px-6 pb-16 pt-8`), section headings, row layout, badges
+//! Shared scaffolding for the settings pages — consistent 160px page margins
+//! (matching the Skills page at rest), section headings, row layout, badges
 //! and small buttons, so every page reads as the same product surface
 //! (holt settings.agents.tsx / settings.archived.tsx). A few cross-surface
-//! controls (the checkbox) live here too, following the same display-only
-//! idiom.
+//! controls (the checkbox, segmented control, small icon buttons) live here
+//! too, following the same display-only idiom.
 
 use gpui::{AnyElement, SharedString, div, prelude::*, px};
 
@@ -12,21 +12,40 @@ use crate::{
     theme::{Theme, ink},
 };
 
+/// Shared horizontal margin for Settings pages (matches `SkillsPage` at rest).
+pub const PAGE_SIDE_PADDING: f32 = 160.0;
+/// Tighter left-pane margin once `SkillsPage` opens its split detail column.
+pub const PAGE_SPLIT_SIDE_PADDING: f32 = 40.0;
+
 /// Shared typography for a settings component's title and description. The
 /// Shortcuts page established this compact rhythm; list-style settings reuse
 /// it instead of drifting by page.
 pub const ROW_TITLE_SIZE: f32 = 13.0;
 pub const ROW_DESCRIPTION_SIZE: f32 = 12.0;
 
-/// Centered page column: `mx-auto w-full max-w-[960px] px-6 pb-16 pt-8`.
+/// Full-width settings column sharing the Skills page's 160px horizontal
+/// margins across every Settings section.
 pub fn page_column() -> gpui::Div {
+    div()
+        .w_full()
+        .px(px(PAGE_SIDE_PADDING))
+        .pt(px(12.0))
+        .pb(px(32.0))
+        .flex()
+        .flex_col()
+}
+
+/// Centered wide column (`max-w-[960px] px-6`) for dense data views like Usage
+/// whose 53-week heatmap would clip inside the shared side margins at laptop
+/// widths.
+pub fn wide_page_column() -> gpui::Div {
     div()
         .w_full()
         .max_w(px(960.0))
         .mx_auto()
         .px(px(24.0))
-        .pt(px(32.0))
-        .pb(px(64.0))
+        .pt(px(12.0))
+        .pb(px(32.0))
         .flex()
         .flex_col()
 }
@@ -96,6 +115,21 @@ pub fn flat_row() -> gpui::Div {
         .items_center()
         .justify_between()
         .gap(px(24.0))
+}
+
+/// A compact horizontal list row for settings collections (Skills, MCP,
+/// Archived). Caller adds `.id(..)` and any selection/hover wash — gpui
+/// panics on a second `.hover(..)`.
+pub fn list_row() -> gpui::Div {
+    div()
+        .w_full()
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(8.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
 }
 
 /// The muted description line under a [`flat_row`]'s title.
@@ -323,6 +357,99 @@ pub fn checkbox(theme: &Theme, state: CheckboxState) -> gpui::Div {
     box_el
 }
 
+/// A bordered pill holding mutually exclusive switch segments (the usage
+/// page's range/breakdown switchers and the Markdown file viewer's
+/// Source | Preview toggle). Returns a plain `Div` so callers can attach
+/// `.id(..)` when they need one.
+pub fn segmented_control(theme: &Theme, children: Vec<AnyElement>) -> gpui::Div {
+    div()
+        .flex_none()
+        .h(px(26.0))
+        .px(px(2.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.ink(0.03))
+        .children(children)
+}
+
+/// One option inside a [`segmented_control`]: the active segment carries a
+/// wash fill and medium weight; inactive segments are quiet switches that
+/// wash and brighten on hover.
+///
+/// The caller attaches `.debug_selector(..)` and `.on_click(..)` on inactive
+/// segments as needed, and must not add another `.hover(..)` (gpui panics on
+/// a second hover).
+pub fn segment(
+    theme: &Theme,
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    active: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let mut chip = div()
+        .id(id.into())
+        .flex_none()
+        .h(px(20.0))
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .rounded(px(5.0))
+        .text_size(crate::typography::ui_rems(11.5))
+        .font_weight(if active {
+            gpui::FontWeight::MEDIUM
+        } else {
+            gpui::FontWeight::NORMAL
+        })
+        .text_color(if active { theme.text } else { theme.text_muted });
+    if active {
+        chip = chip.bg(theme.wash(0.10));
+    } else {
+        let hover_bg = theme.wash(0.06);
+        let hover_text = theme.text;
+        chip = chip
+            .cursor_pointer()
+            .hover(move |state| state.bg(hover_bg).text_color(hover_text));
+    }
+    chip.child(label.into())
+}
+
+/// Shared height for flat settings row controls (dropdown triggers, key
+/// fields), matching the General page's right-hand control column.
+pub const CONTROL_HEIGHT: f32 = 32.0;
+
+/// Display-only shell for a settings-row dropdown trigger (`h-[32px] px-2.5
+/// rounded-[6px]`, quiet `ink(0.05)` fill that deepens to `ink(0.09)` while
+/// open and washes to `ink(0.07)` on hover when closed).
+///
+/// The caller chains `.id(..)` (plus `.debug_selector(..)`, `.track_focus(..)`,
+/// event listeners, children, and `popover::anchored_menu_below(..)`) and must
+/// not add another `.hover(..)` (gpui panics on a second hover).
+pub fn dropdown_trigger(theme: &Theme, width: f32, open: bool) -> gpui::Div {
+    let hover_bg = theme.ink(0.07);
+    div()
+        .relative()
+        .flex_none()
+        .w(px(width))
+        .h(px(CONTROL_HEIGHT))
+        .px(px(10.0))
+        .rounded(px(Theme::CONTROL_RADIUS))
+        .bg(if open {
+            theme.ink(0.09)
+        } else {
+            theme.ink(0.05)
+        })
+        .when(!open, |el| el.hover(move |style| style.bg(hover_bg)))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .cursor_pointer()
+}
+
 /// A small quiet ghost action (`rounded-lg px-2.5 py-1.5 text-[12px]
 /// text-muted-foreground`). Caller adds id + click + leading icon child AND
 /// its own `.hover(..)` — gpui panics on a second hover, and the pages vary
@@ -345,6 +472,112 @@ pub fn ghost_action(theme: &Theme) -> gpui::Div {
 /// hover:text-foreground`).
 pub fn ghost_hover(theme: &Theme, s: gpui::StyleRefinement) -> gpui::StyleRefinement {
     s.bg(ink(0.06)).text_color(theme.text)
+}
+
+/// A compact quiet text button (`h-[28px] px-2.5 rounded-[6px] text-[12.5px]
+/// text-muted-foreground`) — fixed-height counterpart to [`ghost_action`],
+/// which sizes itself by vertical padding at `12px` for inline icon actions.
+/// Caller adds id + click + its own `.hover(..)` (gpui panics on a second
+/// hover, and armed actions keep their tone without brightening to `theme.text`).
+pub fn quiet_text_button(theme: &Theme) -> gpui::Div {
+    div()
+        .h(px(28.0))
+        .px(px(10.0))
+        .flex()
+        .items_center()
+        .rounded(px(Theme::CONTROL_RADIUS))
+        .cursor_pointer()
+        .text_size(crate::typography::ui_rems(12.5))
+        .text_color(theme.text_muted)
+}
+
+/// A compact outlined quiet action chip (`h-[28px] px-2.5 rounded-[6px]
+/// border text-[12px] text-muted-foreground`) — supports either plain text
+/// or a leading icon + label. Caller adds `.id(..)`, click handler, children,
+/// and its own `.hover(..)` (gpui panics on a second hover, and pages vary
+/// the hover wash across neutral and destructive actions).
+pub fn outlined_action(theme: &Theme) -> gpui::Div {
+    div()
+        .flex_none()
+        .h(px(28.0))
+        .px(px(10.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(Theme::CONTROL_RADIUS))
+        .border_1()
+        .border_color(theme.border)
+        .text_size(crate::typography::ui_rems(12.0))
+        .text_color(theme.text_muted)
+        .cursor_pointer()
+}
+
+/// Outlined 28px action button built on [`outlined_action`] for centered
+/// failed, retry, and empty-state surfaces (image viewer, file surface/viewer,
+/// Turn review, Usage error state). Uses `theme.text` and `theme.element_hover`
+/// so every state-surface action shares one geometry and hover wash. Caller
+/// attaches `.debug_selector(..)`, accessibility attributes, `.on_click(..)`,
+/// and label/icon children, and must not add another `.hover(..)` (gpui panics
+/// on a second hover).
+pub fn state_action_button(
+    id: impl Into<gpui::ElementId>,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let hover_bg = theme.element_hover;
+    outlined_action(theme)
+        .id(id)
+        .text_color(theme.text)
+        .hover(move |s| s.bg(hover_bg))
+}
+
+/// Shared square hit box for compact toolbar and floating icon buttons (canvas
+/// controls, image toolbar chips, Changes header toggles, terminal tools).
+pub const SMALL_ICON_BUTTON_SIZE: f32 = 26.0;
+
+/// Display-only frame for a compact square icon button (`26px`,
+/// [`Theme::CONTROL_RADIUS`], centered, pointer cursor). Omits `.hover(..)` so
+/// callers with custom hover transitions or wider text variants (image zoom
+/// chips, animated header toggles) can supply their own without triggering
+/// gpui's duplicate-hover panic.
+pub fn small_icon_button_frame(id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .size(px(SMALL_ICON_BUTTON_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(Theme::CONTROL_RADIUS))
+        .cursor_pointer()
+}
+
+/// Standard compact square icon button built on [`small_icon_button_frame`]:
+/// `theme.element_hover` wash, a 14px muted icon that brightens to
+/// `theme.text` on hover, and a [`crate::popover::TextTooltip`]. Caller adds
+/// `.debug_selector(..)` and `.on_click(..)`, and must not add another
+/// `.hover(..)` (gpui panics on a second hover).
+pub fn small_icon_button(
+    id: SharedString,
+    icon_path: &'static str,
+    tooltip: SharedString,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let hover_bg = theme.element_hover;
+    let hover_fg = theme.text;
+    small_icon_button_frame(id.clone())
+        .group(id.clone())
+        .hover(move |s| s.bg(hover_bg))
+        .tooltip(move |_, cx| {
+            cx.new(|_| crate::popover::TextTooltip(tooltip.clone()))
+                .into()
+        })
+        .child(
+            crate::icons::icon(icon_path)
+                .size(px(14.0))
+                .text_color(theme.text_muted)
+                .group_hover(id, move |s| s.text_color(hover_fg)),
+        )
 }
 
 /// The dismissible red error strip (`flex items-start gap-2 rounded-xl border
@@ -405,4 +638,38 @@ pub fn warning_strip(theme: &Theme, message: impl Into<SharedString>) -> gpui::D
             ),
         )
         .child(div().min_w_0().child(message.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ColumnHarness;
+
+    impl gpui::Render for ColumnHarness {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div()
+                .size_full()
+                .debug_selector(|| "settings-outer".into())
+                .child(
+                    page_column().child(div().w_full().debug_selector(|| "settings-inner".into())),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn page_column_keeps_skills_horizontal_margins(cx: &mut gpui::TestAppContext) {
+        let (_, visual) = cx.add_window_view(|_, _| ColumnHarness);
+        visual.simulate_resize(gpui::size(px(1100.0), px(700.0)));
+        visual.run_until_parked();
+
+        let outer = visual.debug_bounds("settings-outer").unwrap();
+        let inner = visual.debug_bounds("settings-inner").unwrap();
+        assert_eq!(inner.left() - outer.left(), px(PAGE_SIDE_PADDING));
+        assert_eq!(outer.right() - inner.right(), px(PAGE_SIDE_PADDING));
+    }
 }

@@ -25,6 +25,7 @@ mod chat_usage;
 pub mod comments;
 pub mod composer;
 pub mod file_dialog;
+pub mod file_icons;
 pub mod files;
 pub mod git_panel;
 pub mod goal;

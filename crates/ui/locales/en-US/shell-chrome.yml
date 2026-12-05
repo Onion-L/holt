@@ -69,15 +69,14 @@ shell_chrome:
       en-US: Toggle Terminal
     toggle_changes:
       en-US: Toggle Changes
-  titlebar:
-    nav_scheduled:
+  nav_menu:
+    scheduled:
       en-US: Scheduled
-    nav_chat_manager:
+    chat_manager:
       en-US: Chat manager
+  titlebar:
     update_pill:
       en-US: Update
-    tooltip_background:
-      en-US: background processes
     background_stop:
       en-US: Stop process
     background_stop_workflow:
@@ -92,10 +91,6 @@ shell_chrome:
       en-US: Remove from list
     background_count:
       en-US: "%{count} running"
-    background_empty:
-      en-US: No background processes
-    background_tail_empty:
-      en-US: No output yet
     background_exited:
       en-US: "exit %{code}"
     tooltip_toggle_terminal:
@@ -211,10 +206,6 @@ shell_chrome:
     confirm:
       en-US: Archive
   canvas:
-    prompt_in_project:
-      en-US: What should we build in %{name}?
-    prompt:
-      en-US: What should we build?
     add_project:
       en-US: Add a project
     dismiss:
@@ -228,8 +219,6 @@ shell_chrome:
     scroll_to_bottom:
       en-US: Scroll to bottom
   status_strip:
-    run_failed:
-      en-US: Run failed
     sending:
       en-US: Sending…
   gate:
