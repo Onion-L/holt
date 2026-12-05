@@ -1,6 +1,6 @@
 ---
 name: code-review
-description: "Review a diff, a branch, or a PR against its acceptance criteria — and commit on APPROVE when asked. Use for 帮我 review，没问题就 commit and any pre-merge review."
+description: "Review a diff, branch, or PR against its acceptance criteria and commit on APPROVE when asked. Use for pre-merge reviews or review-and-commit requests."
 ---
 
 # Code Review
