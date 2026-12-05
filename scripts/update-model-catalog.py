@@ -368,39 +368,58 @@ def input_from_source(model: dict) -> list[str] | None:
     return inputs
 
 
-def tiers_from_source(cost: dict) -> list[dict] | None:
-    """The source's tiered prices, lowest threshold first: every `tiers`
-    entry that names a context size, or — for a row that predates `tiers` —
-    `context_over_200k` as the one tier at 200K. Omitted cache rates inherit
-    the base cost; an explicit zero stays zero."""
-    tiers = []
-    for tier in cost.get("tiers") or []:
-        size = (tier.get("tier") or {}).get("size")
-        if not isinstance(size, (int, float)):
-            continue
-        tiers.append(
-            {
-                "inputTokensAbove": size,
-                "input": tier.get("input", 0),
-                "output": tier.get("output", 0),
-                "cacheRead": tier.get("cache_read", cost.get("cache_read", 0)),
-                "cacheWrite": tier.get("cache_write", cost.get("cache_write", 0)),
-            }
-        )
+def source_tiers(cost: dict) -> list[tuple[float, dict]]:
+    """The source's tiers as written, each with the context size it names:
+    every `tiers` entry that names one, or — for a row that predates
+    `tiers` — `context_over_200k` as the one tier at 200K."""
+    named = [
+        ((tier.get("tier") or {}).get("size"), tier)
+        for tier in cost.get("tiers") or []
+    ]
+    named = [(size, tier) for size, tier in named if isinstance(size, (int, float))]
+    if named:
+        return named
     over = cost.get("context_over_200k")
-    if not tiers and isinstance(over, dict):
-        tiers.append(
-            {
-                "inputTokensAbove": 200_000,
-                "input": over.get("input", 0),
-                "output": over.get("output", 0),
-                "cacheRead": over.get("cache_read", cost.get("cache_read", 0)),
-                "cacheWrite": over.get("cache_write", cost.get("cache_write", 0)),
-            }
-        )
+    return [(200_000, over)] if isinstance(over, dict) else []
+
+
+def tiers_from_source(cost: dict) -> list[dict] | None:
+    """The source's tiered prices, lowest threshold first. Omitted cache
+    rates inherit the base cost; an explicit zero stays zero."""
+    tiers = [
+        {
+            "inputTokensAbove": size,
+            "input": tier.get("input", 0),
+            "output": tier.get("output", 0),
+            "cacheRead": tier.get("cache_read", cost.get("cache_read", 0)),
+            "cacheWrite": tier.get("cache_write", cost.get("cache_write", 0)),
+        }
+        for size, tier in source_tiers(cost)
+    ]
     if not tiers:
         return None
     return sorted(tiers, key=lambda tier: tier["inputTokensAbove"])
+
+
+def kept_tiers(existing: list[dict], cost: dict | None, base: dict) -> list[dict]:
+    """The tiers a row already holds, for a refresh. Their own rates stay. A
+    cache rate the source's tier at that size leaves to the base is not the
+    tier's own, though: it follows the base, as it did when the tier was
+    written — a moving alias priced onto a dearer model moves its tier's
+    cache write with it."""
+    named = {size: tier for size, tier in source_tiers(cost or {})}
+    kept = []
+    for tier in existing:
+        source = named.get(tier.get("inputTokensAbove"))
+        if source is None:
+            kept.append(tier)
+            continue
+        tier = dict(tier)
+        for key, field in (("cacheRead", "cache_read"), ("cacheWrite", "cache_write")):
+            if field not in source:
+                tier[key] = base.get(key, 0)
+        kept.append(tier)
+    return kept
 
 
 def cost_from_source(model: dict) -> dict | None:
@@ -496,7 +515,9 @@ def refresh_entry(model_id: str, entry: dict, model: dict, changes: Counter) -> 
             if existing.get("tiers"):
                 # Tiers the catalog already holds stay: they were kept by
                 # hand, or came from a source row that no longer names them.
-                merged["tiers"] = existing["tiers"]
+                merged["tiers"] = kept_tiers(
+                    existing["tiers"], model.get("cost"), merged
+                )
         if merged != entry.get("cost"):
             entry["cost"] = merged
             changes["cost"] += 1

@@ -404,7 +404,14 @@ class CatalogRefreshTests(unittest.TestCase):
                 "output": 30,
                 "cacheRead": 1,
                 "cacheWrite": 0.5,
-            }
+            },
+            {
+                "inputTokensAbove": 128000,
+                "input": 3.75,
+                "output": 22.5,
+                "cacheRead": 0.375,
+                "cacheWrite": 0.375,
+            },
         ]
         source_tiered = {
             "input": 2.5,
@@ -425,11 +432,117 @@ class CatalogRefreshTests(unittest.TestCase):
             {"openai/gpt-5.4": source_model("openai/gpt-5.4", source_tiered)},
         )
 
-        # The rates are the source's; tiers the catalog already holds are not
-        # written over.
+        # The rates are the source's. A tier the catalog already holds keeps
+        # its own — at a size the source names and at one it no longer does.
+        # Only a cache rate the source's tier leaves to the base follows it:
+        # here the tier's cache write, to the base's 0.
         cost = refreshed["openai/gpt-5.4"]["cost"]
         self.assertEqual((cost["input"], cost["output"]), (2.5, 15))
-        self.assertEqual(cost["tiers"], kept["cost"]["tiers"])
+        self.assertEqual(
+            cost["tiers"],
+            [
+                {
+                    "inputTokensAbove": 272000,
+                    "input": 10,
+                    "output": 30,
+                    "cacheRead": 1,
+                    "cacheWrite": 0,
+                },
+                {
+                    "inputTokensAbove": 128000,
+                    "input": 3.75,
+                    "output": 22.5,
+                    "cacheRead": 0.375,
+                    "cacheWrite": 0.375,
+                },
+            ],
+        )
+
+    def test_a_kept_tier_cache_rate_follows_a_moved_base(self) -> None:
+        # A moving alias priced onto a dearer model: its base cache write
+        # doubled, and the source's tier still leaves that rate to the base.
+        alias = catalog_entry("google/gemini-pro-latest")
+        alias["cost"]["tiers"] = [
+            {
+                "inputTokensAbove": 200000,
+                "input": 4,
+                "output": 18,
+                "cacheRead": 0.25,
+                "cacheWrite": 0.1875,
+            }
+        ]
+        dearer = {
+            "input": 4,
+            "output": 20,
+            "cache_read": 0.2,
+            "cache_write": 0.375,
+            "tiers": [
+                {
+                    "input": 99,
+                    "output": 99,
+                    "cache_read": 0.4,
+                    "tier": {"type": "context", "size": 200000},
+                }
+            ],
+        }
+        legacy = catalog_entry("google/gemini-legacy-latest")
+        legacy["cost"]["tiers"] = [
+            {
+                "inputTokensAbove": 200000,
+                "input": 5,
+                "output": 15,
+                "cacheRead": 0.4,
+                "cacheWrite": 0.125,
+            }
+        ]
+        legacy_dearer = {
+            "input": 2,
+            "output": 12,
+            "cache_read": 0.2,
+            "cache_write": 0.375,
+            "context_over_200k": {"input": 5, "output": 15, "cache_read": 0.4},
+        }
+        refreshed = self.run_refresh(
+            {alias["id"]: alias, legacy["id"]: legacy},
+            {
+                alias["id"]: source_model(alias["id"], dearer),
+                legacy["id"]: source_model(legacy["id"], legacy_dearer),
+            },
+        )
+
+        # The tier keeps the rates that are its own — neither the 99s the
+        # source now writes nor a cache read it names — and its cache write
+        # follows the base, under either field the source writes the tier in.
+        self.assertEqual(
+            refreshed[alias["id"]]["cost"],
+            {
+                "input": 4,
+                "output": 20,
+                "cacheRead": 0.2,
+                "cacheWrite": 0.375,
+                "tiers": [
+                    {
+                        "inputTokensAbove": 200000,
+                        "input": 4,
+                        "output": 18,
+                        "cacheRead": 0.25,
+                        "cacheWrite": 0.375,
+                    }
+                ],
+            },
+        )
+        self.assertEqual(
+            refreshed[legacy["id"]]["cost"]["tiers"],
+            [
+                {
+                    "inputTokensAbove": 200000,
+                    "input": 5,
+                    "output": 15,
+                    "cacheRead": 0.4,
+                    "cacheWrite": 0.375,
+                }
+            ],
+        )
 
     def test_a_free_variant_gets_no_tiers_whatever_the_source_lists(self) -> None:
         sibling = catalog_entry("openai/gpt-5")
