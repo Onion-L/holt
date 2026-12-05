@@ -818,5 +818,7 @@ async fn auth_json_is_written_with_the_default_file_mode() {
         .mode();
     let umask = unsafe { libc::umask(0) };
     unsafe { libc::umask(umask) };
-    assert_eq!(mode & 0o777, 0o666 & !u32::from(umask));
+    // `mode_t` is u16 on macOS and u32 on Linux: compared in u64, the
+    // conversion widens on both and is a same-type one on neither.
+    assert_eq!(u64::from(mode & 0o777), 0o666 & !u64::from(umask));
 }
