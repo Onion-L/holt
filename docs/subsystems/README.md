@@ -23,8 +23,8 @@ Three triggers, in order of frequency:
    contracts appear in the owning page with links that still resolve.
 
 Two implied moments: **diagnosing a report** (the page is how you tell
-which code actually runs — paired with AGENTS.md's "What the engine
-actually serves"), and the reverse of reading — **a change that alters a
+which code actually runs — paired with shell-registry's list of what the
+engine deliberately does not serve), and the reverse of reading — **a change that alters a
 documented contract writes back to the owning page in the same PR**.
 
 The negative space is equally explicit: an internal refactor that

@@ -123,7 +123,7 @@ Update with both `Window` and `Context<T>` access.
 
 ```rust
 my_entity.update_in(cx, |state, window, cx| {
-    state.focused = window.is_window_focused();
+    state.focused = window.is_window_active();
     cx.notify();
 });
 ```
@@ -177,13 +177,15 @@ cx.subscribe(&entity, |this, emitter, event: &SomeEvent, cx| {
 
 **Returns:** `Subscription` - Call `.detach()` to make permanent
 
-### cx.observe_new_entities()
+### cx.observe_new()
 
-Register callback for new entities of a type.
+Register a callback for each new entity of a type. The closure takes three
+arguments — the new entity's state, the window it was created in (`None`
+when there was none), and its context:
 
 ```rust
-cx.observe_new_entities::<MyState>(|entity, cx| {
-    println!("New entity created: {:?}", entity.entity_id());
+cx.observe_new::<MyState>(|state, window, cx| {
+    println!("New entity created: {:?}", cx.entity_id());
 }).detach();
 ```
 

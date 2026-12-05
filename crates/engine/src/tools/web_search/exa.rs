@@ -12,7 +12,7 @@
 //!
 //! The request runs under a 30 s budget covering the whole exchange and
 //! races the Turn's cancellation token. Tests drive the adapter against
-//! the shared loopback server through [`ExaBackend::with_endpoint`].
+//! the shared loopback server through `ExaBackend::with_endpoint` (test-only).
 
 use std::time::Duration;
 

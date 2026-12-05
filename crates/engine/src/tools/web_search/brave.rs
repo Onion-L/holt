@@ -15,7 +15,7 @@
 //! races the Turn's cancellation token; every failure names Brave so the
 //! model can tell backends apart. Tests drive the adapter against the
 //! shared in-process loopback server through the endpoint seam
-//! ([`BraveBackend::with_endpoint`]) — never the real API.
+//! (`BraveBackend::with_endpoint`, test-only) — never the real API.
 
 use std::time::Duration;
 

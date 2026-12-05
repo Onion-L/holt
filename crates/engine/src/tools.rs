@@ -7,7 +7,7 @@
 //! [`web_fetch`], and web search behind the user-configured [`SearchBackend`]
 //! (ADR-web-tools-full-text-ungated-pluggable-search) in [`web_search`] — plus the question card's `ask_user` tool
 //! (ADR-ask-user-is-a-question-card) in [`ask_user`] and the Turn task list's `todo` tool
-//! (issue #47) in [`todo`], main-chat Routine creation in [`schedule_routine`],
+//! (issue #47) in [`todo`](mod@todo), main-chat Routine creation in [`schedule_routine`],
 //! and the model's clock pull channel in [`current_time`].
 
 pub(crate) mod ask_user;
@@ -93,7 +93,7 @@ pub(crate) fn clamp_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
 pub(crate) struct LocalExecutionEnv {
     cwd: String,
     /// The shell resolved once per environment — Git Bash ahead of the
-    /// login-shell floor on Windows (see [`shell_env::agent_shell`]) —
+    /// login-shell floor on Windows (see `shell_env::agent_shell`) —
     /// that every agent command runs under (see [`Shell::exec`]).
     shell: String,
     /// Where each running command's process group is recorded, so launch

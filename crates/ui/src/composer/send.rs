@@ -361,7 +361,7 @@ impl Composer {
     /// Durably enqueue an ordinary message. New chats
     /// thread the picked config in: worktree creation (when the isolated toggle
     /// is on), `Mutate createChat` with the `ChatConfig` + cwd, and the model /
-    /// reasoning / options on the Run request itself (§1.7).
+    /// reasoning / options on the Run request itself.
     fn send(&mut self, mut text: String, cx: &mut Context<Self>) {
         // A bare `/` is the open-all popup, not a message (issue #86):
         // pressing Enter there used to send a literal slash. Nothing has

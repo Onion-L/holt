@@ -127,8 +127,8 @@ pub struct JumpSession(pub usize);
 pub struct OpenContextUsageSection(pub SharedString);
 
 /// (Re-)apply the whole app keymap: clears every binding, restores the composer
-/// map, then binds the customizable shortcuts from `keymap` (feature-inventory
-/// §1.4). Invalid persisted combos fall back to that shortcut's default.
+/// map, then binds the customizable shortcuts from `keymap`. Invalid persisted
+/// combos fall back to that shortcut's default.
 pub fn apply_keymap(cx: &mut App, keymap: &KeymapConfig) {
     let os = cx.platform_info().os;
     let valid_or_default = |combo: &str, fallback: &str| {
@@ -235,7 +235,7 @@ pub fn apply_keymap(cx: &mut App, keymap: &KeymapConfig) {
     cx.bind_keys(jump_bindings.collect::<Vec<_>>());
 }
 
-/// The settings sections (feature-inventory §1.5 routes).
+/// The settings sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
     General,
@@ -490,7 +490,7 @@ pub struct Shell {
     file_seq: u64,
     /// Chat outlet vs settings pages.
     route: Route,
-    /// Route history behind the titlebar back/forward buttons (§ nav history).
+    /// Route history behind the titlebar back/forward buttons.
     nav: NavHistory,
     archived_page: Option<Entity<ArchivedPage>>,
     appearance_page: Option<Entity<AppearancePage>>,
@@ -560,8 +560,8 @@ pub struct Shell {
     /// Kept for the failed-gate "Retry" action.
     boot: EngineBootConfig,
     settings: UiSettings,
-    /// Session-scoped panel open flags (terminal / changes per chat; §1.10-1.11
-    /// parity — heights stay in [`UiSettings`]).
+    /// Session-scoped panel open flags (terminal / changes per chat); heights
+    /// stay in [`UiSettings`].
     panels: SessionPanels,
     /// The panel key of the chat currently shown ("" = new-chat canvas).
     active_chat: String,
@@ -2617,7 +2617,7 @@ impl Render for Shell {
             .unwrap_or_else(|| self.state.read(cx).gate());
 
         // Fullscreen hides the macOS traffic lights — reflow the control
-        // cluster with a 200ms ease-out tween (§1.1). A fullscreen transition
+        // cluster with a 200ms ease-out tween. A fullscreen transition
         // resizes the window, which re-renders us, so polling here is exact.
         let fullscreen = window.is_fullscreen();
         if self.fullscreen != Some(fullscreen) {

@@ -19,8 +19,9 @@ force-push. Never merge unless the user explicitly says to.
 
 If `gh auth status` fails, stop and tell the user to run `gh auth login`.
 
-CI (`.github/workflows/ci.yml`) runs on every branch push and PR, gating on
-`cargo test --workspace` only (macOS; no separate check/clippy job).
+CI (`.github/workflows/ci.yml`) runs on every branch push and PR, on macOS,
+Linux, and Windows: tests and Clippy gate on all three; formatting and
+rustdoc on macOS only.
 
 ## Read (no confirmation)
 
@@ -44,12 +45,12 @@ Pre-flight:
    (allowed and forbidden scope), and Verification (a command per
    criterion). With neither a linked issue nor that body, file the issue
    with the `issue` skill first.
-4. Commit messages follow `type(crate): summary`; scopes in use: `core`,
-   `engine`, `ui` — comma-joined when a change spans several (AGENTS.md).
+4. Commit messages follow `type(crate): summary`; the scope is the crate or
+   area the change sits in, comma-joined when it spans several (AGENTS.md).
 5. If the change touches any documented contract, its owning subsystem page
    (`docs/subsystems/*.md`) must be modified in the same branch.
-6. `cargo check --workspace` and the focused tests pass, or record what was
-   not run.
+6. The checks CI runs (under Checks in `CONTRIBUTING.md`) and the focused
+   tests pass, or record what was not run.
 
 Steps:
 
@@ -88,7 +89,7 @@ Closes #<N> (or Relates to #<N>)
 - <checks skipped, and why>
 
 ## Changelog
-- <"none (internal)" or a one-line candidate for site/changelog.html at release time>
+- <"none (internal)" or a one-line candidate for site/src/pages/changelog.astro at release time>
 ```
 
 ## Checks / merge

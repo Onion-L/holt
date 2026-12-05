@@ -752,7 +752,7 @@ impl Transcript {
     }
 
     /// Settle a provider choice card on one of its options. The engine
-    /// stamps the card and queues "Use provider <id>" as the next message.
+    /// stamps the card and queues `Use provider <id>` as the next message.
     fn settle_choice(
         &mut self,
         row_id: SharedString,

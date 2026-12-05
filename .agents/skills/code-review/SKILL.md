@@ -81,15 +81,21 @@ Focus: **"Doing things right."** Evaluate whether the code meets Holt's rigorous
 architectural invariants, safety constraints, and code standards.
 
 ### 1. Architecture & Hard Boundaries (架构四条硬边界)
-Verify the four non-negotiable boundaries from [ARCHITECTURE.md](../../../ARCHITECTURE.md):
+Verify the four boundaries as [ARCHITECTURE.md](../../../ARCHITECTURE.md)
+states them — that file is their only home, so read its wording rather than
+working from memory of it:
 1. **UI boundary**: UI speaks strictly through `rpc::methods` — never direct calls to engine
    internals, disk, or memory state.
 2. **Core adapter**: `engine` is `core`'s only adapter.
-3. **Git & Filesystem encapsulation**: `git2` lives strictly in `engine::git`; workspace disk
-   I/O lives strictly in `engine::files`.
-4. **Disk write ownership**: All disk writes are engine-owned.
+3. **git2 encapsulation**: `git2` lives strictly in `engine::git`; workspace paths go through
+   `engine::files` (the file sidebar) or `engine::tools` (the agent's mounted tools).
+4. **Disk write ownership**: the engine owns the records it persists; the UI owns only its three
+   local preference files.
 - **Red flag**: UI components importing engine private structs; direct git shelling or raw
-  filesystem writes scattered across random modules.
+  filesystem writes outside the modules a boundary names.
+- What CI already rejects — a `git2` or `holt-core` dependency outside `engine`, a direct
+  `std::fs` write in `crates/ui` — needs no review effort; spend it on what no lint sees:
+  an indirect write through a helper, or a workspace path that bypasses the engine.
 
 ### 2. Concurrency, Async & Locks (异步与并发安全)
 - **Lock discipline**: Are synchronization locks held across an `.await` point? (Instant deadlock
@@ -99,21 +105,24 @@ Verify the four non-negotiable boundaries from [ARCHITECTURE.md](../../../ARCHIT
 - **Red flag**: `block_on` inside async tasks; long-lived `std::sync::MutexGuard` spanning I/O.
 
 ### 3. Error Handling & Robustness (错误处理与健壮性)
-- No `unwrap()` or `expect()` in production paths unless statically proven unreachable (with comment).
+- Flag `unwrap()` / `expect()` only where the operation can fail — user input, I/O, a network
+  reply, externally supplied data — on a production path. One on a value that is statically
+  proven unreachable is fine with a comment saying so.
 - Errors must use typed enums or project errors, preserving cause chains.
 - State mutation must be atomic or transactional: if step 2 fails, does step 1 leave orphan state?
 - **Red flag**: `.ok()` discarding errors silently; panicking in library code.
 
 ### 4. Test Quality & Rigor (测试质量与确定性)
-- Are tests truly deterministic? (Injected clocks, no `sleep(100ms)`, no reliance on host timezone).
+- Are tests truly deterministic? (Injected clocks, no reliance on host timezone, and no fixed
+  sleep standing in for the signal that an async operation has completed.)
 - Do test assertions actually verify behavior, or are they trivial asserts (e.g. `assert!(result.is_ok())`)?
 - Were any existing tests deleted or weakened just to get CI green?
-- **Red flag**: Flaky sleeps; testing mocked mocks instead of real subsystem interactions.
+- **Red flag**: A fixed sleep guessing when an async operation finished; testing mocked mocks instead of real subsystem interactions.
 
 ### 5. Living Subsystem Contracts & Standards (活体文档同步)
 - Per [docs/subsystems/README.md](../../../docs/subsystems/README.md):
   - If runtime behavior, RPC contracts, state transitions, or interfaces changed, is the owning
-    `docs/subsystems/*.md` updated **in the same commit**?
+    `docs/subsystems/*.md` updated **in the same PR**?
   - If a subsystem was deleted, was its page deleted?
   - Did a major architectural decision (rejected alternatives, cross-module impact) get appended
     to [docs/DECISION.md](../../../docs/DECISION.md) as `ADR-<slug>`?
@@ -154,7 +163,7 @@ Every review report must strictly follow this dual-axis structure:
 | **4 Hard Boundaries** | Pass / Fail | <Checked vs ARCHITECTURE.md boundaries> |
 | **Async, Concurrency & Locks** | Pass / Fail | <No locks held across await; cancellation safe> |
 | **Error Handling & Robustness** | Pass / Fail | <No unwrap/panics; clean error propagation> |
-| **Test Quality & Determinism** | Pass / Fail | <Real assertions; no sleeps; deterministic> |
+| **Test Quality & Determinism** | Pass / Fail | <Real assertions; no sleep guessing completion; deterministic> |
 | **Living Docs (subsystems/)** | Pass / Fail / N/A | <Owning docs/subsystems/*.md updated in diff> |
 | **Code Standards & Comments** | Pass / Fail | <Compliant with CODE-STANDARDS.md, no dead links> |
 

@@ -17,6 +17,9 @@ jobs:
     # One job per desktop platform: the engine's Windows/Linux branches
     # (path spellings, noreplace renames, watcher backends) only execute
     # where they are the host, so the macOS run alone cannot catch them.
+    # Tests and Clippy gate on all three. Formatting and rustdoc run on macOS
+    # only — rustdoc resolves a link against the code the host compiles, so
+    # the other platforms' cfg-gated docs are not checked here.
     # fail-fast stays off — a Windows-only failure must not mask the
     # other platforms' results.
     strategy:
@@ -57,8 +60,25 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
 
+      - name: Check formatting
+        if: runner.os == 'macOS'
+        run: cargo fmt --all --check
+
       - name: Run tests
         run: cargo test --workspace
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # Private items are documented too, so the links in their doc comments
+      # are checked as well — most of this codebase is pub(crate). A link
+      # from a public item into a private one is allowed (that is what the
+      # -A lifts); a link that resolves to nothing still fails.
+      - name: Rustdoc
+        if: runner.os == 'macOS'
+        run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings -A rustdoc::private_intra_doc_links --document-private-items
 
       - name: sccache stats
         if: always()

@@ -266,7 +266,7 @@ fn not_found_error(path: &str, edit_index: usize, total_edits: usize) -> String 
 // re-reading the file and guessing. Success-path behavior (which edits apply,
 // resulting content, all other error strings) is unchanged; when no diagnostic
 // fires the error string is byte-identical to TypeScript. Focused tests in
-// `tests/harness_tools.rs` pin both the enriched and the bare messages.
+// `tests/all/harness_tools.rs` pin both the enriched and the bare messages.
 
 /// Upper bound on sliding-window positions scored by the candidate hint; past
 /// this the hint is skipped rather than paying a full extra scan of a huge file.

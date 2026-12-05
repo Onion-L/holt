@@ -1,4 +1,4 @@
-//! Default [`HttpFetch`](super::http::HttpFetch) implementation backed by
+//! Default [`HttpFetch`] implementation backed by
 //! `reqwest`, honoring the environment proxy resolution ported from
 //! `utils/node-http-proxy.ts`.
 

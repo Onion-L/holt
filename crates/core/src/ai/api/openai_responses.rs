@@ -3,7 +3,7 @@
 //! The `openai` SDK client is replaced by a direct
 //! `POST {baseUrl}/responses` through the injectable transport; request
 //! assembly and streaming event handling otherwise mirror the TypeScript
-//! implementation (see [`openai_responses_shared`]).
+//! implementation (see [`openai_responses_shared`](super::openai_responses_shared)).
 
 use std::collections::{BTreeMap, BTreeSet};
 

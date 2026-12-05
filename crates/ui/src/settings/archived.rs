@@ -1,4 +1,4 @@
-//! Settings → Archived (feature-inventory §1.5): archived chats, with
+//! Settings → Archived: archived chats, with
 //! Unarchive (Mutate setChatArchived false).
 
 use gpui::{

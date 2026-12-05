@@ -31,7 +31,7 @@ pub enum ToolDetail {
     },
     /// A thought's markdown, pre-flattened into wrapped STYLED lines — one
     /// fixed-height row each, so the height stays analytic like `Output`
-    /// while inline markers render as real styling ([`thought_lines`]).
+    /// while inline markers render as real styling (`markdown::thought_lines`).
     Thought {
         lines: Vec<Vec<InlineRun>>,
         truncated_by: usize,

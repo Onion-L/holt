@@ -559,7 +559,7 @@ pub(crate) mod tests {
 
     #[test]
     fn every_literal_t_key_exists_in_the_catalog() {
-        // The scan technique of docs/research/gpui-i18n.md §9.6: extract the
+        // Scan technique: extract the
         // literal first argument of every `t!("…")` under src/ (word
         // boundary — `format!(` and `assert!(` also end in `t!(`) and
         // require each to be defined in both languages. No allowlist:
@@ -701,7 +701,7 @@ pub(crate) mod tests {
 
     /// A real view re-renders with the new locale after [`set_language`]'s
     /// `refresh_windows` — the repaint path is where a process-global locale
-    /// silently fails (docs/research/gpui-i18n.md §9.6).
+    /// silently fails.
     #[gpui::test]
     fn switching_language_re_renders_a_live_view(cx: &mut gpui::TestAppContext) {
         let _guard = locale_lock();

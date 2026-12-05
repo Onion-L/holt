@@ -1000,7 +1000,7 @@ impl ChatManagerPage {
             .into_any_element()
     }
 
-    /// One chat row: [checkbox] title + tags | project | time. The checkbox
+    /// One chat row: \[checkbox\] title + tags | project | time. The checkbox
     /// shows on hover and stays out while nothing is selected; the time
     /// swaps for Open / Archive / Delete on hover.
     fn render_row(

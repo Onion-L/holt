@@ -1169,8 +1169,7 @@ impl Shell for NodeExecutionEnv {
     }
 }
 
-/// Shared chunk reader used by both stdio streams (adapter over
-/// [`read_stream_chunks`] with the concrete child stream types).
+/// The chunk reader both stdio streams of a child process share.
 async fn read_stream_chunks_for_shell<R: tokio::io::AsyncRead + Unpin>(
     mut reader: tokio::io::BufReader<R>,
     on_chunk: Option<&super::super::types::ChunkListener>,

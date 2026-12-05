@@ -546,7 +546,7 @@ fn system_prompt_entry(
 }
 
 /// Extract ProjectInstructions entries from the system prompt by looking for
-/// "Project instructions from <path>:" markers. Each extracted instruction is
+/// `Project instructions from <path>:` markers. Each extracted instruction is
 /// returned as a separate entry with ProjectInstructions kind. Trailing skills
 /// and mode sections are not part of the last file's block.
 fn project_instructions_entries(prompt: &str) -> Vec<holt_proto::ChatContextEntry> {

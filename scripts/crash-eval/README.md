@@ -10,8 +10,6 @@ done and what the crash costs, for three arms:
 | `resume` | `holt-runner --resume` on the same data dir: Holt's own crash recovery (ADR `turns-resume-from-an-intent-journal`) |
 | `cold` | orphans reaped, then a fresh run of the same prompt in a new data dir over the same work tree: an agent that remembers nothing |
 
-The design and the survey behind it are in `docs/research/long-horizon-eval.md`.
-
 ## Run
 
 ```bash

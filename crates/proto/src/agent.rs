@@ -867,7 +867,7 @@ impl ToolCall {
 /// a new adapter naming it any of these needs no code change here.
 pub const SUBAGENT_MODEL_KEYS: [&str; 4] = ["model", "modelId", "model_id", "subagent_model"];
 
-/// The spawn-input keys [`sanitize_tool_call`](crate::) must preserve so the
+/// The spawn-input keys `holt_doc`'s `sanitize_tool_call` must preserve so the
 /// chip can name the child's model — and, for a workflow's children, the
 /// `phase` the transcript groups them under. Deliberately tiny: everything
 /// else on a spawn's input (the whole prompt, most of all) stays host-local.

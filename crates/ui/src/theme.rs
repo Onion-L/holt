@@ -28,7 +28,7 @@
 //!
 //! Text tones are chosen so each light token lands within ~0.5 of its dark
 //! counterpart's contrast ratio against its own background — the pairing is
-//! verified in [`tests::text_contrast_is_paired_across_appearances`], not eyeballed.
+//! verified in `tests::text_contrast_is_paired_across_appearances`, not eyeballed.
 //!
 //! Installed as a gpui [`Global`] at boot; read with [`Theme::of`].
 

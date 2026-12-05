@@ -9,7 +9,7 @@
 //! A tier pick on an existing chat goes through `Mutate
 //! setChatPermissionMode` (the WatchChats republish recolors the chip; the
 //! switch takes effect from the next Turn). On the new-chat canvas the pick
-//! stays draft-local ([`DraftConfig::permission_mode`]) and rides the first
+//! stays draft-local ([`DraftConfig::permission_mode`](super::logic::DraftConfig)) and rides the first
 //! send — see `composer/send.rs`.
 
 use std::borrow::Cow;

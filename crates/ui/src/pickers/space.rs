@@ -45,7 +45,7 @@ impl Pickers {
     }
 
     /// Row index of the currently selected space (un-searched open) — within
-    /// the scoped order [`filtered_space_rows`] lists on an empty query.
+    /// the scoped order [`Pickers::filtered_space_rows`] lists on an empty query.
     /// [`NO_ACTIVE_ROW`] when nothing is selected — the Home selection too:
     /// the canvas must not open with row 0 wearing a phantom highlight
     /// (user report).

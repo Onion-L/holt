@@ -71,7 +71,7 @@ pub enum ComposerEvent {
 pub struct Composer {
     state: Entity<AppState>,
     input: Entity<ComposerInput>,
-    /// Composer actions row: repo/branch/provider-model/traits (§1.7).
+    /// Composer actions row: repo/branch/provider-model/traits.
     /// Shared with the shell's new-session canvas, which renders the
     /// project target selector ([`Pickers::render_target_selectors`]).
     pickers: Entity<Pickers>,

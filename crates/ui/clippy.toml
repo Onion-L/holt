@@ -1,0 +1,30 @@
+# `crates/ui` owns exactly three files on disk — its device preferences, each
+# written by a `save` function that carries an explicit `#[allow]` for this
+# lint. Every other write to the user's disk is the engine's job
+# (ARCHITECTURE.md, hard boundary 4).
+#
+# What this catches: a direct call to one of the APIs below anywhere in the
+# crate's non-test code. What it does not catch: a write through a helper
+# function, or an API that is not listed here — `code-review` looks for those.
+#
+# The config reaches every target of this crate. Test code is exempt through
+# `#![cfg_attr(test, allow(clippy::disallowed_methods))]` at the crate root;
+# a new `crates/ui/tests/*.rs` target needs the same `#![allow(...)]` at its
+# own root.
+
+disallowed-methods = [
+  { path = "std::fs::write", reason = "the UI writes only its three preference files; every other disk write is the engine's" },
+  { path = "std::fs::File::create", reason = "the UI writes only its three preference files; every other disk write is the engine's" },
+  { path = "std::fs::File::create_new", reason = "the UI writes only its three preference files; every other disk write is the engine's" },
+  { path = "std::fs::OpenOptions::new", reason = "the UI writes only its three preference files; every other disk write is the engine's" },
+  { path = "std::fs::DirBuilder::new", reason = "the UI writes only its three preference files; every other disk write is the engine's" },
+  { path = "std::fs::create_dir", reason = "the UI writes only its three preference files; every other disk write is the engine's" },
+  { path = "std::fs::create_dir_all", reason = "the UI writes only its three preference files; every other disk write is the engine's" },
+  { path = "std::fs::remove_file", reason = "the UI writes only its three preference files; every other disk write is the engine's" },
+  { path = "std::fs::remove_dir", reason = "the UI writes only its three preference files; every other disk write is the engine's" },
+  { path = "std::fs::remove_dir_all", reason = "the UI writes only its three preference files; every other disk write is the engine's" },
+  { path = "std::fs::rename", reason = "the UI writes only its three preference files; every other disk write is the engine's" },
+  { path = "std::fs::copy", reason = "the UI writes only its three preference files; every other disk write is the engine's" },
+  { path = "std::fs::set_permissions", reason = "the UI writes only its three preference files; every other disk write is the engine's" },
+  { path = "std::fs::hard_link", reason = "the UI writes only its three preference files; every other disk write is the engine's" },
+]

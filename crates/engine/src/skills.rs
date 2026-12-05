@@ -453,7 +453,7 @@ fn expand_home(path: &str) -> String {
 /// `<skill>` block — full content with its relative-path-resolve
 /// declaration — plus any extra instructions verbatim. Still the legacy
 /// pending-item admission shape; inline mentions reuse the block through
-/// [`Self::resolve_prompt_mentions`].
+/// [`Skills::resolve_prompt_mentions`].
 pub(crate) fn invocation_prompt(skill: &Skill, extra_instructions: Option<&str>) -> String {
     format_skill_invocation(skill, extra_instructions)
 }

@@ -10,7 +10,7 @@ use holt_proto::{AgentEvent, SUBAGENT_INPUT_KEEP, ToolCall, ToolDiff, UserInputQ
 use crate::constants::MSG_INLINE_MAX;
 
 /// Char cap for the tool-output SUMMARY persisted into the doc: first
-/// non-empty line, nothing more. The per-part 4KB cap (c951c3e) bounded each
+/// non-empty line, nothing more. The per-part 4KB cap bounded each
 /// part but not the session — chat 1b65e93d measured 917KB (85%) of a 1MB doc
 /// in capped outputs across 426 tool parts. Full outputs
 /// live in the R2 sidecar behind `output_ref`; t3code ships an 84-char

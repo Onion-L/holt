@@ -63,7 +63,7 @@ pub type ReadImageProcessor = Arc<
 /// and `DEFAULT_MAX_BYTES`; upstream keeps customization to extensions that
 /// replace the tool — e.g. earendil-works/pi#7066). Both default to `None`,
 /// which reproduces the TypeScript behavior byte-for-byte, limits and
-/// truncation messages included. Focused tests in `tests/harness_tools.rs`.
+/// truncation messages included. Focused tests in `tests/all/harness_tools.rs`.
 #[derive(Clone, Default)]
 pub struct ReadToolOptions {
     pub auto_resize_images: Option<bool>,

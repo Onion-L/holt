@@ -4,10 +4,9 @@
 //! team's codesign gate untouched; the archive platforms (a Windows exe,
 //! a Linux AppImage) stage the file beside the running one and swap it in
 //! place via [`swap_with_backup`] — restarting onto it is the UI's job.
-//! Layout decisions are pure functions so every platform's rule
-//! unit-tests everywhere (docs/research/windows-compatibility.md §10's
-//! cfg-balanced rule); only the thin `managed_install`/`install`
-//! dispatch touches the OS.
+//! Layout decisions are pure functions, and the `cfg` arms stay balanced, so
+//! every platform's rule unit-tests on every host; only the thin
+//! `managed_install`/`install` dispatch touches the OS.
 
 use std::path::{Path, PathBuf};
 
@@ -64,8 +63,8 @@ pub(crate) fn managed_install() -> Option<InstallTarget> {
 
 // The layout helpers below (and the file swap further down) are each
 // platform's rule in pure form: compiled on every host so their unit
-// tests run everywhere (windows-compatibility.md §10's cfg-balanced
-// rule), but production code only on their own OS — hence the per-target
+// tests run everywhere, but production code only on their own OS — hence the
+// per-target
 // dead-code allowances.
 
 /// `…/Holt.app` when `exe` sits at `Holt.app/Contents/MacOS/…` — the only

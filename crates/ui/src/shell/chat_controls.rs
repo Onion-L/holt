@@ -203,7 +203,7 @@ fn todo_count_label(progress: TodoProgress) -> SharedString {
 
 /// The Changes summary's explicit state. Nothing unknown ever reads as
 /// "clean": no frame, a failed subscription, a non-Git folder, or an
-/// inaccessible directory is a named state of its own (PRD §6.4/§8).
+/// inaccessible directory is a named state of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ChangesSummary {
     /// The chat's space row says the folder is not a repository — nothing
@@ -1031,7 +1031,7 @@ impl Shell {
         section.into_any_element()
     }
 
-    /// The read-only Changes section (PRD §6.4): the selected chat's live
+    /// The read-only Changes section: the selected chat's live
     /// branch and working-tree line totals, read straight off the frames the
     /// summary's own `WatchCheckoutDiffs` subscription folds — the patch
     /// text is never parsed (it runs to megabytes; the counts are fields).
@@ -1191,8 +1191,8 @@ impl Shell {
                 }
                 section = section.child(row);
             }
-            // Every other state is a named status with NO clickable entry
-            // (PRD §6.4): a non-Git folder, an inaccessible one, a pending
+            // Every other state is a named status with NO clickable entry:
+            // a non-Git folder, an inaccessible one, a pending
             // snapshot, and a failed subscription are all distinct from a
             // clean tree.
             ChangesSummary::NotGit | ChangesSummary::Loading | ChangesSummary::Unwatched => {
@@ -1229,13 +1229,13 @@ impl Shell {
     /// click — the same window the transcript row's arm uses.
     const WORKFLOW_STOP_ARM_MS: u64 = 2500;
 
-    /// The Background section (PRD §6.5): the selected chat's processes and
+    /// The Background section: the selected chat's processes and
     /// live workflow runs as one raised two-line block per row, read straight
     /// off the standing `WatchBackgroundProcesses` frames
-    /// [`AppState::background_processes`] folds. That watch is attach-scoped
+    /// [`crate::state::AppState::apply_background_processes`] folds. That watch is attach-scoped
     /// — it runs whether or not this panel is open, so closing the panel
     /// never stops, removes, or hides background work — and this section
-    /// issues no request of its own. No rows, no section at all (PRD §5.2).
+    /// issues no request of its own. No rows, no section at all.
     fn chat_controls_background_section(
         &mut self,
         theme: &Theme,
@@ -3193,7 +3193,7 @@ mod tests {
         );
     }
 
-    // ---- Changes summary (PRD §6.4) ----
+    // ---- Changes summary ----
 
     use futures::StreamExt as _;
     use futures::channel::mpsc;
@@ -4118,7 +4118,7 @@ mod tests {
         pump(visual, &runtime);
         // The opening snapshot is CLEAN (empty patch, no files). The entry
         // must still offer the diff — clean is a real surface, not a
-        // disabled row (TASK-05 §2's clean → open the empty diff leg).
+        // disabled row (a clean entry opens the empty diff).
         engine.push_diff_frame(snapshot_list(vec![with_stats(
             diff_frame(
                 "checkout-1",
@@ -4331,8 +4331,8 @@ mod tests {
         attach_changes_engine(&state, engine.clone(), &runtime, cx);
         let visual = mount(&shell, cx);
         pump(visual, &runtime);
-        // A branch name far past any sane width (task scope §4 / PRD §8: a
-        // long branch name must not break the panel open).
+        // A branch name far past any sane width (a long branch name must not
+        // break the panel open).
         let long_branch = format!("feature/{}", "very-long-segment-".repeat(12));
         engine.push_diff_frame(snapshot_list(vec![diff_frame(
             "checkout-1",
@@ -4929,7 +4929,7 @@ mod tests {
         assert_eq!(draft_after, DRAFT, "the Composer draft is byte-identical");
     }
 
-    // ---- Background section (PRD §6.5) ----
+    // ---- Background section ----
 
     /// One process row of a watch frame, mirroring the engine's wire shape
     /// (`kind: process` carries pid/exit fields).
@@ -5693,7 +5693,7 @@ mod tests {
         assert_eq!(engine.subscribers(), 1, "no resubscription on reopen");
     }
 
-    /// PRD acceptance 13's removal guard, automated. The old Titlebar
+    /// A removal guard, automated. The old Titlebar
     /// Background icon and popup carried no debug selectors, so the
     /// `debug_bounds` checks in
     /// `chat_controls_background_close_panel_keeps_work_watch_and_rows`
@@ -5911,8 +5911,8 @@ mod tests {
         attach_background_engine(&state, engine.clone(), &runtime, cx);
         let visual = mount(&shell, cx);
         pump(visual, &runtime);
-        // A command far past any sane width (task scope §2 / PRD §8: a long
-        // command must not break the panel open).
+        // A command far past any sane width (a long command must not break
+        // the panel open).
         let long_command = format!(
             "{}--flag={}",
             "very-long-command-segment-".repeat(12),

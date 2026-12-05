@@ -44,7 +44,7 @@ pub const CHAT_PANEL_MIN: f32 = 300.0;
 pub const FILE_TREE_MIN: f32 = 180.0;
 pub const FILE_TREE_DEFAULT: f32 = 260.0;
 
-/// Terminal panel height bounds: 160px … 55% of the viewport (§1.10). The
+/// Terminal panel height bounds: 160px … 55% of the viewport. The
 /// viewport-relative cap applies at runtime; the absolute cap here only heals
 /// hand-edited files.
 pub const TERMINAL_MIN_HEIGHT: f32 = 160.0;
@@ -286,11 +286,9 @@ pub struct UiSettings {
     /// device-local choice. The retired `goal_card_collapsed` key stays ignored.
     #[serde(default, rename = "goal_card_expanded")]
     pub state_card_expanded: bool,
-    /// Open session tabs in visual order (drag-reorder edits in place).
-    /// Device-local: a tab is a local viewport onto the synced session list —
-    /// closing one never archives the session. Ids of archived/deleted chats
-    /// are pruned against the doc ([`Shell::sync_open_tabs`]). `None` = file
-    /// written by a pre-tabs build; seeded once from the last space's sessions.
+    /// Legacy: the horizontal session tab strip is gone (`shell/tabs.rs`),
+    /// and nothing reads or writes this key any more. It stays declared so
+    /// an older `ui-settings.json` still deserializes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_tabs: Option<Vec<String>>,
     /// Sidebar session filter: a space id, or `None` for "All spaces".
@@ -318,7 +316,7 @@ pub struct UiSettings {
     /// Device-local external application used to open the current workspace.
     /// macOS-only UI; retained in the shared settings file for persistence.
     pub external_app: String,
-    /// Customizable shortcut combos (feature-inventory §1.4).
+    /// Customizable shortcut combos.
     pub keymap: KeymapConfig,
     /// Light/dark preference. Defaults to following the OS.
     pub appearance: crate::appearance::AppearanceMode,
@@ -413,7 +411,7 @@ impl Default for UiSettings {
 }
 
 // ---------------------------------------------------------------------------
-// Keymap (customizable shortcuts, §1.4)
+// Keymap (customizable shortcuts)
 // ---------------------------------------------------------------------------
 
 /// How many sidebar rows the jump shortcuts reach (t3code's
@@ -561,7 +559,7 @@ pub struct KeymapConfig {
     /// One combo per jump slot, in slot order. A list rather than nine fields:
     /// [`UiSettings::load`] discards the WHOLE file on a parse error, so a
     /// fixed-length array would let one malformed entry reset every unrelated
-    /// setting. [`Self::healed`] restores the length instead.
+    /// setting. [`KeymapConfig::heal_jump_slots`] restores the length instead.
     pub jump_session: Vec<String>,
 }
 
@@ -907,6 +905,7 @@ impl UiSettings {
     }
 
     /// Write atomically (temp file + rename) so a crash mid-write never corrupts.
+    #[allow(clippy::disallowed_methods, reason = "UI-owned preference file")]
     pub fn save(&self, data_dir: &Path) -> io::Result<()> {
         std::fs::create_dir_all(data_dir)?;
         let path = Self::path(data_dir);

@@ -264,6 +264,7 @@ fn load(data_dir: &Path) -> HashMap<String, AgentIdentity> {
     }
 }
 
+#[allow(clippy::disallowed_methods, reason = "UI-owned preference file")]
 fn save(data_dir: &Path, file: &IdentityFile) -> std::io::Result<()> {
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join(FILE_NAME);

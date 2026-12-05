@@ -1490,7 +1490,7 @@ impl EngineService {
     /// current state. Unlike the usage watch, this may refresh the MCP tool
     /// snapshot; opening the report is the user's request for that detail.
     ///
-    /// The target mirrors the frame's occupancy answer ([`watch_snapshot`]):
+    /// The target mirrors the frame's occupancy answer (`usage::watch_snapshot`):
     /// the request the queue runs next — the executing item first, then the
     /// pending head — and the chat's own selection once the queue is empty.
     /// A queued run on another model or folder is therefore what the report

@@ -4,13 +4,18 @@
 //! Design: topology in ARCHITECTURE.md; the animation catalog in [`motion`];
 //! markdown streaming and virtualization in [`markdown`].
 //!
-//! M3a foundation:
-//! - [`theme`] — always-dark monochrome theme (oklch-derived neutrals), a gpui Global;
+//! - [`theme`] — two appearances over one token set, a gpui Global;
 //! - [`motion`] — the holt animation catalog over gpui `Animation` + cubic-bezier;
-//! - [`state`] — `AppState` entity + `EngineHandle` (connect-or-embed engine);
-//! - [`settings`] — persisted pane widths/collapse flags;
-//! - [`shell`] — sidebar + main panel + right-pane scaffold + gate;
+//! - [`state`] — `AppState` entity + [`state::EngineHandle`], the one place the UI
+//!   assembles the in-process engine;
+//! - [`settings`] — the UI's device preferences (`ui-settings.json`);
+//! - [`shell`] — navigation rail, sidebar, main panel, right pane;
 //! - [`loaders`] — holt pulse loader and gradient spinner.
+
+// Disk writes are the engine's (ARCHITECTURE.md, hard boundary 4); the only
+// exceptions are the three UI-owned preference files, each behind an explicit
+// `#[allow]`. `clippy.toml` beside this file lists the APIs; tests are exempt.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 mod app_icon;
 pub mod app_menus;
@@ -240,7 +245,7 @@ fn reopen_main_window(cx: &mut App) {
 /// root view. Called at boot and again from `on_reopen` if the dock icon is
 /// clicked after ⌘W closed the window.
 fn open_main_window(state: gpui::Entity<state::AppState>, boot: EngineBootConfig, cx: &mut App) {
-    // holt window geometry: 1320×880, min 900×600 (feature-inventory §1.1).
+    // holt window geometry: 1320×880, min 900×600.
     let bounds = Bounds::centered(None, size(px(1320.), px(880.)), cx);
     cx.open_window(
         WindowOptions {
@@ -255,9 +260,9 @@ fn open_main_window(state: gpui::Entity<state::AppState>, boot: EngineBootConfig
             // from window kind/level, and `appears_transparent` only affects
             // the titlebar, not the menu bar.
             // macOS: frameless-inset chrome like the original Electron app
-            // (`titleBarStyle: "hiddenInset"`, traffic lights at 14,15 —
-            // feature-inventory §1.1). No title text — the strip is
-            // custom-drawn (zed sets `title: None` the same way). On
+            // (`titleBarStyle: "hiddenInset"`, traffic lights at 14,15).
+            // No title text — the strip is custom-drawn (zed sets `title: None`
+            // the same way). On
             // Linux/Windows `appears_transparent` hides the system titlebar
             // for our custom-drawn chrome; harmless where unsupported.
             titlebar: Some(TitlebarOptions {

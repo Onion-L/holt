@@ -1,6 +1,6 @@
 //! holt-engine — the in-process backend for the desktop shell.
 //!
-//! - [`LocalEngine`] — the [`RpcService`] the UI speaks to over the
+//! - [`LocalEngine`] — the [`holt_rpc::RpcService`] the UI speaks to over the
 //!   in-memory RPC transport: space/chat persistence, watch streams,
 //!   provider discovery and credentials, folder browsing, and a
 //!   single-agent LLM run loop over holt-core. Another backend can replace it

@@ -5,7 +5,7 @@
 use super::*;
 use crate::i18n::t;
 
-/// Sidebar resort glide (feature-inventory §1.6): 260ms
+/// Sidebar resort glide: 260ms
 /// `cubic-bezier(0.22,1,0.36,1)` per-row translate, the View Transitions
 /// equivalent.
 pub const RESORT: MotionSpec = MotionSpec::new(260, motion::EASE_RESORT);
@@ -1427,7 +1427,7 @@ impl Shell {
 
     /// Chat-mode sidebar (spaces overhaul): window-control strip, the Spaces
     /// section (folder rows, add-space), the global Active sessions
-    /// list, the notice strip, and the UserMenu (§1.6).
+    /// list, the notice strip, and the UserMenu.
     /// The global connection line. `None` while healthy (`Connected`) or on
     /// local profiles (`Disabled`) — and the engine's degrade grace means it
     /// only exists during REAL outages, never join/wake blips. No surface,
@@ -1493,7 +1493,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // Keyed rows: (stable key, estimated height, element) — the key + height
-        // list drives the §1.6 resort FLIP diff below (attention-bucket
+        // list drives the resort FLIP diff below (attention-bucket
         // promotions glide; cleared rows just go).
         let keyed: Vec<(String, f32, AnyElement)> = self.render_active_rows(theme, cx);
 
@@ -1536,7 +1536,7 @@ impl Shell {
             Some(y - 1.0)
         });
 
-        // Resort glide (§1.6 View Transitions parity): when the ORDER of a live
+        // Resort glide: when the ORDER of a live
         // list changes (new activity resort, grouping flip), surviving rows
         // glide from their old y to the new one — layout is already at the new
         // position; the offset is a paint-only relative inset animated to 0

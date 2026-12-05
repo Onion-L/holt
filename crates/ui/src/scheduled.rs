@@ -2392,7 +2392,7 @@ fn month_start(date: NaiveDate) -> NaiveDate {
 
 /// A picked day: "Today", "Tomorrow", else "Fri, Oct 9" (the chrono pattern's
 /// month and weekday names stay English — locale-aware date formatting is a
-/// separate concern per docs/research/gpui-i18n.md).
+/// separate concern).
 fn date_label(date: NaiveDate, today: NaiveDate) -> String {
     match (date - today).num_days() {
         0 => t!("routines_scheduled.date.today").into_owned(),
@@ -2462,7 +2462,7 @@ fn checkout_label(checkout: RoutineCheckout) -> Cow<'static, str> {
     }
 }
 
-/// The preview line's "Zone · Next <fires>" sentence.
+/// The preview line's `Zone · Next <fires>` sentence.
 fn preview_next(preview: &SchedulePreview) -> Cow<'static, str> {
     t!(
         "routines_scheduled.form.preview_next",

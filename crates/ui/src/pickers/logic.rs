@@ -1,4 +1,4 @@
-//! Pure picker logic and domain types (feature-inventory §1.7): the draft
+//! Pure picker logic and domain types: the draft
 //! config the pickers accumulate, checkout-plan types, default/traits
 //! resolution, folder-browser navigation, model-list normalization, provider
 //! flattening, and provider brand icons. No GPUI types live here so catalog

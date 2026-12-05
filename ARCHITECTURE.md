@@ -32,8 +32,8 @@ Four fences every change must respect:
 
 1. **UI ↔ backend goes only through `rpc::methods`.** The one exception is bootstrap assembly. Reply shapes are serialized camelCase; the UI parses tolerantly and skips methods that answer `UnknownMethod`.
 2. **`crates/engine` is the only adapter of `crates/core`** — domain concepts never leak into the core.
-3. **git2 access lives only in `engine::git`; the workspace filesystem lives only in `engine::files`** — the UI never touches the user's repository or working files, and neither does the agent outside its mounted tools.
-4. **All disk writes are engine-owned** — atomic where a whole file is replaced, tolerant on read; per-file policies live in the owning subsystem page.
+3. **git2 access lives only in `engine::git`.** The UI never touches the user's repository or working files: every workspace path goes through the engine — the file sidebar's reads and saves through `engine::files`, the agent's mounted file tools through `engine::tools`.
+4. **The engine owns the persisted records it serves; the UI owns its three local preference files** (listed under Data on disk). A whole file is replaced atomically; whether a missing or malformed file loads empty, adopts legacy rows, or fails loudly is a per-file policy that lives in the owning subsystem page.
 
 ## The RPC surface
 
@@ -41,10 +41,10 @@ Method names live in `rpc::methods` (code is the contract). Each family's behavi
 
 | Family | Selected methods | Owning page |
 | --- | --- | --- |
-| Identity, entity watches, mutations, self-update | `EngineInfo`, `WatchChats`/`Spaces`/`Sessions`, `Mutate` ops, `UpdateStatus` | [shell-registry](docs/subsystems/shell-registry.md) |
-| The run: queue, message edits, terminal events, retries | `QueueCommand`, `EditLastMessage`, `RewindToMessage`/`ConfirmRewind`, `WatchMessageQueue`, `WatchTurnTerminalEvents`, `WatchTurnRetry`, `RetryTurnNow` | [conversation-policy](docs/subsystems/conversation-policy.md), [run-loop](docs/subsystems/run-loop.md) |
+| Identity, entity watches, mutations, self-update | `EngineInfo`, `WatchChats`, `WatchSpaces`, `WatchSessions`, `Mutate createChat` (and the other registry ops), `UpdateStatus` | [shell-registry](docs/subsystems/shell-registry.md) |
+| The run: queue, message edits, terminal events, retries | `QueueCommand`, `EditLastMessage`, `RewindToMessage`, `ConfirmRewind`, `WatchMessageQueue`, `WatchTurnTerminalEvents`, `WatchTurnRetry`, `RetryTurnNow` | [conversation-policy](docs/subsystems/conversation-policy.md), [run-loop](docs/subsystems/run-loop.md) |
 | Provider configuration and catalog writes | `ListProviders`, `SaveProviderKey`, `SaveModelRecord`, `ProbeProvider` | [provider-transport](docs/subsystems/provider-transport.md) |
-| Permission modes, approvals, questions | `setChatPermissionMode`, `ResolveApproval`, `SettleQuestion` | [permission-gate](docs/subsystems/permission-gate.md), [conversation-policy](docs/subsystems/conversation-policy.md) |
+| Permission modes, approvals, questions | `Mutate setChatPermissionMode`, `ResolveApproval`, `SettleQuestion` | [permission-gate](docs/subsystems/permission-gate.md), [conversation-policy](docs/subsystems/conversation-policy.md) |
 | Plan and Provider modes, proposals, key requests | `EnterPlanMode`, `ApplyModelProposal`, `SettleProviderKeyRequest` | [modes](docs/subsystems/modes.md) |
 | Goals and routines | `CreateGoal`, `SetGoalPaused`, `ClearGoal`, `ListRoutines`, `RunRoutineNow` | [goals-routines](docs/subsystems/goals-routines.md) |
 | Catalog: models, commands, skills | `ListModels`, `ListCommands`, `ListSkills` | [prompts-skills](docs/subsystems/prompts-skills.md), [provider-transport](docs/subsystems/provider-transport.md) |
@@ -58,15 +58,15 @@ Method names live in `rpc::methods` (code is the contract). Each family's behavi
 | Tools and integrations settings | `GetMcpSettings`, `GetWebSearchSettings` | [toolset-mechanics](docs/subsystems/toolset-mechanics.md) |
 | Title and goal settings | `GetTitleSettings`, `GetGoalSettings` | [conversation-policy](docs/subsystems/conversation-policy.md), [goals-routines](docs/subsystems/goals-routines.md) |
 
-Deliberately unserved (the UI renders them; the engine answers `UnknownMethod` by design): the collaboration and account surface — sign-in, orgs, repos, clone, uploads, sync — and worktree lifecycle beyond creation-on-demand. See shell-registry.
+Deliberately unserved (the engine answers `UnknownMethod` by design): the collaboration and account surface — sign-in, orgs, repos, clone, uploads, the local→synced profile import, delivery retry (`RetryDelivery`) — the worktree RPCs (`CreateWorktree`, `DeleteWorktree`; a session gets its worktree only through creation-on-demand at admission), and the headless-only `StopEngine`. No UI code calls any of them except `RetryDelivery`; the exact list is pinned by `crates/engine/tests/all/repo_contracts.rs`. See shell-registry for the fence.
 
 ## Boot path
 
-`main` → `holt_ui::run_app` → `AppState::bootstrap` → `EngineHandle::bootstrap` assembles the engine (device id and instance lock under `~/.holt`; `HOLT_DATA_DIR` overrides) and connects a memory `RpcClient`. The boot gate resolves immediately — local scope, ready connection, no sign-in wall. Per-feature startup policy (which files fail loudly, which adopt legacy rows, which reconcile) lives in the owning pages.
+`main` → `holt_ui::run_app` → `AppState::bootstrap` → `EngineHandle::bootstrap` assembles the engine (device id and instance lock under the data dir — `~/.holt` for a release build, `~/.holt-dev` for a debug build; `HOLT_DATA_DIR` overrides) and connects a memory `RpcClient`. The boot gate resolves immediately — local scope, ready connection, no sign-in wall. Per-feature startup policy (which files fail loudly, which adopt legacy rows, which reconcile) lives in the owning pages.
 
 ## Data on disk
 
-Plain JSON/JSONL under the data dir; each record written by the engine, atomically (tmp + rename) where a whole file is replaced, and read tolerantly rather than fatally. Read and write policies per file live in the owning page:
+Plain JSON/JSONL under the data dir. The records below are engine-owned and written by the engine, atomically (tmp + rename) where a whole file is replaced; whether a missing or malformed file loads empty, adopts legacy rows, or fails loudly is a per-file policy that lives in the owning page:
 
 - `chats.json`, `spaces.json` — shell-registry
 - `transcripts/<chatId>.jsonl` (+ legacy snapshots), `history/<chatId>.jsonl`, `usage/<chatId>.jsonl`, `usage/archive.jsonl` — persistence
@@ -78,6 +78,7 @@ Plain JSON/JSONL under the data dir; each record written by the engine, atomical
 - `images/` — workspace-files
 - `mcp.json`, `web-search.json`, `search-backends.json` (user-written), `title-settings.json`, `goal-settings.json`, `permission-mode-default.json`, `routines.json` — their owning pages
 - `device-id` (plain text), `engine.lock`, `logs/` — shell-registry
+- `ui-settings.json`, `composer-defaults.json`, `agent-identities.json` — the UI's own device preferences, not engine records: written by the UI with the same tmp + rename discipline, and described where they live — [`settings.rs`](crates/ui/src/settings.rs), [`settings/composer.rs`](crates/ui/src/settings/composer.rs), [`agent_avatar.rs`](crates/ui/src/transcript/agent_avatar.rs) (the avatar half in [subagents](docs/subsystems/subagents.md))
 
 ## Provenance
 

@@ -15,7 +15,7 @@
 //!   updatedAt}
 //! - `meta`: LoroMap {schemaVersion} — in-band detection for future destructive changes
 //!
-//! Writer discipline (ARCHITECTURE §2.2): each device writes its own device row, its
+//! Writer discipline: each device writes its own device row, its
 //! own session rows, and rows for chats it hosts; title/archived renames are LWW map
 //! sets from any device — matching holt's Mutate surface. Presence rides the room's
 //! `EphemeralStore` under keys `presence/{deviceId}` (an online timestamp), replacing

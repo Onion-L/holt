@@ -63,6 +63,7 @@ impl ComposerDefaults {
     }
 
     /// Write atomically (temp file + rename) so a crash mid-write never corrupts.
+    #[allow(clippy::disallowed_methods, reason = "UI-owned preference file")]
     pub fn save(&self, data_dir: &Path) -> io::Result<()> {
         std::fs::create_dir_all(data_dir)?;
         let path = Self::path(data_dir);

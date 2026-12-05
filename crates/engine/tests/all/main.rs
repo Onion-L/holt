@@ -43,6 +43,7 @@ mod provider_mode_rpc;
 mod provider_store_rpc;
 mod queue_commands_rpc;
 mod read_chat_rpc;
+mod repo_contracts;
 mod resume_rpc;
 mod routines_rpc;
 mod schedule_routine_rpc;

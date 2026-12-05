@@ -348,7 +348,7 @@ pub fn store_error(path: &str, cause: impl Into<gpui::SharedString>) {
 }
 
 /// Release gpui's decoded sprite tiles for evicted thumbnails (see
-/// [`drop_image`]). Cheap when nothing was evicted.
+/// [`App::drop_image`]). Cheap when nothing was evicted.
 pub fn flush_evicted(mut window: Option<&mut gpui::Window>, cx: &mut App) {
     let evicted = std::mem::take(&mut cache().lock().expect("lock poisoned").pending_free);
     for image in evicted {

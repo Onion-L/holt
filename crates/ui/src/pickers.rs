@@ -1,4 +1,4 @@
-//! Composer pickers (feature-inventory §1.7): RepoPicker (recents + search +
+//! Composer pickers: RepoPicker (recents + search +
 //! in-app folder browser + clone/create), BranchPicker (search + create row +
 //! immediate safe switches of the target working directory — live in
 //! sessions too, ADR-branch-is-live-working-tree-state), ProviderModelPicker (provider rail + model list,
@@ -412,7 +412,7 @@ impl Pickers {
         self.sticky_mode
     }
 
-    /// Provider is locked once the chat exists (feature-inventory §1.7).
+    /// Provider is locked once the chat exists.
     fn provider_locked(&self, _cx: &App) -> bool {
         false
     }

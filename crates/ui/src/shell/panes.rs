@@ -160,7 +160,7 @@ impl Shell {
         }
     }
 
-    /// Cmd/Ctrl+J and the header button (feature-inventory §1.10). Height
+    /// Cmd/Ctrl+J and the header button. Height
     /// animates 200 ms; closing detaches (PTYs stay alive), opening restores.
     /// The flag is per chat (holt `sessionPanels`).
     pub(super) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {

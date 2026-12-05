@@ -3,7 +3,8 @@
 //! The set mirrors the original holt's icon usage exactly:
 //! - Most glyphs come from the **Solar Icons** set (Linear weight) by 480 Design,
 //!   the same set the Electron app used via `@solar-icons/react`. Solar Icons is
-//!   licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/);
+//!   licensed under CC BY 4.0
+//!   (<https://creativecommons.org/licenses/by/4.0/>);
 //!   attribution: "Solar Icons by 480 Design".
 //! - The terminal tab glyphs (`terminal`, `plus`, `close`) and the stop square
 //!   are ports of the hand-drawn inline SVGs in holt's `terminal-panel.tsx` /

@@ -17,7 +17,7 @@
 //! races the Turn's cancellation token; every failure names Bocha so the
 //! model can tell backends apart. Tests drive the adapter against the
 //! shared in-process loopback server through the endpoint seam
-//! ([`BochaBackend::with_endpoint`]) — never the real API.
+//! (`BochaBackend::with_endpoint`, test-only) — never the real API.
 
 use std::time::Duration;
 

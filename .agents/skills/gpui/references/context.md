@@ -57,7 +57,7 @@ fn main() {
 impl Render for MyView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Window operations
-        let is_focused = window.is_window_focused();
+        let is_active = window.is_window_active();
         let bounds = window.bounds();
 
         div().child("Content")
@@ -120,7 +120,7 @@ cx.subscribe(&entity, |this, source, event, cx| {
 
 ```rust
 // Window state
-let focused = window.is_window_focused();
+let active = window.is_window_active();
 let bounds = window.bounds();
 let scale = window.scale_factor();
 

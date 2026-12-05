@@ -1186,7 +1186,7 @@ fn auto_flip_armed(pinned: Option<bool>, last_auto: Option<bool>, auto_now: bool
 /// Per-frame cost while an assistant message streams below: shaping hits
 /// gpui's line-layout cache (identical text + runs ⇒ reuse) and the underlay
 /// repaints O(chips) quads — no layout work, no re-projection (spans were
-/// computed once in [`rows_for_entry`]).
+/// computed once in `model::rows_for_entry`).
 /// A leading skill chip inside the bubble text: `range` covers the label
 /// (always at offset 0), `open_url` is the click-through to its source file.
 struct SkillChipRun {

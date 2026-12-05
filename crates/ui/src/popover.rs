@@ -1,6 +1,6 @@
 //! Popover / menu primitives: an anchored floating layer with the `menu-in`
 //! animation, outside-click dismissal, and pure keyboard-navigation + search
-//! reducers shared by every picker and menu (feature-inventory §1.12 popovers).
+//! reducers shared by every picker and menu.
 //!
 //! gpui pattern (examples/popover.rs at the pinned rev): the trigger element
 //! conditionally children a `deferred(anchored().child(content))` — deferred
@@ -169,7 +169,7 @@ impl<T> Popup<T> {
     }
 
     /// Drop the state if the exit phase has run its course. A popup reopened
-    /// (or re-closed) since the matching [`begin_close`] is left alone — the
+    /// (or re-closed) since the matching [`Popup::begin_close`] is left alone — the
     /// newer phase's own reap handles it.
     pub fn finish_close(&mut self) {
         if let Some((_, Some(since))) = &self.inner
@@ -660,7 +660,7 @@ pub fn menu_at(
 /// scope. Mirrors [`Theme::scrim`], which is pinned at `X = 0.6` dark /
 /// `0.32` light; other dark-mode alphas scale the light side by the same
 /// ratio so the *dark* result is always exactly `alpha_dark` (never routed
-/// through [`Hsla::opacity`], whose `0..=1` clamp would clip a
+/// through [`gpui::Hsla::opacity`], whose `0..=1` clamp would clip a
 /// larger-than-0.6 alpha before it could scale the light side).
 pub(crate) fn scrim_alpha(alpha_dark: f32) -> gpui::Hsla {
     crate::theme::scrim(alpha_dark)
@@ -817,7 +817,7 @@ pub fn menu_separator() -> gpui::Div {
 /// The recessed band tone for a palette/picker header or footer strip — a
 /// translucent black so the glass still reads through (the add-space palette
 /// converged on this; measured subtler tones vanish against the dim scrim).
-/// Free function (like [`ink`]/[`hairline`]/[`wash`]), mirroring
+/// Free function (like [`ink`]/[`hairline`]/[`wash`](crate::chat_backdrop::wash)), mirroring
 /// [`Theme::band`], for the several callers with no `Theme`/`cx` in scope
 /// (some outside this crate's `ui` module tree — threading a `&Theme` param
 /// would ripple past this task's file scope).

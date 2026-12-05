@@ -984,7 +984,7 @@ fn delta_path(delta: git2::DiffDelta) -> Option<String> {
 }
 
 /// The refusal the UI's switch dialog parses (ADR-branch-is-live-working-tree-state — inform-only, never
-/// a force/stash escape hatch): the shared [`SWITCH_REFUSAL_MARKER`] line,
+/// a force/stash escape hatch): the shared [`holt_proto::SWITCH_REFUSAL_MARKER`] line,
 /// then one blocking path per line.
 pub(crate) fn switch_refusal_message(files: &[String]) -> String {
     let mut message = String::from(holt_proto::SWITCH_REFUSAL_MARKER);
@@ -1637,7 +1637,7 @@ struct PatchSection {
 }
 
 /// Split a unified patch into per-file sections. The path comes from the
-/// "+++ b/<path>" line (or "--- a/<path>" for deletions); exotic
+/// `+++ b/<path>` line (or `--- a/<path>` for deletions); exotic
 /// space-bearing paths are not handled — the engine produces these patches
 /// itself from ordinary agent file writes.
 fn split_sections(patch: &str) -> Vec<PatchSection> {

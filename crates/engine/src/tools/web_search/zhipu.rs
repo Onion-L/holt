@@ -12,7 +12,8 @@
 //! The request runs under a 30 s timeout and races the Turn's
 //! cancellation token; every failure names Zhipu so the model can tell
 //! backends apart. Tests drive the adapter against the shared in-process
-//! loopback server through the endpoint seam ([`ZhipuBackend::with_endpoint`])
+//! loopback server through the endpoint seam (`ZhipuBackend::with_endpoint`,
+//! test-only)
 //! — never the real API.
 
 use std::time::Duration;

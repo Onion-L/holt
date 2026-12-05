@@ -178,17 +178,27 @@ impl Modal {
 
 ### 3. Conditional Focus
 
+There is no `on_mount` on an element in this gpui version. Focus on a
+condition the way `crates/ui/src/shell/file_lookup.rs` does: keep a
+`focus_pending: bool` on the view, set it where the condition turns true,
+and spend it once in `render`:
+
 ```rust
 impl Searchable {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn open_search(&mut self, cx: &mut Context<Self>) {
+        self.search_active = true;
+        self.focus_pending = true;
+        cx.notify();
+    }
+
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.search_active && std::mem::take(&mut self.focus_pending) {
+            window.focus(&self.focus_handle, cx);
+        }
+
         div()
             .track_focus(&self.focus_handle)
-            .when(self.search_active, |el| {
-                el.on_mount(cx.listener(|this, _, cx| {
-                    this.focus_handle.focus(cx);
-                }))
-            })
-            .child(self.search_input())
+            .when(self.search_active, |el| el.child(self.search_input()))
     }
 }
 ```

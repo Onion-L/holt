@@ -6,7 +6,7 @@ use super::*;
 use crate::i18n::t;
 
 // ---------------------------------------------------------------------------
-// Traffic-light-aware titlebar layout (feature-inventory §1.1)
+// Traffic-light-aware titlebar layout
 // ---------------------------------------------------------------------------
 
 /// Where the top-left window-control cluster starts, in px from the window's
@@ -36,7 +36,7 @@ pub const TITLEBAR_IDENTITY_GAP: f32 = Theme::SPACE_MD;
 pub const TITLEBAR_ACTION_EDGE_INSET: f32 = 6.0;
 /// Cluster geometry through the new-session `+`'s own 24px button: sidebar
 /// toggle (24), group gap, history pair (24+2+24), group gap, `+` (24).
-/// [`collapsed_content_start`] parks on the group gap past it.
+/// [`Shell::collapsed_content_start`] parks on the group gap past it.
 const TITLEBAR_CLUSTER_PREFIX: f32 =
     24.0 + TITLEBAR_GROUP_GAP + (24.0 * 2.0 + TITLEBAR_CONTROL_GAP) + TITLEBAR_GROUP_GAP + 24.0;
 
@@ -49,7 +49,7 @@ pub const CLUSTER_BUTTONS_WIDTH: f32 = 24.0 * 3.0 + TITLEBAR_GROUP_GAP + TITLEBA
 /// 24px button behind an 8px group gap.
 pub const TITLEBAR_ACTION_SLOT_WIDTH: f32 = 24.0 + TITLEBAR_GROUP_GAP;
 /// Horizontal inset owned by the titlebar control row itself. Keep this value
-/// paired with [`Self::titlebar_spacer`]: using a different number for the
+/// paired with [`Shell::titlebar_spacer`]: using a different number for the
 /// spacer shifts every control while leaving the declared cluster geometry
 /// unchanged.
 const TITLEBAR_CLUSTER_PAD: f32 = 10.0;

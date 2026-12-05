@@ -20,7 +20,7 @@ const THOUGHT_WRAP_COLS: usize = 96;
 /// inline markers render as real styling (bold/italic/code/links) instead of
 /// literal `**` glyphs; blocks flatten structurally (headings bold, list
 /// bullets, quote bars, verbatim code lines). Every line is one fixed-height
-/// row, so the detail height stays analytic (lines × [`OUTPUT_LINE_HEIGHT`])
+/// row, so the detail height stays analytic (lines × [`OUTPUT_LINE_HEIGHT`](super::OUTPUT_LINE_HEIGHT))
 /// and the group's fold tween keeps working without measurement.
 pub(super) fn thought_lines(tree: &BlockTree) -> Vec<Vec<InlineRun>> {
     let mut out: Vec<Vec<InlineRun>> = Vec::new();

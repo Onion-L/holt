@@ -17,7 +17,7 @@ use crate::theme::Theme;
 /// exactly as before) while the pill clips toward the live target. The pill's
 /// bottom edge is stationary on screen, so the controls stay pinned to it
 /// (constant screen-y; see the anchoring helpers below) and only the text
-/// glides with the sweeping top edge. [`composer_flip`]'s hysteresis already
+/// glides with the sweeping top edge. [`composer_flip`](super::layout::composer_flip)'s hysteresis already
 /// guarantees no oscillation at the boundary, and [`flip_morph_step`] never
 /// restarts a morph while the committed mode holds. Reduced motion snaps: no
 /// morph is ever created.

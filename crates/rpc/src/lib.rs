@@ -31,11 +31,24 @@ pub use client::{RpcClient, RpcSubscription};
 pub use server::serve_connection;
 
 /// RPC method names — single source of truth for both ends.
-/// Each family's behavior lives in its owning subsystem page (docs/subsystems/).
+/// Each method's behavior is described in its owning subsystem page
+/// (docs/subsystems/) or in the doc comment on its constant; a page entry is
+/// what makes a method findable, the comment is where params and replies are
+/// spelled out.
 pub mod methods {
+    /// The provider catalog the Settings page renders: one
+    /// `holt_proto::Provider` row per provider or organization with its
+    /// variants, and each variant's configured state, base URL, and API
+    /// dialect. No params. The rows carry no models — that is `ListModels`.
     pub const LIST_PROVIDERS: &str = "ListProviders";
+    /// Store a provider's API key: params `{providerId, key}`; replies `{}`,
+    /// `BadParams` for an unknown or unsupported provider, or `Failed` when
+    /// the store cannot write.
     pub const SAVE_PROVIDER_KEY: &str = "SaveProviderKey";
+    /// The raw stored key behind a mask's reveal button: params
+    /// `{providerId}` → `{key}`, `null` when none is stored.
     pub const REVEAL_PROVIDER_KEY: &str = "RevealProviderKey";
+    /// Forget a provider's stored key: params `{providerId}` → `{}`.
     pub const REMOVE_PROVIDER_KEY: &str = "RemoveProviderKey";
     /// One `GET {baseUrl}/models` against the provider's own endpoint:
     /// params `{providerId}`; the stored key rides the dialect's auth
@@ -143,6 +156,12 @@ pub mod methods {
     /// An empty model id disables automatic titles.
     pub const GET_TITLE_SETTINGS: &str = "GetTitleSettings";
     pub const SAVE_TITLE_SETTINGS: &str = "SaveTitleSettings";
+    /// The goal-verifier settings (ADR-goal-mode-verified-loop-at-turn-settle):
+    /// the optional separate judge model plus the same missing-credentials
+    /// warning shape the title settings carry — a warning never blocks the
+    /// loop, the verifier falls back to the chat's own model. Get takes no
+    /// params; save params are `holt_proto::GoalSettings` (an empty model id
+    /// means the default); both reply `holt_proto::GoalSettingsState`.
     pub const GET_GOAL_SETTINGS: &str = "GetGoalSettings";
     pub const SAVE_GOAL_SETTINGS: &str = "SaveGoalSettings";
     /// Engine-owned web-search settings (ADR-web-tools-full-text-ungated-pluggable-search): the configured search
@@ -170,13 +189,28 @@ pub mod methods {
     pub const GET_MCP_SETTINGS: &str = "GetMcpSettings";
     pub const SAVE_MCP_SERVER: &str = "SaveMcpServer";
     pub const REMOVE_MCP_SERVER: &str = "RemoveMcpServer";
+    /// Probe one MCP server definition: params `{name}` → its status, tool
+    /// count and names, or the failure reason — read without disturbing the
+    /// live connections.
     pub const TEST_MCP_SERVER: &str = "TestMcpServer";
+    /// The composer's slash menu — the commands this backend intercepts
+    /// itself (`compact`, `init`, `plan`, `provider`, `goal`, `workflow`), each
+    /// `{name, description, inputHint?}`. No params.
     pub const LIST_COMMANDS: &str = "ListCommands";
     /// The skills catalog (ADR-skills-referenced-in-place-from-standard-roots): one fresh scan of the chat's three
     /// skill roots. Params `{cwd?}` — the project root derives from it;
     /// reply `SkillListing` (invocable entries with source root, shadowed
     /// entries, load diagnostics).
     pub const LIST_SKILLS: &str = "ListSkills";
+    /// Queue one session command for a chat: params `{chatId, command}`,
+    /// where `command` is a `holt_doc::commands::SessionCommandPayload`.
+    /// Served: `run` (a prompt send), `steer`, `compact`, `interrupt` —
+    /// `{}` once the command is accepted; the queue's state arrives on
+    /// `WatchMessageQueue`. Two payloads deserialize but answer `Failed`:
+    /// `respondInput` (input responses are not available yet) and
+    /// `invokeSkill` (retired by ADR-skill-invocation-is-an-inline-mention —
+    /// skills ride ordinary messages as inline `$` mentions; the shape stays
+    /// for old command ledgers).
     pub const QUEUE_COMMAND: &str = "QueueCommand";
     /// Per-chat `holt_proto::MessageQueue` snapshots. Params `{chatId}`.
     pub const WATCH_MESSAGE_QUEUE: &str = "WatchMessageQueue";
@@ -332,6 +366,14 @@ pub mod methods {
     /// fresh chat2 socket, host nudge, drain pass, and a new delivery escort
     /// per pending command. Params `{chatId}`.
     pub const RETRY_DELIVERY: &str = "RetryDelivery";
+    /// A chat's transcript stream: params `{chatId}` (a `--sub--` id selects
+    /// a subagent's doc). The first frame is a full reset of the persisted
+    /// message parts — the fallback too, when a delta would approach the
+    /// transcript's size. Every later frame is a delta that may carry
+    /// several changes at once: entry upserts (inserted or replaced, each
+    /// anchored after a prior one), text-tail appends, and removals, plus
+    /// the transcript length to expect once it is applied — a consumer that
+    /// lands elsewhere resubscribes.
     pub const WATCH_DOC_MESSAGES: &str = "WatchDocMessages";
     /// Nudge every open subscription to verify liveness NOW (window focus,
     /// app foregrounded). No params; cheap to spam.
@@ -369,7 +411,7 @@ pub mod methods {
     /// Fire a Routine once, off schedule. Params `{routineId}` → `{chatId}`,
     /// or `{}` when a run is still live and the fire was skipped.
     pub const RUN_ROUTINE_NOW: &str = "RunRoutineNow";
-    /// Entity mutations against the workspace doc (feature-inventory §2 DataRpc).
+    /// Entity mutations against the workspace doc.
     /// Params are tagged `{op: createChat|createSpace|renameSpace|deleteSpace|
     /// renameChat|setChatArchived|setChatPinned|deleteChat|renameDevice|markChatSeen|
     /// setChatConfig|setChatPermissionMode, …}`. `setChatPermissionMode`
@@ -386,6 +428,8 @@ pub mod methods {
     /// Headed IPC owners do not implement this method: closing another app's
     /// engine behind its windows would leave that process unusable.
     pub const STOP_ENGINE: &str = "StopEngine";
+    /// The auth-state watch: one `SignedOut` frame, then open and silent —
+    /// the local engine has no account. No params.
     pub const AUTH_STATUS: &str = "AuthStatus";
     // AuthRpc mutations.
     pub const SIGN_IN: &str = "SignIn";
@@ -523,7 +567,9 @@ pub mod methods {
     /// Checkout-diff stream for the target device's chats (DataRpc,
     /// relay-forwardable — diffs are produced where the checkout lives).
     pub const WATCH_CHECKOUT_DIFFS: &str = "WatchCheckoutDiffs";
-    /// Current pull request for one checkout, resolved on the checkout's host device.
+    /// Current pull request for one checkout, resolved on the checkout's host
+    /// device. The local engine has no data for it: the stream opens and
+    /// never emits.
     pub const WATCH_CHECKOUT_CHANGE_REQUEST: &str = "WatchCheckoutChangeRequest";
     pub const GET_CHECKOUT_DIFF: &str = "GetCheckoutDiff";
     pub const GET_CHECKOUT_FILE_DIFF_TEXT: &str = "GetCheckoutFileDiffText";
@@ -715,7 +761,7 @@ pub fn parse_params<T: serde::de::DeserializeOwned>(
 
 /// Spawn an in-memory server for `service` and return a connected client.
 /// Same envelopes, same dispatch loop as the WebSocket path — the in-process UI
-/// transport (ARCHITECTURE §1 "zero serialization shortcuts").
+/// transport.
 pub fn memory_client(service: Arc<dyn RpcService>) -> RpcClient {
     let (client_out, server_in) = tokio::sync::mpsc::channel::<String>(256);
     let (server_out, client_in) = tokio::sync::mpsc::channel::<String>(256);
