@@ -380,7 +380,38 @@ const SIDEBAR_DISCLOSURE_SECTION_HEIGHT: f32 =
 pub(super) const SIDEBAR_DISCLOSURE_TWEEN_GRACE: std::time::Duration =
     std::time::Duration::from_millis(120);
 
-/// A group's disclosure header: optional leading glyph, name, and count.
+fn sidebar_disclosure_chevron(
+    theme: &Theme,
+    collapsed: bool,
+    disclosure_motion: Option<SidebarDisclosureMotion>,
+    motion_key: &str,
+) -> AnyElement {
+    let chevron = div().flex_none().size(px(12.0)).child(
+        icon(if collapsed {
+            icons::ALT_ARROW_RIGHT
+        } else {
+            icons::ALT_ARROW_DOWN
+        })
+        .size(px(12.0))
+        .text_color(theme.text_muted.opacity(0.65)),
+    );
+    if let Some(tween) = disclosure_motion {
+        chevron
+            .with_animation(
+                SharedString::from(format!(
+                    "sidebar-disclosure-chevron-{motion_key}-{}",
+                    tween.epoch
+                )),
+                motion::CHEVRON.animation(),
+                |el, t| el.opacity(0.35 + 0.65 * t),
+            )
+            .into_any_element()
+    } else {
+        chevron.into_any_element()
+    }
+}
+
+/// A group's disclosure header: optional leading glyph, name, chevron, and count.
 /// Project groups swap the count for a new-session plus on hover. `group_key`
 /// scopes that swap so only this header reacts; the header carries the row's
 /// quiet hover wash.
@@ -391,6 +422,7 @@ fn sidebar_disclosure_header(
     leading: Option<AnyElement>,
     group_key: SharedString,
     plus: Option<AnyElement>,
+    chevron: AnyElement,
 ) -> gpui::Div {
     let wash = crate::theme::ink(0.04);
     let hover_key = group_key.clone();
@@ -415,6 +447,7 @@ fn sidebar_disclosure_header(
                 .text_color(theme.text_muted)
                 .child(label),
         )
+        .child(chevron)
         .child(
             div()
                 .relative()
@@ -639,29 +672,45 @@ impl Shell {
         content: AnyElement,
     ) -> AnyElement {
         let target = if open { full_height } else { 0.0 };
-        let frame = div().w_full().flex_none().overflow_hidden().child(content);
+        let selector_key = key.to_owned();
+        let frame = div()
+            .debug_selector(move || format!("sidebar-disclosure-body-{selector_key}"))
+            .w_full()
+            .flex_none()
+            .overflow_hidden();
         let Some(tween) = self
             .sidebar_disclosure_motion
             .get(key)
             .copied()
             .filter(|motion| motion.animating())
         else {
-            return frame.h(px(target)).into_any_element();
+            return frame.h(px(target)).child(content).into_any_element();
         };
         let denominator = full_height.max(1.0);
+        // Keep the clip anchored while its contents fade and drift inside it,
+        // so the paint offset never compounds the height layout's movement.
+        let content = div()
+            .w_full()
+            .with_animation(
+                SharedString::from(format!("sidebar-disclosure-content-{key}-{}", tween.epoch)),
+                motion::COLLAPSE.animation(),
+                move |el, t| {
+                    let height = motion::lerp(tween.from, tween.to, t);
+                    let reveal = (height / denominator).clamp(0.0, 1.0);
+                    el.opacity(reveal).relative().top(px(-4.0 * (1.0 - reveal)))
+                },
+            )
+            .child(content);
         frame
             .with_animation(
                 SharedString::from(format!("sidebar-disclosure-{key}-{}", tween.epoch)),
                 motion::COLLAPSE.animation(),
                 move |el, t| {
                     let height = motion::lerp(tween.from, tween.to, t);
-                    let reveal = (height / denominator).clamp(0.0, 1.0);
                     el.h(px(height))
-                        .opacity(0.35 + 0.65 * reveal)
-                        .relative()
-                        .top(px(-3.0 * (1.0 - reveal)))
                 },
             )
+            .child(content)
             .into_any_element()
     }
 
@@ -1676,6 +1725,10 @@ impl Shell {
             // replaces the count and starts a session in the space. The
             // dangling-id fallback ("unknown") has no space to target.
             let hover_group = SharedString::from(format!("group-header-{collapse_key}"));
+            let menu_space = project_id
+                .as_ref()
+                .filter(|id| id.as_str() != holt_proto::HOME_SPACE_ID)
+                .cloned();
             let plus = project_id.map(|space_id| {
                 let selector_key = space_id.clone();
                 div()
@@ -1712,27 +1765,48 @@ impl Shell {
                     )
                     .into_any_element()
             });
-            let header =
-                sidebar_disclosure_header(theme, label, row_count, leading, hover_group, plus)
-                    .id(SharedString::from(format!("sidebar-group-{collapse_key}")))
-                    .debug_selector({
-                        let selector_key = collapse_key.clone();
-                        move || format!("sidebar-group-{selector_key}")
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let was_open = !this.sidebar_collapsed_groups.contains(&toggle_key);
-                        this.begin_sidebar_disclosure_motion(
-                            &toggle_motion_key,
-                            if was_open { body_height } else { 0.0 },
-                            if was_open { 0.0 } else { body_height },
-                        );
-                        if was_open {
-                            this.sidebar_collapsed_groups.insert(toggle_key.clone());
-                        } else {
-                            this.sidebar_collapsed_groups.remove(&toggle_key);
-                        }
+            let disclosure_motion = self
+                .sidebar_disclosure_motion
+                .get(&motion_key)
+                .copied()
+                .filter(|motion| motion.animating());
+            let header = sidebar_disclosure_header(
+                theme,
+                label,
+                row_count,
+                leading,
+                hover_group,
+                plus,
+                sidebar_disclosure_chevron(theme, collapsed, disclosure_motion, &motion_key),
+            )
+            .id(SharedString::from(format!("sidebar-group-{collapse_key}")))
+            .debug_selector({
+                let selector_key = collapse_key.clone();
+                move || format!("sidebar-group-{selector_key}")
+            })
+            .when_some(menu_space, |el, space_id| {
+                el.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.space_menu.open((space_id.clone(), event.position));
                         cx.notify();
-                    }));
+                    }),
+                )
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let was_open = !this.sidebar_collapsed_groups.contains(&toggle_key);
+                this.begin_sidebar_disclosure_motion(
+                    &toggle_motion_key,
+                    if was_open { body_height } else { 0.0 },
+                    if was_open { 0.0 } else { body_height },
+                );
+                if was_open {
+                    this.sidebar_collapsed_groups.insert(toggle_key.clone());
+                } else {
+                    this.sidebar_collapsed_groups.remove(&toggle_key);
+                }
+                cx.notify();
+            }));
             let body = self.render_sidebar_disclosure_body(
                 &motion_key,
                 !collapsed,
@@ -2954,6 +3028,7 @@ impl Shell {
                 .child(
                     popover::menu_row(&theme, false, format!("space-menu-rename-{space_id}"))
                         .id("space-menu-rename")
+                        .debug_selector(|| "space-menu-rename".into())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_rename_space(rename_id.clone(), cx)
                         }))
@@ -2964,6 +3039,7 @@ impl Shell {
                 .child(
                     popover::menu_row(&theme, false, format!("space-menu-delete-{space_id}"))
                         .id("space-menu-delete")
+                        .debug_selector(|| "space-menu-delete".into())
                         .text_color(theme.danger)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.close_space_menu(cx);
@@ -3626,16 +3702,138 @@ mod tests {
     }
 
     impl Render for RowsHarness {
-        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let theme = Theme::of(cx).clone();
             let rows = self
                 .shell
                 .update(cx, |shell, cx| shell.render_active_rows(&theme, cx));
+            let overlays = self.shell.update(cx, |shell, cx| {
+                shell.render_space_overlays(window.viewport_size(), window, cx)
+            });
             div()
                 .w(px(320.0))
                 .h_full()
                 .children(rows.into_iter().map(|(_, _, element)| element))
+                .children(overlays)
         }
+    }
+
+    #[gpui::test]
+    fn project_group_right_click_opens_rename_and_remove_menu(cx: &mut gpui::TestAppContext) {
+        let (state, shell, _dir) = spaces_menu_shell(cx);
+        state.update(cx, |state, _| {
+            let mut project_chat = chat_at("project-chat", 10, 1);
+            project_chat.space_id = Some("space-1".into());
+            state.chats.push(project_chat);
+        });
+        let (_, cx) = cx.add_window_view(|_window, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            RowsHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.run_until_parked();
+
+        let header = cx
+            .debug_bounds("sidebar-group-list:space-1")
+            .expect("the project group is rendered")
+            .center();
+        cx.simulate_mouse_down(header, MouseButton::Right, Default::default());
+        cx.run_until_parked();
+
+        shell.read_with(cx, |shell, _| {
+            let (space_id, _) = shell
+                .space_menu
+                .get()
+                .expect("right-click opens the project menu");
+            assert_eq!(space_id, "space-1");
+            assert!(!shell.sidebar_collapsed_groups.contains("list:space-1"));
+        });
+        assert!(cx.debug_bounds("space-menu-rename").is_some());
+        assert!(cx.debug_bounds("space-menu-delete").is_some());
+    }
+
+    #[gpui::test]
+    fn project_group_disclosure_tweens_the_visible_body_height(cx: &mut gpui::TestAppContext) {
+        let (state, shell, _dir) = spaces_menu_shell(cx);
+        state.update(cx, |state, _| {
+            let mut project_chat = chat_at("project-chat", 10, 1);
+            project_chat.space_id = Some("space-1".into());
+            state.chats.push(project_chat);
+        });
+        let (_, cx) = cx.add_window_view(|_window, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            RowsHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.run_until_parked();
+
+        let open_height = cx
+            .debug_bounds("sidebar-disclosure-body-group:list:space-1")
+            .expect("the open body is rendered")
+            .size
+            .height;
+        let header = cx
+            .debug_bounds("sidebar-group-list:space-1")
+            .expect("the project group is rendered")
+            .center();
+        cx.simulate_click(header, Default::default());
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(90));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+
+        let middle_height = cx
+            .debug_bounds("sidebar-disclosure-body-group:list:space-1")
+            .expect("the collapsing body stays mounted")
+            .size
+            .height;
+        shell.read_with(cx, |shell, _| {
+            assert!(
+                shell.sidebar_collapsed_groups.contains("list:space-1"),
+                "the header click starts a collapse"
+            );
+        });
+        assert!(
+            middle_height < open_height,
+            "middle {middle_height:?}, open {open_height:?}"
+        );
+        assert!(middle_height > px(0.0));
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        let closed_height = cx
+            .debug_bounds("sidebar-disclosure-body-group:list:space-1")
+            .expect("the collapsed body leaves a zero-height frame")
+            .size
+            .height;
+        assert_eq!(closed_height, px(0.0));
+    }
+
+    #[gpui::test]
+    fn home_group_does_not_open_space_management_menu(cx: &mut gpui::TestAppContext) {
+        let (_, shell, _dir) = view_menu_shell(cx);
+        let (_, cx) = cx.add_window_view(|_window, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            RowsHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.run_until_parked();
+
+        let header = cx
+            .debug_bounds("sidebar-group-list:home")
+            .expect("the Home group is rendered")
+            .center();
+        cx.simulate_mouse_down(header, MouseButton::Right, Default::default());
+        cx.run_until_parked();
+
+        shell.read_with(cx, |shell, _| assert!(shell.space_menu.get().is_none()));
     }
 
     /// Pinned chats lead the visible order — the user's sort still applies
