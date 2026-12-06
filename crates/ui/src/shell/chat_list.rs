@@ -584,6 +584,7 @@ impl Shell {
                     t!("sidebar_spaces.sidebar.back").into(),
                     theme,
                 )
+                .mt(px(Theme::SPACE_SM))
                 .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx))),
             )
             .into_any_element()
@@ -1706,6 +1707,7 @@ impl Shell {
             // Settings row above/beside them.
             .child(
                 div()
+                    .mt(px(Theme::SPACE_SM))
                     .flex_none()
                     .flex()
                     .flex_row()
