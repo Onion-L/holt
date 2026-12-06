@@ -110,6 +110,10 @@ sidebar_spaces:
       zh-CN: 返回
     no_sessions:
       zh-CN: 还没有会话
+    show_more:
+      zh-CN: 展开其余 %{count} 个
+    show_less:
+      zh-CN: 收起
     offline:
       zh-CN: 离线中——发送内容将被保存
     reconnecting:

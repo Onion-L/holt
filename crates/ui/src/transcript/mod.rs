@@ -2866,12 +2866,17 @@ mod tests {
         cx.run_until_parked();
 
         let banner = cx.debug_bounds("retry-banner").expect("banner drawn");
-        assert!(f32::from(banner.size.height) >= 113.0);
+        assert!(f32::from(banner.size.height) >= 64.0);
+        assert!(
+            f32::from(banner.size.height) <= 80.0,
+            "the collapsed banner stays compact: {:?}",
+            banner.size.height
+        );
         let countdown = cx
             .debug_bounds("retry-countdown")
             .expect("countdown ring drawn");
-        assert_eq!(f32::from(countdown.size.width), 44.0);
-        assert_eq!(f32::from(countdown.size.height), 44.0);
+        assert_eq!(f32::from(countdown.size.width), 36.0);
+        assert_eq!(f32::from(countdown.size.height), 36.0);
         assert!(cx.debug_bounds("retry-error-summary").is_some());
         assert!(cx.debug_bounds("retry-error-details").is_none());
         let toggle = cx

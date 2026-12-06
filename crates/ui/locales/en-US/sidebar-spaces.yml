@@ -110,6 +110,10 @@ sidebar_spaces:
       en-US: Back
     no_sessions:
       en-US: No sessions yet
+    show_more:
+      en-US: Show %{count} more
+    show_less:
+      en-US: Show less
     offline:
       en-US: "Offline — sends are saved"
     reconnecting:

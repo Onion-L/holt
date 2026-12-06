@@ -366,6 +366,9 @@ pub struct Shell {
     chat_controls_watch_failed: Option<String>,
     /// Ephemeral collapsed project sections, keyed by organization + id.
     pub(super) sidebar_collapsed_groups: std::collections::HashSet<String>,
+    /// Project ids whose complete session list is explicitly shown. Large
+    /// projects otherwise rest at a five-row preview.
+    pub(super) sidebar_expanded_projects: std::collections::HashSet<String>,
     /// In-flight disclosure tweens, shared by the project groups.
     pub(super) sidebar_disclosure_motion:
         std::collections::HashMap<String, SidebarDisclosureMotion>,
@@ -857,6 +860,7 @@ impl Shell {
             chat_controls_snapshot_seen: false,
             chat_controls_watch_failed: None,
             sidebar_collapsed_groups: std::collections::HashSet::new(),
+            sidebar_expanded_projects: std::collections::HashSet::new(),
             sidebar_disclosure_motion: std::collections::HashMap::new(),
             jump_hints: false,
             window_title: None,
@@ -1095,6 +1099,10 @@ impl Shell {
             self.rewind_epoch = self.rewind_epoch.wrapping_add(1);
             self.rewind_confirm = None;
             self.active_chat = selected;
+            if !self.active_chat.is_empty() {
+                let chat_id = self.active_chat.clone();
+                self.reveal_chat_in_sidebar(&chat_id, cx);
+            }
             // Route history: a chat switch is a navigation. The very first
             // selection off the untouched boot canvas REPLACES that entry —
             // holt's `/` route redirected into the last-used chat, leaving no

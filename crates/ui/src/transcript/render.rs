@@ -1723,12 +1723,12 @@ fn retry_chip(
         .debug_selector(|| "retry-countdown".into())
         .relative()
         .flex_none()
-        .size(px(44.0))
+        .size(px(36.0))
         .flex()
         .items_center()
         .justify_center()
         .child(
-            crate::loaders::progress_ring(remaining, 44.0, 3.0, theme.border_strong, accent)
+            crate::loaders::progress_ring(remaining, 36.0, 3.0, theme.border_strong, accent)
                 .absolute()
                 .inset_0(),
         )
@@ -1783,54 +1783,63 @@ fn retry_chip(
         }));
 
     let summary = SharedString::from(provider_error_summary(error.as_ref()));
+    let title = div()
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .text_size(crate::typography::ui_rems(14.0))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(accent)
+        .whitespace_nowrap()
+        .child(SharedString::from(
+            t!(
+                "conversation_transcript.retry.label",
+                attempt = attempt,
+                max = max_retries
+            )
+            .into_owned(),
+        ));
     let status = div()
         .min_w_0()
         .flex_1()
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(4.0))
         .child(
             div()
-                .flex_none()
-                .text_size(crate::typography::ui_rems(15.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(accent)
-                .whitespace_nowrap()
-                .child(SharedString::from(
-                    t!(
-                        "conversation_transcript.retry.label",
-                        attempt = attempt,
-                        max = max_retries
-                    )
-                    .into_owned(),
-                )),
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .min_w_0()
+                .child(title)
+                .child(details_toggle),
         )
         .child(
             div()
                 .debug_selector(|| "retry-error-summary".into())
                 .w_full()
                 .min_w_0()
-                .text_size(crate::typography::ui_rems(12.5))
-                .line_height(px(19.0))
+                .text_size(crate::typography::ui_rems(12.0))
+                .line_height(px(17.0))
                 .text_color(theme.text_faint)
-                .line_clamp(2)
+                .line_clamp(1)
                 .child(summary),
-        )
-        .child(details_toggle);
+        );
 
     let retry_now = retry_now.map(|(chat_id, retry_id)| {
         div()
             .id(SharedString::from(format!("retry-now-{row_id}")))
             .debug_selector(|| "retry-now".into())
             .flex_none()
-            .h(px(36.0))
-            .px(px(16.0))
+            .h(px(32.0))
+            .px(px(14.0))
             .flex()
             .items_center()
             .justify_center()
             .rounded(px(8.0))
             .bg(accent)
-            .text_size(crate::typography::ui_rems(13.0))
+            .text_size(crate::typography::ui_rems(12.5))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(theme.on_accent)
             .whitespace_nowrap()
@@ -1853,7 +1862,7 @@ fn retry_chip(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(20.0))
+        .gap(px(16.0))
         .child(countdown)
         .child(status)
         .children(retry_now);
@@ -1871,19 +1880,19 @@ fn retry_chip(
         .child(
             div()
                 .debug_selector(|| "retry-banner".into())
-                .min_h(px(113.0))
+                .min_h(px(64.0))
                 .w_full()
                 .flex()
                 .flex_col()
-                .when(details_open, |el| el.items_start().gap(px(14.0)))
+                .when(details_open, |el| el.items_start().gap(px(10.0)))
                 .when(!details_open, |el| el.justify_center())
                 .overflow_hidden()
                 .rounded(px(Theme::PANEL_RADIUS))
                 .border_1()
                 .border_color(theme.border_strong)
                 .bg(theme.surface_card)
-                .px(px(24.0))
-                .py(px(20.0))
+                .px(px(20.0))
+                .py(px(10.0))
                 .child(banner_row)
                 .children(raw_payload),
         )

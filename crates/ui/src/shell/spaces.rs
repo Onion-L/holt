@@ -169,6 +169,46 @@ impl SidebarGroup {
     }
 }
 
+const SIDEBAR_PROJECT_PREVIEW_ROWS: usize = 5;
+const SIDEBAR_PROJECT_EXPAND_THRESHOLD: usize = 10;
+const SIDEBAR_SESSION_TOGGLE_HEIGHT: f32 = 26.0;
+
+/// Rows a group shows between disclosure animations. Only project groups
+/// truncate: their order is already the user's chosen session order, so the
+/// preview is simply the first five. Explicit expansion is keyed by space id.
+fn sidebar_group_resting_row_count(
+    group: Option<&SidebarGroup>,
+    row_count: usize,
+    expanded_projects: &std::collections::HashSet<String>,
+) -> usize {
+    match group {
+        Some(SidebarGroup::Project(id))
+            if row_count > SIDEBAR_PROJECT_EXPAND_THRESHOLD && !expanded_projects.contains(id) =>
+        {
+            SIDEBAR_PROJECT_PREVIEW_ROWS
+        }
+        _ => row_count,
+    }
+}
+
+/// Whether a project group is long enough to fold its session list behind a
+/// "Show more" row.
+fn sidebar_group_has_session_toggle(group: Option<&SidebarGroup>, row_count: usize) -> bool {
+    matches!(group, Some(SidebarGroup::Project(_))) && row_count > SIDEBAR_PROJECT_EXPAND_THRESHOLD
+}
+
+fn sidebar_group_body_height(row_count: usize, row_height: f32, toggle: bool) -> f32 {
+    let children = row_count + usize::from(toggle);
+    SIDEBAR_DISCLOSURE_BODY_INSET
+        + row_height * row_count as f32
+        + if toggle {
+            SIDEBAR_SESSION_TOGGLE_HEIGHT
+        } else {
+            0.0
+        }
+        + SIDEBAR_LIST_GAP * children.saturating_sub(1) as f32
+}
+
 fn sidebar_recency(chat: &holt_proto::Chat) -> DateTime<Utc> {
     chat.last_message_at.unwrap_or(chat.created_at)
 }
@@ -667,11 +707,10 @@ impl Shell {
     fn render_sidebar_disclosure_body(
         &self,
         key: &str,
-        open: bool,
-        full_height: f32,
+        target_height: f32,
+        content_height: f32,
         content: AnyElement,
     ) -> AnyElement {
-        let target = if open { full_height } else { 0.0 };
         let selector_key = key.to_owned();
         let frame = div()
             .debug_selector(move || format!("sidebar-disclosure-body-{selector_key}"))
@@ -684,9 +723,12 @@ impl Shell {
             .copied()
             .filter(|motion| motion.animating())
         else {
-            return frame.h(px(target)).child(content).into_any_element();
+            return frame.h(px(target_height)).child(content).into_any_element();
         };
-        let denominator = full_height.max(1.0);
+        let denominator = content_height.max(1.0);
+        // Group disclosures fade and drift as they clip; the session preview
+        // only clips, so its existing rows do not dim when it grows back in.
+        let fades = tween.to <= 0.0 || tween.from <= 0.0;
         // Keep the clip anchored while its contents fade and drift inside it,
         // so the paint offset never compounds the height layout's movement.
         let content = div()
@@ -696,7 +738,11 @@ impl Shell {
                 motion::COLLAPSE.animation(),
                 move |el, t| {
                     let height = motion::lerp(tween.from, tween.to, t);
-                    let reveal = (height / denominator).clamp(0.0, 1.0);
+                    let reveal = if fades {
+                        (height / denominator).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
                     el.opacity(reveal).relative().top(px(-4.0 * (1.0 - reveal)))
                 },
             )
@@ -1487,17 +1533,7 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Flat top-to-bottom chat ids exactly as [`Self::render_active_rows`]
-    /// draws them — the user's sort applied. The jump shortcuts and session
-    /// cycling read THIS order (not the raw recency list) so keyboard order
-    /// never drifts from the screen.
-    pub(super) fn sidebar_visible_order(&self, cx: &Context<Self>) -> Vec<String> {
-        self.sidebar_order_for(self.settings.space_filter.as_deref(), cx)
-    }
-
-    /// [`Self::sidebar_visible_order`] under an explicit space filter —
-    /// `None` is every space, the list a manual reorder is stored against.
-    pub(super) fn sidebar_order_for(&self, filter: Option<&str>, cx: &App) -> Vec<String> {
+    fn sidebar_chat_groups(&self, filter: Option<&str>, cx: &App) -> ChatGroups {
         let now = Utc::now();
         let state = self.state.read(cx);
         let mut chats: SidebarChatRows = state
@@ -1510,6 +1546,60 @@ impl Shell {
             compare_sidebar_chats(self.settings.sidebar_sort, &manual, &left.1, &right.1)
         });
         group_sidebar_chats(chats, self.settings.sidebar_organization, now)
+    }
+
+    /// Flat top-to-bottom chat ids exactly as [`Self::render_active_rows`]
+    /// draws them between disclosure animations — the user's sort and the
+    /// large-project preview applied. Jump shortcuts and session cycling read
+    /// THIS order (not the raw recency list) so keyboard order never drifts
+    /// from the screen.
+    pub(super) fn sidebar_visible_order(&self, cx: &Context<Self>) -> Vec<String> {
+        let collapsed_groups = &self.sidebar_collapsed_groups;
+        let expanded_projects = &self.sidebar_expanded_projects;
+        self.sidebar_chat_groups(self.settings.space_filter.as_deref(), cx)
+            .into_iter()
+            .flat_map(|(group, rows)| {
+                let row_count = match group.as_ref() {
+                    Some(group) if collapsed_groups.contains(&group.collapse_key()) => 0,
+                    _ => sidebar_group_resting_row_count(
+                        group.as_ref(),
+                        rows.len(),
+                        expanded_projects,
+                    ),
+                };
+                rows.into_iter().take(row_count).map(|(_, chat)| chat.id)
+            })
+            .collect()
+    }
+
+    /// A session opened from outside the sidebar (notification, history,
+    /// palette) must land visible: un-collapse its project header, and lift
+    /// the folded preview when its row sits past the first five.
+    pub(super) fn reveal_chat_in_sidebar(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        let filter = self.settings.space_filter.clone();
+        for (group, rows) in self.sidebar_chat_groups(filter.as_deref(), cx) {
+            let Some(SidebarGroup::Project(space_id)) = group else {
+                continue;
+            };
+            let Some(index) = rows.iter().position(|(_, chat)| chat.id == chat_id) else {
+                continue;
+            };
+            self.sidebar_collapsed_groups
+                .remove(&format!("list:{space_id}"));
+            if rows.len() > SIDEBAR_PROJECT_EXPAND_THRESHOLD
+                && index >= SIDEBAR_PROJECT_PREVIEW_ROWS
+            {
+                self.sidebar_expanded_projects.insert(space_id);
+            }
+            return;
+        }
+    }
+
+    /// Every chat id under an explicit space filter, including rows hidden by
+    /// a disclosure. `None` is every space, the list a manual reorder is
+    /// stored against.
+    pub(super) fn sidebar_order_for(&self, filter: Option<&str>, cx: &App) -> Vec<String> {
+        self.sidebar_chat_groups(filter, cx)
             .into_iter()
             .flat_map(|(_, rows)| rows)
             .map(|(_, chat)| chat.id)
@@ -1526,19 +1616,7 @@ impl Shell {
     ) -> Vec<(String, f32, AnyElement)> {
         let now = Utc::now();
         let filter = self.settings.space_filter.clone();
-        let groups = {
-            let state = self.state.read(cx);
-            let mut chats: SidebarChatRows = state
-                .sidebar_chats(now, filter.as_deref())
-                .into_iter()
-                .map(|(status, chat)| (status, chat.clone()))
-                .collect();
-            let manual = manual_ranks(&self.settings.sidebar_order);
-            chats.sort_by(|left, right| {
-                compare_sidebar_chats(self.settings.sidebar_sort, &manual, &left.1, &right.1)
-            });
-            group_sidebar_chats(chats, self.settings.sidebar_organization, now)
-        };
+        let groups = self.sidebar_chat_groups(filter.as_deref(), cx);
         let organization = self.settings.sidebar_organization;
         let row_height = self.sidebar_row_height();
 
@@ -1558,10 +1636,40 @@ impl Shell {
         let mut drag_cursor = SIDEBAR_LIST_TOP_INSET;
         let mut drag_geometry: Vec<(String, f32, bool, Option<String>)> = Vec::new();
         for (group, chats) in groups {
+            let total_row_count = chats.len();
+            let resting_row_count = sidebar_group_resting_row_count(
+                group.as_ref(),
+                total_row_count,
+                &self.sidebar_expanded_projects,
+            );
+            let project_key = match &group {
+                Some(SidebarGroup::Project(id)) => Some(id.clone()),
+                _ => None,
+            };
+            let project_expanded = project_key
+                .as_ref()
+                .map(|id| self.sidebar_expanded_projects.contains(id));
+            let motion_key = group
+                .as_ref()
+                .map(|group| format!("group:{}", group.collapse_key()));
+            let has_session_toggle =
+                sidebar_group_has_session_toggle(group.as_ref(), total_row_count);
+            let animating = motion_key
+                .as_ref()
+                .and_then(|key| self.sidebar_disclosure_motion.get(key))
+                .is_some_and(|motion| motion.animating());
+            // A disclosure clips a full list while it moves; truncating first
+            // would animate toward a blank tail instead.
+            let rendered_row_count = if animating {
+                total_row_count
+            } else {
+                resting_row_count
+            };
             let rows: Vec<ActiveChatRow> = {
                 let state = self.state.read(cx);
                 chats
                     .into_iter()
+                    .take(rendered_row_count)
                     .map(|(status, chat)| {
                         let (folder, space_path) = match state.space_for_chat(&chat) {
                             Some(space) => (
@@ -1671,20 +1779,80 @@ impl Shell {
             let collapse_key = group.collapse_key();
             let motion_key = format!("group:{collapse_key}");
             let collapsed = self.sidebar_collapsed_groups.contains(&collapse_key);
-            let row_count = rendered_rows.len();
-            let body_height = SIDEBAR_DISCLOSURE_BODY_INSET
-                + rendered_rows
-                    .iter()
-                    .map(|(_, height, _)| *height)
-                    .sum::<f32>()
-                + SIDEBAR_LIST_GAP * row_count.saturating_sub(1) as f32;
+            let body_height =
+                sidebar_group_body_height(resting_row_count, row_height, has_session_toggle);
+            let content_height =
+                sidebar_group_body_height(rendered_row_count, row_height, has_session_toggle);
+            let session_toggle = has_session_toggle.then(|| {
+                let expanded = project_expanded == Some(true);
+                let hidden_count = total_row_count.saturating_sub(SIDEBAR_PROJECT_PREVIEW_ROWS);
+                let label: SharedString = if expanded {
+                    t!("sidebar_spaces.sidebar.show_less").into()
+                } else {
+                    t!("sidebar_spaces.sidebar.show_more", count = hidden_count).into()
+                };
+                let toggle_id = collapse_key.clone();
+                let toggle_key = project_key.clone().unwrap_or_default();
+                let toggle_motion_key = motion_key.clone();
+                let preview_height =
+                    sidebar_group_body_height(SIDEBAR_PROJECT_PREVIEW_ROWS, row_height, true);
+                let full_height = sidebar_group_body_height(total_row_count, row_height, true);
+                div()
+                    .id(SharedString::from(format!(
+                        "sidebar-session-toggle-{toggle_id}"
+                    )))
+                    .debug_selector(move || format!("sidebar-session-toggle-{toggle_id}"))
+                    .h(px(SIDEBAR_SESSION_TOGGLE_HEIGHT))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(Theme::SPACE_SM))
+                    .rounded(px(Theme::CONTROL_RADIUS))
+                    .cursor_pointer()
+                    .text_size(crate::typography::ui_rems(12.0))
+                    .text_color(theme.text_faint)
+                    .hover(|el| el.bg(crate::theme::ink(0.04)).text_color(theme.text_muted))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.begin_sidebar_disclosure_motion(
+                            &toggle_motion_key,
+                            if expanded {
+                                full_height
+                            } else {
+                                preview_height
+                            },
+                            if expanded {
+                                preview_height
+                            } else {
+                                full_height
+                            },
+                        );
+                        if expanded {
+                            this.sidebar_expanded_projects.remove(&toggle_key);
+                        } else {
+                            this.sidebar_expanded_projects.insert(toggle_key.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        icon(if expanded {
+                            icons::ALT_ARROW_UP
+                        } else {
+                            icons::ALT_ARROW_DOWN
+                        })
+                        .size(px(12.0)),
+                    )
+                    .child(label)
+            });
             let body = div()
                 .w_full()
                 .flex()
                 .flex_col()
                 .pt(px(SIDEBAR_DISCLOSURE_BODY_INSET))
                 .gap(px(SIDEBAR_LIST_GAP))
-                .children(rendered_rows.into_iter().map(|(_, _, row)| row));
+                .children(rendered_rows.into_iter().map(|(_, _, row)| row))
+                .children(session_toggle);
             // Project headers lead with a folder and offer a new-session
             // button; timeline and attention headers are just label and count.
             let (label, project_id): (SharedString, Option<String>) = match &group {
@@ -1773,7 +1941,7 @@ impl Shell {
             let header = sidebar_disclosure_header(
                 theme,
                 label,
-                row_count,
+                total_row_count,
                 leading,
                 hover_group,
                 plus,
@@ -1809,8 +1977,8 @@ impl Shell {
             }));
             let body = self.render_sidebar_disclosure_body(
                 &motion_key,
-                !collapsed,
-                body_height,
+                if collapsed { 0.0 } else { body_height },
+                content_height,
                 body.into_any_element(),
             );
             let height =
@@ -1821,7 +1989,7 @@ impl Shell {
                     + SIDEBAR_SECTION_GAP
                     + SIDEBAR_DISCLOSURE_HEADER_HEIGHT
                     + SIDEBAR_DISCLOSURE_BODY_INSET;
-                for (id, pinned) in &row_ids {
+                for (id, pinned) in row_ids.iter().take(resting_row_count) {
                     drag_geometry.push((id.clone(), row_y, *pinned, Some(collapse_key.clone())));
                     row_y += row_height + SIDEBAR_LIST_GAP;
                 }
@@ -3379,6 +3547,29 @@ mod tests {
     }
 
     #[test]
+    fn projects_fold_only_after_ten_sessions() {
+        let project = SidebarGroup::Project("space-1".into());
+        let collapsed = std::collections::HashSet::new();
+        let mut expanded = std::collections::HashSet::new();
+        expanded.insert("space-1".to_string());
+
+        assert_eq!(
+            sidebar_group_resting_row_count(Some(&project), 10, &collapsed),
+            10
+        );
+        assert_eq!(
+            sidebar_group_resting_row_count(Some(&project), 11, &collapsed),
+            SIDEBAR_PROJECT_PREVIEW_ROWS
+        );
+        assert_eq!(
+            sidebar_group_resting_row_count(Some(&project), 11, &expanded),
+            11
+        );
+        assert!(!sidebar_group_has_session_toggle(Some(&project), 10));
+        assert!(sidebar_group_has_session_toggle(Some(&project), 11));
+    }
+
+    #[test]
     fn sidebar_disclosure_motion_lands_exactly_on_its_target() {
         let mut tween = SidebarDisclosureMotion::new(1, 240.0, 0.0);
         tween.started = std::time::Instant::now() - motion::COLLAPSE.total().mul_f32(2.0);
@@ -3812,6 +4003,105 @@ mod tests {
             .size
             .height;
         assert_eq!(closed_height, px(0.0));
+    }
+
+    #[gpui::test]
+    fn large_project_folds_sessions_behind_show_more_and_less(cx: &mut gpui::TestAppContext) {
+        let (state, shell, _dir) = spaces_menu_shell(cx);
+        state.update(cx, |state, _| {
+            for index in 0..12 {
+                let mut project_chat = chat_at(&format!("project-chat-{index}"), 10 + index, 1);
+                project_chat.space_id = Some("space-1".into());
+                state.chats.push(project_chat);
+            }
+        });
+        let (_, cx) = cx.add_window_view(|_window, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            RowsHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.run_until_parked();
+
+        let visible_rows = |cx: &mut gpui::VisualTestContext| {
+            shell.update(cx, |shell, cx| shell.sidebar_visible_order(cx).len())
+        };
+        assert_eq!(visible_rows(cx), SIDEBAR_PROJECT_PREVIEW_ROWS);
+
+        let toggle = cx
+            .debug_bounds("sidebar-session-toggle-list:space-1")
+            .expect("the folded project offers Show more")
+            .center();
+        cx.simulate_click(toggle, Default::default());
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+
+        shell.read_with(cx, |shell, _| {
+            assert!(shell.sidebar_expanded_projects.contains("space-1"));
+        });
+        assert_eq!(visible_rows(cx), 12);
+
+        let toggle = cx
+            .debug_bounds("sidebar-session-toggle-list:space-1")
+            .expect("the expanded project offers Show less")
+            .center();
+        cx.simulate_click(toggle, Default::default());
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+
+        shell.read_with(cx, |shell, _| {
+            assert!(!shell.sidebar_expanded_projects.contains("space-1"));
+        });
+        assert_eq!(visible_rows(cx), SIDEBAR_PROJECT_PREVIEW_ROWS);
+    }
+
+    #[gpui::test]
+    fn selecting_a_hidden_session_reveals_its_project(cx: &mut gpui::TestAppContext) {
+        let (state, shell, _dir) = spaces_menu_shell(cx);
+        state.update(cx, |state, _| {
+            for index in 0..12 {
+                let mut project_chat = chat_at(&format!("project-chat-{index}"), 10 + index, 1);
+                project_chat.space_id = Some("space-1".into());
+                state.chats.push(project_chat);
+            }
+        });
+        let (_, cx) = cx.add_window_view(|_window, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            RowsHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.run_until_parked();
+
+        let order = shell.read_with(cx, |shell, cx| shell.sidebar_order_for(None, cx));
+        assert_eq!(order.len(), 12);
+
+        state.update(cx, |state, cx| {
+            state.select_chat(Some(order[0].clone()), cx);
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert!(!shell.sidebar_expanded_projects.contains("space-1"));
+        });
+
+        shell.update(cx, |shell, _| {
+            shell.sidebar_collapsed_groups.insert("list:space-1".into());
+        });
+        state.update(cx, |state, cx| {
+            state.select_chat(Some(order[10].clone()), cx);
+        });
+        cx.run_until_parked();
+
+        shell.read_with(cx, |shell, _| {
+            assert!(shell.sidebar_expanded_projects.contains("space-1"));
+            assert!(!shell.sidebar_collapsed_groups.contains("list:space-1"));
+        });
     }
 
     #[gpui::test]
