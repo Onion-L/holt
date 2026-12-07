@@ -58,7 +58,10 @@ async fn a_turn_spawns_watches_kills_and_notifies_a_background_process() {
         ScriptedReply::tool_call(
             "call-spawn",
             "spawn_background",
-            serde_json::json!({ "command": "printf 'bg-ready'; sleep 30" }),
+            serde_json::json!({
+                "name": "API dev server",
+                "command": "printf 'bg-ready'; sleep 30"
+            }),
         ),
         // The round after the tool result.
         ScriptedReply::text("started"),
@@ -75,6 +78,7 @@ async fn a_turn_spawns_watches_kills_and_notifies_a_background_process() {
         poll_processes(&engine, |row| {
             row["running"] == Value::Bool(true)
                 && row["chatId"] == "chat"
+                && row["name"] == "API dev server"
                 && row["command"]
                     .as_str()
                     .is_some_and(|command| command.contains("bg-ready"))
@@ -86,6 +90,18 @@ async fn a_turn_spawns_watches_kills_and_notifies_a_background_process() {
 
     // The tool result reported the id back to the model.
     common::wait_for_transcript(&engine, "chat", "Background process").await;
+
+    // The schema the model saw requires a name; a call without one never
+    // reaches a spawn.
+    let schema = provider.requests().into_iter().find_map(|request| {
+        let index = request
+            .tool_names
+            .iter()
+            .position(|name| name == "spawn_background")?;
+        Some(request.tool_parameters[index].clone())
+    });
+    let schema = schema.expect("spawn_background was advertised");
+    assert_eq!(schema["required"], serde_json::json!(["name", "command"]));
 
     // Kill over the RPC (the panel button's path); the row stays listed
     // with its exit code until cleared.
@@ -126,6 +142,7 @@ async fn a_turn_spawns_watches_kills_and_notifies_a_background_process() {
     let noticed = user_prompts(&requests).iter().any(|prompt| {
         prompt.contains("what happened")
             && prompt.contains("Background process exits since your last turn")
+            && prompt.contains("API dev server")
             && prompt.contains("exited with code")
     });
     assert!(
@@ -158,7 +175,7 @@ async fn interrupting_a_turn_does_not_stop_its_background_process() {
         ScriptedReply::tool_call(
             "call-spawn",
             "spawn_background",
-            serde_json::json!({ "command": "sleep 30" }),
+            serde_json::json!({ "name": "sleeper", "command": "sleep 30" }),
         ),
         ScriptedReply::text("started, now waiting"),
     ]);

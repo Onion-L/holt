@@ -160,6 +160,7 @@ impl Workflows {
                 process_id: call_id.clone(),
                 chat_id: chat_id.clone(),
                 command: entry.name.clone(),
+                name: Some(entry.name.clone()),
                 cwd: String::new(),
                 pid: None,
                 running: true,

@@ -35,6 +35,19 @@ const GROUP_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 /// Exit notices held per chat for the next Turn's context; oldest drop past
 /// this so a runaway spawner cannot grow the queue unbounded.
 const MAX_NOTICES_PER_CHAT: usize = 20;
+/// Task names the model gives `spawn_background`, counted in characters
+/// so a multibyte name is never sliced mid-codepoint.
+const MAX_NAME_CHARS: usize = 80;
+
+/// Trim a task name and cap it at [`MAX_NAME_CHARS`]. An empty name is
+/// refused before any process is started.
+fn normalize_name(raw: &str) -> Result<String, RpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RpcError::BadParams("name is required".into()));
+    }
+    Ok(trimmed.chars().take(MAX_NAME_CHARS).collect())
+}
 
 fn failed(message: impl Into<String>) -> RpcError {
     RpcError::Failed(message.into())
@@ -53,6 +66,7 @@ fn now_ms() -> u64 {
 struct Process {
     id: String,
     chat_id: String,
+    name: String,
     command: String,
     cwd: String,
     pid: Option<u32>,
@@ -89,6 +103,7 @@ impl Process {
             process_id: self.id.clone(),
             chat_id: self.chat_id.clone(),
             command: self.command.clone(),
+            name: Some(self.name.clone()),
             cwd: self.cwd.clone(),
             pid: self.pid,
             running: !state.exited,
@@ -205,6 +220,7 @@ fn tail_from(log: &OutputLog, max_lines: usize, max_bytes: usize) -> String {
 
 #[derive(Clone)]
 pub(crate) struct ExitNotice {
+    pub(crate) name: String,
     pub(crate) command: String,
     pub(crate) exit_code: i32,
     pub(crate) tail: String,
@@ -272,11 +288,14 @@ impl BackgroundProcesses {
     pub fn spawn(
         self: &Arc<Self>,
         chat_id: String,
+        name: String,
         command: String,
         cwd: &str,
         shell: &str,
         shell_groups: Option<PathBuf>,
     ) -> Result<BackgroundProcessStatus, RpcError> {
+        // Name first, then command: a call that fails both touches nothing.
+        let name = normalize_name(&name)?;
         let command = command.trim().to_string();
         if command.is_empty() {
             return Err(RpcError::BadParams("command is required".into()));
@@ -328,6 +347,7 @@ impl BackgroundProcesses {
         let process = Arc::new(Process {
             id: uuid::Uuid::new_v4().to_string(),
             chat_id,
+            name,
             command,
             cwd: cwd.to_string(),
             pid,
@@ -427,6 +447,7 @@ impl BackgroundProcesses {
             (
                 seq,
                 ExitNotice {
+                    name: process.name.clone(),
                     command: process.command.clone(),
                     exit_code: code,
                     tail,
@@ -703,7 +724,14 @@ mod tests {
         background: &Arc<BackgroundProcesses>,
         command: &str,
     ) -> Result<BackgroundProcessStatus, RpcError> {
-        background.spawn("chat".into(), command.into(), "/tmp", "/bin/sh", None)
+        background.spawn(
+            "chat".into(),
+            "test process".into(),
+            command.into(),
+            "/tmp",
+            "/bin/sh",
+            None,
+        )
     }
 
     #[cfg(unix)]
@@ -748,6 +776,46 @@ mod tests {
     }
 
     #[test]
+    fn normalize_name_trims_caps_and_refuses_blank() {
+        assert!(matches!(
+            normalize_name(""),
+            Err(RpcError::BadParams(message)) if message == "name is required"
+        ));
+        assert!(matches!(
+            normalize_name("   \n"),
+            Err(RpcError::BadParams(message)) if message == "name is required"
+        ));
+        assert_eq!(normalize_name("  hello  ").unwrap(), "hello");
+        let long = "a".repeat(81);
+        assert_eq!(normalize_name(&long).unwrap().chars().count(), 80);
+        // A multibyte character on the cut stays whole.
+        let wide = "你".repeat(81);
+        let capped = normalize_name(&wide).unwrap();
+        assert_eq!(capped, "你".repeat(80));
+        assert!(capped.is_char_boundary(capped.len()));
+    }
+
+    #[test]
+    fn an_empty_name_is_refused_before_any_process_starts() {
+        let background = BackgroundProcesses::new();
+        let error = background
+            .spawn(
+                "chat".into(),
+                "  ".into(),
+                "  ".into(),
+                "/tmp",
+                "/bin/sh",
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            RpcError::BadParams(message) if message == "name is required"
+        ));
+        assert!(background.list().is_empty());
+    }
+
+    #[test]
     fn an_empty_command_is_refused() {
         let background = BackgroundProcesses::new();
         assert!(spawn(&background, "   ").is_err());
@@ -763,6 +831,7 @@ mod tests {
         use base64::Engine as _;
         let background = BackgroundProcesses::new();
         let status = spawn(&background, "printf 'line-a\nline-b\n'; exit 3").unwrap();
+        assert_eq!(status.name.as_deref(), Some("test process"));
         let events = collect(background.subscribe_output(&status.process_id, 0).unwrap()).await;
         let text: String = events
             .iter()
@@ -787,6 +856,7 @@ mod tests {
         let notices = background.take_exit_notices("chat");
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].exit_code, 3);
+        assert_eq!(notices[0].name, "test process");
         assert!(notices[0].command.contains("printf"));
         assert!(notices[0].tail.contains("line-b"), "{}", notices[0].tail);
         assert!(background.take_exit_notices("chat").is_empty());

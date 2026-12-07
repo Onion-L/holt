@@ -29,6 +29,11 @@ pub struct BackgroundProcessStatus {
     pub process_id: String,
     pub chat_id: String,
     pub command: String,
+    /// The task name the model gave `spawn_background`; a workflow row's
+    /// run name. Absent on frames from an older engine — the UI falls
+    /// back to `command`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub cwd: String,
     pub pid: Option<u32>,
     /// Whether the process's whole group is still alive. An exited process
@@ -97,6 +102,8 @@ mod tests {
         assert_eq!(parsed.kind, BackgroundProcessKind::Process);
         assert!(parsed.exit_code.is_none() && parsed.exited_at.is_none());
         assert!(parsed.agents.is_none() && parsed.tokens.is_none());
+        // No `name` on the wire: an older engine's frame still parses.
+        assert!(parsed.name.is_none());
         let round: serde_json::Value = serde_json::to_value(
             serde_json::from_value::<BackgroundProcessStatus>(serde_json::json!({
                 "processId": "p1", "chatId": "c1", "command": "x", "cwd": "/t",
@@ -110,6 +117,8 @@ mod tests {
         assert_eq!(round["kind"], "process");
         // Absent progress fields stay off a process row's wire form.
         assert!(round.get("agents").is_none() && round.get("tokens").is_none());
+        // An absent name stays off the wire.
+        assert!(round.get("name").is_none());
     }
 
     #[test]
@@ -118,6 +127,7 @@ mod tests {
             process_id: "wf-1".into(),
             chat_id: "c1".into(),
             command: "audit".into(),
+            name: Some("audit".into()),
             cwd: String::new(),
             pid: None,
             running: true,
@@ -132,8 +142,10 @@ mod tests {
         assert_eq!(row["kind"], "workflow");
         assert_eq!(row["agents"], 3);
         assert_eq!(row["tokens"], 3400);
+        assert_eq!(row["name"], "audit");
         let parsed: BackgroundProcessStatus = serde_json::from_value(row).unwrap();
         assert_eq!(parsed.kind, BackgroundProcessKind::Workflow);
         assert_eq!(parsed.agents, Some(3));
+        assert_eq!(parsed.name.as_deref(), Some("audit"));
     }
 }

@@ -2346,8 +2346,8 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
                 prompt.push_str("\n\n## Background process exits since your last turn\n\n");
                 for notice in notices {
                     prompt.push_str(&format!(
-                        "- `{}` exited with code {}.\n",
-                        notice.command, notice.exit_code
+                        "- {} (`{}`) exited with code {}.\n",
+                        notice.name, notice.command, notice.exit_code
                     ));
                     if !notice.tail.trim().is_empty() {
                         let indented = notice

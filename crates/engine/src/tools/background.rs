@@ -35,7 +35,7 @@ Processes panel, the chat is deleted, or the app exits. Do NOT append `&` or noh
 command is already backgrounded. Do NOT use this for one-shot commands (builds, tests, \
 installs): the plain bash tool returns their output directly. After starting a service, verify \
 it with process_status before claiming it works — check for readiness lines and port errors. \
-The user sees every background process you start.";
+The user recognises each one by the name you give it — name it after what it is for.";
 
 const STATUS_DESCRIPTION: &str = "One-shot snapshot of this chat's background processes: \
 running state, exit code, and the tail of each process's output. Pass no process_id to list \
@@ -62,12 +62,17 @@ fn spawn_tool(
         parameters: json!({
             "type": "object",
             "properties": {
+                "name": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "description": "A short name for what this process is for — the user sees it in the Processes panel (e.g. 'API dev server', 'Test watcher'). A few words at most."
+                },
                 "command": {
                     "type": "string",
                     "description": "The long-running command, exactly as bash would run it (no trailing &)"
                 }
             },
-            "required": ["command"],
+            "required": ["name", "command"],
             "additionalProperties": false
         }),
         constrained_sampling: None,
@@ -83,19 +88,31 @@ fn spawn_tool(
                 let cwd = cwd.clone();
                 let shell = shell.clone();
                 let shell_groups = shell_groups.clone();
+                let name = params
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_default();
                 let command = params
                     .get("command")
                     .and_then(|value| value.as_str())
                     .map(str::to_string)
                     .unwrap_or_default();
                 Box::pin(async move {
-                    let status =
-                        match background.spawn(chat_id, command, &cwd, &shell, shell_groups) {
-                            Ok(status) => status,
-                            Err(error) => return Err(error.to_string()),
-                        };
+                    let status = match background.spawn(
+                        chat_id,
+                        name,
+                        command,
+                        &cwd,
+                        &shell,
+                        shell_groups,
+                    ) {
+                        Ok(status) => status,
+                        Err(error) => return Err(error.to_string()),
+                    };
+                    let shown = status.name.clone().unwrap_or_else(|| "?".into());
                     let text = format!(
-                        "Background process {} started (pid {}). It is detached from this \
+                        "Background process {shown} ({}, pid {}) started. It is detached from this \
                          conversation — verify readiness with process_status before relying on \
                          it, and stop it with kill_background_process when it is no longer \
                          needed.",
@@ -110,7 +127,11 @@ fn spawn_tool(
                             text,
                             ..Default::default()
                         })],
-                        details: json!({ "processId": status.process_id, "pid": status.pid }),
+                        details: json!({
+                            "processId": status.process_id,
+                            "pid": status.pid,
+                            "name": status.name
+                        }),
                         ..Default::default()
                     })
                 }) as BoxFuture<'static, Result<AgentToolResult, String>>
@@ -137,7 +158,27 @@ fn format_one(status: &holt_rpc::background::BackgroundProcessStatus) -> String 
                 .unwrap_or_else(|| "unknown".into())
         )
     };
-    format!("- {} [{state}] `{}`", status.process_id, status.command)
+    let name = status.name.as_deref().unwrap_or("?");
+    format!(
+        "- {name} [{state}] `{}` (id {})",
+        status.command, status.process_id
+    )
+}
+
+fn format_detail(
+    status: &holt_rpc::background::BackgroundProcessStatus,
+    state: &str,
+    tail: &str,
+) -> String {
+    let name = status.name.as_deref().unwrap_or("?");
+    let mut text = format!("{name} — `{}` — {state}\n", status.command);
+    if tail.trim().is_empty() {
+        text.push_str("(no output captured)");
+    } else {
+        text.push_str("Last output:\n");
+        text.push_str(tail);
+    }
+    text
 }
 
 fn status_tool(background: Arc<BackgroundProcesses>, chat_id: String) -> AgentTool {
@@ -213,14 +254,7 @@ fn status_tool(background: Arc<BackgroundProcesses>, chat_id: String) -> AgentTo
                             let tail = background
                                 .tail(id, STATUS_TAIL_LINES, STATUS_TAIL_BYTES)
                                 .unwrap_or_default();
-                            let mut text = format!("`{}` — {state}\n", status.command);
-                            if tail.trim().is_empty() {
-                                text.push_str("(no output captured)");
-                            } else {
-                                text.push_str("Last output:\n");
-                                text.push_str(&tail);
-                            }
-                            text
+                            format_detail(status, &state, &tail)
                         }
                         None => mine
                             .iter()
@@ -321,4 +355,70 @@ pub(crate) fn create_background_tools(
         status_tool(background.clone(), chat_id.clone()),
         kill_tool(background, chat_id),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use holt_rpc::background::{BackgroundProcessKind, BackgroundProcessStatus};
+    use serde_json::json;
+
+    use super::{create_background_tools, format_detail, format_one};
+    use crate::background::BackgroundProcesses;
+
+    fn status(name: Option<&str>) -> BackgroundProcessStatus {
+        BackgroundProcessStatus {
+            process_id: "proc-1".into(),
+            chat_id: "chat".into(),
+            command: "npm run dev".into(),
+            name: name.map(str::to_string),
+            cwd: "/tmp".into(),
+            pid: Some(42),
+            running: true,
+            started_at: 1,
+            exit_code: None,
+            exited_at: None,
+            kind: BackgroundProcessKind::Process,
+            agents: None,
+            tokens: None,
+        }
+    }
+
+    #[test]
+    fn spawn_background_requires_a_name() {
+        let tools = create_background_tools(
+            BackgroundProcesses::new(),
+            "chat".into(),
+            "/tmp",
+            None,
+            None,
+        );
+        let spawn = &tools[0];
+        assert_eq!(spawn.parameters["required"], json!(["name", "command"]));
+        assert_eq!(spawn.parameters["properties"]["name"]["maxLength"], 80);
+        assert!(spawn.description.contains("name"));
+        assert!(
+            spawn
+                .description
+                .contains("Do NOT use this for one-shot commands")
+        );
+    }
+
+    #[test]
+    fn format_one_names_the_process_and_keeps_its_id() {
+        let line = format_one(&status(Some("API dev server")));
+        assert!(line.contains("API dev server"), "{line}");
+        assert!(line.contains("running"), "{line}");
+        assert!(line.contains("`npm run dev`"), "{line}");
+        assert!(line.contains("id proc-1"), "{line}");
+        let unnamed = format_one(&status(None));
+        assert!(unnamed.starts_with("- ? ["), "{unnamed}");
+    }
+
+    #[test]
+    fn format_detail_leads_with_the_name_and_the_command() {
+        let text = format_detail(&status(Some("API dev server")), "running", "");
+        let first = text.lines().next().unwrap();
+        assert!(first.contains("API dev server"), "{first}");
+        assert!(first.contains("`npm run dev`"), "{first}");
+    }
 }

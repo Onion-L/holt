@@ -290,6 +290,13 @@ impl ScriptedProvider {
                     .iter()
                     .map(|tool| tool.description.clone())
                     .collect(),
+                tool_parameters: context
+                    .tools
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|tool| tool.parameters.clone())
+                    .collect(),
             });
             let reply = match &title {
                 Some(title)
@@ -374,6 +381,8 @@ pub struct RecordedRequest {
     /// the seam that proves server-side text reached the model verbatim
     /// (or capped, for the MCP ceilings).
     pub tool_descriptions: Vec<String>,
+    /// Each advertised tool's parameter schema, aligned with `tool_names`.
+    pub tool_parameters: Vec<serde_json::Value>,
 }
 
 /// Render one scripted reply onto a fresh stream as its terminal event —
