@@ -72,6 +72,10 @@ terminal_panel:
     en-US: Retry
   log_unavailable:
     en-US: This process no longer exists
+  log_started_at:
+    en-US: "Started %{time}"
+  log_history_capped:
+    en-US: Showing the last 10,000 lines
   lifecycle:
     quit_unsaved_title:
       en-US: Quit Holt with unsaved files?

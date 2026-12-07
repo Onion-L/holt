@@ -20,6 +20,17 @@ pub(super) fn right_pane_takeover_width(viewport: f32, sidebar: f32) -> f32 {
     (viewport - sidebar).max(0.0)
 }
 
+/// Local `HH:MM` for a process log header. `started_at` is unix millis.
+fn process_log_clock(started_at: u64) -> String {
+    chrono::DateTime::from_timestamp_millis(started_at as i64)
+        .map(|utc| {
+            utc.with_timezone(&chrono::Local)
+                .format("%H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
 /// One right-pane surface tab (t3code RightPanelSurface, narrowed to our two
 /// kinds): a git-diff page (each tab its own [`Changes`] viewer — multiple
 /// diff panels, user request) or one embedded terminal keyed by its
@@ -44,6 +55,9 @@ pub enum RightSurface {
     /// the handle keys [`Shell::turn_reviews`]. One companion surface: a new
     /// file selection re-aims it, never stacks.
     TurnReview(u64),
+    /// A background process's read-only output log. The handle keys
+    /// [`Shell::process_logs`].
+    ProcessLog(u64),
     /// The File surface itself (picker card / `+` row): the far-right tree
     /// plus the Space's file tabs in the shared contents area. Never a strip
     /// chip — [`Shell::resolved_right_active`] shows it as the Space's live
@@ -253,6 +267,10 @@ impl Shell {
                     .subagent_tabs
                     .get(id)
                     .map(|tab| (*surface, tab.title.clone())),
+                RightSurface::ProcessLog(id) => self
+                    .process_logs
+                    .get(id)
+                    .map(|tab| (*surface, tab.title.clone())),
                 RightSurface::Git(id) => self.git_panels.get(id).map(|_| {
                     (
                         *surface,
@@ -407,6 +425,8 @@ impl Shell {
             // The tab's feed (watch or snapshot) runs from open to close —
             // activation needs no revalidation.
             RightSurface::Subagent(_) => {}
+            // The log's subscription runs from open to close.
+            RightSurface::ProcessLog(_) => {}
             // The Git panel's History view refreshes on visibility
             // (ticket 07), so activation pokes the panel.
             RightSurface::Git(id) => {
@@ -1073,6 +1093,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Retire uses the tab's recorded session, not the one on screen, and
+        // does not need a window. The rest of this function only clears the
+        // current session.
+        if let RightSurface::ProcessLog(id) = surface {
+            self.retire_process_log(id, cx);
+            return;
+        }
         if let RightSurface::Terminal(tab) = surface {
             let panel = self.right_terminal_panel(cx);
             panel.update(cx, |panel, cx| panel.close_tab_by_key(tab, window, cx));
@@ -1120,6 +1147,8 @@ impl Shell {
                         .update(cx, |s, _| s.unwatch_subagent_doc(&tab.doc_id));
                 }
             }
+            // Handled before `panel_key`: this arm keeps the match exhaustive.
+            RightSurface::ProcessLog(_) => {}
             RightSurface::ContextUsage => {
                 // No tab owns the report anymore; dropping its observer also
                 // stops snapshot comparisons while the surface is closed.
@@ -1133,6 +1162,176 @@ impl Shell {
             }
         });
         cx.notify();
+    }
+
+    /// Open (or focus) the read-only log for one background process.
+    ///
+    /// The pane opens before the dedup check. A log that was already opened,
+    /// then hidden by closing the pane, has to come back on the next click
+    /// instead of returning while the pane stays shut.
+    pub(super) fn open_process_log(
+        &mut self,
+        status: &holt_rpc::background::BackgroundProcessStatus,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.right_pane_open(cx) {
+            self.toggle_right_pane(cx);
+        }
+        if let Some(&id) = self
+            .process_logs
+            .iter()
+            .find(|(_, tab)| tab.process_id == status.process_id)
+            .map(|(id, _)| id)
+        {
+            let key = self
+                .process_logs
+                .get(&id)
+                .expect("just found")
+                .panel_key
+                .clone();
+            let surface = RightSurface::ProcessLog(id);
+            let tabs = self.right_tabs.entry(key).or_default();
+            if !tabs.contains(&surface) {
+                tabs.push(surface);
+            }
+            self.set_right_active(surface, cx);
+            return;
+        }
+        self.process_log_seq += 1;
+        let id = self.process_log_seq;
+        let view = cx.new(|cx| {
+            crate::terminal::log::ProcessLogPane::new(
+                self.state.clone(),
+                status.process_id.clone(),
+                cx,
+            )
+        });
+        let observe = cx.observe(&view, |_, _, cx| cx.notify());
+        let title: SharedString = status
+            .name
+            .clone()
+            .unwrap_or_else(|| status.command.clone())
+            .into();
+        let key = self.panel_key(cx);
+        self.process_logs.insert(
+            id,
+            ProcessLogTab {
+                process_id: status.process_id.clone(),
+                panel_key: key.clone(),
+                title,
+                command: status.command.clone(),
+                started_at: status.started_at,
+                _observe: observe,
+                view,
+            },
+        );
+        self.right_tabs
+            .entry(key)
+            .or_default()
+            .push(RightSurface::ProcessLog(id));
+        self.set_right_active(RightSurface::ProcessLog(id), cx);
+    }
+
+    /// Drop one log tab and take it off the session that opened it.
+    pub(super) fn retire_process_log(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(tab) = self.process_logs.remove(&id) else {
+            return;
+        };
+        let key = tab.panel_key;
+        if let Some(tabs) = self.right_tabs.get_mut(&key) {
+            tabs.retain(|surface| *surface != RightSurface::ProcessLog(id));
+        }
+        self.panels.update(&key, |panels| {
+            if panels.right_active == RightSurface::ProcessLog(id) {
+                panels.right_active = RightSurface::Picker;
+            }
+        });
+        cx.notify();
+    }
+
+    /// A process row that left the standing list takes its log with it,
+    /// whichever session is on screen.
+    pub(super) fn reconcile_process_logs(&mut self, cx: &mut Context<Self>) {
+        let live: Vec<String> = self
+            .state
+            .read(cx)
+            .background_processes
+            .iter()
+            .map(|row| row.process_id.clone())
+            .collect();
+        let stale: Vec<u64> = self
+            .process_logs
+            .iter()
+            .filter(|(_, tab)| !live.iter().any(|id| id == &tab.process_id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            self.retire_process_log(id, cx);
+        }
+    }
+
+    fn render_process_log(&mut self, id: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(tab) = self.process_logs.get(&id) else {
+            return Empty.into_any_element();
+        };
+        let command = tab.command.clone();
+        let started = process_log_clock(tab.started_at);
+        let history_full = tab.view.read(cx).history_full();
+        let view = tab.view.clone();
+        let command_tip = command.clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .debug_selector(|| "process-log-header".into())
+                    .h(px(32.0))
+                    .px(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_none()
+                    .child(
+                        div()
+                            .id("process-log-command")
+                            .debug_selector(|| "process-log-command".into())
+                            .min_w_0()
+                            .flex_1()
+                            .font_family(theme.font_mono.clone())
+                            .text_size(crate::typography::ui_rems(12.0))
+                            .text_color(theme.text)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .tooltip(move |_, cx| {
+                                cx.new(|_| crate::popover::TextTooltip(command_tip.clone().into()))
+                                    .into()
+                            })
+                            .child(command),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "process-log-started".into())
+                            .flex_none()
+                            .text_size(crate::typography::ui_rems(11.0))
+                            .text_color(theme.text_faint)
+                            .child(t!("terminal_panel.log_started_at", time = started)),
+                    )
+                    .when(history_full, |row| {
+                        row.child(
+                            div()
+                                .debug_selector(|| "process-log-capped".into())
+                                .flex_none()
+                                .text_size(crate::typography::ui_rems(11.0))
+                                .text_color(theme.text_faint)
+                                .child(t!("terminal_panel.log_history_capped").to_string()),
+                        )
+                    }),
+            )
+            .child(div().flex_1().min_h_0().child(view))
+            .into_any_element()
     }
 
     /// Right pane — the surface host (t3code RightPanelTabs): hidden by
@@ -1379,6 +1578,7 @@ impl Shell {
                         .children(pill)
                         .into_any_element()
                 }
+                RightSurface::ProcessLog(id) => self.render_process_log(id, &theme, cx),
                 _ => self.render_surface_picker(cx),
             }
         } else {

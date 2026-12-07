@@ -324,6 +324,18 @@ struct SubagentTab {
     _events: Subscription,
 }
 
+/// One right-pane process log. `panel_key` is the session that opened it;
+/// cleanup uses that key, not whichever chat is selected now.
+struct ProcessLogTab {
+    process_id: String,
+    panel_key: String,
+    title: SharedString,
+    command: String,
+    started_at: u64,
+    _observe: Subscription,
+    view: Entity<crate::terminal::log::ProcessLogPane>,
+}
+
 pub struct Shell {
     state: Entity<AppState>,
     transcript: Entity<Transcript>,
@@ -429,6 +441,9 @@ pub struct Shell {
     /// [`Transcript`] pinned to its subagent doc.
     subagent_tabs: std::collections::HashMap<u64, SubagentTab>,
     subagent_seq: u64,
+    /// Background-process log tabs by id. The handle is [`RightSurface::ProcessLog`].
+    process_logs: std::collections::HashMap<u64, ProcessLogTab>,
+    process_log_seq: u64,
     /// The Turn review surfaces by id (ADR-turn-change-sets-and-review ticket 04) — read-only
     /// per-file diffs over one Turn's change set.
     turn_reviews: std::collections::HashMap<u64, Entity<crate::turn_review::TurnReview>>,
@@ -881,6 +896,8 @@ impl Shell {
             git_seq: 0,
             subagent_tabs: std::collections::HashMap::new(),
             subagent_seq: 0,
+            process_logs: std::collections::HashMap::new(),
+            process_log_seq: 0,
             turn_reviews: std::collections::HashMap::new(),
             turn_review_seq: 0,
             turn_review_id: None,
@@ -1134,6 +1151,7 @@ impl Shell {
                 changes.update(cx, |changes, cx| changes.ensure_content(cx));
             }
         }
+        self.reconcile_process_logs(cx);
     }
 
     // ---- layout state ----

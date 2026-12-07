@@ -72,6 +72,10 @@ terminal_panel:
     zh-CN: 重试
   log_unavailable:
     zh-CN: 进程已不存在
+  log_started_at:
+    zh-CN: "开始于 %{time}"
+  log_history_capped:
+    zh-CN: 只保留最近 1 万行
   lifecycle:
     quit_unsaved_title:
       zh-CN: 有未保存的文件，仍要退出 Holt？
