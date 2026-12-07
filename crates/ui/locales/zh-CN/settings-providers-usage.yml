@@ -465,6 +465,14 @@ settings_providers_usage:
       zh-CN: 自动
     mode_disabled:
       zh-CN: 禁用
+    mode_auto_hint:
+      zh-CN: "通告给模型，模型可自行调用"
+    mode_manual_only_hint:
+      zh-CN: "只能通过 $ 提及或 / 菜单调用，不通告"
+    mode_disabled_hint:
+      zh-CN: "从 / 菜单隐藏，$ 提及会被拒绝"
+    mode_pinned_hint:
+      zh-CN: "SKILL.md 将其固定为仅手动"
     field_root:
       zh-CN: 根目录
     field_mode:

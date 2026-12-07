@@ -452,7 +452,7 @@ settings_providers_usage:
     root_holt:
       en-US: holt
     status_manual_only:
-      en-US: manual only
+      en-US: Manual only
     status_shadowed:
       en-US: "shadowed by %{root}"
     status_invalid:
@@ -462,9 +462,17 @@ settings_providers_usage:
     filter_placeholder:
       en-US: Filter skills...
     mode_auto:
-      en-US: auto
+      en-US: Auto
     mode_disabled:
-      en-US: disabled
+      en-US: Disabled
+    mode_auto_hint:
+      en-US: "The model can call it on its own"
+    mode_manual_only_hint:
+      en-US: "`$` or `/` only; never advertised"
+    mode_disabled_hint:
+      en-US: "Hidden from `/`; `$` is refused"
+    mode_pinned_hint:
+      en-US: "Its SKILL.md pins it to manual only"
     field_root:
       en-US: Root
     field_mode:

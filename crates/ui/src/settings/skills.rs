@@ -1,7 +1,7 @@
 //! The Skills settings page: a master-detail surface over every catalog
 //! entry across the three skill roots. The left column groups the catalog
 //! (personal, project, holt) behind a name/description filter, each row
-//! carrying its mode switch; the right pane shows the selected skill's
+//! carrying its mode menu; the right pane shows the selected skill's
 //! root, mode, path, description, and instructions body. Placement is
 //! still the only way IN (a skill becomes available by being placed in a
 //! root), but a disabled skill hides from the `/` menu and a `$` mention
@@ -38,6 +38,15 @@ use crate::{
 /// popping into place.
 const DETAIL_IN: crate::motion::MotionSpec =
     crate::motion::MotionSpec::new(200, crate::motion::EASE_OUT_EXPO);
+
+/// The mode trigger's fixed width, so a column of them keeps their chevrons
+/// lined up. Sized for the longest label with room to spare.
+const MODE_TRIGGER_WIDTH: f32 = 144.0;
+/// The mode menu's width: a label and one line of explanation per option.
+const MODE_MENU_WIDTH: f32 = 320.0;
+/// The mode menu's owner key for the detail header's trigger (a list row's
+/// is its skill's file).
+const DETAIL_MENU: &str = "detail";
 
 /// One rendered catalog row, carrying everything the page explains: the
 /// invocable winners, the shadowed losers, and the loader's diagnostics.
@@ -137,7 +146,7 @@ fn root_label(root: SkillRoot) -> Cow<'static, str> {
 /// through `$` mentions and the `/` menu but never advertised, so it costs
 /// no context until used; Disabled — hidden from the `/` menu and refused
 /// at submit. A frontmatter `disable-model-invocation` pins the file's
-/// ManualOnly: the pinned row cycles between ManualOnly and Disabled only.
+/// ManualOnly: the pinned skill's menu offers ManualOnly and Disabled only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SkillMode {
     Auto,
@@ -146,14 +155,15 @@ enum SkillMode {
 }
 
 impl SkillMode {
-    /// The state a click lands on. A file-pinned skill cannot reach Auto —
-    /// the frontmatter always holds its advertisement back.
-    fn next(self, pinned: bool) -> Self {
-        match (self, pinned) {
-            (SkillMode::Auto, _) => SkillMode::ManualOnly,
-            (SkillMode::ManualOnly, false) => SkillMode::Disabled,
-            (SkillMode::ManualOnly | SkillMode::Disabled, true) => SkillMode::ManualOnly,
-            (SkillMode::Disabled, false) => SkillMode::Auto,
+    /// The menu's order, top to bottom.
+    const ALL: [Self; 3] = [Self::Auto, Self::ManualOnly, Self::Disabled];
+
+    /// The mode's last segment in an option's element id.
+    fn slug(self) -> &'static str {
+        match self {
+            SkillMode::Auto => "auto",
+            SkillMode::ManualOnly => "manual-only",
+            SkillMode::Disabled => "disabled",
         }
     }
 
@@ -162,6 +172,15 @@ impl SkillMode {
             SkillMode::Auto => t!("settings_providers_usage.skills.mode_auto"),
             SkillMode::ManualOnly => t!("settings_providers_usage.skills.status_manual_only"),
             SkillMode::Disabled => t!("settings_providers_usage.skills.mode_disabled"),
+        }
+    }
+
+    /// The line under the label in the menu, saying what the mode does.
+    fn hint(self) -> Cow<'static, str> {
+        match self {
+            SkillMode::Auto => t!("settings_providers_usage.skills.mode_auto_hint"),
+            SkillMode::ManualOnly => t!("settings_providers_usage.skills.mode_manual_only_hint"),
+            SkillMode::Disabled => t!("settings_providers_usage.skills.mode_disabled_hint"),
         }
     }
 }
@@ -175,12 +194,10 @@ pub struct SkillsPage {
     /// advertisement block. Fetched beside the catalog on load; a save's
     /// reply (the engine's normalized list) becomes the page's truth.
     manual_only: Vec<String>,
-    /// The last mode-switch flip and when it happened. The switch renders
-    /// its animated variant only inside a short window after the click —
-    /// the keyed element's first mount IS the transition — and the static
-    /// switch (same end state) outside it, so opening the page or reloading
-    /// the listing never replays every knob slide at once.
-    toggle_flip: Option<(String, std::time::Instant)>,
+    /// The open mode menu and the trigger that owns it — a skill's file for
+    /// a list row, [`DETAIL_MENU`] for the detail header. One at a time:
+    /// opening a trigger switches menus.
+    mode_menu: popover::Popup<String>,
     /// The filter field above the list.
     filter: Entity<ComposerInput>,
     _filter_events: Subscription,
@@ -228,7 +245,7 @@ impl SkillsPage {
             listing: Loadable::Idle,
             task: None,
             manual_only: Vec::new(),
-            toggle_flip: None,
+            mode_menu: popover::Popup::default(),
             filter,
             _filter_events: filter_events,
             query: String::new(),
@@ -307,7 +324,7 @@ impl SkillsPage {
     /// it is refused at submit), while the manual-only set is the engine's
     /// record — saved through `SaveSkillSettings` and consulted when the
     /// engine builds the prompt's advertisement block.
-    fn set_mode(&mut self, name: String, file: String, mode: SkillMode, cx: &mut Context<Self>) {
+    fn set_mode(&mut self, name: String, mode: SkillMode, cx: &mut Context<Self>) {
         settings::update(SavePolicy::Immediate, cx, |settings| match mode {
             SkillMode::Disabled => {
                 if !settings.disabled_skills.contains(&name) {
@@ -333,7 +350,6 @@ impl SkillsPage {
             }
         }
         self.save_manual_only(manual_only, cx);
-        self.toggle_flip = Some((file, std::time::Instant::now()));
         cx.notify();
     }
 
@@ -364,84 +380,156 @@ impl SkillsPage {
         .detach();
     }
 
-    /// The mode switch one skill wears, animated only just after its own
-    /// flip. Track colors carry the middle state: text for Auto, warning
-    /// for ManualOnly, the gray off-track for Disabled — the mode label
-    /// beside it spells the state out either way.
-    fn skill_switch(&self, file: &str, mode: SkillMode, theme: &Theme) -> gpui::AnyElement {
-        let animating = self.toggle_flip.as_ref().is_some_and(|(flipped, at)| {
-            flipped == file && at.elapsed() < std::time::Duration::from_millis(400)
-        });
-        let (to_track, knob_left) = match mode {
-            SkillMode::Auto => (theme.text, false),
-            SkillMode::ManualOnly => (theme.warning_muted, false),
-            SkillMode::Disabled => (ink(0.15), true),
-        };
-        let to_knob = if knob_left { ink(0.7) } else { theme.on_solid };
-        let to_x = if knob_left { 2.0 } else { 16.0 };
-        if !animating {
-            return div()
-                .flex_none()
-                .w(px(32.0))
-                .h(px(18.0))
-                .rounded_full()
-                .bg(to_track)
-                .relative()
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(2.0))
-                        .left(px(to_x))
-                        .size(px(14.0))
-                        .rounded_full()
-                        .bg(to_knob),
-                )
-                .into_any_element();
+    /// Close the open mode menu (its exit animation, then the popup reaps).
+    fn close_mode_menu(&mut self, cx: &mut Context<Self>) {
+        if self.mode_menu.begin_close() {
+            popover::reap_popup(cx, |page| &mut page.mode_menu);
         }
-        // The state in the key restarts gpui's element-id-keyed clock, so
-        // the flip plays exactly once as the transition — from the opposite
-        // pole, like the two-state switch it generalizes.
-        let from_x = if knob_left { 16.0 } else { 2.0 };
-        let from_track = if knob_left { theme.text } else { ink(0.15) };
-        let from_knob = if knob_left { theme.on_solid } else { ink(0.7) };
-        let key = format!("skill-switch-{file}-{mode:?}");
-        let knob = div()
-            .absolute()
-            .top(px(2.0))
-            .size(px(14.0))
-            .rounded_full()
-            .with_animation(
-                SharedString::from(format!("{key}-knob")),
-                crate::motion::TOGGLE.animation(),
-                move |knob, progress| {
-                    knob.left(px(crate::motion::lerp(from_x, to_x, progress)))
-                        .bg(crate::motion::mix(from_knob, to_knob, progress))
-                },
-            );
-        div()
-            .flex_none()
-            .w(px(32.0))
-            .h(px(18.0))
+    }
+
+    /// A mode trigger's click. The press that dismissed this trigger's own
+    /// menu already began closing it (the card's `on_mouse_down_out` runs
+    /// before the click), so that click leaves it closed; any other click
+    /// opens this trigger's menu in place of whichever was open.
+    fn toggle_mode_menu(&mut self, owner: SharedString, cx: &mut Context<Self>) {
+        if self.mode_menu.take_press_was_open() {
+            self.close_mode_menu(cx);
+        } else {
+            self.mode_menu.open(owner.to_string());
+        }
+        cx.notify();
+    }
+
+    /// One skill's mode as a pull-down: the trigger names the current mode,
+    /// and the menu under it offers each reachable mode with a line on what
+    /// it does and a check on the current one. `owner` tells the page's one
+    /// open menu which trigger is its own and keys the element ids.
+    fn mode_picker(
+        &self,
+        owner: &str,
+        name: &str,
+        mode: SkillMode,
+        pinned: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let options = SkillMode::ALL
+            .into_iter()
+            // A file-pinned skill cannot reach Auto: the frontmatter always
+            // holds its advertisement back. The note under the menu says so.
+            .filter(|option| !pinned || *option != SkillMode::Auto)
+            .map(|option| {
+                let slug = option.slug();
+                let option_id: SharedString = format!("skill-mode-option-{owner}-{slug}").into();
+                let debug_id = option_id.clone();
+                let current = option == mode;
+                let pick_name = name.to_string();
+                popover::menu_row(theme, current, format!("skill-mode-option-{owner}-{slug}"))
+                    .id(option_id)
+                    .debug_selector(move || debug_id.to_string())
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        cx.stop_propagation();
+                        page.close_mode_menu(cx);
+                        page.set_mode(pick_name.clone(), option, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(div().truncate().child(option.label()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(crate::typography::ui_rems(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child(option.hint()),
+                            ),
+                    )
+                    .when(current, |row| {
+                        row.child(
+                            crate::icons::icon(crate::icons::CHECK)
+                                .size(px(14.0))
+                                .text_color(theme.accent),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+        let menu = popover::popover_card(theme)
+            .id(SharedString::from(format!("skill-mode-menu-{owner}")))
+            .w(px(MODE_MENU_WIDTH))
+            .on_mouse_down_out(cx.listener(|page, _, _, cx| page.close_mode_menu(cx)))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .children(options)
+            .when(pinned, |menu| {
+                menu.child(popover::menu_separator()).child(
+                    div()
+                        .px(px(8.0))
+                        .pb(px(4.0))
+                        .text_size(crate::typography::ui_rems(11.5))
+                        .text_color(theme.text_faint)
+                        .child(t!("settings_providers_usage.skills.mode_pinned_hint")),
+                )
+            })
+            .into_any_element();
+        // The menu stays mounted through its exit animation, so `get` — not
+        // `is_open` — decides whether this trigger still renders it.
+        let mounted = self
+            .mode_menu
+            .get()
+            .is_some_and(|open| open.as_str() == owner);
+        let open = mounted && self.mode_menu.is_open();
+        let closing = self.mode_menu.closing_since();
+        let menu_id: SharedString = format!("skill-mode-menu-{owner}").into();
+        let trigger_id: SharedString = format!("skill-mode-{owner}").into();
+        let debug_id = trigger_id.clone();
+        let press_key: SharedString = owner.to_string().into();
+        let click_key = press_key.clone();
+        widgets::dropdown_trigger(theme, MODE_TRIGGER_WIDTH, open)
+            .id(trigger_id)
+            .debug_selector(move || debug_id.to_string())
+            .text_size(crate::typography::ui_rems(12.5))
+            .text_color(theme.text_muted)
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |page, _, _, _| {
+                    page.mode_menu
+                        .note_trigger_press_matching(|open| open.as_str() == press_key.as_str());
+                }),
+            )
+            .on_click(cx.listener(move |page, _, _, cx| {
+                cx.stop_propagation();
+                page.toggle_mode_menu(click_key.clone(), cx);
+            }))
             .child(
                 div()
-                    .w_full()
-                    .h_full()
-                    .rounded_full()
-                    .relative()
-                    .child(knob)
-                    .with_animation(
-                        SharedString::from(format!("{key}-track")),
-                        crate::motion::TOGGLE.animation(),
-                        move |track, progress| {
-                            track.bg(crate::motion::mix(from_track, to_track, progress))
-                        },
-                    ),
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(mode.label().into_owned()),
             )
+            .child(
+                crate::icons::icon(crate::icons::ALT_ARROW_DOWN)
+                    .size(px(14.0))
+                    .flex_none()
+                    .text_color(theme.text_muted),
+            )
+            // Right-aligned to the trigger: a trailing control opens its
+            // card leftward, over the list it belongs to.
+            .when(mounted, move |trigger| {
+                trigger.child(popover::anchored_menu_below_end(menu_id, menu, closing))
+            })
             .into_any_element()
     }
 
-    /// One list row: name over description, the mode label and its switch
-    /// trailing. The selected row wears the wash.
+    /// One list row: name over description, the mode menu trailing — or,
+    /// for an entry that has no mode to pick, its status. The selected row
+    /// wears the wash.
     fn render_row(
         &self,
         row: &SkillRow,
@@ -453,23 +541,20 @@ impl SkillsPage {
         let name = row.name();
         let file = row.file().to_string();
         let disabled = mode == SkillMode::Disabled;
-        let mode_label: Option<gpui::SharedString> = match row {
-            SkillRow::Ok(_) => Some(mode.label().into_owned().into()),
-            SkillRow::Shadowed(entry) => Some(
+        let status: Option<(gpui::SharedString, gpui::Hsla)> = match row {
+            SkillRow::Ok(_) => None,
+            SkillRow::Shadowed(entry) => Some((
                 t!(
                     "settings_providers_usage.skills.status_shadowed",
                     root = root_label(entry.shadowed_by)
                 )
                 .into(),
-            ),
-            SkillRow::Invalid(_) => {
-                Some(t!("settings_providers_usage.skills.status_invalid").into())
-            }
-        };
-        let mode_color = match row {
-            SkillRow::Invalid(_) => theme.danger_muted.opacity(0.9),
-            SkillRow::Shadowed(_) => theme.warning_muted.opacity(0.9),
-            _ => theme.text_muted.opacity(0.7),
+                theme.warning_muted.opacity(0.9),
+            )),
+            SkillRow::Invalid(_) => Some((
+                t!("settings_providers_usage.skills.status_invalid").into(),
+                theme.danger_muted.opacity(0.9),
+            )),
         };
         let description: gpui::SharedString = match row {
             SkillRow::Ok(skill) => SharedString::from(skill.description.clone()),
@@ -493,36 +578,23 @@ impl SkillsPage {
             .flex_row()
             .items_center()
             .gap(px(10.0))
-            .when_some(mode_label, |trailing, label| {
+            .when_some(status, |trailing, (label, color)| {
                 trailing.child(
                     div()
                         .text_size(crate::typography::ui_rems(11.5))
-                        .text_color(mode_color)
+                        .text_color(color)
                         .child(label),
                 )
             });
         if let SkillRow::Ok(skill) = row {
-            let pinned = skill.disable_model_invocation;
-            let toggle_name = name.clone();
-            let toggle_file = file.clone();
-            let toggle_selector = file.clone();
-            trailing = trailing.child(
-                div()
-                    .id(SharedString::from(format!("skill-toggle-{file}")))
-                    .debug_selector(move || format!("skill-toggle-{toggle_selector}"))
-                    .flex_none()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        cx.stop_propagation();
-                        page.set_mode(
-                            toggle_name.clone(),
-                            toggle_file.clone(),
-                            mode.next(pinned),
-                            cx,
-                        );
-                    }))
-                    .child(self.skill_switch(&file, mode, theme)),
-            );
+            trailing = trailing.child(self.mode_picker(
+                &file,
+                &name,
+                mode,
+                skill.disable_model_invocation,
+                theme,
+                cx,
+            ));
         }
         widgets::list_row()
             .id(SharedString::from(format!("skill-row-{file}")))
@@ -587,13 +659,6 @@ impl SkillsPage {
             SkillRow::Ok(skill) => skill_mode(skill, &self.manual_only, &disabled),
             _ => SkillMode::Auto,
         };
-        let mode_label: gpui::SharedString = match row {
-            SkillRow::Ok(_) => mode.label().into_owned().into(),
-            SkillRow::Shadowed(_) => {
-                t!("settings_providers_usage.skills.status_shadowed", root = "").into()
-            }
-            SkillRow::Invalid(_) => t!("settings_providers_usage.skills.status_invalid").into(),
-        };
         let mut header = div()
             .w_full()
             .flex()
@@ -610,35 +675,33 @@ impl SkillsPage {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme.text)
                     .child(SharedString::from(name.clone())),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(crate::typography::ui_rems(11.5))
-                    .text_color(theme.text_muted.opacity(0.7))
-                    .child(mode_label),
             );
-        if let SkillRow::Ok(skill) = row {
-            let pinned = skill.disable_model_invocation;
-            let toggle_name = name.clone();
-            let toggle_file = file.clone();
-            header = header.child(
-                div()
-                    .id("skill-detail-toggle")
-                    .debug_selector(|| "skill-detail-toggle".into())
-                    .flex_none()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        page.set_mode(
-                            toggle_name.clone(),
-                            toggle_file.clone(),
-                            mode.next(pinned),
-                            cx,
-                        );
-                    }))
-                    .child(self.skill_switch(&file, mode, theme)),
-            );
-        }
+        // An invocable skill picks its mode here; an entry with no mode to
+        // pick wears its status instead.
+        let status_label = |status: Cow<'static, str>| {
+            div()
+                .flex_none()
+                .text_size(crate::typography::ui_rems(11.5))
+                .text_color(theme.text_muted.opacity(0.7))
+                .child(SharedString::from(status.into_owned()))
+        };
+        header = match row {
+            SkillRow::Ok(skill) => header.child(self.mode_picker(
+                DETAIL_MENU,
+                &name,
+                mode,
+                skill.disable_model_invocation,
+                theme,
+                cx,
+            )),
+            SkillRow::Shadowed(_) => header.child(status_label(t!(
+                "settings_providers_usage.skills.status_shadowed",
+                root = ""
+            ))),
+            SkillRow::Invalid(_) => header.child(status_label(t!(
+                "settings_providers_usage.skills.status_invalid"
+            ))),
+        };
         let info_row = |label: gpui::SharedString,
                         value: gpui::SharedString,
                         selector: &'static str,
@@ -1155,6 +1218,34 @@ mod tests {
         }
     }
 
+    /// Press a mode trigger and let its menu mount.
+    fn open_mode_menu(visual: &mut gpui::VisualTestContext, trigger: &'static str) {
+        let trigger = visual.debug_bounds(trigger).expect("the mode trigger");
+        visual.simulate_click(trigger.center(), Default::default());
+        visual.run_until_parked();
+    }
+
+    /// Press a mode option. The caller pumps whatever the pick saves.
+    fn pick_mode(visual: &mut gpui::VisualTestContext, option: &'static str) {
+        let option = visual.debug_bounds(option).expect("the mode option");
+        visual.simulate_click(option.center(), Default::default());
+        visual.run_until_parked();
+    }
+
+    /// Let a closing menu finish and unmount: its exit phase times off the
+    /// wall clock while its reap timer rides the executor's, so both have to
+    /// move past the exit span. A trigger pressed before that reads as
+    /// "already mounted" and stays closed — the same as every popup here —
+    /// so a test that reopens a menu settles first.
+    fn settle_menu_exit(visual: &mut gpui::VisualTestContext) {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(150));
+        visual.update(|window, cx| window.simulate_next_frame(cx));
+        visual.run_until_parked();
+    }
+
     fn listing_json() -> serde_json::Value {
         serde_json::json!({
             "skills": [
@@ -1271,17 +1362,60 @@ mod tests {
             "the filter drops the non-matching row"
         );
 
-        // The row switch cycles the modes: Auto → ManualOnly saves the
-        // engine-side record and leaves the disabled set alone; ManualOnly
-        // → Disabled writes the disabled set and clears the record;
-        // Disabled → Auto clears both.
+        // The row's mode menu. Opening it is not a row click — the selection
+        // stays — and an unpinned skill is offered all three modes. A pick
+        // saves straight away and closes the menu: manual-only writes the
+        // engine-side record and leaves the disabled set alone; disabled
+        // writes the disabled set and clears the record; auto clears both.
         filter.update(visual, |input, cx| input.set_text(String::new(), cx));
         pump(visual, &runtime);
-        let toggle = visual
-            .debug_bounds("skill-toggle-/roots/beta/SKILL.md")
+        open_mode_menu(visual, "skill-mode-/roots/beta/SKILL.md");
+        let selected = visual.read(|cx| page.read(cx).selected.clone());
+        assert_eq!(
+            selected.as_deref(),
+            Some("/roots/beta/SKILL.md"),
+            "opening the menu keeps the selection"
+        );
+        // The trigger sits at the row's trailing edge, and its menu opens
+        // under it, inside the page.
+        let row = visual
+            .debug_bounds("skill-row-/roots/beta/SKILL.md")
             .unwrap();
-        visual.simulate_click(toggle.center(), Default::default());
+        let trigger = visual
+            .debug_bounds("skill-mode-/roots/beta/SKILL.md")
+            .unwrap();
+        assert!(
+            trigger.right() <= row.right() && trigger.top() >= row.top(),
+            "the trigger sits inside its row: {trigger:?} {row:?}"
+        );
+        let option = visual
+            .debug_bounds("skill-mode-option-/roots/beta/SKILL.md-auto")
+            .expect("an unpinned skill is offered auto");
+        assert!(
+            option.top() >= trigger.bottom(),
+            "the menu opens under its trigger: {option:?} {trigger:?}"
+        );
+        let page_bounds = visual.debug_bounds("skills-page").unwrap();
+        assert!(
+            option.left() >= page_bounds.left() && option.right() <= page_bounds.right(),
+            "the menu stays inside the page: {option:?} {page_bounds:?}"
+        );
+        assert!(
+            visual
+                .debug_bounds("skill-mode-option-/roots/beta/SKILL.md-manual-only")
+                .is_some()
+        );
+        assert!(
+            visual
+                .debug_bounds("skill-mode-option-/roots/beta/SKILL.md-disabled")
+                .is_some()
+        );
+        pick_mode(visual, "skill-mode-option-/roots/beta/SKILL.md-manual-only");
         pump(visual, &runtime);
+        assert!(
+            !visual.read(|cx| page.read(cx).mode_menu.is_open()),
+            "the pick closes the menu"
+        );
         let disabled = visual.read(|cx| crate::settings::current(cx).disabled_skills.clone());
         assert!(
             disabled.is_empty(),
@@ -1291,23 +1425,98 @@ mod tests {
         let manual_only = visual.read(|cx| page.read(cx).manual_only.clone());
         assert_eq!(manual_only, vec!["beta".to_string()]);
 
-        let toggle = visual
-            .debug_bounds("skill-toggle-/roots/beta/SKILL.md")
-            .unwrap();
-        visual.simulate_click(toggle.center(), Default::default());
+        settle_menu_exit(visual);
+        open_mode_menu(visual, "skill-mode-/roots/beta/SKILL.md");
+        pick_mode(visual, "skill-mode-option-/roots/beta/SKILL.md-disabled");
         pump(visual, &runtime);
         let disabled = visual.read(|cx| crate::settings::current(cx).disabled_skills.clone());
         assert!(disabled.iter().any(|name| name == "beta"), "{disabled:?}");
         assert!(engine.saved_manual_only().is_empty());
 
-        let toggle = visual
-            .debug_bounds("skill-toggle-/roots/beta/SKILL.md")
-            .unwrap();
-        visual.simulate_click(toggle.center(), Default::default());
+        settle_menu_exit(visual);
+        open_mode_menu(visual, "skill-mode-/roots/beta/SKILL.md");
+        pick_mode(visual, "skill-mode-option-/roots/beta/SKILL.md-auto");
         pump(visual, &runtime);
         let disabled = visual.read(|cx| crate::settings::current(cx).disabled_skills.clone());
         assert!(disabled.is_empty(), "{disabled:?}");
         assert!(engine.saved_manual_only().is_empty());
+    }
+
+    /// A file-pinned skill (`disable-model-invocation`) gets no Auto in its
+    /// mode menu — just the two it can reach — and the detail header carries
+    /// the same picker. A press outside an open menu closes it, unmounts it,
+    /// and picks nothing.
+    #[gpui::test]
+    fn a_pinned_skill_offers_two_modes_and_an_outside_press_closes(cx: &mut gpui::TestAppContext) {
+        let mut listing = listing_json();
+        listing["skills"][0]["disableModelInvocation"] = serde_json::json!(true);
+        let (page, visual, engine, runtime, _dir) = skills_harness(cx, listing);
+        pump(visual, &runtime);
+
+        // Picking the pinned skill opens the detail pane, whose header
+        // carries the mode picker.
+        let alpha = visual
+            .debug_bounds("skill-row-/roots/alpha/SKILL.md")
+            .unwrap();
+        visual.simulate_click(alpha.center(), Default::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("skills-detail-pane").is_some());
+
+        open_mode_menu(visual, "skill-mode-detail");
+        assert!(
+            visual
+                .debug_bounds("skill-mode-option-detail-auto")
+                .is_none(),
+            "a pinned skill cannot reach auto"
+        );
+        assert!(
+            visual
+                .debug_bounds("skill-mode-option-detail-manual-only")
+                .is_some()
+        );
+        assert!(
+            visual
+                .debug_bounds("skill-mode-option-detail-disabled")
+                .is_some()
+        );
+
+        // A press outside the card closes the menu and picks nothing.
+        let outside =
+            visual.debug_bounds("skills-page").unwrap().origin + gpui::point(px(16.0), px(16.0));
+        visual.simulate_click(outside, Default::default());
+        visual.run_until_parked();
+        assert!(
+            !visual.read(|cx| page.read(cx).mode_menu.is_open()),
+            "the outside press closes the menu"
+        );
+        settle_menu_exit(visual);
+        assert!(
+            visual
+                .debug_bounds("skill-mode-option-detail-disabled")
+                .is_none(),
+            "the closed menu leaves the tree"
+        );
+        assert!(engine.saved_manual_only().is_empty());
+        let disabled = visual.read(|cx| crate::settings::current(cx).disabled_skills.clone());
+        assert!(disabled.is_empty(), "{disabled:?}");
+
+        // The two reachable modes still pick, from the row this time.
+        open_mode_menu(visual, "skill-mode-/roots/alpha/SKILL.md");
+        pick_mode(visual, "skill-mode-option-/roots/alpha/SKILL.md-disabled");
+        pump(visual, &runtime);
+        let disabled = visual.read(|cx| crate::settings::current(cx).disabled_skills.clone());
+        assert!(disabled.iter().any(|name| name == "alpha"), "{disabled:?}");
+
+        settle_menu_exit(visual);
+        open_mode_menu(visual, "skill-mode-/roots/alpha/SKILL.md");
+        pick_mode(
+            visual,
+            "skill-mode-option-/roots/alpha/SKILL.md-manual-only",
+        );
+        pump(visual, &runtime);
+        let disabled = visual.read(|cx| crate::settings::current(cx).disabled_skills.clone());
+        assert!(disabled.is_empty(), "{disabled:?}");
+        assert_eq!(engine.saved_manual_only(), vec!["alpha".to_string()]);
     }
 
     /// With the detail pane open on a narrow window the header's filter
