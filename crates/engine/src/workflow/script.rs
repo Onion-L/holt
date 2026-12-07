@@ -513,56 +513,36 @@ mod tests {
     #[tokio::test]
     async fn the_tool_description_example_runs() {
         let description = super::super::DESCRIPTION;
-        let section = |start: &str, end: &str| {
-            let from = description.find(start).unwrap() + start.len();
-            let to = from + description[from..].find(end).unwrap();
-            description[from..to].to_owned()
-        };
-        let plan: serde_json::Value =
-            serde_json::from_str(&section("Example (research) plan:\n", "\n\n")).unwrap();
-        let script = section("Example script:\n", "\n\nTo rerun");
-        let reviews = std::sync::atomic::AtomicUsize::new(0);
+        let (_, example) = description.split_once("Example plan:\n").unwrap();
+        let (plan, example) = example.split_once("\n\nExample script:\n").unwrap();
+        let (script, _) = example.split_once("\n\nTo rerun").unwrap();
+        let plan: serde_json::Value = serde_json::from_str(plan).unwrap();
+
         let (result, requests, _) = drive_plan(
-            &script,
-            plan,
-            serde_json::json!({"topics": ["a", "b"]}),
-            move |_, options| {
+            script,
+            plan.clone(),
+            serde_json::Value::Null,
+            |_, options| {
                 Some(match options.step.as_deref() {
-                    Some("verify") => serde_json::json!({"claims": [
-                        {"claim": "good", "source": "u", "confirmed": true},
-                        {"claim": "bad", "source": "u", "confirmed": false},
-                    ]}),
-                    Some("write") | Some("revise") => serde_json::json!("report"),
-                    Some("review") => {
-                        // The first review round finds a problem; the second passes.
-                        let n = reviews.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        serde_json::json!({"problems": if n < 2 { vec!["fix"] } else { vec![] }})
-                    }
-                    _ => serde_json::json!({"claims": [
-                        {"claim": "good", "source": "u"},
-                        {"claim": "bad", "source": "u"},
-                    ]}),
+                    Some("gather") => serde_json::json!({"versions": ["v1.2"]}),
+                    Some("verify") => serde_json::json!("Confirmed v1.2"),
+                    step => panic!("unexpected example step {step:?}"),
                 })
             },
         )
         .await;
-        assert_eq!(
-            result.unwrap(),
-            serde_json::json!({"report": "report", "facts": 2, "open": []})
-        );
-        let mut steps: Vec<_> = requests
-            .iter()
-            .map(|(_, options)| options.step.as_deref().unwrap())
-            .collect();
-        // Research and verify interleave per topic; one verifier per topic.
-        steps[..4].sort();
-        assert_eq!(
-            steps,
-            [
-                "research", "research", "verify", "verify", "write", "review", "review", "revise",
-                "review", "review",
-            ]
-        );
+        assert_eq!(result.unwrap(), "Confirmed v1.2");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1.step.as_deref(), Some("gather"));
+        assert_eq!(requests[0].1.schema.as_ref().unwrap()["type"], "object");
+        assert_eq!(requests[1].1.step.as_deref(), Some("verify"));
+        assert!(requests[1].0.contains(r#"{"versions":["v1.2"]}"#));
+
+        let (result, requests, _) =
+            drive_plan(script, plan, serde_json::Value::Null, |_, _| None).await;
+        assert!(result.unwrap().is_null());
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1.step.as_deref(), Some("gather"));
     }
 
     #[tokio::test]

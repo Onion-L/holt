@@ -249,49 +249,29 @@ impl Workflows {
     }
 }
 
-/// The API alone leaves models writing the shallowest shape that works
-/// (fan out, then summarize). The design section names the stages that make
-/// a run trustworthy, and the example shows them composed.
-const DESCRIPTION: &str = "Run a JavaScript workflow in the background that orchestrates many subagents — for work wider or longer than a few Agent calls: audits across many files, find → verify → fix stages, research cross-checked across sources. The call returns at once; when the script finishes, its return value arrives as a new message in this chat, so continue other work or end your turn.
+/// Keep verification guidance beside the API so models plan for it before launch.
+const DESCRIPTION: &str = r#"Run a background JavaScript workflow for multi-stage subagent work. The tool returns a run ID immediately. The script's return value arrives in this chat later. Use Agent for a few independent tasks.
 
-Plan. Every call declares its `plan` first: `{steps: [{id, title, after?, agents?, loop?}]}`. The user sees this graph before any agent runs, and the run must follow it. `after` lists the steps this one depends on; `agents` is how many agents a round of it starts, when known; `loop: {to, max}` on a step sends work back to the upstream step `to`, at most `max` more rounds (review → revise). Every `agent()` names its `step`. An agent whose step is undeclared, whose `after` steps have no finished agent yet, or that runs a loop past `max` fails the whole run — so declare the graph the script really walks.
+Plan. Provide `plan` and `script` for a new run. The user sees the plan before any agent starts. Every `agent()` must name a declared step, and each `after` dependency must have a settled agent first. `loop: {to, max}` allows the script to revisit an upstream step up to `max` more rounds. A plan violation fails the entire run.
 
-API. The script is an async function body (top-level await; `return` the result) with: \
-`agent(prompt, {step, label, role: 'explorer'|'worker', schema})` → the child's final text, the object matching `schema` (a JSON Schema of type object), or null if it failed; any other option is an error; \
-`parallel([() => agent(...), ...])` runs thunks concurrently (a failure is null); \
-`pipeline(items, stage1, stage2, ...)` runs each item through the stages without waiting for other items (`stage(previous, item, index)`; a null result stops that item); \
-`log(...)`; `args` is this call's `args`. \
-Children start with fresh context — put everything they need in the prompt, and give workers non-overlapping files. Keep intermediate results in variables and return only what you need. The script itself has no filesystem, shell, imports, Date.now(), or Math.random(): agents do the work. Eight agents run at once across Holt, at most 1000 per run.
+API. The script is an async function body with top-level `await`. Return the final result.
+- `agent(prompt, {step, label?, role?, schema?})` accepts only these option keys. `role` is `explorer` (default) or `worker`. Omit `schema` for plain text. For structured output, `schema` must have root `type: 'object'`. A failed child returns `null`. The separate `Agent` tool uses `output_schema`.
+- `parallel([() => agent(...), ...])` runs thunks concurrently. A failed thunk yields `null`.
+- `pipeline(items, ...stages)` runs each item independently through `stage(previous, item, index)`. The first stage receives the item as `previous`. `null` stops that item.
+- `args` holds the call's input and `log(...)` records progress. The script has no filesystem, shell, or imports. `Date.now()`, `new Date()` without arguments, and `Math.random()` throw. Holt runs eight agents concurrently across chats and allows up to 1000 per workflow.
 
-Design. Split the work by responsibility, not only by input: each step has one job and agents whose prompts are written for that job. Title each step after what it does. Pick the steps the task needs:
-- Gather: parallel explorers, one per source, area, or question, returning `schema` objects so later steps can filter and count.
-- Verify: an agent that did not produce the material re-checks it (re-reads the file, re-fetches the source, reproduces the bug) and marks each claim confirmed or not. Verify in batches — one verifier per gathered result, judging all of its claims — never one agent per claim. Drop or flag what fails; never pass unverified claims on as fact.
-- Produce: a writer or fixer that works only from verified material.
-- Review: one or more independent reviewers who did not take part read the output against the original request and return concrete problems.
-- Revise: the producer fixes what the review found, and the review runs again, until no blocking problem remains or the loop's `max` (usually 2) is hit.
-One gather-then-summarize pass is right only for quick lookups; for research, audits, and changes the user will rely on, add verification and review.
+Design. Split work by responsibility. Children start with fresh context. Put earlier results and sources directly in the downstream `prompt`, using `JSON.stringify` for objects. Assign workers disjoint files. For research, audits, and fixes, have a different agent re-check each batch against its sources and use only confirmed findings. Have an independent reviewer check deliverables against the original request. Revise and review again within the declared loop limit.
 
-Example (research) plan:
-{\"steps\": [{\"id\": \"research\", \"title\": \"Research\"}, {\"id\": \"verify\", \"title\": \"Verify\", \"after\": [\"research\"]}, {\"id\": \"write\", \"title\": \"Write\", \"after\": [\"verify\"], \"agents\": 1}, {\"id\": \"review\", \"title\": \"Review\", \"after\": [\"write\"], \"agents\": 2}, {\"id\": \"revise\", \"title\": \"Revise\", \"after\": [\"review\"], \"agents\": 1, \"loop\": {\"to\": \"review\", \"max\": 2}}]}
+Example plan:
+{"steps":[{"id":"gather","title":"Gather"},{"id":"verify","title":"Verify","after":["gather"]}]}
 
 Example script:
-const claims = {type:'object', properties:{claims:{type:'array', items:{type:'object', properties:{claim:{type:'string'}, source:{type:'string'}}, required:['claim','source']}}}, required:['claims']};
-const checked = {type:'object', properties:{claims:{type:'array', items:{type:'object', properties:{claim:{type:'string'}, source:{type:'string'}, confirmed:{type:'boolean'}, note:{type:'string'}}, required:['claim','source','confirmed']}}}, required:['claims']};
-const review = {type:'object', properties:{problems:{type:'array', items:{type:'string'}}}, required:['problems']};
-const verified = await pipeline(args.topics,
-  t => agent(`Research ${t}. Every claim needs a source URL.`, {step: 'research', label: t, schema: claims}),
-  (found, t) => agent(`Fetch each source and mark whether it supports its claim:\\n${JSON.stringify(found.claims)}`, {step: 'verify', label: `verify:${t}`, schema: checked}));
-const facts = verified.filter(Boolean).flatMap(v => v.claims.filter(c => c.confirmed));
-let report = await agent(`Write the report from these verified facts only:\\n${JSON.stringify(facts)}`, {step: 'write', label: 'writer'});
-const reviewOnce = async () => (await parallel(['accuracy', 'clarity'].map(lens => () => agent(`Review this report for ${lens}; list blocking problems only:\\n${report}`, {step: 'review', label: `reviewer:${lens}`, schema: review})))).filter(Boolean).flatMap(r => r.problems);
-let problems = await reviewOnce();
-for (let round = 0; problems.length && round < 2; round++) {
-  report = await agent(`Revise the report to fix:\\n${problems.join('\\n')}\\n\\nReport:\\n${report}`, {step: 'revise', label: 'writer'});
-  problems = await reviewOnce();
-}
-return {report, facts: facts.length, open: problems};
+const schema = {type: 'object', properties: {versions: {type: 'array', items: {type: 'string'}}}, required: ['versions']};
+const findings = await agent('List version numbers in the release notes.', {step: 'gather', schema});
+if (findings === null) return null;
+return await agent('Check these versions against repository tags and report only confirmed versions: ' + JSON.stringify(findings), {step: 'verify'});
 
-To rerun after a failure or an edit, pass `resume` with the run id (the saved plan and script rerun unless you pass new ones): agents that already finished with an identical prompt return their saved results.";
+To rerun, pass `resume` with the run ID from this chat. The saved plan and script are reused unless replaced. Matching successful child calls reuse their saved results."#;
 
 pub(crate) fn tool(delegation: Delegation) -> AgentTool {
     AgentTool {
