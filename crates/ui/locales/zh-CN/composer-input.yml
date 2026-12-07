@@ -90,12 +90,8 @@ composer_input:
     stop_tooltip:
       zh-CN: 停止并暂停队列
   queue:
-    paused_count:
-      zh-CN: 队列已暂停（%{count}）
-    collapse_aria:
-      zh-CN: 收起消息队列
-    expand_aria:
-      zh-CN: 展开消息队列
+    paused:
+      zh-CN: 队列已暂停
     resume_aria:
       zh-CN: 恢复消息队列
     run_now_aria:

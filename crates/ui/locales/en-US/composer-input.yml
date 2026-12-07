@@ -90,12 +90,8 @@ composer_input:
     stop_tooltip:
       en-US: Stop and pause queue
   queue:
-    paused_count:
-      en-US: Queue paused (%{count})
-    collapse_aria:
-      en-US: Collapse message queue
-    expand_aria:
-      en-US: Expand message queue
+    paused:
+      en-US: Queue paused
     resume_aria:
       en-US: Resume the message queue
     run_now_aria:

@@ -9,14 +9,7 @@ use holt_rpc::methods;
 use super::layout::INPUT_LINE_HEIGHT;
 use super::{Composer, ComposerInput, ComposerInputEvent};
 use crate::i18n::t;
-use crate::motion::{self, AnimationExt as _};
 use crate::theme::Theme;
-
-/// Grace period after [`motion::COLLAPSE`] ends during which the tween is
-/// still considered animating. One frame's slack so a missed render near the
-/// deadline doesn't drop the `with_animation` wrapper (next paint would
-/// otherwise snap to the post-tween target without the easing curve).
-const QUEUE_DISCLOSURE_TWEEN_GRACE: Duration = Duration::from_millis(120);
 
 /// Continue automatic execution when work waits, an error can be cleared,
 /// or a parked Goal requires an explicit Continue before it can Resume.
@@ -43,64 +36,6 @@ const QUEUE_LIST_MAX_HEIGHT: f32 = 240.0;
 /// ordinary send. Real states — a pause, an error, a Turn holding the
 /// execution channel, a parked refusal — render with no grace.
 const QUEUE_PENDING_GRACE: Duration = Duration::from_millis(300);
-
-/// Interruptible height tween for the queue's expand/collapse body — the same
-/// recipe as the shell sidebar disclosure (shell/spaces.rs). `epoch` bumps on
-/// every toggle so the element-id-keyed `with_animation` clock remounts; a
-/// mid-flight reversal captures the current interpolated height as the new
-/// `from`, so the user never sees a snap when they click again.
-#[derive(Clone, Copy)]
-pub(super) struct QueueDisclosureMotion {
-    pub(super) epoch: u64,
-    pub(super) from: f32,
-    pub(super) to: f32,
-    started: Instant,
-}
-
-impl QueueDisclosureMotion {
-    fn new(epoch: u64, from: f32, to: f32) -> Self {
-        Self {
-            epoch,
-            from,
-            to,
-            started: Instant::now(),
-        }
-    }
-
-    fn current(self) -> f32 {
-        let total = motion::COLLAPSE.total().as_secs_f32();
-        let raw = if total > 0.0 {
-            self.started.elapsed().as_secs_f32() / total
-        } else {
-            1.0
-        };
-        motion::lerp(self.from, self.to, motion::COLLAPSE.progress(raw))
-    }
-
-    fn animating(self) -> bool {
-        self.started.elapsed() < motion::COLLAPSE.total() + QUEUE_DISCLOSURE_TWEEN_GRACE
-    }
-}
-
-impl Composer {
-    /// Begin (or reverse) the queue body's expand/collapse tween. Captures the
-    /// current interpolated height as the new `from` if a tween is already in
-    /// flight, otherwise starts from `resting_height`. Mirrors
-    /// [`crate::shell::Shell::begin_sidebar_disclosure_motion`].
-    pub(super) fn begin_queue_disclosure_motion(
-        &mut self,
-        resting_height: f32,
-        target_height: f32,
-    ) {
-        let previous = self.queue_motion;
-        let from = previous
-            .filter(|motion| motion.animating())
-            .map(QueueDisclosureMotion::current)
-            .unwrap_or(resting_height);
-        let epoch = previous.map_or(1, |motion| motion.epoch + 1);
-        self.queue_motion = Some(QueueDisclosureMotion::new(epoch, from, target_height));
-    }
-}
 
 /// Inline editor state for one pending queue message. The editor renders as
 /// a borderless input inside the message's own row — Enter saves, Escape
@@ -230,7 +165,6 @@ impl Composer {
             focus_pending: true,
             _events: events,
         });
-        self.queue_expanded = true;
         cx.notify();
     }
 
@@ -517,49 +451,19 @@ impl Composer {
             .clone()
             .or_else(|| pending.first().and_then(|item| item.error.clone()));
         // Only a pause names itself: the rows below already show what is
-        // waiting, and nothing else about a running queue needs a label.
-        let header = queue
-            .paused
-            .then(|| t!("composer_input.queue.paused_count", count = count));
-        let expanded = self.queue_expanded;
-        // Body height for the expand/collapse tween: the list viewport (the
-        // rows beyond the cap scroll inside `uniform_list`) plus the error
-        // line, with a single `gap_2` (8px) between them when both are
-        // mounted. Captured by the toggle handlers below so the tween starts
-        // from the height the user actually saw when they clicked.
+        // waiting, and nothing else about a running queue needs a header.
         let list_visible = count > 0;
         let error_visible = error.is_some();
         let chips_visible = edit_refs.is_some();
         let body_present = list_visible || error_visible || chips_visible;
+        // The list viewport; rows beyond the cap scroll inside `uniform_list`.
         let list_content_height = if list_visible {
             30.0 * count as f32 + 8.0
         } else {
             0.0
         };
         let list_height = list_content_height.min(QUEUE_LIST_MAX_HEIGHT);
-        // Single-line body text at the queue's 12px type size.
-        const QUEUE_ERROR_LINE_HEIGHT: f32 = 22.0;
-        const QUEUE_INTER_GAP: f32 = 8.0;
-        let error_height = if error_visible {
-            QUEUE_ERROR_LINE_HEIGHT
-        } else {
-            0.0
-        };
-        let chips_height = if chips_visible {
-            crate::badges::BADGE_HEIGHT
-        } else {
-            0.0
-        };
-        // One gap_2 per pair of mounted sections (chips / list / error).
-        let sections = list_visible as usize + error_visible as usize + chips_visible as usize;
-        let gaps = sections.saturating_sub(1) as f32 * QUEUE_INTER_GAP;
-        let body_height = chips_height + list_height + error_height + gaps;
-        let target_body_height = if expanded { body_height } else { 0.0 };
         let body = if body_present {
-            // Always mounted during the tween (the frame's `overflow_hidden`
-            // + animated height clip the content). When `body_height` is 0
-            // (no list, no error) we wouldn't reach this — `body_present`
-            // gates it.
             let mut content = div().w_full().min_w_0().flex().flex_col().gap_2();
             if let Some(refs) = edit_refs.as_ref() {
                 // One clipped row: chip labels truncate at the shared cap,
@@ -913,63 +817,10 @@ impl Composer {
                         .child(error.clone()),
                 );
             }
-            // Frame clips the always-mounted body; the tween interpolates
-            // its height between 0 and `body_height`, with a soft opacity
-            // ramp and a 2px top lift for the "settling into place" feel.
-            let frame = div()
-                .w_full()
-                .min_w_0()
-                .flex_none()
-                .overflow_hidden()
-                .child(content);
-            let tween = self.queue_motion.filter(|m| m.animating());
-            let rendered: gpui::AnyElement = if let Some(tween) = tween {
-                let epoch = tween.epoch;
-                let from = tween.from;
-                let to = tween.to;
-                let denom = body_height.max(1.0);
-                frame
-                    .with_animation(
-                        gpui::SharedString::from(format!("queue-body-{epoch}")),
-                        motion::COLLAPSE.animation(),
-                        move |el, t| {
-                            let h = motion::lerp(from, to, t);
-                            let reveal = (h / denom).clamp(0.0, 1.0);
-                            el.h(px(h))
-                                .opacity(0.4 + 0.6 * reveal)
-                                .relative()
-                                .top(px(-2.0 * (1.0 - reveal)))
-                        },
-                    )
-                    .into_any_element()
-            } else {
-                frame.h(px(target_body_height)).into_any_element()
-            };
-            rendered
+            content.into_any_element()
         } else {
             div().into_any_element()
         };
-        // The toggle handlers capture `body_height` from the render closure
-        // so the tween starts from the height the user actually saw.
-        let click_toggle = cx.listener(move |this, _, _, cx| {
-            let was_expanded = this.queue_expanded;
-            let from = if was_expanded { body_height } else { 0.0 };
-            let to = if was_expanded { 0.0 } else { body_height };
-            this.queue_expanded = !was_expanded;
-            this.begin_queue_disclosure_motion(from, to);
-            cx.notify();
-        });
-        let key_toggle = cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                cx.stop_propagation();
-                let was_expanded = this.queue_expanded;
-                let from = if was_expanded { body_height } else { 0.0 };
-                let to = if was_expanded { 0.0 } else { body_height };
-                this.queue_expanded = !was_expanded;
-                this.begin_queue_disclosure_motion(from, to);
-                cx.notify();
-            }
-        });
         div()
             .id("message-queue")
             .w_full()
@@ -989,45 +840,30 @@ impl Composer {
             .flex_col()
             .gap_2()
             .text_size(crate::typography::ui_rems(12.0))
-            .child(
-                div()
-                    .id("message-queue-header")
-                    .debug_selector(|| "message-queue-header".into())
-                    .role(gpui::Role::Button)
-                    .aria_label(if expanded {
-                        t!("composer_input.queue.collapse_aria")
-                    } else {
-                        t!("composer_input.queue.expand_aria")
-                    })
-                    .focusable()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    // `justify_between` sends a lone child to the left edge, so a
-                    // header without a label pins its controls to the right.
-                    .when(header.is_none(), |el| el.justify_end())
-                    .gap_2()
-                    .px(px(4.0))
-                    .py(px(2.0))
-                    .when_some(header, |el, header| {
-                        el.child(
+            // A pause is the one state that names itself, so it is the only
+            // state with a header: the label plus the Resume control. An
+            // unpaused queue is just its rows — nothing to fold away.
+            .when(queue.paused, |el| {
+                el.child(
+                    div()
+                        .id("message-queue-header")
+                        .debug_selector(|| "message-queue-header".into())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px(px(4.0))
+                        .py(px(2.0))
+                        .child(
                             div()
                                 .debug_selector(|| "message-queue-label".into())
                                 .text_color(theme.text_muted)
-                                .child(header),
+                                .child(t!("composer_input.queue.paused")),
                         )
-                    })
-                    // When the queue is paused with work waiting, the header carries the
-                    // Resume control; it stops propagation so the header's own
-                    // collapse toggle does not fire.
-                    .child(
-                        div()
-                            .debug_selector(|| "message-queue-toggle".into())
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .when(queue_resume_visible(&queue), |el| {
-                                el.child(queue_row_action(
+                        // Shown when the queue is paused with work waiting.
+                        .when(queue_resume_visible(&queue), |el| {
+                            el.child(
+                                queue_row_action(
                                     "queue-resume".into(),
                                     t!("composer_input.queue.resume_aria"),
                                     crate::icons::ARROW_RIGHT,
@@ -1036,27 +872,17 @@ impl Composer {
                                     {
                                         let composer = header_composer.clone();
                                         move |_, _, cx| {
-                                            cx.stop_propagation();
                                             composer
                                                 .update(cx, |this, cx| this.resume_queue(cx))
                                                 .ok();
                                         }
                                     },
-                                ))
-                            })
-                            .child(
-                                crate::icons::icon(if expanded {
-                                    crate::icons::ALT_ARROW_DOWN
-                                } else {
-                                    crate::icons::ALT_ARROW_RIGHT
-                                })
-                                .size(px(14.0))
-                                .text_color(theme.text_muted),
-                            ),
-                    )
-                    .on_click(click_toggle)
-                    .on_key_down(key_toggle),
-            )
+                                )
+                                .debug_selector(|| "queue-resume".into()),
+                            )
+                        }),
+                )
+            })
             .child(body)
             .into_any_element()
     }
@@ -1188,21 +1014,23 @@ mod tests {
         );
     }
 
-    /// The header names only a pause: unpaused, the rows already say what is
-    /// waiting. With no label the controls are the header's lone child, and
-    /// `justify_between` alone would swing them to its left edge.
+    /// The queue is not collapsible: unpaused, it is just its rows — no header,
+    /// no toggle above them. A pause is the one state that names itself, and
+    /// its header is the label with the Resume control pinned to the right
+    /// edge.
     #[gpui::test]
-    fn an_unpaused_queue_header_keeps_its_controls_at_the_right_edge(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn an_unpaused_queue_is_rows_only_and_a_pause_adds_its_header(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| cx.set_global(Theme::default()));
+        let height = std::rc::Rc::new(std::cell::Cell::new(px(0.0)));
 
         struct QueueView {
             composer: Entity<Composer>,
+            height: std::rc::Rc<std::cell::Cell<gpui::Pixels>>,
         }
 
         impl Render for QueueView {
             fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let height = self.height.clone();
                 div().size_full().child(
                     div()
                         .absolute()
@@ -1211,8 +1039,21 @@ mod tests {
                         .flex_col()
                         .justify_end()
                         .child(
-                            self.composer
-                                .update(cx, |this, cx| this.render_message_queue(window, cx)),
+                            div()
+                                .relative()
+                                .child(
+                                    self.composer.update(cx, |this, cx| {
+                                        this.render_message_queue(window, cx)
+                                    }),
+                                )
+                                .child(
+                                    gpui::canvas(
+                                        |_, _, _| (),
+                                        move |bounds, _, _, _| height.set(bounds.size.height),
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                ),
                         ),
                 )
             }
@@ -1221,6 +1062,7 @@ mod tests {
         let state = cx.new(|_| AppState::new());
         let (view, visual) = cx.add_window_view(|_window, cx| QueueView {
             composer: cx.new(|cx| Composer::new(state.clone(), cx)),
+            height: height.clone(),
         });
         // A Turn holds the channel while one more message waits.
         visual.update(|_, cx| {
@@ -1245,25 +1087,18 @@ mod tests {
         view.update_in(&mut *visual, |_, _, cx| cx.notify());
         visual.run_until_parked();
 
-        let header = visual
-            .debug_bounds("message-queue-header")
-            .expect("the queue renders its header");
-        let toggle = visual
-            .debug_bounds("message-queue-toggle")
-            .expect("the header keeps its toggle");
+        // The panel is on screen for its rows alone.
+        assert!(height.get() > px(0.0), "the pending row keeps the panel up");
         assert!(
-            visual.debug_bounds("message-queue-label").is_none(),
-            "an unpaused queue is not labelled"
+            visual.debug_bounds("message-queue-header").is_none(),
+            "an unpaused queue renders no header"
         );
-        // Only the header's 4px inline padding separates the two right edges.
-        assert_eq!(
-            toggle.right(),
-            header.right() - px(4.0),
-            "the toggle stays at the right edge"
+        assert!(
+            visual.debug_bounds("queue-resume").is_none(),
+            "a running queue has nothing to resume"
         );
 
-        // A pause is the one state the header still names, and the toggle
-        // does not move when the label returns beside it.
+        // A pause is the one state the header names.
         visual.update(|_, cx| {
             state.update(cx, |state, _| {
                 state.message_queue.as_mut().unwrap().paused = true;
@@ -1272,21 +1107,22 @@ mod tests {
         view.update_in(&mut *visual, |_, _, cx| cx.notify());
         visual.run_until_parked();
 
+        let header = visual
+            .debug_bounds("message-queue-header")
+            .expect("a paused queue renders its header");
         let label = visual
             .debug_bounds("message-queue-label")
             .expect("a paused queue is labelled");
-        let toggle = visual
-            .debug_bounds("message-queue-toggle")
-            .expect("the paused header keeps its toggle");
-        let header = visual
-            .debug_bounds("message-queue-header")
-            .expect("the paused queue renders its header");
+        let resume = visual
+            .debug_bounds("queue-resume")
+            .expect("the paused header carries Resume");
+        assert!(label.left() > header.left() && label.right() < resume.left());
+        // Only the header's 4px inline padding separates the two right edges.
         assert_eq!(
-            toggle.right(),
+            resume.right(),
             header.right() - px(4.0),
-            "the toggle stays at the right edge"
+            "Resume stays at the right edge"
         );
-        assert!(label.left() > header.left() && label.right() < toggle.left());
     }
 
     #[gpui::test]
@@ -1418,45 +1254,5 @@ mod tests {
             "ordinary work can carry the active goal's generation"
         );
         assert!(first_goal_run(&item(true)));
-    }
-
-    #[test]
-    fn queue_disclosure_motion_lands_exactly_on_its_target() {
-        // Mirrors the sidebar disclosure test (shell/spaces.rs): once the
-        // wall clock has passed the timeline + grace, `current()` snaps to
-        // the target and `animating()` flips false — no leftover frames.
-        let mut tween = QueueDisclosureMotion::new(1, 240.0, 0.0);
-        tween.started = Instant::now() - motion::COLLAPSE.total().mul_f32(2.0);
-        assert_eq!(tween.current(), 0.0);
-        assert!(!tween.animating());
-    }
-
-    #[test]
-    fn queue_disclosure_motion_reverses_without_a_snap() {
-        // A second toggle mid-flight captures the current interpolated height
-        // as the new `from`, so a half-expanded click that reverses lands on
-        // the current visual height (no jump). The capture isn't bit-exact
-        // because wall time advances between the two `current()` reads; a
-        // sub-pixel tolerance is plenty for "no visible snap".
-        let mut first = QueueDisclosureMotion::new(1, 0.0, 100.0);
-        first.started = Instant::now() - motion::COLLAPSE.total().mul_f32(0.5);
-        let mid = first.current();
-        assert!(
-            mid > 0.0 && mid < 100.0,
-            "mid-flight value out of range: {mid}"
-        );
-        let previous = Some(first);
-        let captured = previous
-            .filter(|motion| motion.animating())
-            .map(QueueDisclosureMotion::current)
-            .unwrap_or(0.0);
-        assert!(
-            (captured - mid).abs() < 1.0,
-            "reversal snap: {mid} vs {captured}"
-        );
-        // Critically: the captured height is still mid-flight (not at the
-        // resting endpoint), so the reversal starts from where the user
-        // sees the queue, not from 0 or 100.
-        assert!(captured > 1.0 && captured < 99.0, "captured={captured}");
     }
 }
