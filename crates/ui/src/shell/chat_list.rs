@@ -2018,12 +2018,26 @@ mod tests {
             "row under its group"
         );
 
-        // The header's hover plus starts a session in that space: the
-        // new-session canvas targets it (no chat selected), without moving
-        // the sidebar's filter.
+        // The header carries no count: its chevron owns the right-edge slot
+        // the hover plus swaps into, so the two share a centre.
+        let chevron = cx
+            .debug_bounds("sidebar-chevron-group:list:space-a")
+            .expect("alpha chevron");
         let plus = cx
             .debug_bounds("group-new-session-space-a")
             .expect("alpha plus");
+        assert!(
+            (chevron.center().x - plus.center().x).abs() < px(0.5),
+            "the chevron sits where the plus swaps in"
+        );
+        assert!(
+            ((alpha.right() - chevron.right()) - px(8.0)).abs() < px(0.5),
+            "the chevron sits at the header's right edge, inside its padding"
+        );
+
+        // The header's hover plus starts a session in that space: the
+        // new-session canvas targets it (no chat selected), without moving
+        // the sidebar's filter.
         cx.simulate_click(plus.center(), Default::default());
         cx.run_until_parked();
         state.update(&mut *cx, |state, _| {

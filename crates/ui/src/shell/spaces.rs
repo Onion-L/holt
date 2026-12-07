@@ -426,15 +426,19 @@ fn sidebar_disclosure_chevron(
     disclosure_motion: Option<SidebarDisclosureMotion>,
     motion_key: &str,
 ) -> AnyElement {
-    let chevron = div().flex_none().size(px(12.0)).child(
-        icon(if collapsed {
-            icons::ALT_ARROW_RIGHT
-        } else {
-            icons::ALT_ARROW_DOWN
-        })
+    let chevron = div()
+        .flex_none()
         .size(px(12.0))
-        .text_color(theme.text_muted.opacity(0.65)),
-    );
+        .debug_selector(move || format!("sidebar-chevron-{motion_key}"))
+        .child(
+            icon(if collapsed {
+                icons::ALT_ARROW_RIGHT
+            } else {
+                icons::ALT_ARROW_DOWN
+            })
+            .size(px(12.0))
+            .text_color(theme.text_muted.opacity(0.65)),
+        );
     if let Some(tween) = disclosure_motion {
         chevron
             .with_animation(
@@ -451,14 +455,13 @@ fn sidebar_disclosure_chevron(
     }
 }
 
-/// A group's disclosure header: optional leading glyph, name, chevron, and count.
-/// Project groups swap the count for a new-session plus on hover. `group_key`
-/// scopes that swap so only this header reacts; the header carries the row's
-/// quiet hover wash.
+/// A group's disclosure header: optional leading glyph, name, and the
+/// chevron at the right edge. Project groups swap that chevron for a
+/// new-session plus on hover. `group_key` scopes that swap so only this
+/// header reacts; the header carries the row's quiet hover wash.
 fn sidebar_disclosure_header(
     theme: &Theme,
     label: SharedString,
-    count: usize,
     leading: Option<AnyElement>,
     group_key: SharedString,
     plus: Option<AnyElement>,
@@ -466,6 +469,7 @@ fn sidebar_disclosure_header(
 ) -> gpui::Div {
     let wash = crate::theme::ink(0.04);
     let hover_key = group_key.clone();
+    let swaps_for_plus = plus.is_some();
     div()
         .group(group_key)
         .flex()
@@ -487,15 +491,13 @@ fn sidebar_disclosure_header(
                 .text_color(theme.text_muted)
                 .child(label),
         )
-        .child(chevron)
         .child(
             div()
                 .relative()
                 .flex_none()
-                // One 20px slot for both states: the count and the plus
+                // One 20px slot for both states: the chevron and the plus
                 // stack in it, so the hover swap is a cross-fade and their
-                // glyphs share the slot's right edge (the count insets 4px
-                // to meet the plus's centered glyph).
+                // glyphs share the slot's centre.
                 .w(px(20.0))
                 .h(px(20.0))
                 .mr(px(-4.0))
@@ -505,13 +507,12 @@ fn sidebar_disclosure_header(
                         .inset_0()
                         .flex()
                         .items_center()
-                        .justify_end()
-                        .pr(px(4.0))
-                        .text_size(crate::typography::ui_rems(11.0))
-                        .text_color(theme.text_faint)
-                        .child(SharedString::from(count.to_string()))
-                        // The plus replaces the count under the pointer.
-                        .group_hover(hover_key, |el| el.opacity(0.0)),
+                        .justify_center()
+                        // The plus replaces the chevron under the pointer.
+                        .when(swaps_for_plus, |el| {
+                            el.group_hover(hover_key, |el| el.opacity(0.0))
+                        })
+                        .child(chevron),
                 )
                 .children(plus),
         )
@@ -1854,7 +1855,7 @@ impl Shell {
                 .children(rendered_rows.into_iter().map(|(_, _, row)| row))
                 .children(session_toggle);
             // Project headers lead with a folder and offer a new-session
-            // button; timeline and attention headers are just label and count.
+            // button; timeline and attention headers are just a label.
             let (label, project_id): (SharedString, Option<String>) = match &group {
                 SidebarGroup::Project(id) => {
                     let state = self.state.read(cx);
@@ -1890,7 +1891,7 @@ impl Shell {
             let toggle_key = collapse_key.clone();
             let toggle_motion_key = motion_key.clone();
             // The header's hover swap is scoped to this group; the plus
-            // replaces the count and starts a session in the space. The
+            // replaces the chevron and starts a session in the space. The
             // dangling-id fallback ("unknown") has no space to target.
             let hover_group = SharedString::from(format!("group-header-{collapse_key}"));
             let menu_space = project_id
@@ -1941,7 +1942,6 @@ impl Shell {
             let header = sidebar_disclosure_header(
                 theme,
                 label,
-                total_row_count,
                 leading,
                 hover_group,
                 plus,
