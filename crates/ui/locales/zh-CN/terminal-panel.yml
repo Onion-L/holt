@@ -64,6 +64,14 @@ terminal_panel:
       zh-CN: 打开终端失败：%{error}
     process_exited:
       zh-CN: "[进程已退出，退出码 %{code}]"
+  log_output_evicted:
+    zh-CN: "⋯ 更早的输出超出保留上限，已被丢弃 ⋯"
+  log_interrupted:
+    zh-CN: 输出已中断
+  log_retry:
+    zh-CN: 重试
+  log_unavailable:
+    zh-CN: 进程已不存在
   lifecycle:
     quit_unsaved_title:
       zh-CN: 有未保存的文件，仍要退出 Holt？

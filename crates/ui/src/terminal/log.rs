@@ -6,14 +6,33 @@
 //! and follows the bottom; it does not subscribe, select, or sit in the
 //! right pane yet.
 
-use gpui::{
-    Context, FocusHandle, IntoElement, KeyDownEvent, MouseButton, Render, ScrollDelta, Window, div,
-    prelude::*,
-};
+use std::time::Duration;
 
-use super::emulator::Emulator;
-use super::pane::{GridGeometry, GridSnapshot};
+use gpui::{
+    AnyElement, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton, Render,
+    ScrollDelta, Task, Window, div, prelude::*,
+};
+use holt_proto::TerminalEvent;
+
+use crate::i18n::t;
+use crate::state::AppState;
+
+use super::emulator::{Emulator, SCROLLBACK_LINES};
+use super::pane::{self, GridGeometry, GridSnapshot};
 use super::view::TerminalElement;
+
+/// Where the process-log subscription stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamState {
+    /// The subscription is open and frames are still arriving.
+    Live,
+    /// The process `Exit` event has been applied.
+    Complete,
+    /// The stream closed before `Exit`. Retry resumes from the last seq.
+    Interrupted,
+    /// There is no engine, or the server rejected the subscription.
+    Unavailable,
+}
 
 /// Pipe output has no tty newline translation, and the locked emulator moves
 /// down on a bare `\n` without returning to column 0. Feeding that raw starts
@@ -51,16 +70,40 @@ pub struct ProcessLogPane {
     newlines: NewlineNormalizer,
     focus_handle: FocusHandle,
     geometry: Option<GridGeometry>,
+    state: Entity<AppState>,
+    process_id: String,
+    last_seq: u64,
+    stream: StreamState,
+    exited: Option<i32>,
+    history_full: bool,
+    task: Option<Task<()>>,
 }
 
 impl ProcessLogPane {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        Self {
+    pub fn new(state: Entity<AppState>, process_id: String, cx: &mut Context<Self>) -> Self {
+        let mut pane = Self {
             emulator: Emulator::new(80, 24),
             newlines: NewlineNormalizer::new(),
             focus_handle: cx.focus_handle(),
             geometry: None,
-        }
+            state,
+            process_id,
+            last_seq: 0,
+            stream: StreamState::Live,
+            exited: None,
+            history_full: false,
+            task: None,
+        };
+        pane.subscribe(cx);
+        pane
+    }
+
+    pub fn stream_state(&self) -> StreamState {
+        self.stream
+    }
+
+    pub fn history_full(&self) -> bool {
+        self.history_full
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
@@ -71,7 +114,130 @@ impl ProcessLogPane {
     pub fn push_output(&mut self, raw: &[u8], cx: &mut Context<Self>) {
         let bytes = self.newlines.push(raw);
         let _ = self.emulator.feed(&bytes);
+        if self.emulator.history_lines() >= SCROLLBACK_LINES {
+            self.history_full = true;
+        }
         cx.notify();
+    }
+
+    fn subscribe(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.stream = StreamState::Unavailable;
+            self.task = None;
+            cx.notify();
+            return;
+        };
+        let process_id = self.process_id.clone();
+        let after_seq = self.last_seq;
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let subscribed = engine
+                .client()
+                .subscribe_checked(
+                    holt_rpc::methods::SUBSCRIBE_BACKGROUND_PROCESS,
+                    serde_json::json!({ "processId": process_id, "afterSeq": after_seq }),
+                )
+                .await;
+            let mut rx = match subscribed {
+                Ok(rx) => rx,
+                Err(err) => {
+                    tracing::warn!(error = %err, "SubscribeBackgroundProcess failed");
+                    let _ = this.update(cx, |pane, cx| {
+                        pane.stream = StreamState::Unavailable;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |pane, cx| {
+                pane.stream = StreamState::Live;
+                cx.notify();
+            });
+            let mut frame_bytes = 0usize;
+            while let Some(value) = rx.recv().await {
+                let event: TerminalEvent = match serde_json::from_value(value) {
+                    Ok(event) => event,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "process log: malformed stream frame");
+                        continue;
+                    }
+                };
+                if let TerminalEvent::Data { data, .. } = &event {
+                    frame_bytes += data.len();
+                }
+                let is_exit = matches!(event, TerminalEvent::Exit { .. });
+                if this.update(cx, |pane, cx| pane.apply(event, cx)).is_err() {
+                    return;
+                }
+                if is_exit {
+                    return;
+                }
+                if frame_bytes >= 64 * 1024 {
+                    frame_bytes = 0;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1))
+                        .await;
+                }
+            }
+            let _ = this.update(cx, |pane, cx| {
+                if pane.stream != StreamState::Complete {
+                    pane.stream = StreamState::Interrupted;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn apply(&mut self, event: TerminalEvent, cx: &mut Context<Self>) {
+        match event {
+            TerminalEvent::Data { seq, data } => {
+                if seq <= self.last_seq {
+                    return;
+                }
+                self.last_seq = seq;
+                self.push_output(&pane::decode_base64(&data), cx);
+            }
+            TerminalEvent::Gap { seq } => {
+                self.last_seq = seq;
+                let line = format!("{}\r\n", t!("terminal_panel.log_output_evicted"));
+                let _ = self.emulator.feed(line.as_bytes());
+                cx.notify();
+            }
+            TerminalEvent::Exit { seq, exit_code, .. } => {
+                self.last_seq = seq;
+                self.exited = Some(exit_code);
+                self.stream = StreamState::Complete;
+                let _ = self.emulator.feed(&pane::exit_message(exit_code));
+                cx.notify();
+            }
+        }
+    }
+
+    fn stream_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        match self.stream {
+            StreamState::Interrupted => Some(
+                div()
+                    .debug_selector(|| "process-log-interrupted".into())
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(t!("terminal_panel.log_interrupted").to_string())
+                    .child(
+                        div()
+                            .id("process-log-retry")
+                            .debug_selector(|| "process-log-retry".into())
+                            .child(t!("terminal_panel.log_retry").to_string())
+                            .on_click(cx.listener(|this, _, _, cx| this.subscribe(cx))),
+                    )
+                    .into_any_element(),
+            ),
+            StreamState::Unavailable => Some(
+                div()
+                    .debug_selector(|| "process-log-unavailable".into())
+                    .child(t!("terminal_panel.log_unavailable").to_string())
+                    .into_any_element(),
+            ),
+            StreamState::Live | StreamState::Complete => None,
+        }
     }
 
     pub fn grid_snapshot(&self) -> GridSnapshot {
@@ -174,14 +340,30 @@ impl Render for ProcessLogPane {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.on_key_down(event, cx);
             }))
-            .child(TerminalElement::log(cx.entity(), focused))
+            .flex()
+            .flex_col()
+            .children(self.stream_banner(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(gpui::px(0.))
+                    .child(TerminalElement::log(cx.entity(), focused)),
+            )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, Weak};
+
+    use base64::Engine as _;
+    use futures::StreamExt as _;
+    use futures::channel::mpsc;
     use gpui::{Keystroke, Point, ScrollDelta, point, px, size};
+
+    use super::*;
+    use crate::state::AppState;
 
     fn key(name: &'static str) -> KeyDownEvent {
         KeyDownEvent {
@@ -200,6 +382,11 @@ mod tests {
             cols,
             rows,
         }
+    }
+
+    fn open(cx: &mut gpui::TestAppContext) -> gpui::Entity<ProcessLogPane> {
+        let state = cx.new(|_| AppState::new());
+        cx.new(|cx| ProcessLogPane::new(state, "probe".into(), cx))
     }
 
     #[test]
@@ -225,7 +412,7 @@ mod tests {
 
     #[gpui::test]
     fn bare_newlines_return_to_column_zero(cx: &mut gpui::TestAppContext) {
-        let pane = cx.new(ProcessLogPane::new);
+        let pane = open(cx);
         pane.update(cx, |pane, cx| {
             pane.push_output(b"alpha\nbe", cx);
             pane.push_output(b"ta\n", cx);
@@ -238,7 +425,7 @@ mod tests {
 
     #[gpui::test]
     fn scrolled_back_view_stays_put_when_more_output_arrives(cx: &mut gpui::TestAppContext) {
-        let pane = cx.new(ProcessLogPane::new);
+        let pane = open(cx);
         pane.update(cx, |pane, cx| {
             pane.on_grid_metrics(geometry(80, 5), cx);
             for i in 1..=30 {
@@ -264,7 +451,7 @@ mod tests {
 
     #[gpui::test]
     fn grid_metrics_resize_the_emulator(cx: &mut gpui::TestAppContext) {
-        let pane = cx.new(ProcessLogPane::new);
+        let pane = open(cx);
         pane.update(cx, |pane, cx| {
             pane.on_grid_metrics(geometry(100, 10), cx);
             assert_eq!(pane.geometry.map(|g| g.cols), Some(100));
@@ -279,7 +466,9 @@ mod tests {
     #[gpui::test]
     fn keys_and_wheel_do_not_change_line_text(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| cx.set_global(crate::theme::Theme::default()));
-        let (view, visual) = cx.add_window_view(|_, cx| ProcessLogPane::new(cx));
+        let state = cx.new(|_| AppState::new());
+        let (view, visual) =
+            cx.add_window_view(|_, cx| ProcessLogPane::new(state, "probe".into(), cx));
         view.update_in(&mut *visual, |pane, window, cx| {
             pane.push_output(b"alpha\nbeta\n", cx);
             window.focus(&pane.focus_handle, cx);
@@ -305,5 +494,324 @@ mod tests {
         assert_eq!(after, before);
         assert_eq!(after[0], "alpha");
         assert_eq!(after[1], "beta");
+    }
+
+    #[derive(Default)]
+    struct LogEngine {
+        calls: Mutex<Vec<(String, serde_json::Value)>>,
+        txs: Mutex<Vec<(mpsc::UnboundedSender<serde_json::Value>, Weak<()>)>>,
+        reject: AtomicBool,
+    }
+
+    impl LogEngine {
+        fn push(&self, event: TerminalEvent) {
+            let value = serde_json::to_value(event).unwrap();
+            let mut txs = self.txs.lock().expect("log txs");
+            txs.retain(|(tx, _)| tx.unbounded_send(value.clone()).is_ok());
+        }
+
+        fn close(&self) {
+            self.txs.lock().expect("log txs").clear();
+        }
+
+        fn recorded(&self) -> Vec<(String, serde_json::Value)> {
+            self.calls.lock().expect("log calls").clone()
+        }
+
+        fn subscribers(&self) -> usize {
+            self.txs
+                .lock()
+                .expect("log txs")
+                .iter()
+                .filter(|(_, token)| token.strong_count() > 0)
+                .count()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl holt_rpc::RpcService for LogEngine {
+        async fn handle(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+        ) -> Result<holt_rpc::RpcReply, holt_rpc::RpcError> {
+            self.calls
+                .lock()
+                .expect("log calls")
+                .push((method.to_string(), params));
+            if self.reject.load(Ordering::Relaxed) {
+                return Err(holt_rpc::RpcError::Failed("process not found".into()));
+            }
+            if method != holt_rpc::methods::SUBSCRIBE_BACKGROUND_PROCESS {
+                return Err(holt_rpc::RpcError::UnknownMethod(method.to_string()));
+            }
+            let (tx, rx) = mpsc::unbounded();
+            let token = Arc::new(());
+            self.txs
+                .lock()
+                .expect("log txs")
+                .push((tx, Arc::downgrade(&token)));
+            Ok(holt_rpc::RpcReply::Stream(
+                rx.boxed()
+                    .map(move |value| {
+                        let _ = &token;
+                        value
+                    })
+                    .boxed(),
+            ))
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+    }
+
+    fn attach(
+        state: &gpui::Entity<AppState>,
+        engine: Arc<LogEngine>,
+        runtime: &tokio::runtime::Runtime,
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let client = {
+            let _guard = runtime.enter();
+            holt_rpc::memory_client(engine)
+        };
+        state.update(cx, |state, cx| state.attach_test_engine(client, cx));
+    }
+
+    fn drive(runtime: &tokio::runtime::Runtime, mut park: impl FnMut()) {
+        for _ in 0..32 {
+            runtime.block_on(async { tokio::task::yield_now().await });
+            park();
+        }
+    }
+
+    fn data(seq: u64, text: &str) -> TerminalEvent {
+        TerminalEvent::Data {
+            seq,
+            data: base64::engine::general_purpose::STANDARD.encode(text.as_bytes()),
+        }
+    }
+
+    fn text_rows(pane: &ProcessLogPane) -> Vec<String> {
+        (0..pane.rows())
+            .map(|row| pane.row_text(row))
+            .filter(|row| !row.is_empty())
+            .collect()
+    }
+
+    #[gpui::test]
+    fn replay_ends_complete_with_the_exit_line(cx: &mut gpui::TestAppContext) {
+        let _locale = crate::i18n::tests::locale_lock();
+        let runtime = runtime();
+        let engine = Arc::new(LogEngine::default());
+        let state = cx.new(|_| AppState::new());
+        attach(&state, engine.clone(), &runtime, cx);
+        let pane = cx.new(|cx| ProcessLogPane::new(state, "proc".into(), cx));
+        drive(&runtime, || cx.run_until_parked());
+        engine.push(data(1, "alpha\n"));
+        engine.push(data(2, "beta\n"));
+        engine.push(TerminalEvent::Exit {
+            seq: 3,
+            exit_code: 7,
+            signal: None,
+        });
+        engine.close();
+        drive(&runtime, || cx.run_until_parked());
+        pane.update(cx, |pane, _| {
+            assert_eq!(pane.stream_state(), StreamState::Complete);
+            assert_eq!(pane.exited, Some(7));
+            let rows = text_rows(pane);
+            assert!(rows.iter().any(|row| row == "alpha"), "{rows:?}");
+            assert!(rows.iter().any(|row| row == "beta"), "{rows:?}");
+            let exited = t!("terminal_panel.notice.process_exited", code = 7).to_string();
+            assert!(
+                rows.iter().any(|row| row.contains(exited.as_str())),
+                "{rows:?}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn an_early_close_interrupts_and_retry_resumes_after_the_last_seq(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _locale = crate::i18n::tests::locale_lock();
+        cx.update(|cx| cx.set_global(crate::theme::Theme::default()));
+        let runtime = runtime();
+        let engine = Arc::new(LogEngine::default());
+        let state = cx.new(|_| AppState::new());
+        attach(&state, engine.clone(), &runtime, cx);
+        let (view, visual) =
+            cx.add_window_view(|_, cx| ProcessLogPane::new(state, "proc".into(), cx));
+        drive(&runtime, || visual.run_until_parked());
+        engine.push(data(4, "alpha\n"));
+        drive(&runtime, || visual.run_until_parked());
+        engine.close();
+        drive(&runtime, || visual.run_until_parked());
+        view.read_with(visual, |pane, _| {
+            assert_eq!(pane.stream_state(), StreamState::Interrupted);
+        });
+        assert!(visual.debug_bounds("process-log-interrupted").is_some());
+        let retry = visual
+            .debug_bounds("process-log-retry")
+            .expect("retry button");
+        visual.simulate_click(retry.center(), Default::default());
+        drive(&runtime, || visual.run_until_parked());
+        let subs: Vec<_> = engine
+            .recorded()
+            .into_iter()
+            .filter(|(method, _)| method == holt_rpc::methods::SUBSCRIBE_BACKGROUND_PROCESS)
+            .collect();
+        assert_eq!(subs.len(), 2, "{subs:?}");
+        assert_eq!(subs[1].1["afterSeq"], 4);
+        engine.push(data(5, "beta\n"));
+        drive(&runtime, || visual.run_until_parked());
+        view.read_with(visual, |pane, _| {
+            let rows = text_rows(pane);
+            assert_eq!(rows.iter().filter(|row| *row == "alpha").count(), 1);
+            assert!(rows.iter().any(|row| row == "beta"), "{rows:?}");
+        });
+    }
+
+    #[gpui::test]
+    fn a_rejected_subscription_says_the_process_is_gone(cx: &mut gpui::TestAppContext) {
+        let _locale = crate::i18n::tests::locale_lock();
+        cx.update(|cx| cx.set_global(crate::theme::Theme::default()));
+        let runtime = runtime();
+        let engine = Arc::new(LogEngine::default());
+        engine.reject.store(true, Ordering::Relaxed);
+        let state = cx.new(|_| AppState::new());
+        attach(&state, engine, &runtime, cx);
+        let (view, visual) =
+            cx.add_window_view(|_, cx| ProcessLogPane::new(state, "missing".into(), cx));
+        drive(&runtime, || visual.run_until_parked());
+        assert!(visual.debug_bounds("process-log-unavailable").is_some());
+        assert!(visual.debug_bounds("process-log-retry").is_none());
+        view.read_with(visual, |pane, _| {
+            assert_eq!(pane.stream_state(), StreamState::Unavailable);
+        });
+    }
+
+    #[gpui::test]
+    fn a_leading_gap_marks_evicted_output(cx: &mut gpui::TestAppContext) {
+        let _locale = crate::i18n::tests::locale_lock();
+        let runtime = runtime();
+        let engine = Arc::new(LogEngine::default());
+        let state = cx.new(|_| AppState::new());
+        attach(&state, engine.clone(), &runtime, cx);
+        let pane = cx.new(|cx| ProcessLogPane::new(state, "proc".into(), cx));
+        drive(&runtime, || cx.run_until_parked());
+        engine.push(TerminalEvent::Gap { seq: 1 });
+        engine.push(data(2, "after\n"));
+        drive(&runtime, || cx.run_until_parked());
+        pane.update(cx, |pane, _| {
+            let marker = t!("terminal_panel.log_output_evicted").to_string();
+            assert_eq!(pane.row_text(0), marker);
+            assert!(text_rows(pane).iter().any(|row| row == "after"));
+        });
+    }
+
+    #[gpui::test]
+    fn a_mid_stream_gap_keeps_the_lines_already_shown(cx: &mut gpui::TestAppContext) {
+        let _locale = crate::i18n::tests::locale_lock();
+        let runtime = runtime();
+        let engine = Arc::new(LogEngine::default());
+        let state = cx.new(|_| AppState::new());
+        attach(&state, engine.clone(), &runtime, cx);
+        let pane = cx.new(|cx| ProcessLogPane::new(state, "proc".into(), cx));
+        drive(&runtime, || cx.run_until_parked());
+        engine.push(data(1, "alpha\n"));
+        engine.push(TerminalEvent::Gap { seq: 2 });
+        engine.push(data(3, "beta\n"));
+        drive(&runtime, || cx.run_until_parked());
+        pane.update(cx, |pane, _| {
+            let rows = text_rows(pane);
+            let marker = t!("terminal_panel.log_output_evicted").to_string();
+            assert!(rows.iter().any(|row| row == "alpha"), "{rows:?}");
+            assert!(rows.iter().any(|row| row == &marker), "{rows:?}");
+            assert!(rows.iter().any(|row| row == "beta"), "{rows:?}");
+        });
+    }
+
+    #[gpui::test]
+    fn a_repeated_seq_is_applied_once(cx: &mut gpui::TestAppContext) {
+        let runtime = runtime();
+        let engine = Arc::new(LogEngine::default());
+        let state = cx.new(|_| AppState::new());
+        attach(&state, engine.clone(), &runtime, cx);
+        let pane = cx.new(|cx| ProcessLogPane::new(state, "proc".into(), cx));
+        drive(&runtime, || cx.run_until_parked());
+        engine.push(data(1, "once\n"));
+        engine.push(data(1, "twice\n"));
+        drive(&runtime, || cx.run_until_parked());
+        pane.update(cx, |pane, _| {
+            let rows = text_rows(pane);
+            assert!(rows.iter().any(|row| row == "once"), "{rows:?}");
+            assert!(!rows.iter().any(|row| row == "twice"), "{rows:?}");
+        });
+    }
+
+    #[gpui::test]
+    fn filling_scrollback_sets_history_full_without_clearing(cx: &mut gpui::TestAppContext) {
+        let pane = open(cx);
+        pane.update(cx, |pane, cx| {
+            pane.on_grid_metrics(geometry(40, 1), cx);
+            for i in 0..super::SCROLLBACK_LINES {
+                pane.push_output(format!("{i}\n").as_bytes(), cx);
+            }
+            pane.push_output(b"tail-marker", cx);
+            assert!(pane.history_full());
+            assert_eq!(pane.row_text(0), "tail-marker");
+        });
+    }
+
+    #[gpui::test]
+    fn keys_and_paste_send_no_terminal_write(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::theme::Theme::default()));
+        let runtime = runtime();
+        let engine = Arc::new(LogEngine::default());
+        let state = cx.new(|_| AppState::new());
+        attach(&state, engine.clone(), &runtime, cx);
+        let (view, visual) =
+            cx.add_window_view(|_, cx| ProcessLogPane::new(state, "proc".into(), cx));
+        drive(&runtime, || visual.run_until_parked());
+        view.update_in(&mut *visual, |pane, window, cx| {
+            window.focus(&pane.focus_handle, cx);
+        });
+        visual.simulate_keystrokes("l enter");
+        visual.simulate_input("pasted");
+        drive(&runtime, || visual.run_until_parked());
+        let calls = engine.recorded();
+        let writes: Vec<_> = calls
+            .iter()
+            .filter(|(method, _)| method == holt_rpc::methods::WRITE_TERMINAL)
+            .collect();
+        assert!(writes.is_empty(), "{calls:?}");
+        let subs = calls
+            .iter()
+            .filter(|(method, _)| method == holt_rpc::methods::SUBSCRIBE_BACKGROUND_PROCESS)
+            .count();
+        assert_eq!(subs, 1, "{calls:?}");
+    }
+
+    #[gpui::test]
+    fn dropping_the_view_cancels_the_stream(cx: &mut gpui::TestAppContext) {
+        let runtime = runtime();
+        let engine = Arc::new(LogEngine::default());
+        let state = cx.new(|_| AppState::new());
+        attach(&state, engine.clone(), &runtime, cx);
+        cx.update(|cx| cx.set_global(crate::theme::Theme::default()));
+        let (view, visual) =
+            cx.add_window_view(|_, cx| ProcessLogPane::new(state, "proc".into(), cx));
+        drive(&runtime, || visual.run_until_parked());
+        assert_eq!(engine.subscribers(), 1);
+        drop(view);
+        visual.update(|window, _| window.remove_window());
+        drive(&runtime, || visual.run_until_parked());
+        assert_eq!(engine.subscribers(), 0);
     }
 }

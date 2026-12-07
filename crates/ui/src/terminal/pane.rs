@@ -154,7 +154,7 @@ pub fn shell_title(shell: &str) -> String {
     }
 }
 
-fn decode_base64(data: &str) -> Vec<u8> {
+pub(super) fn decode_base64(data: &str) -> Vec<u8> {
     base64::engine::general_purpose::STANDARD
         .decode(data)
         .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(data))

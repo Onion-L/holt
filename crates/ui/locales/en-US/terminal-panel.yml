@@ -64,6 +64,14 @@ terminal_panel:
       en-US: "failed to open terminal: %{error}"
     process_exited:
       en-US: "[process exited %{code}]"
+  log_output_evicted:
+    en-US: "⋯ earlier output was evicted from the retention limit ⋯"
+  log_interrupted:
+    en-US: Output stream interrupted
+  log_retry:
+    en-US: Retry
+  log_unavailable:
+    en-US: This process no longer exists
   lifecycle:
     quit_unsaved_title:
       en-US: Quit Holt with unsaved files?
