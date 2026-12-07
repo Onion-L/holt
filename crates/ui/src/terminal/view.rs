@@ -430,14 +430,30 @@ impl InputCoalescer {
 /// each frame (font probe): `em_advance` for the cell width, the fixed line
 /// height for rows. The measured cols×rows feed back into the panel, which
 /// resizes the emulator immediately and debounces the `ResizeTerminal` RPC.
+enum GridHost {
+    Terminal(Entity<TerminalPane>),
+    Log(Entity<super::log::ProcessLogPane>),
+}
+
 pub struct TerminalElement {
-    panel: Entity<TerminalPane>,
+    host: GridHost,
     focused: bool,
 }
 
 impl TerminalElement {
     pub fn new(panel: Entity<TerminalPane>, focused: bool) -> Self {
-        Self { panel, focused }
+        Self {
+            host: GridHost::Terminal(panel),
+            focused,
+        }
+    }
+
+    /// The same grid, painting a read-only process log. No input method.
+    pub fn log(pane: Entity<super::log::ProcessLogPane>, focused: bool) -> Self {
+        Self {
+            host: GridHost::Log(pane),
+            focused,
+        }
     }
 }
 
@@ -533,20 +549,24 @@ impl gpui::Element for TerminalElement {
             bounds.left() + px(TERM_PADDING),
             bounds.top() + px(TERM_PADDING),
         );
-        let snapshot = self.panel.update(cx, |panel, cx| {
-            panel.on_grid_metrics(
-                super::pane::GridGeometry {
-                    bounds,
-                    origin,
-                    cell_w: f32::from(cell_w),
-                    line_h: f32::from(line_h),
-                    cols,
-                    rows,
-                },
-                cx,
-            );
-            panel.active_grid_snapshot(cx)
-        });
+        let geometry = super::pane::GridGeometry {
+            bounds,
+            origin,
+            cell_w: f32::from(cell_w),
+            line_h: f32::from(line_h),
+            cols,
+            rows,
+        };
+        let snapshot = match &self.host {
+            GridHost::Terminal(panel) => panel.update(cx, |panel, cx| {
+                panel.on_grid_metrics(geometry, cx);
+                panel.active_grid_snapshot(cx)
+            }),
+            GridHost::Log(pane) => pane.update(cx, |pane, cx| {
+                pane.on_grid_metrics(geometry, cx);
+                Some(pane.grid_snapshot())
+            }),
+        };
         let Some(snapshot) = snapshot else {
             return TerminalPrepaint {
                 bg_quads: Vec::new(),
@@ -648,12 +668,17 @@ impl gpui::Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus = self.panel.read(cx).focus_handle();
-        window.handle_input(
-            &focus,
-            gpui::ElementInputHandler::new(bounds, self.panel.clone()),
-            cx,
-        );
+        let focus = match &self.host {
+            GridHost::Terminal(panel) => panel.read(cx).focus_handle(),
+            GridHost::Log(pane) => pane.read(cx).focus_handle(),
+        };
+        if let GridHost::Terminal(panel) = &self.host {
+            window.handle_input(
+                &focus,
+                gpui::ElementInputHandler::new(bounds, panel.clone()),
+                cx,
+            );
+        }
         let line_h = px(TERM_LINE_HEIGHT);
         let origin = point(
             bounds.left() + px(TERM_PADDING),
@@ -683,43 +708,44 @@ impl gpui::Element for TerminalElement {
             if let Some(cursor) = prepaint.cursor.take() {
                 window.paint_quad(cursor);
             }
-            let composition = self.panel.read(cx).composition().to_owned();
-            if !composition.is_empty() {
-                let theme = Theme::of(cx);
-                let cursor = self
-                    .panel
-                    .read(cx)
-                    .active_grid_snapshot(cx)
-                    .and_then(|s| s.cursor);
-                if let Some(cursor) = cursor {
-                    let line = window.text_system().shape_line(
-                        composition.clone().into(),
-                        px(TERM_FONT_SIZE),
-                        &[TextRun {
-                            len: composition.len(),
-                            font: mono_with_symbols_fallback(font(theme.font_mono.clone())),
-                            color: theme.text,
-                            background_color: Some(theme.surface_raised),
-                            underline: Some(gpui::UnderlineStyle {
-                                thickness: px(1.),
-                                color: Some(theme.text),
-                                wavy: false,
-                            }),
-                            strikethrough: None,
-                        }],
-                        None,
-                    );
-                    let _ = line.paint(
-                        point(
-                            origin.x + prepaint.cell_w * cursor.col as f32,
-                            origin.y + line_h * cursor.row as f32,
-                        ),
-                        line_h,
-                        gpui::TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
+            if let GridHost::Terminal(panel) = &self.host {
+                let composition = panel.read(cx).composition().to_owned();
+                if !composition.is_empty() {
+                    let theme = Theme::of(cx);
+                    let cursor = panel
+                        .read(cx)
+                        .active_grid_snapshot(cx)
+                        .and_then(|s| s.cursor);
+                    if let Some(cursor) = cursor {
+                        let line = window.text_system().shape_line(
+                            composition.clone().into(),
+                            px(TERM_FONT_SIZE),
+                            &[TextRun {
+                                len: composition.len(),
+                                font: mono_with_symbols_fallback(font(theme.font_mono.clone())),
+                                color: theme.text,
+                                background_color: Some(theme.surface_raised),
+                                underline: Some(gpui::UnderlineStyle {
+                                    thickness: px(1.),
+                                    color: Some(theme.text),
+                                    wavy: false,
+                                }),
+                                strikethrough: None,
+                            }],
+                            None,
+                        );
+                        let _ = line.paint(
+                            point(
+                                origin.x + prepaint.cell_w * cursor.col as f32,
+                                origin.y + line_h * cursor.row as f32,
+                            ),
+                            line_h,
+                            gpui::TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
                 }
             }
         });
