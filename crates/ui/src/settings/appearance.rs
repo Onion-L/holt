@@ -894,11 +894,11 @@ mod tests {
         let registry = ThemeRegistry::builtin();
         assert_eq!(
             registry.variants_for(holt_theme::Appearance::Light).count(),
-            10
+            11
         );
         assert_eq!(
             registry.variants_for(holt_theme::Appearance::Dark).count(),
-            20
+            21
         );
     }
 }

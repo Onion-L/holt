@@ -57,6 +57,7 @@ pub fn builtin_registry() -> &'static ThemeRegistry {
             ),
             family("cobalt2", "Cobalt2", vec![cobalt2()]),
             family("andromeda", "Andromeda", vec![andromeda()]),
+            family("vercel", "Vercel", vec![vercel_light(), vercel_dark()]),
         ],
     })
 }
@@ -1330,6 +1331,103 @@ fn andromeda() -> ThemeVariant {
             "vscode",
             "https://github.com/EliverLara/Andromeda",
             "d1abb48c69493000aa0133a32d594eb25e523d4f",
+            "MIT",
+        ),
+    })
+}
+
+/// Vercel's palette, pinned to the VS Code port that tracks Vercel's own docs
+/// (Vercel ships no editor theme of its own): pure-black chrome under a
+/// near-black content plane, white primary text over `#a1a1a1` secondary, and
+/// the pink / green / blue / purple syntax hues of its code blocks. Every value
+/// is the source's except the surface ladder the source does not define — see
+/// the comments on `card` and `raised`.
+fn vercel_dark() -> ThemeVariant {
+    variant(Seeds {
+        id: "vercel-dark",
+        family_id: "vercel",
+        name: "Vercel Dark",
+        appearance: Appearance::Dark,
+        treatment: SurfaceTreatment::Opaque,
+        background: "#0a0a0a", // editor.background
+        shell: "#000000",      // sideBar / activityBar / panel.background
+        // The source's one elevated neutral (input, checkbox and widget borders,
+        // the scrollbar, the terminal selection). The raised pills and, through
+        // `variant()`, the composer plate derive from it.
+        raised: "#333333",
+        // Every floating widget in the source is pure black, which against a
+        // black shell leaves popovers indistinguishable from chrome. The card
+        // starts at the content tone instead so `variant()`'s ladder lands the
+        // dialog on #111111 and the overlay on #171717 — the step GitHub Dark
+        // takes above its own panel.
+        card: "#0a0a0a",
+        text: "#ededed",
+        muted: "#a1a1a1",
+        faint: "#878787", // editorLineNumber.foreground
+        // textLink.foreground — the one chromatic UI tone the source carries
+        // (its focus ring is transparent and its buttons are monochrome).
+        accent: "#62a6ff",
+        danger: "#f56464", // errorForeground
+        warning: "#f99902",
+        success: "#58c760",
+        terminal_background: "#0a0a0a",
+        ansi: [
+            "#000000", "#f56464", "#58c760", "#f99902", "#62a6ff", "#b675f1", "#14cbb7", "#a1a1a1",
+            "#676767", "#f56464", "#58c760", "#f99902", "#62a6ff", "#b675f1", "#14cbb7", "#ededed",
+        ],
+        syntax: [
+            "#a1a1a1", "#f05b8d", "#58c760", "#62a6ff", "#b675f1", "#b675f1", "#62a6ff", "#ededed",
+            "#ededed", "#58c760", "#b675f1", "#f05b8d",
+        ],
+        source: source(
+            "vercel-dark",
+            "vscode",
+            "https://github.com/gantoreno/vscode-vercel",
+            "b47373e7421771571093e424410623175a545a09",
+            "MIT",
+        ),
+    })
+}
+
+fn vercel_light() -> ThemeVariant {
+    variant(Seeds {
+        id: "vercel-light",
+        family_id: "vercel",
+        name: "Vercel Light",
+        appearance: Appearance::Light,
+        treatment: SurfaceTreatment::Opaque,
+        background: "#ffffff", // editor.background
+        shell: "#fafafa",      // sideBar / activityBar / panel.background
+        // The source's divider tone (panel, sidebar and tab borders); Holt's
+        // bare plates — user bubbles, the jump-to-bottom pill — have no border,
+        // so they take it as their fill.
+        raised: "#ebebeb",
+        card: "#ffffff",
+        text: "#171717",
+        muted: "#666666",
+        faint: "#a8a8a8",  // editorLineNumber.foreground
+        accent: "#005ee9", // textLink.foreground
+        danger: "#c62128", // errorForeground
+        warning: "#9e5200",
+        success: "#397c3b",
+        terminal_background: "#ffffff",
+        // Slots 7 and 15 are the source's `#cccccc` / `#fafafa`, which on the
+        // white terminal are 1.6:1 and 1.0:1 — bright white is literally
+        // invisible. They take the source's own text tones instead, the way
+        // Holt Light and GitHub Light read their white slots.
+        ansi: [
+            "#171717", "#c62128", "#397c3b", "#9e5200", "#005ee9", "#7200c4", "#027d70", "#666666",
+            "#666666", "#c62128", "#397c3b", "#9e5200", "#005ee9", "#7200c4", "#027d70", "#171717",
+        ],
+        syntax: [
+            "#666666", "#b32c62", "#397c3b", "#005ee9", "#7200c4", "#7200c4", "#005ee9", "#171717",
+            "#171717", "#397c3b", "#7200c4", "#b32c62",
+        ],
+        source: source(
+            "vercel-light",
+            "vscode",
+            "https://github.com/gantoreno/vscode-vercel",
+            "b47373e7421771571093e424410623175a545a09",
             "MIT",
         ),
     })
