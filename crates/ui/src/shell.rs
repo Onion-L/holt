@@ -1976,11 +1976,11 @@ impl Shell {
 
         // Chat Controls owns the selected Chat's live Mode / Goal / Todo
         // panel. Its Titlebar icon is the only closed-state surface. A docked
-        // pane keeps the panel at its seam. Takeover and narrow layouts hide
-        // it temporarily without changing the saved open preference; the
-        // icon's active state follows the same visibility calculation. The
-        // stack stays below Titlebar controls; clicking outside never
-        // dismisses it.
+        // pane keeps the panel at its seam. The sidebar being out, takeover
+        // and narrow layouts hide it temporarily without changing the saved
+        // open preference (the sidebar takes the icon with it); the icon's
+        // active state follows the same visibility calculation. The stack
+        // stays below Titlebar controls; clicking outside never dismisses it.
         let chat_controls = self.render_chat_controls(&theme, viewport, cx);
         if !self.holt_notices.is_empty() || chat_controls.is_some() {
             // Top-right stacked holt notices. Newest at the bottom of the

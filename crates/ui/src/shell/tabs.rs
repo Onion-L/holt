@@ -218,9 +218,12 @@ impl Shell {
         // bottom-terminal toggle, then the shared right-pane controls
         // (expand while open + toggle). The Chat Controls, terminal and pane
         // toggles track their actual panel visibility with the active
-        // background.
+        // background. Chat Controls — icon and panel both — exist only while
+        // the sidebar is collapsed.
         let right_open = self.right_pane_open(cx);
-        let show_chat_controls = !on_canvas && self.state.read(cx).selected_chat_row().is_some();
+        let show_chat_controls = !on_canvas
+            && self.chat_controls_available()
+            && self.state.read(cx).selected_chat_row().is_some();
         // Glyph morph progress rides the pane's own width tween (same clock
         // as the width). Expand/un-expand tweens move between two nonzero
         // widths — the pane is open throughout, so the glyph stays put.
