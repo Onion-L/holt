@@ -210,17 +210,27 @@ pub(super) fn mode_preview(mode: AppearanceMode, light: &Theme, dark: &Theme) ->
     }
 }
 
+/// A theme's row badge: an "Aa" set in the theme's accent on a disc of its
+/// own background tinted toward that accent — the hue a theme paints text
+/// in, on the surface it would paint it on. Carries the theme's identity at
+/// a glance where the picker lists many near-identical dark backgrounds.
 pub(super) fn palette_preview(theme: &Theme) -> gpui::Div {
+    let disc = crate::theme::flatten(theme.accent.opacity(0.14), theme.bg);
     div()
         .flex_none()
-        .w(px(30.0))
-        .h(px(18.0))
-        .rounded(px(5.0))
-        .overflow_hidden()
+        .size(px(20.0))
+        .rounded_full()
         .border_1()
         .border_color(theme.border)
+        .bg(disc)
         .flex()
-        .child(div().w_1_3().h_full().bg(theme.surface))
-        .child(div().w_1_3().h_full().bg(theme.bg))
-        .child(div().w_1_3().h_full().bg(theme.accent))
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .text_size(crate::typography::ui_rems(11.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.accent)
+                .child("Aa"),
+        )
 }
