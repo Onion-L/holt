@@ -817,7 +817,7 @@ mod tests {
     #[test]
     fn builtins_have_complete_provenance_and_no_validation_errors() {
         let registry = ThemeRegistry::builtin();
-        assert_eq!(registry.families.len(), 20);
+        assert_eq!(registry.families.len(), 24);
         assert!(registry.variant("holt-light").is_some());
         assert!(registry.variant("holt-dark").is_some());
         let errors: Vec<_> = registry
@@ -836,7 +836,7 @@ mod tests {
             .iter()
             .map(|family| family.variants.len())
             .sum::<usize>();
-        assert_eq!(variants, 32);
-        assert_eq!(variants * VisualFixture::ALL.len(), 320);
+        assert_eq!(variants, 39);
+        assert_eq!(variants * VisualFixture::ALL.len(), 390);
     }
 }

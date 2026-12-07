@@ -58,6 +58,22 @@ pub fn builtin_registry() -> &'static ThemeRegistry {
             family("cobalt2", "Cobalt2", vec![cobalt2()]),
             family("andromeda", "Andromeda", vec![andromeda()]),
             family("vercel", "Vercel", vec![vercel_light(), vercel_dark()]),
+            family(
+                "solarized",
+                "Solarized",
+                vec![solarized_light(), solarized_dark()],
+            ),
+            family("monokai", "Monokai", vec![monokai()]),
+            family(
+                "everforest",
+                "Everforest",
+                vec![everforest_light(), everforest_dark()],
+            ),
+            family(
+                "xcode",
+                "Xcode",
+                vec![xcode_classic_light(), xcode_default_dark()],
+            ),
         ],
     })
 }
@@ -1428,6 +1444,301 @@ fn vercel_light() -> ThemeVariant {
             "vscode",
             "https://github.com/gantoreno/vscode-vercel",
             "b47373e7421771571093e424410623175a545a09",
+            "MIT",
+        ),
+    })
+}
+
+/// Solarized's low-contrast palette, from VS Code's bundled port. The cyan is
+/// the source's one interactive hue (focus ring, button, picker group). Holt
+/// needs a primary tone brighter than its secondary one, so the ladder runs
+/// the way Solarized orders its content tones rather than the way the editor
+/// does: dark leads with base1 and dims through base0 to base00; light leads
+/// with base01 (darkened a step so it clears the base2 shell) and dims through
+/// base00 to base0 (the builder darkens base00 on cream until it clears
+/// 4.5:1). Popovers derive from the content tone so they stay on the lighter
+/// side of it; the raised plates take the source's line-highlight tone.
+fn solarized_dark() -> ThemeVariant {
+    variant(Seeds {
+        id: "solarized-dark",
+        family_id: "solarized",
+        name: "Solarized Dark",
+        appearance: Appearance::Dark,
+        treatment: SurfaceTreatment::Opaque,
+        background: "#002b36", // base03 — editor.background
+        shell: "#00212b",      // sideBar.background, a shade under base03
+        raised: "#073642",     // base02 — editor.lineHighlightBackground
+        card: "#002b36",
+        text: "#93a1a1",  // base1 — sideBarTitle / statusBar / inactive tabs
+        muted: "#839496", // base0 — editor.foreground
+        faint: "#657b83", // base00
+        accent: "#2aa198",
+        danger: "#dc322f", // invalid / markup.deleted
+        warning: "#b58900",
+        success: "#859900", // markup.inserted
+        terminal_background: "#002b36",
+        // The official terminal mapping, which the source pins verbatim. Its
+        // bright green is base01 — a grey at 2.8:1 — by design.
+        ansi: [
+            "#073642", "#dc322f", "#859900", "#b58900", "#268bd2", "#d33682", "#2aa198", "#eee8d5",
+            "#002b36", "#cb4b16", "#586e75", "#657b83", "#839496", "#6c71c4", "#93a1a1", "#fdf6e3",
+        ],
+        syntax: [
+            "#586e75", "#859900", "#2aa198", "#d33682", "#cb4b16", "#268bd2", "#268bd2", "#268bd2",
+            "#839496", "#268bd2", "#93a1a1", "#dc322f",
+        ],
+        source: source(
+            "solarized-dark",
+            "vscode",
+            "https://github.com/microsoft/vscode",
+            "e33d147d4c0fa65ce17cb73ec9d798f064b4bf1f",
+            "MIT",
+        ),
+    })
+}
+
+fn solarized_light() -> ThemeVariant {
+    variant(Seeds {
+        id: "solarized-light",
+        family_id: "solarized",
+        name: "Solarized Light",
+        appearance: Appearance::Light,
+        treatment: SurfaceTreatment::Opaque,
+        background: "#fdf6e3", // base3 — editor.background / terminal.background
+        shell: "#eee8d5",      // base2 — sideBar.background
+        raised: "#eee8d5",     // base2 — editor.lineHighlightBackground
+        card: "#fdf6e3",
+        text: "#54686f", // base01 one 5% step darker: base01 is 4.39:1 on the base2 shell, a hair under Holt's 4.5 floor
+        muted: "#657b83", // base00 — editor.foreground
+        faint: "#839496", // base0
+        accent: "#2aa198",
+        danger: "#dc322f",
+        warning: "#b58900",
+        success: "#859900",
+        terminal_background: "#fdf6e3",
+        // The official palette on cream. Its white slots are base2 and base3 —
+        // the background itself, invisible as text — so they take the content
+        // tones instead, the way Holt Light and GitHub Light read theirs.
+        ansi: [
+            "#073642", "#dc322f", "#859900", "#b58900", "#268bd2", "#d33682", "#2aa198", "#657b83",
+            "#002b36", "#cb4b16", "#586e75", "#657b83", "#839496", "#6c71c4", "#93a1a1", "#586e75",
+        ],
+        syntax: [
+            "#93a1a1", "#859900", "#2aa198", "#d33682", "#cb4b16", "#268bd2", "#268bd2", "#268bd2",
+            "#657b83", "#268bd2", "#93a1a1", "#dc322f",
+        ],
+        source: source(
+            "solarized-light",
+            "vscode",
+            "https://github.com/microsoft/vscode",
+            "e33d147d4c0fa65ce17cb73ec9d798f064b4bf1f",
+            "MIT",
+        ),
+    })
+}
+
+/// The original Monokai, from VS Code's bundled port. Its workbench accent is
+/// a khaki grey that Holt's accent roles (inline code, caret, the glyph) would
+/// render unreadable at 3:1; the orange the source paints inline code and
+/// function arguments in carries those roles instead. Popovers derive from
+/// the editor tone so they sit above it rather than on the sidebar's black.
+fn monokai() -> ThemeVariant {
+    variant(Seeds {
+        id: "monokai",
+        family_id: "monokai",
+        name: "Monokai",
+        appearance: Appearance::Dark,
+        treatment: SurfaceTreatment::Opaque,
+        background: "#272822", // editor.background
+        shell: "#1e1f1c",      // sideBar.background — the tab well
+        raised: "#414339",     // selection / dropdown / status bar
+        card: "#272822",
+        text: "#f8f8f2",  // editor.foreground
+        muted: "#ccccc7", // tab.inactiveForeground
+        faint: "#90908a", // editorLineNumber.foreground
+        accent: "#fd971f",
+        danger: "#f92672", // keyword / markup.deleted / error border
+        warning: "#e2e22e",
+        success: "#a6e22e", // markup.inserted
+        terminal_background: "#272822",
+        ansi: [
+            "#333333", "#c4265e", "#86b42b", "#b3b42b", "#6a7ec8", "#8c6bc8", "#56adbc", "#e3e3dd",
+            "#666666", "#f92672", "#a6e22e", "#e2e22e", "#819aff", "#ae81ff", "#66d9ef", "#f8f8f2",
+        ],
+        syntax: [
+            "#88846f", "#f92672", "#e6db74", "#ae81ff", "#a6e22e", "#a6e22e", "#f8f8f2", "#f8f8f2",
+            "#f8f8f2", "#f92672", "#a6e22e", "#f44747",
+        ],
+        source: source(
+            "monokai",
+            "vscode",
+            "https://github.com/microsoft/vscode",
+            "e33d147d4c0fa65ce17cb73ec9d798f064b4bf1f",
+            "MIT",
+        ),
+    })
+}
+
+/// Everforest, from the author's own VS Code port (default contrast). The
+/// workbench is one tone — sidebar, tabs and editor all share `bg0` — so the
+/// shell takes the palette's dim background (`bg_dim`, the code-block tone in
+/// the source) to keep the chrome a step under the content; the floating
+/// ladder derives from the content tone toward the selection colour, landing
+/// where the source's suggest and hover widgets sit.
+fn everforest_dark() -> ThemeVariant {
+    variant(Seeds {
+        id: "everforest-dark",
+        family_id: "everforest",
+        name: "Everforest Dark",
+        appearance: Appearance::Dark,
+        treatment: SurfaceTreatment::Opaque,
+        background: "#2d353b", // bg0 — editor.background
+        shell: "#272e33",      // bg_dim — textCodeBlock.background
+        raised: "#475258",     // bg4 — selection / bracket match
+        card: "#2d353b",
+        text: "#d3c6aa",   // editor.foreground
+        muted: "#9aa79d",  // foreground
+        faint: "#7f897d",  // input.placeholderForeground
+        accent: "#a7c080", // textLink / button background
+        danger: "#e67e80", // errorForeground
+        warning: "#dbbc7f",
+        success: "#a7c080", // gitDecoration.added
+        terminal_background: "#2d353b",
+        ansi: [
+            "#343f44", "#e67e80", "#a7c080", "#dbbc7f", "#7fbbb3", "#d699b6", "#83c092", "#d3c6aa",
+            "#859289", "#e67e80", "#a7c080", "#dbbc7f", "#7fbbb3", "#d699b6", "#83c092", "#d3c6aa",
+        ],
+        syntax: [
+            "#859289", "#e67e80", "#dbbc7f", "#d699b6", "#7fbbb3", "#a7c080", "#d3c6aa", "#d3c6aa",
+            "#d3c6aa", "#e69875", "#dbbc7f", "#e67e80",
+        ],
+        source: source(
+            "everforest-dark",
+            "vscode",
+            "https://github.com/sainnhe/everforest-vscode",
+            "b17f8affe9096f18d209caf2fc26322490e55857",
+            "MIT",
+        ),
+    })
+}
+
+fn everforest_light() -> ThemeVariant {
+    variant(Seeds {
+        id: "everforest-light",
+        family_id: "everforest",
+        name: "Everforest Light",
+        appearance: Appearance::Light,
+        treatment: SurfaceTreatment::Opaque,
+        background: "#fdf6e3", // bg0 — editor.background
+        shell: "#f4f0d9",      // bg1 — textCodeBlock.background
+        raised: "#e6e2cc",     // bg2 — selection / peek title
+        card: "#fdf6e3",
+        text: "#5c6a72",  // editor.foreground
+        muted: "#879686", // foreground (the builder darkens it to 4.5:1)
+        faint: "#a4ad9e", // input.placeholderForeground
+        accent: "#8da101",
+        danger: "#f85552",
+        warning: "#dfa000",
+        success: "#8da101",
+        terminal_background: "#fdf6e3",
+        // Bright white is `bg1`, the cream background itself — invisible as
+        // text — so it takes the terminal foreground. The source already
+        // reads its white slot as a grey.
+        ansi: [
+            "#5c6a72", "#f85552", "#8da101", "#dfa000", "#3a94c5", "#df69ba", "#35a77c", "#939f91",
+            "#5c6a72", "#f85552", "#8da101", "#dfa000", "#3a94c5", "#df69ba", "#35a77c", "#5c6a72",
+        ],
+        syntax: [
+            "#939f91", "#f85552", "#dfa000", "#df69ba", "#3a94c5", "#8da101", "#5c6a72", "#5c6a72",
+            "#5c6a72", "#f57d26", "#dfa000", "#f85552",
+        ],
+        source: source(
+            "everforest-light",
+            "vscode",
+            "https://github.com/sainnhe/everforest-vscode",
+            "b17f8affe9096f18d209caf2fc26322490e55857",
+            "MIT",
+        ),
+    })
+}
+
+/// Xcode's default dark appearance. The source ships no terminal palette, so
+/// the ANSI hues are lifted from its syntax colours; the faint tone is its
+/// code-lens grey flattened over the editor background.
+fn xcode_default_dark() -> ThemeVariant {
+    variant(Seeds {
+        id: "xcode-default-dark",
+        family_id: "xcode",
+        name: "Xcode Default Dark",
+        appearance: Appearance::Dark,
+        treatment: SurfaceTreatment::Opaque,
+        background: "#1f1f24", // editor.background
+        shell: "#2a2c2f",      // sideBar.background — the navigator
+        raised: "#383a3d",     // titleBar.activeBackground
+        card: "#303030",       // editorWidget.background
+        text: "#dfdfe0",       // editor.foreground
+        muted: "#9a9c9d",      // tab.inactiveForeground
+        faint: "#79797c",      // editorCodeLens.foreground over the editor
+        accent: "#6699ff",     // textLink.foreground
+        danger: "#e21514",     // errorForeground
+        warning: "#f5c443",    // editorWarning.foreground
+        success: "#3cff55",    // diffEditor.insertedTextBackground's tint
+        terminal_background: "#1f1f24",
+        ansi: [
+            "#26282b", "#fc6a5d", "#a0d07d", "#d0bf69", "#6699ff", "#ff7ab2", "#acf2e4", "#dfdfe0",
+            "#5f5f63", "#fc6a5d", "#a0d07d", "#d0bf69", "#6699ff", "#ff7ab2", "#acf2e4", "#ffffff",
+        ],
+        syntax: [
+            "#a0d07d", "#ff7ab2", "#fc6a5d", "#d0bf69", "#e5cfff", "#5dd8ff", "#49b7d7", "#49b7d7",
+            "#dfdfe0", "#ff7ab2", "#d0a8ff", "#f44747",
+        ],
+        source: source(
+            "xcode-default-dark",
+            "vscode",
+            "https://github.com/MateoCerquetella/xcode-theme",
+            "6e5fa872e0c60e5a58908c85d02a5ac13c482dd7",
+            "MIT",
+        ),
+    })
+}
+
+/// Xcode's classic light appearance. Holt highlights semantically, so the
+/// syntax tones follow the source's semantic palette (grey comments, purple
+/// functions) rather than its TextMate scopes. The source defines no editor
+/// background (VS Code's white default) and no white ANSI slots; those take
+/// the foreground and black.
+fn xcode_classic_light() -> ThemeVariant {
+    variant(Seeds {
+        id: "xcode-classic-light",
+        family_id: "xcode",
+        name: "Xcode Classic Light",
+        appearance: Appearance::Light,
+        treatment: SurfaceTreatment::Opaque,
+        background: "#ffffff",
+        shell: "#f5f5f5",  // sideBar.background
+        raised: "#cecece", // list.inactiveSelectionBackground
+        card: "#ffffff",
+        text: "#282828",    // foreground
+        muted: "#565456",   // statusBar.foreground
+        faint: "#a6a6a6",   // editorLineNumber.foreground
+        accent: "#3c93fd",  // button.background / list selection
+        danger: "#d12f1b",  // markup.deleted
+        warning: "#643820", // terminal.ansiYellow — the source's one warning tone
+        success: "#007400", // terminal.ansiGreen
+        terminal_background: "#ffffff",
+        ansi: [
+            "#000000", "#c41a16", "#007400", "#643820", "#272ad8", "#aa0d91", "#3f6e74", "#282828",
+            "#000000", "#c41a16", "#007400", "#643820", "#272ad8", "#aa0d91", "#3f6e74", "#000000",
+        ],
+        syntax: [
+            "#707f8c", "#ad3da4", "#d12f1b", "#272ad8", "#23575c", "#6c36a9", "#3e8087", "#438287",
+            "#282828", "#4b21b0", "#804fb8", "#e21615",
+        ],
+        source: source(
+            "xcode-classic-light",
+            "vscode",
+            "https://github.com/MateoCerquetella/xcode-theme",
+            "6e5fa872e0c60e5a58908c85d02a5ac13c482dd7",
             "MIT",
         ),
     })
