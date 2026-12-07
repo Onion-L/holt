@@ -1,6 +1,7 @@
-//! Loaders: the holt pulse loader, the three-dot pulse spinners, and the boot
-//! loading indicators. All motion routes through `crate::motion` pure helpers, so
-//! the math is unit-tested and these elements are testable-by-compile.
+//! Loaders: the holt pulse loader, the three-dot pulse spinners, the busy
+//! ring, and the boot loading indicators. All motion routes through
+//! `crate::motion` pure helpers, so the math is unit-tested and these
+//! elements are testable-by-compile.
 //!
 //! Rendering pattern: each cell is its own repeating element sharing one
 //! period; per-cell offsets come from [`motion::staggered_phase`], so all
@@ -10,11 +11,11 @@
 //! cell to its rest state automatically (gpui `reduce_motion`).
 
 use gpui::{
-    AnyElement, App, Div, EntityId, IntoElement, ParentElement, PathBuilder, SharedString, Styled,
-    canvas, div, point, px,
+    AnyElement, App, Div, EntityId, InteractiveElement, IntoElement, ParentElement, PathBuilder,
+    SharedString, Styled, canvas, div, point, px,
 };
 
-use crate::motion::{self, DOT_PULSE, HOLT_PULSE, PULSE_STAGGER};
+use crate::motion::{self, DOT_PULSE, HOLT_PULSE, MotionSpec, PULSE_STAGGER};
 use crate::theme::{GlyphPalette, Theme};
 
 // Shared with the terminal viewport (`holt_proto::motion`) so both animate the
@@ -155,6 +156,8 @@ fn three_dot_pulse(delta: f32, dot_px: f32, tints: [gpui::Hsla; 3]) -> Div {
 const RING_STROKE: f32 = 2.5;
 /// Polyline segments for a full circle — plenty for a ≤40px ring.
 const RING_SEGMENTS: f32 = 64.0;
+/// One turn of [`busy_ring`], 900ms, beside [`HOLT_PULSE`] and [`DOT_PULSE`].
+const BUSY_RING: MotionSpec = MotionSpec::new(900, motion::EASE);
 
 /// Radial upload-progress ring with the percent centered — overlaid on a
 /// sending echo's attachment thumbnail while its bytes cross the relay
@@ -235,8 +238,143 @@ pub fn progress_ring(
     .size(px(diameter))
 }
 
+/// A loading mark: an arc of about 90° that travels around a circle. Reduced
+/// motion is a static dot of the same color, in a box of the same size, and
+/// schedules no frames.
+pub fn busy_ring(
+    key: impl Into<SharedString>,
+    diameter: f32,
+    stroke: f32,
+    color: gpui::Hsla,
+    view: EntityId,
+    cx: &mut App,
+) -> AnyElement {
+    let key = key.into();
+    let reduced = motion::reduced_motion(cx);
+    let selector = if reduced {
+        format!("{key}-dot")
+    } else {
+        format!("{key}-ring")
+    };
+    let frame = div()
+        .relative()
+        .size(px(diameter))
+        .debug_selector(move || selector);
+    if reduced {
+        // No clock read: `pulse_delta` would return 0, but it must not run.
+        let dot = diameter - 2.0 * stroke;
+        frame
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(dot))
+                    .rounded(px(dot / 2.0))
+                    .bg(color),
+            )
+            .into_any_element()
+    } else {
+        let phase = motion::pulse_delta(&BUSY_RING, view, cx);
+        frame
+            .child(
+                busy_arc(phase, diameter, stroke, color)
+                    .absolute()
+                    .inset_0(),
+            )
+            .into_any_element()
+    }
+}
+
+/// The traveling arc of [`busy_ring`]. No track. The sweep is a quarter turn;
+/// the start angle is the pulse phase.
+fn busy_arc(phase: f32, diameter: f32, stroke: f32, color: gpui::Hsla) -> gpui::Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let center = bounds.center();
+            let radius = diameter / 2.0 - stroke;
+            let sweep = 0.25;
+            let steps = ((RING_SEGMENTS * sweep).ceil() as usize).max(2);
+            let start = phase * std::f32::consts::TAU;
+            let at = |i: usize| {
+                let theta = start + std::f32::consts::TAU * sweep * (i as f32 / steps as f32);
+                point(
+                    center.x + px(radius * theta.cos()),
+                    center.y + px(radius * theta.sin()),
+                )
+            };
+            let mut builder = PathBuilder::stroke(px(stroke));
+            builder.move_to(at(0));
+            for i in 1..=steps {
+                builder.line_to(at(i));
+            }
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(diameter))
+}
+
 // Compile-time proof the specs referenced here stay wired to the catalog.
 const _: () = {
     assert!(HOLT_PULSE.duration_ms == 2400);
     assert!(DOT_PULSE.duration_ms == 1200);
+    assert!(BUSY_RING.duration_ms == 900);
 };
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Context, IntoElement, Render, Window, px};
+
+    use super::busy_ring;
+
+    struct Probe;
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            busy_ring(
+                "probe",
+                14.0,
+                1.5,
+                gpui::hsla(0.0, 0.0, 0.5, 1.0),
+                cx.entity_id(),
+                cx,
+            )
+        }
+    }
+
+    fn near(actual: gpui::Pixels, expected: f32) {
+        let actual = f32::from(actual);
+        assert!(
+            (actual - expected).abs() < 0.5,
+            "expected {expected}±0.5, got {actual}"
+        );
+    }
+
+    #[gpui::test]
+    fn busy_ring_keeps_its_box_when_motion_is_reduced(cx: &mut gpui::TestAppContext) {
+        let (view, visual) = cx.add_window_view(|_, _| Probe);
+        visual.simulate_resize(gpui::size(px(200.0), px(200.0)));
+        view.update_in(&mut *visual, |_, _, cx| cx.notify());
+        visual.run_until_parked();
+
+        let ring = visual.debug_bounds("probe-ring").expect("the arc");
+        assert!(visual.debug_bounds("probe-dot").is_none());
+        near(ring.size.width, 14.0);
+        near(ring.size.height, 14.0);
+
+        view.update_in(&mut *visual, |_, _, cx| {
+            crate::motion::set_reduced_motion(cx, true);
+            cx.notify();
+        });
+        visual.run_until_parked();
+
+        let dot = visual.debug_bounds("probe-dot").expect("the static dot");
+        assert!(visual.debug_bounds("probe-ring").is_none());
+        near(dot.size.width, 14.0);
+        near(dot.size.height, 14.0);
+    }
+}

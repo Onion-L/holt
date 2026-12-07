@@ -10,7 +10,7 @@
 //!   assembles the in-process engine;
 //! - [`settings`] — the UI's device preferences (`ui-settings.json`);
 //! - [`shell`] — navigation rail, sidebar, main panel, right pane;
-//! - [`loaders`] — holt pulse loader and gradient spinner.
+//! - [`loaders`] — holt pulse loader, gradient spinner, and the busy ring.
 
 // Disk writes are the engine's (ARCHITECTURE.md, hard boundary 4); the only
 // exceptions are the three UI-owned preference files, each behind an explicit
