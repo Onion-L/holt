@@ -204,15 +204,15 @@ pub struct GridGeometry {
 /// click that focuses the panel would leave a one-cell selection behind
 /// whenever the hand moves a pixel.
 #[derive(Debug, Clone, Copy)]
-struct SelectionDrag {
+pub(super) struct SelectionDrag {
     /// Press position, in window space: both the threshold origin and the
     /// selection's anchor, so the selection starts where the press landed
     /// rather than where the threshold happened to trip.
-    origin: gpui::Point<Pixels>,
+    pub(super) origin: gpui::Point<Pixels>,
     /// Latest pointer sample. Edge scrolling keeps using it while the pointer
     /// is stationary, updating the selection after every scrollback step.
-    position: gpui::Point<Pixels>,
-    armed: bool,
+    pub(super) position: gpui::Point<Pixels>,
+    pub(super) armed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]

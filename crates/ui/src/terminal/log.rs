@@ -9,17 +9,18 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton, Render,
-    ScrollDelta, Task, Window, div, prelude::*,
+    AnyElement, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollDelta, Task, Window,
+    div, prelude::*,
 };
 use holt_proto::TerminalEvent;
 
 use crate::i18n::t;
 use crate::state::AppState;
 
-use super::emulator::{Emulator, SCROLLBACK_LINES};
-use super::pane::{self, GridGeometry, GridSnapshot};
-use super::view::TerminalElement;
+use super::emulator::{Emulator, GridPoint, SCROLLBACK_LINES, SelectionType, Side};
+use super::pane::{self, GridGeometry, GridSnapshot, SelectionDrag};
+use super::view::{self, TerminalElement};
 
 /// Where the process-log subscription stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +71,7 @@ pub struct ProcessLogPane {
     newlines: NewlineNormalizer,
     focus_handle: FocusHandle,
     geometry: Option<GridGeometry>,
+    selection_drag: Option<SelectionDrag>,
     state: Entity<AppState>,
     process_id: String,
     last_seq: u64,
@@ -86,6 +88,7 @@ impl ProcessLogPane {
             newlines: NewlineNormalizer::new(),
             focus_handle: cx.focus_handle(),
             geometry: None,
+            selection_drag: None,
             state,
             process_id,
             last_seq: 0,
@@ -104,6 +107,14 @@ impl ProcessLogPane {
 
     pub fn history_full(&self) -> bool {
         self.history_full
+    }
+
+    pub fn geometry(&self) -> Option<GridGeometry> {
+        self.geometry
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.emulator.selection_text()
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
@@ -279,7 +290,121 @@ impl ProcessLogPane {
         cx.notify();
     }
 
+    fn grid_point_at(&self, position: Point<Pixels>) -> Option<(GridPoint, Side)> {
+        let geometry = self.geometry?;
+        let hit = view::cell_at(
+            f32::from(position.x - geometry.origin.x),
+            f32::from(position.y - geometry.origin.y),
+            geometry.cell_w,
+            geometry.line_h,
+            geometry.cols as usize,
+            geometry.rows as usize,
+        );
+        Some((self.emulator.grid_point(hit.row, hit.col), hit.side))
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        if event.button != MouseButton::Left {
+            return;
+        }
+        let Some((point, side)) = self.grid_point_at(event.position) else {
+            return;
+        };
+        let ty = match event.click_count {
+            0 => return,
+            1 => SelectionType::Simple,
+            2 => SelectionType::Semantic,
+            _ => SelectionType::Lines,
+        };
+        if ty == SelectionType::Simple {
+            if event.modifiers.shift && self.emulator.has_selection() {
+                self.emulator.update_selection(point, side);
+                self.selection_drag = Some(SelectionDrag {
+                    origin: event.position,
+                    position: event.position,
+                    armed: true,
+                });
+                cx.notify();
+                return;
+            }
+            self.emulator.clear_selection();
+            self.selection_drag = Some(SelectionDrag {
+                origin: event.position,
+                position: event.position,
+                armed: false,
+            });
+        } else {
+            self.emulator.start_selection(ty, point, side);
+            self.selection_drag = Some(SelectionDrag {
+                origin: event.position,
+                position: event.position,
+                armed: true,
+            });
+        }
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !event.dragging() {
+            return;
+        }
+        let Some(mut drag) = self.selection_drag else {
+            return;
+        };
+        drag.position = event.position;
+        self.selection_drag = Some(drag);
+        if !drag.armed {
+            let dx = f32::from(event.position.x - drag.origin.x);
+            let dy = f32::from(event.position.y - drag.origin.y);
+            if dx.hypot(dy) < view::SELECTION_DRAG_THRESHOLD {
+                return;
+            }
+            let Some((anchor, side)) = self.grid_point_at(drag.origin) else {
+                return;
+            };
+            self.emulator
+                .start_selection(SelectionType::Simple, anchor, side);
+            self.selection_drag = Some(SelectionDrag {
+                armed: true,
+                ..drag
+            });
+        }
+        let Some((point, side)) = self.grid_point_at(event.position) else {
+            return;
+        };
+        self.emulator.update_selection(point, side);
+        cx.notify();
+    }
+
+    fn on_mouse_up(&mut self, event: &MouseUpEvent) {
+        if event.button == MouseButton::Left {
+            self.selection_drag = None;
+        }
+    }
+
+    fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.emulator.selection_text() else {
+            return false;
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        true
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let mods = &event.keystroke.modifiers;
+        if event.keystroke.key == "c"
+            && (mods.platform || (mods.control && mods.shift))
+            && self.copy_selection(cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         let screen = self.emulator.rows() as i32;
         match event.keystroke.key.as_str() {
             "up" => self.scroll(1, cx),
@@ -324,10 +449,28 @@ impl Render for ProcessLogPane {
             .track_focus(&self.focus_handle)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    window.focus(&this.focus_handle, cx);
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.on_mouse_down(event, window, cx);
                 }),
             )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.on_mouse_move(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _, _| {
+                    this.on_mouse_up(event);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _, _| {
+                    this.on_mouse_up(event);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &crate::composer::Copy, _, cx| {
+                this.copy_selection(cx);
+            }))
             .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
                 let lines = match event.delta {
                     ScrollDelta::Lines(delta) => delta.y,
@@ -813,5 +956,199 @@ mod tests {
         visual.update(|window, _| window.remove_window());
         drive(&runtime, || visual.run_until_parked());
         assert_eq!(engine.subscribers(), 0);
+    }
+
+    struct LogHost {
+        pane: gpui::Entity<ProcessLogPane>,
+        seen_c: std::rc::Rc<std::cell::Cell<bool>>,
+        _observe: gpui::Subscription,
+    }
+
+    impl Render for LogHost {
+        fn render(&mut self, _: &mut gpui::Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let seen = self.seen_c.clone();
+            div()
+                .size_full()
+                .on_key_down(move |event: &KeyDownEvent, _, _| {
+                    if event.keystroke.key == "c" {
+                        seen.set(true);
+                    }
+                })
+                .child(self.pane.clone())
+        }
+    }
+
+    fn cell_center(geometry: GridGeometry, col: usize, row: usize) -> Point<Pixels> {
+        point(
+            geometry.origin.x + px(geometry.cell_w * (col as f32 + 0.25)),
+            geometry.origin.y + px(geometry.line_h * (row as f32 + 0.5)),
+        )
+    }
+
+    fn mount_log(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui::Entity<ProcessLogPane>,
+        &mut gpui::VisualTestContext,
+        std::rc::Rc<std::cell::Cell<bool>>,
+    ) {
+        cx.update(|cx| cx.set_global(crate::theme::Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let pane = cx.new(|cx| ProcessLogPane::new(state, "probe".into(), cx));
+        let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+        let pane_for_host = pane.clone();
+        let seen_for_host = seen.clone();
+        let (_host, visual) = cx.add_window_view(move |_, cx| {
+            let _observe = cx.observe(&pane_for_host, |_, _, cx| cx.notify());
+            LogHost {
+                pane: pane_for_host,
+                seen_c: seen_for_host,
+                _observe,
+            }
+        });
+        visual.simulate_resize(size(px(800.), px(600.)));
+        visual.run_until_parked();
+        pane.update(visual, |pane, cx| {
+            pane.push_output(b"alpha\r\nbeta\r\n", cx);
+        });
+        visual.run_until_parked();
+        (pane, visual, seen)
+    }
+
+    #[gpui::test]
+    fn dragging_selects_a_word_and_a_short_move_does_not(cx: &mut gpui::TestAppContext) {
+        {
+            let (pane, visual, _) = mount_log(cx);
+            let geometry = pane.read_with(visual, |pane, _| pane.geometry().unwrap());
+            let start = cell_center(geometry, 0, 0);
+            let end = cell_center(geometry, 5, 0);
+            visual.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+            visual.simulate_mouse_move(end, gpui::MouseButton::Left, Default::default());
+            visual.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
+            pane.update(visual, |pane, cx| {
+                assert_eq!(pane.selected_text().as_deref(), Some("alpha"));
+                assert!(pane.copy_selection(cx));
+            });
+        }
+
+        let (pane, visual, _) = mount_log(cx);
+        let geometry = pane.read_with(visual, |pane, _| pane.geometry().unwrap());
+        // Just left of the cell midpoint, so a one-pixel move crosses onto the
+        // right half and would select the glyph if the drag threshold were gone.
+        let start = point(
+            geometry.origin.x + px(geometry.cell_w * 0.5 - 0.2),
+            geometry.origin.y + px(geometry.line_h * 0.5),
+        );
+        visual.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(
+            point(start.x + px(1.), start.y),
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        visual.simulate_mouse_up(start, gpui::MouseButton::Left, Default::default());
+        pane.update(visual, |pane, cx| {
+            assert!(!pane.emulator.has_selection());
+            assert_eq!(pane.selected_text(), None);
+            assert!(!pane.copy_selection(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn double_click_selects_the_word_and_triple_click_selects_the_line(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (pane, visual, _) = mount_log(cx);
+        let geometry = pane.read_with(visual, |pane, _| pane.geometry().unwrap());
+        let beta = cell_center(geometry, 1, 1);
+        visual.simulate_event(gpui::MouseDownEvent {
+            position: beta,
+            modifiers: Default::default(),
+            button: gpui::MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        pane.read_with(visual, |pane, _| {
+            assert_eq!(pane.selected_text().as_deref(), Some("beta"));
+        });
+        visual.simulate_event(gpui::MouseDownEvent {
+            position: beta,
+            modifiers: Default::default(),
+            button: gpui::MouseButton::Left,
+            click_count: 3,
+            first_mouse: false,
+        });
+        pane.read_with(visual, |pane, _| {
+            assert_eq!(pane.selected_text().as_deref(), Some("beta\n"));
+        });
+    }
+
+    #[gpui::test]
+    fn releasing_outside_ends_the_drag(cx: &mut gpui::TestAppContext) {
+        let (pane, visual, _) = mount_log(cx);
+        let geometry = pane.read_with(visual, |pane, _| pane.geometry().unwrap());
+        let start = cell_center(geometry, 0, 0);
+        let end = cell_center(geometry, 5, 0);
+        let outside = point(px(-40.), px(-40.));
+        visual.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(end, gpui::MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(outside, gpui::MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(outside, gpui::MouseButton::Left, Default::default());
+        let selected = pane.read_with(visual, |pane, _| pane.selected_text());
+        visual.simulate_mouse_move(
+            cell_center(geometry, 2, 1),
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        pane.read_with(visual, |pane, _| {
+            assert_eq!(pane.selected_text(), selected);
+            assert!(pane.selection_drag.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn shift_click_extends_the_selection(cx: &mut gpui::TestAppContext) {
+        let (pane, visual, _) = mount_log(cx);
+        let geometry = pane.read_with(visual, |pane, _| pane.geometry().unwrap());
+        let start = cell_center(geometry, 0, 0);
+        let end = cell_center(geometry, 5, 0);
+        visual.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(end, gpui::MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
+        let shift = gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        visual.simulate_mouse_down(cell_center(geometry, 4, 1), gpui::MouseButton::Left, shift);
+        pane.read_with(visual, |pane, _| {
+            let text = pane.selected_text().unwrap();
+            assert!(text.contains("alpha"), "{text}");
+            assert!(text.contains("beta"), "{text}");
+        });
+    }
+
+    #[gpui::test]
+    fn copy_shortcut_is_consumed_only_when_text_is_selected(cx: &mut gpui::TestAppContext) {
+        let (pane, visual, seen) = mount_log(cx);
+        let geometry = pane.read_with(visual, |pane, _| pane.geometry().unwrap());
+        let start = cell_center(geometry, 0, 0);
+        let end = cell_center(geometry, 5, 0);
+        visual.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(end, gpui::MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
+        seen.set(false);
+        visual.simulate_keystrokes("cmd-c");
+        assert!(!seen.get(), "cmd-c with a selection is swallowed");
+        visual.dispatch_action(crate::composer::Copy);
+        pane.update(visual, |pane, cx| {
+            assert!(pane.copy_selection(cx));
+        });
+
+        seen.set(false);
+        pane.update(visual, |pane, cx| {
+            pane.emulator.clear_selection();
+            cx.notify();
+        });
+        visual.simulate_keystrokes("cmd-c");
+        assert!(seen.get(), "cmd-c with no selection is not swallowed");
     }
 }
