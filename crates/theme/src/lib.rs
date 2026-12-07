@@ -814,6 +814,32 @@ mod tests {
         }
     }
 
+    /// The app's own themes ship opaque: under frost the chat column's edge
+    /// scrims — opaque paint, one tone — read as pale bands over the window
+    /// on every desktop darker than their guess (user screenshot). Frost stays
+    /// available through [`SurfacePreference::Frosted`].
+    #[test]
+    fn holt_variants_recommend_opaque_surfaces() {
+        for id in ["holt-dark", "holt-light"] {
+            let variant = ThemeRegistry::builtin().variant(id).expect("Holt variant");
+            assert_eq!(
+                variant.recommended_surface_treatment,
+                SurfaceTreatment::Opaque,
+                "{id}"
+            );
+            assert_eq!(
+                SurfacePreference::ThemeDefault.resolve(variant.recommended_surface_treatment),
+                SurfaceTreatment::Opaque,
+                "{id} at its default"
+            );
+            assert_eq!(
+                SurfacePreference::Frosted.resolve(variant.recommended_surface_treatment),
+                SurfaceTreatment::Frosted,
+                "{id} still frosts on request"
+            );
+        }
+    }
+
     #[test]
     fn builtins_have_complete_provenance_and_no_validation_errors() {
         let registry = ThemeRegistry::builtin();

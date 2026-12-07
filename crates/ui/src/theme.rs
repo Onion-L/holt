@@ -1030,7 +1030,7 @@ impl Theme {
             family_id: "holt".into(),
             accent_selection: AccentSelection::Preset(accent_color.into()),
             surface_preference: SurfacePreference::ThemeDefault,
-            surface_treatment: SurfaceTreatment::Frosted,
+            surface_treatment: SurfaceTreatment::Opaque,
             accent_color,
             bg: grey(6),       // main panel — sampled #060606
             surface: grey(13), // shell / sidebar — sampled #0d0d0d
@@ -1108,7 +1108,7 @@ impl Theme {
             family_id: "holt".into(),
             accent_selection: AccentSelection::Preset(accent_color.into()),
             surface_preference: SurfacePreference::ThemeDefault,
-            surface_treatment: SurfaceTreatment::Frosted,
+            surface_treatment: SurfaceTreatment::Opaque,
             accent_color,
             bg: grey(0xff), // main panel — clean white
             // Deeper than ~neutral-100 looks on paper: the content card is pure
@@ -1924,6 +1924,17 @@ mod tests {
         );
         assert_eq!(opaque_holt.surface_treatment, SurfaceTreatment::Opaque);
         assert_eq!(opaque_holt.glass(), opaque_holt.surface);
+
+        // The registry's own default is opaque too: frost is a manual
+        // choice, never what a saved selection resolves to on its own.
+        let holt_default = Theme::for_selection(
+            Appearance::Dark,
+            "holt-dark",
+            AccentSelection::ThemeDefault,
+            SurfacePreference::ThemeDefault,
+        );
+        assert_eq!(holt_default.surface_treatment, SurfaceTreatment::Opaque);
+        assert!(!holt_default.is_glass());
     }
 
     #[test]
@@ -2572,15 +2583,30 @@ mod tests {
         set_current_appearance(Appearance::Dark);
     }
 
-    /// Both appearances are glass-forward on macOS. Light frost runs heavier
-    /// than dark's (a light tint controls the blur less), and floating cards
-    /// step their tint coverage up in light so menu text stays on a
-    /// known-enough background — assert both relationships so the frost and
-    /// the overlay can't drift apart.
+    /// Both appearances can frost. Light frost runs heavier than dark's (a
+    /// light tint controls the blur less), and floating cards step their tint
+    /// coverage up in light so menu text stays on a known-enough background —
+    /// assert both relationships so the frost and the overlay can't drift
+    /// apart. Frost is requested explicitly — no built-in theme recommends
+    /// it — and the bare constructors ([`Theme::dark`]) mirror that default
+    /// on every platform.
     #[test]
     fn both_appearances_stay_frosted_and_light_runs_heavier() {
+        let (dark, light) = (
+            Theme::for_selection(
+                Appearance::Dark,
+                "holt-dark",
+                AccentSelection::ThemeDefault,
+                SurfacePreference::Frosted,
+            ),
+            Theme::for_selection(
+                Appearance::Light,
+                "holt-light",
+                AccentSelection::ThemeDefault,
+                SurfacePreference::Frosted,
+            ),
+        );
         if Theme::GLASS_ALPHA < 1.0 {
-            let (dark, light) = (Theme::dark(), Theme::light());
             assert!(dark.glass().a < 1.0, "dark keeps its translucent frost");
             assert!(light.glass().a < 1.0, "light is glass-forward like dark");
             assert!(
@@ -2592,9 +2618,11 @@ mod tests {
                 "light floating cards need more coverage over blur for legible rows"
             );
         } else {
-            assert_eq!(Theme::light().glass().a, 1.0);
-            assert_eq!(Theme::dark().glass().a, 1.0);
+            assert_eq!(light.glass().a, 1.0);
+            assert_eq!(dark.glass().a, 1.0);
         }
+        assert_eq!(Theme::dark().surface_treatment, SurfaceTreatment::Opaque);
+        assert_eq!(Theme::light().surface_treatment, SurfaceTreatment::Opaque);
     }
 
     /// An input plate has to read as *lifted* in both appearances. Dark does that

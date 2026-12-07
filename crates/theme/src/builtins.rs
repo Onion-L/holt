@@ -10,6 +10,11 @@ pub fn builtin_registry() -> &'static ThemeRegistry {
     static REGISTRY: OnceLock<ThemeRegistry> = OnceLock::new();
     REGISTRY.get_or_init(|| ThemeRegistry {
         families: vec![
+            // The app's own themes recommend opaque surfaces like every other
+            // built-in: the chat column's edge scrims are opaque paint and
+            // read as bands over a translucent window whenever the desktop
+            // behind it differs from their one tone. Frost stays a manual
+            // Surface choice.
             family("holt", "Holt", vec![holt_light(), holt_dark()]),
             family(
                 "vscode-default",
@@ -257,7 +262,7 @@ fn holt_dark() -> ThemeVariant {
         family_id: "holt",
         name: "Holt Dark",
         appearance: Appearance::Dark,
-        treatment: SurfaceTreatment::Frosted,
+        treatment: SurfaceTreatment::Opaque,
         background: "#060606",
         shell: "#0d0d0d",
         raised: "#343438",
@@ -291,7 +296,7 @@ fn holt_light() -> ThemeVariant {
         family_id: "holt",
         name: "Holt Light",
         appearance: Appearance::Light,
-        treatment: SurfaceTreatment::Frosted,
+        treatment: SurfaceTreatment::Opaque,
         background: "#ffffff",
         shell: "#f3f3f5",
         raised: "#ededf0",
