@@ -19,7 +19,10 @@ pub const TEXTAREA_MAX: f32 = 260.0;
 /// children; composer/styles.tsx pickerChip) + `pb-2.5` (10) — holt
 /// composer-actions.tsx line 60.
 pub const ACTIONS_ROW_HEIGHT: f32 = 46.0;
-/// The pill's 1px hairline, top + bottom (`rounded-[26px] border`).
+/// The pill's 1px border box, top + bottom (`rounded-[26px] border`). The
+/// outline itself is no longer painted (user request); the 1px stays in the
+/// layout unpainted, so this height math and the compact↔expanded morph
+/// anchors (`morph.rs`) hold unchanged.
 pub const PILL_BORDER_V: f32 = 2.0;
 /// Expanded composer bounds, border-box: 76 + 46 + 2 = 124 when empty (the
 /// new-chat canvas), 260 + 46 + 2 = 308 at the content cap.

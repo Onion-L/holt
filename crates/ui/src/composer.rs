@@ -1218,14 +1218,17 @@ impl Render for Composer {
         let ref_strip = self.render_path_ref_strip(&theme, cx);
         let comments_chip = self.render_comments_chip(&theme, cx);
 
-        // The pill chrome keeps its hairline and input tint, but the fill is
-        // opaque: the transcript scrolls underneath and must not show through.
+        // The pill keeps its input tint but no outline (user request), and
+        // the fill is opaque: the transcript scrolls underneath and must not
+        // show through. The 1px border stays in the layout, unpainted: the
+        // height math (`PILL_BORDER_V`) and the compact↔expanded morph
+        // anchors (`morph.rs`) are derived from it.
         let pill_bg = crate::theme::flatten(theme.input_glass_bg(), theme.bg);
         let pill = div()
             .rounded(px(26.0))
             .bg(pill_bg)
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.border.opacity(0.0))
             .when(!theme.is_frost(), |el| el.shadow_lg());
         // The pill's bottom edge is stationary on screen (the composer sits at
         // the bottom of the shell column; growth moves the TOP edge), so the
