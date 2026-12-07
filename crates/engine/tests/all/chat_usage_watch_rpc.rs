@@ -638,18 +638,48 @@ async fn the_record_count_is_replay_state_not_a_ledger_read() {
 /// The preview targets the request the queue runs NEXT — the same answer as
 /// the occupancy denominator — so a queued run on another model or folder is
 /// what the report shows, not the composer's current selection.
+///
+/// The run parks the way a real one does: queued behind a running Turn (so
+/// not an attended send), then left pending by the interrupt that stops that
+/// Turn and pauses the queue. A send arriving at an already-paused, idle
+/// queue is attended and runs straight through the pause
+/// (ADR-attended-sends-run-through-a-paused-queue), so the pause cannot
+/// simply precede the send. The usage watch opens only once the queue is
+/// parked: watched, the held Turn's own request would capture a real report
+/// that supersedes the preview.
 #[tokio::test]
 async fn preview_targets_the_request_the_queue_runs_next() {
     let fixture = Fixture::new();
-    let provider = ScriptedProvider::new(vec![ScriptedReply::text("done")]);
+    let gate = Arc::new(Notify::new());
+    let provider = ScriptedProvider::new(vec![
+        ScriptedReply::gated(gate.clone(), "done"),
+        ScriptedReply::text("done"),
+    ]);
     let engine = fixture.engine(&provider);
     setup_chat(&engine, "chat-1").await;
     select_model(&engine, "openai/gpt-5.4").await;
-    let mut usage = usage_watch(&engine).await;
 
-    // Pause the queue the way an interrupt does, so the enqueued run stays
-    // pending: never admitted, so the chat row still carries the selection
-    // above while the queue's head carries a different model and folder.
+    // A Turn holds the channel while one more message waits.
+    queue_run_on(&engine, &fixture.cwd(), "m-0", "openai/gpt-5.4", "go").await;
+    wait_for_requests(&provider, 1).await;
+    let queued_cwd = fixture.data_dir.path().join("queued-cwd");
+    std::fs::create_dir(&queued_cwd).unwrap();
+    std::fs::write(queued_cwd.join("AGENTS.md"), "QUEUED CWD RULES").unwrap();
+    let queued_cwd = queued_cwd.to_string_lossy().into_owned();
+    queue_run_on(&engine, &queued_cwd, "m-1", "openai/gpt-5.4-pro", "go").await;
+
+    // Stop the Turn: the interrupt pauses the queue, so the waiting run
+    // stays pending — never admitted, so the chat row still carries the
+    // selection above while the queue's head carries a different model and
+    // folder. The stopped Turn has to settle first; until it does, its own
+    // executing request is what the queue runs next.
+    let RpcReply::Stream(mut queue) = engine
+        .handle(methods::WATCH_MESSAGE_QUEUE, json!({"chatId": "chat-1"}))
+        .await
+        .unwrap()
+    else {
+        panic!("WatchMessageQueue did not return a stream");
+    };
     engine
         .handle(
             methods::QUEUE_COMMAND,
@@ -657,11 +687,19 @@ async fn preview_targets_the_request_the_queue_runs_next() {
         )
         .await
         .unwrap();
-    let queued_cwd = fixture.data_dir.path().join("queued-cwd");
-    std::fs::create_dir(&queued_cwd).unwrap();
-    std::fs::write(queued_cwd.join("AGENTS.md"), "QUEUED CWD RULES").unwrap();
-    let queued_cwd = queued_cwd.to_string_lossy().into_owned();
-    queue_run_on(&engine, &queued_cwd, "m-1", "openai/gpt-5.4-pro", "go").await;
+    frame_until(&mut queue, |queue| {
+        queue["paused"] == json!(true)
+            && queue["activeMessageId"].is_null()
+            && queue["pending"]
+                .as_array()
+                .is_some_and(|pending| pending.len() == 1)
+    })
+    .await;
+    let mut usage = usage_watch(&engine).await;
+    // The opening frame is the baseline: the stopped Turn booked its own
+    // record, and the preview must add none.
+    let opening = next_frame(&mut usage).await;
+    assert!(opening["context"].is_null(), "{opening}");
 
     let RpcReply::Value(preview) = engine
         .handle(methods::PREVIEW_CHAT_CONTEXT, json!({"chatId": "chat-1"}))
@@ -687,13 +725,14 @@ async fn preview_targets_the_request_the_queue_runs_next() {
         "the queued request's folder owns the preview's rules walk: {content}"
     );
 
-    // The queue really held the item pending (no run booked anything), so
-    // the head — not an admitted, config-stamped row — answered the preview.
+    // The queue really held the item pending — the preview frame books no
+    // record of its own — so the head, not an admitted, config-stamped row,
+    // answered the preview.
     let frame = frame_until(&mut usage, |frame| {
         frame["context"]["preview"] == json!(true)
     })
     .await;
-    assert_eq!(frame["recordCount"], json!(0), "{frame}");
+    assert_eq!(frame["recordCount"], opening["recordCount"], "{frame}");
 }
 
 /// Moving the model picker invalidates a published preview: the frame drops
