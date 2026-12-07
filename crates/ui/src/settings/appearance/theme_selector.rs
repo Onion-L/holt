@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// The theme menu's list viewport. Rows are 32px with a 2px gap, so this
+/// shows nine whole rows and a cut tenth — the visible overflow is what says
+/// the list scrolls.
+const THEME_MENU_MAX_HEIGHT: f32 = 320.0;
+
 /// The localized display name of an accent preset. [`AccentPreset`] itself
 /// (and its `label()`) is the serialized identity — element ids keep using it;
 /// this is the UI-side projection for copy.
@@ -234,6 +239,11 @@ impl AppearancePage {
             theme.surface_preference,
         );
         let open = self.theme_menu(appearance_kind).is_open();
+        let menu_kind = if appearance_kind.is_light() {
+            "light"
+        } else {
+            "dark"
+        };
 
         let mut trigger = widgets::dropdown_trigger(theme, 218.0, open)
             .id(SharedString::from(format!(
@@ -298,45 +308,59 @@ impl AppearancePage {
                 .flex_col()
                 .gap(px(2.0))
                 .child(popover::menu_heading(theme, &heading))
-                .children(
-                    registry
-                        .variants_for(model_appearance(appearance_kind))
-                        .enumerate()
-                        .map(|(index, variant)| {
-                            let id = variant.id.clone();
-                            let name = variant.name.clone();
-                            let active = id == selected_id;
-                            let sample = Theme::for_selection(
-                                appearance_kind,
-                                &id,
-                                AccentSelection::ThemeDefault,
-                                theme.surface_preference,
-                            );
-                            popover::menu_row(
-                                theme,
-                                active,
-                                SharedString::from(format!(
-                                    "appearance-theme-menu-{appearance_kind:?}-{index}"
-                                )),
-                            )
-                            .id(SharedString::from(format!(
-                                "appearance-theme-row-{appearance_kind:?}-{index}"
-                            )))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                appearance::set_theme(appearance_kind, id.clone(), cx);
-                                this.close_theme_menu(appearance_kind, cx);
-                                cx.notify();
-                            }))
-                            .child(palette_preview(&sample))
-                            .child(div().flex_1().min_w_0().truncate().child(name))
-                            .when(active, |row| {
-                                row.child(
-                                    icons::icon(icons::CHECK)
-                                        .size(px(14.0))
-                                        .text_color(theme.accent),
-                                )
-                            })
-                        }),
+                // The registry outgrew any window: rows beyond this viewport
+                // scroll inside the card, under a heading that stays put.
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "appearance-{menu_kind}-theme-list"
+                        )))
+                        .debug_selector(move || format!("appearance-{menu_kind}-theme-list"))
+                        .max_h(px(THEME_MENU_MAX_HEIGHT))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .overflow_y_scroll()
+                        .children(
+                            registry
+                                .variants_for(model_appearance(appearance_kind))
+                                .enumerate()
+                                .map(|(index, variant)| {
+                                    let id = variant.id.clone();
+                                    let name = variant.name.clone();
+                                    let active = id == selected_id;
+                                    let sample = Theme::for_selection(
+                                        appearance_kind,
+                                        &id,
+                                        AccentSelection::ThemeDefault,
+                                        theme.surface_preference,
+                                    );
+                                    popover::menu_row(
+                                        theme,
+                                        active,
+                                        SharedString::from(format!(
+                                            "appearance-theme-menu-{appearance_kind:?}-{index}"
+                                        )),
+                                    )
+                                    .id(SharedString::from(format!(
+                                        "appearance-theme-row-{appearance_kind:?}-{index}"
+                                    )))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        appearance::set_theme(appearance_kind, id.clone(), cx);
+                                        this.close_theme_menu(appearance_kind, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(palette_preview(&sample))
+                                    .child(div().flex_1().min_w_0().truncate().child(name))
+                                    .when(active, |row| {
+                                        row.child(
+                                            icons::icon(icons::CHECK)
+                                                .size(px(14.0))
+                                                .text_color(theme.accent),
+                                        )
+                                    })
+                                }),
+                        ),
                 )
                 .into_any_element();
             trigger = trigger.child(popover::anchored_menu_below(
@@ -398,6 +422,54 @@ mod tests {
         assert_eq!(
             surface_helper(SurfacePreference::Opaque, SurfaceTreatment::Frosted),
             t!("settings_general_appearance.appearance.surface_opaque_helper")
+        );
+    }
+
+    /// The registry outgrew any window: the menu's list stops at its viewport
+    /// and the rows beyond it scroll, under a heading that stays put.
+    #[gpui::test]
+    fn theme_menu_list_is_capped_at_its_viewport(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.set_reduce_motion(true);
+        });
+
+        struct SelectorView {
+            page: gpui::Entity<AppearancePage>,
+        }
+
+        impl gpui::Render for SelectorView {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                let theme = Theme::of(cx).clone();
+                let selections = ThemeSelection::default();
+                div()
+                    .size_full()
+                    .p(px(20.0))
+                    .child(self.page.update(cx, |page, cx| {
+                        page.render_theme_selector(Appearance::Dark, &selections, &theme, cx)
+                    }))
+            }
+        }
+
+        let page = cx.new(AppearancePage::new);
+        let (view, visual) = cx.add_window_view(|_, _| SelectorView { page: page.clone() });
+        view.update_in(&mut *visual, |_, _, cx| {
+            page.update(cx, |page, _| page.theme_menu_mut(Appearance::Dark).open(()));
+            cx.notify();
+        });
+        visual.run_until_parked();
+
+        let list = visual
+            .debug_bounds("appearance-dark-theme-list")
+            .expect("the open menu renders its list");
+        assert_eq!(
+            list.size.height,
+            px(THEME_MENU_MAX_HEIGHT),
+            "the dark variants overflow the viewport; the list stops at it"
         );
     }
 }
