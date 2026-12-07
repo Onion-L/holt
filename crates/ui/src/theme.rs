@@ -889,12 +889,29 @@ impl Theme {
         }
     }
 
-    /// The glass composited over its adverse backdrop — the tone the window
-    /// actually reads as on glass platforms. Paint that must blend with the
-    /// chrome (the chat column's edge scrims) targets this instead of
+    /// A typical desktop for this appearance — roughly what the blurred
+    /// backdrop behind the window averages. Dark wallpapers blur to a dark
+    /// grey rather than the theme's own black, light ones to an off-white.
+    fn nominal_backdrop(&self) -> Hsla {
+        match self.appearance {
+            Appearance::Dark => grey(0x24),
+            Appearance::Light => grey(0xf4),
+        }
+    }
+
+    /// The glass composited over a [`nominal`](Self::nominal_backdrop)
+    /// desktop: the tone the window reads as on glass platforms behind an
+    /// ordinary desktop of its appearance. Opaque paint that must blend with
+    /// the chrome (the chat column's edge scrims) targets this instead of
     /// [`Self::bg`], which only matches on opaque platforms.
+    ///
+    /// Opaque paint can match ONE backdrop. Compositing over the adverse one
+    /// instead ([`Self::adverse_backdrop`] — the glass alpha's contrast
+    /// floor, not a desktop anyone typical runs) gave dark mode its lightest
+    /// possible reading, and the scrims painted as pale header and footer
+    /// bands over every ordinary dark desktop (user screenshot).
     pub(crate) fn window_tone(&self) -> Hsla {
-        flatten(self.glass(), self.adverse_backdrop())
+        flatten(self.glass(), self.nominal_backdrop())
     }
 
     /// Whether this appearance paints translucent chrome over the blurred
@@ -1951,6 +1968,48 @@ mod tests {
                     painted_contrast(theme.text_muted, surface) >= 3.0,
                     "{} muted text on {surface_name}",
                     variant.id
+                );
+            }
+        }
+    }
+
+    /// The chat column's edge scrims are OPAQUE paint: they can match one
+    /// backdrop only. Composited over the adverse backdrop — the glass
+    /// alpha's contrast floor, not a desktop — dark mode read at its lightest
+    /// possible tone, and the scrims painted as pale header and footer bands
+    /// over an ordinary dark desktop (user screenshot). The window tone must
+    /// sit within a few levels of what the glass reads as over typical
+    /// desktops of its appearance, whichever curated palette wears the frost.
+    #[test]
+    fn window_tone_blends_with_an_ordinary_desktop() {
+        for variant in ThemeRegistry::builtin()
+            .families
+            .iter()
+            .flat_map(|family| &family.variants)
+        {
+            let theme = Theme::from_variant(
+                variant,
+                AccentSelection::ThemeDefault,
+                SurfacePreference::Frosted,
+            );
+            let tone = theme.window_tone();
+            if !theme.is_glass() {
+                // Opaque window chrome: the tone is the surface itself.
+                assert!((tone.l - theme.surface.l).abs() < 1e-4, "{}", variant.id);
+                continue;
+            }
+            let desktops = match theme.appearance {
+                Appearance::Dark => [0x10, 0x24, 0x38],
+                Appearance::Light => [0xe6, 0xf4, 0xff],
+            };
+            for desktop in desktops {
+                let window = flatten(theme.glass(), grey(desktop));
+                assert!(
+                    (window.l - tone.l).abs() <= 0.05,
+                    "{} over desktop #{desktop:02x}: scrim {:.3} vs window {:.3}",
+                    variant.id,
+                    tone.l,
+                    window.l
                 );
             }
         }
