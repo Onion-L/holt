@@ -89,10 +89,6 @@ shell_chrome:
       en-US: "%{count} agents"
     background_clear:
       en-US: Remove from list
-    background_count:
-      en-US: "%{count} running"
-    background_exited:
-      en-US: "exit %{code}"
     tooltip_toggle_terminal:
       en-US: Toggle terminal
     tooltip_expand_panel:

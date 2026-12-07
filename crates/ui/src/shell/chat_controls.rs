@@ -345,64 +345,46 @@ fn changes_stat_text(additions: u32, deletions: u32) -> (String, String) {
     )
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+/// The name a background row shows. An older engine's frame omits `name`;
+/// the command stands in.
+fn background_task_name(status: &BackgroundProcessStatus) -> String {
+    status
+        .name
+        .clone()
+        .unwrap_or_else(|| status.command.clone())
 }
 
-/// `1h 04m` / `3m 12s` / `45s`.
-fn elapsed_text(started_at: u64, now: u64) -> SharedString {
-    let secs = now.saturating_sub(started_at) / 1000;
-    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-    if h > 0 {
-        format!("{h}h {m:02}m").into()
-    } else if m > 0 {
-        format!("{m}m {s:02}s").into()
+/// Color of an exited row's static dot. A zero exit is quiet; anything else
+/// is the failure color. Pure, so the branch stays unit-testable.
+fn exited_dot_color(status: &BackgroundProcessStatus, theme: &Theme) -> gpui::Hsla {
+    if status.exit_code.unwrap_or(-1) == 0 {
+        theme.text_faint
     } else {
-        format!("{s}s").into()
+        theme.danger
     }
 }
 
-/// A background row's meta pair — the leading value and the trailing time
-/// text. A workflow shows its progress (`N agents · tokens`) where a process
-/// shows its pid; a running row's time is the elapsed span, an exited one's
-/// is `exit N`. Pure, so the label branches stay unit-testable.
-fn background_meta(
-    status: &BackgroundProcessStatus,
-    now: u64,
-) -> (Option<SharedString>, SharedString) {
-    let time = if status.running {
-        elapsed_text(status.started_at, now)
-    } else {
-        SharedString::from(t!(
-            "shell_chrome.titlebar.background_exited",
-            code = status.exit_code.unwrap_or(-1)
-        ))
-    };
-    if status.kind == BackgroundProcessKind::Workflow {
-        let agents = status.agents.unwrap_or(0);
-        let label = match status.tokens.filter(|tokens| *tokens > 0) {
-            Some(tokens) => t!(
-                "shell_chrome.titlebar.background_workflow",
-                agents = agents,
-                tokens = crate::token_display::compact_tokens(tokens)
-            )
-            .to_string(),
-            None => t!(
-                "shell_chrome.titlebar.background_workflow_agents",
-                count = agents
-            )
-            .to_string(),
-        };
-        (Some(SharedString::from(label)), time)
-    } else {
-        (
-            status.pid.map(|pid| SharedString::from(pid.to_string())),
-            time,
+/// A workflow row's progress (`N agents · tokens`, or agents only when no
+/// tokens have been spent). Process rows have none. Pure.
+fn background_meta(status: &BackgroundProcessStatus) -> Option<SharedString> {
+    if status.kind != BackgroundProcessKind::Workflow {
+        return None;
+    }
+    let agents = status.agents.unwrap_or(0);
+    let label = match status.tokens.filter(|tokens| *tokens > 0) {
+        Some(tokens) => t!(
+            "shell_chrome.titlebar.background_workflow",
+            agents = agents,
+            tokens = crate::token_display::compact_tokens(tokens)
         )
-    }
+        .to_string(),
+        None => t!(
+            "shell_chrome.titlebar.background_workflow_agents",
+            count = agents
+        )
+        .to_string(),
+    };
+    Some(SharedString::from(label))
 }
 
 /// The Background section's armed workflow stop (issue #77): which run's
@@ -1254,9 +1236,9 @@ impl Shell {
     /// click — the same window the transcript row's arm uses.
     const WORKFLOW_STOP_ARM_MS: u64 = 2500;
 
-    /// The Background section: the selected chat's processes and
-    /// live workflow runs as one raised two-line block per row, read straight
-    /// off the standing `WatchBackgroundProcesses` frames
+    /// The Background section: the selected chat's processes and live
+    /// workflow runs, one single line each, read straight off the standing
+    /// `WatchBackgroundProcesses` frames
     /// [`crate::state::AppState::apply_background_processes`] folds. That watch is attach-scoped
     /// — it runs whether or not this panel is open, so closing the panel
     /// never stops, removes, or hides background work — and this section
@@ -1285,9 +1267,7 @@ impl Shell {
             return None;
         }
         let engine = self.state.read(cx).engine().cloned();
-        let running = statuses.iter().filter(|status| status.running).count();
-        let now = now_ms();
-        let mut header = div()
+        let header = div()
             .flex()
             .flex_row()
             .items_center()
@@ -1307,25 +1287,9 @@ impl Shell {
                     .text_color(theme.text)
                     .child(t!("chat_controls.background")),
             );
-        // The running count — processes and live workflow runs alike — as
-        // the old popover header's line.
-        if running > 0 {
-            header = header.child(
-                div()
-                    .debug_selector(|| "chat-controls-background-count".into())
-                    .flex_none()
-                    .font_family(theme.font_mono.clone())
-                    .text_size(crate::typography::ui_rems(11.5))
-                    .text_color(theme.text_faint)
-                    .child(t!(
-                        "shell_chrome.titlebar.background_count",
-                        count = running
-                    )),
-            );
-        }
         let rows = statuses
             .iter()
-            .map(|status| self.chat_controls_background_row(status, engine.clone(), now, theme, cx))
+            .map(|status| self.chat_controls_background_row(status, engine.clone(), theme, cx))
             .collect::<Vec<_>>();
         Some(
             div()
@@ -1411,47 +1375,23 @@ impl Shell {
         .detach();
     }
 
-    /// One raised two-line block (the old titlebar popover's row, same
-    /// styles under `chat-controls-bg-*` ids): the command (or run name)
-    /// over pid · time — or agents · tokens for a workflow — with
+    /// One line: a status mark, the task name, a workflow's progress, and
     /// stop/remove at the right end. A workflow's stop is the armed
     /// two-click kind ending in `StopWorkflow`, never a kill; a running
     /// process offers only Stop (a kill keeps the row listed); an exited
-    /// process only Remove.
+    /// process only Remove. The row itself is not clickable.
     fn chat_controls_background_row(
         &mut self,
         status: &BackgroundProcessStatus,
         engine: Option<crate::state::EngineHandle>,
-        now: u64,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = status.process_id.clone();
         let is_workflow = status.kind == BackgroundProcessKind::Workflow;
-        let dot = if status.running {
-            if is_workflow {
-                theme.busy
-            } else {
-                theme.success
-            }
-        } else if status.exit_code.unwrap_or(-1) == 0 {
-            theme.text_faint
-        } else {
-            theme.danger
-        };
-        let mut block = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(10.0))
-            .py(px(8.0))
-            .rounded(px(crate::popover::CARD_RADIUS))
-            .bg(theme.surface_raised)
-            .hover(move |s| s.bg(theme.surface_raised_hover));
         // Stop (running) or remove (exited) at the right end. A workflow's
         // stop is the two-step kind — it withdraws agents irreversibly.
-        if let Some(engine) = engine {
+        let act = if let Some(engine) = engine {
             let is_running = status.running;
             let armed = is_workflow
                 && self.workflow_stop_arm.as_ref().is_some_and(|arm| {
@@ -1526,48 +1466,75 @@ impl Shell {
                     .size_3()
                     .text_color(icon_color),
                 );
-            block = block.child(act);
-        }
-        // A workflow row's second line is its progress, not a pid.
-        let (meta_value, time) = background_meta(status, now);
-        let meta = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .text_size(crate::typography::ui_rems(10.5))
-            .text_color(theme.text_faint)
-            .children(meta_value)
-            .child(time);
-        let cmd_id = format!("chat-controls-bg-cmd-{id}");
+            Some(act.into_any_element())
+        } else {
+            None
+        };
+        let state_id = format!("chat-controls-bg-state-{id}");
+        let state_mark = if status.running {
+            crate::loaders::busy_ring(state_id.clone(), 12.0, 1.5, theme.busy, cx.entity_id(), cx)
+        } else {
+            let dot = 12.0 - 2.0 * 1.5;
+            let color = exited_dot_color(status, theme);
+            let selector = format!("{state_id}-dot");
+            div()
+                .size(px(12.0))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .debug_selector(move || selector)
+                .child(div().size(px(dot)).rounded(px(dot / 2.0)).bg(color))
+                .into_any_element()
+        };
+        let name_id = format!("chat-controls-bg-name-{id}");
         let command = status.command.clone();
-        block
-            .child(div().size(px(5.0)).flex_none().rounded_full().bg(dot))
+        let row_id = format!("chat-controls-bg-row-{id}");
+        div()
+            .debug_selector(move || row_id)
+            .w_full()
+            .h(px(28.0))
+            .px(px(8.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(Theme::CONTROL_RADIUS))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .id(SharedString::from(cmd_id.clone()))
-                            .debug_selector(move || cmd_id.clone())
-                            .text_size(crate::typography::ui_rems(12.0))
-                            .line_height(px(15.0))
-                            .text_color(theme.text)
-                            .font_family(theme.font_mono.clone())
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .truncate()
-                            .tooltip(move |_, cx| {
-                                cx.new(|_| crate::popover::TextTooltip(command.clone().into()))
-                                    .into()
-                            })
-                            .child(status.command.clone()),
-                    )
-                    .child(meta),
+                    .debug_selector({
+                        let state_id = state_id.clone();
+                        move || state_id
+                    })
+                    .flex_none()
+                    .child(state_mark),
             )
+            .child(
+                div()
+                    .id(SharedString::from(name_id.clone()))
+                    .debug_selector(move || name_id)
+                    .min_w_0()
+                    .flex_shrink(1.0)
+                    .text_size(crate::typography::ui_rems(13.0))
+                    .text_color(theme.text)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| crate::popover::TextTooltip(command.clone().into()))
+                            .into()
+                    })
+                    .child(background_task_name(status)),
+            )
+            .children(background_meta(status).map(|label| {
+                div()
+                    .flex_none()
+                    .text_size(crate::typography::ui_rems(11.0))
+                    .text_color(theme.text_faint)
+                    .child(label)
+            }))
+            .child(div().flex_1().min_w_0())
+            .children(act)
             .into_any_element()
     }
 
@@ -2372,8 +2339,7 @@ mod tests {
             panel
         );
         // Three zones, top to bottom: the checkout's Changes, the chat's
-        // Background work, then the conversation's own state. The running
-        // count sits in the Background header.
+        // Background work, then the conversation's own state.
         let background = visual
             .debug_bounds("chat-controls-background-section")
             .expect("Background section renders for the fed frame");
@@ -2410,7 +2376,7 @@ mod tests {
         assert!(
             visual
                 .debug_bounds("chat-controls-background-count")
-                .is_some()
+                .is_none()
         );
         assert!(
             visual
@@ -2926,28 +2892,31 @@ mod tests {
         // reduced motion: the row truncates inside the panel like every
         // other section's long text.
         pump(visual, &runtime);
-        engine.push_background_frame(vec![process_row(
+        let long_name = format!(
+            "{}--x={}",
+            "truncated-command-segment-".repeat(10),
+            "b".repeat(60)
+        );
+        let mut row = process_row(
             "tight",
             "layout-chat",
-            &format!(
-                "{}--x={}",
-                "truncated-command-segment-".repeat(10),
-                "b".repeat(60)
-            ),
+            "npm run dev",
             Some(3),
             true,
             None,
             1_000,
-        )]);
+        );
+        row["name"] = serde_json::Value::String(long_name);
+        engine.push_background_frame(vec![row]);
         pump(visual, &runtime);
-        let command = visual
-            .debug_bounds("chat-controls-bg-cmd-tight")
+        let name = visual
+            .debug_bounds("chat-controls-bg-name-tight")
             .expect("the background row renders at the small size");
         assert!(
-            command.origin.x >= panel.origin.x
-                && command.origin.x + command.size.width <= panel.origin.x + panel.size.width,
-            "the command truncates inside the panel: command {:?} panel {:?}",
-            command,
+            name.origin.x >= panel.origin.x
+                && name.origin.x + name.size.width <= panel.origin.x + panel.size.width,
+            "the name truncates inside the panel: name {:?} panel {:?}",
+            name,
             panel
         );
 
@@ -5008,6 +4977,7 @@ mod tests {
             "processId": id,
             "chatId": chat,
             "command": command,
+            "name": id,
             "cwd": "/repo",
             "pid": pid,
             "running": running,
@@ -5052,6 +5022,10 @@ mod tests {
     /// built per test, so leak the few short strings.
     fn bg_selector(kind: &str, id: &str) -> &'static str {
         Box::leak(format!("chat-controls-bg-{kind}-{id}").into_boxed_str())
+    }
+
+    fn bg_state_mark(id: &str, shape: &str) -> &'static str {
+        Box::leak(format!("chat-controls-bg-state-{id}-{shape}").into_boxed_str())
     }
 
     /// The engine behind the Background tests: EVERY incoming call is
@@ -5729,7 +5703,7 @@ mod tests {
         assert!(visual.debug_bounds("background-processes").is_none());
         assert!(visual.debug_bounds("background-menu-card").is_none());
 
-        // Reopening shows the same rows and the same running count.
+        // Reopening shows the same rows, still with no running count.
         let trigger = visual
             .debug_bounds("chat-controls-trigger")
             .expect("the trigger reopens the panel");
@@ -5749,8 +5723,8 @@ mod tests {
         assert!(
             visual
                 .debug_bounds("chat-controls-background-count")
-                .is_some(),
-            "the running count is still there"
+                .is_none(),
+            "the running count is gone"
         );
         assert_eq!(engine.subscribers(), 1, "no resubscription on reopen");
     }
@@ -5866,27 +5840,19 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let _locale = crate::i18n::tests::locale_lock();
-        // The elapsed formats the old popover printed: hours pad the minute,
-        // minutes pad the second.
-        assert_eq!(elapsed_text(0, 3_840_000), "1h 04m");
-        assert_eq!(elapsed_text(0, 192_000), "3m 12s");
-        assert_eq!(elapsed_text(0, 45_000), "45s");
         let now = 10_000_000;
-        // A workflow with tokens: progress over elapsed time.
+        // A workflow with tokens: the progress line, and nothing else.
         let run = row_fixture(workflow_row("w1", "c1", "sweep", 3, 3400, now - 200_000));
-        let (label, time) = background_meta(&run, now);
-        let label = label.expect("a workflow row carries its progress");
+        let label = background_meta(&run).expect("a workflow row carries its progress");
         assert!(label.contains("3 agents"), "agents in the label: {label}");
         assert!(label.contains("3.4k"), "compact tokens: {label}");
-        assert_eq!(time, "3m 20s");
         // Without (or with zero) tokens, the agents-only form.
         let plain_run = row_fixture(workflow_row("w2", "c1", "gather", 4, 0, now));
-        let (label, time) = background_meta(&plain_run, now);
-        let label = label.expect("workflow label");
+        let label = background_meta(&plain_run).expect("workflow label");
         assert!(label.contains("4 agents"), "label: {label}");
         assert!(!label.contains('·'), "no token slot: {label}");
-        assert_eq!(time, "0s");
-        // A running process shows its pid over elapsed time.
+        // A process row has no progress line. A frame without `name` shows
+        // the command.
         let running = row_fixture(process_row(
             "p1",
             "c1",
@@ -5896,25 +5862,12 @@ mod tests {
             None,
             now - 1_000,
         ));
-        let (label, time) = background_meta(&running, now);
-        assert_eq!(label.as_deref(), Some("4321"));
-        assert_eq!(time, "1s");
-        // An exited process keeps its pid beside `exit N` — the row stays
-        // listed exactly as it ran.
-        let exited = row_fixture(process_row(
-            "p2",
-            "c1",
-            "sleep 5",
-            Some(9),
-            false,
-            Some(3),
-            now - 1_000,
-        ));
-        let (label, time) = background_meta(&exited, now);
-        assert_eq!(label.as_deref(), Some("9"));
-        assert_eq!(time, "exit 3");
-        // Exit 0 reads as a plain ended row, not a failure — its label is
-        // the same `exit N` shape (the dot styling is theme-side).
+        assert!(background_meta(&running).is_none());
+        let mut unnamed = process_row("p1", "c1", "sleep 30", Some(4321), true, None, now - 1_000);
+        unnamed.as_object_mut().unwrap().remove("name");
+        let unnamed = row_fixture(unnamed);
+        assert_eq!(background_task_name(&unnamed), "sleep 30");
+        let theme = Theme::light();
         let clean_exit = row_fixture(process_row(
             "p3",
             "c1",
@@ -5922,10 +5875,19 @@ mod tests {
             Some(2),
             false,
             Some(0),
-            now - 1_000,
+            now,
         ));
-        let (_, time) = background_meta(&clean_exit, now);
-        assert_eq!(time, "exit 0");
+        let failed = row_fixture(process_row(
+            "p2",
+            "c1",
+            "sleep 5",
+            Some(9),
+            false,
+            Some(3),
+            now,
+        ));
+        assert_eq!(exited_dot_color(&clean_exit, &theme), theme.text_faint);
+        assert_eq!(exited_dot_color(&failed, &theme), theme.danger);
 
         // The rows render in the frame's order — the engine merges and
         // sorts (`started_at` then id); the UI passes that order through.
@@ -5947,8 +5909,8 @@ mod tests {
         pump(visual, &runtime);
         let y_of = |visual: &mut gpui::VisualTestContext, id: &str| {
             visual
-                .debug_bounds(bg_selector("cmd", id))
-                .unwrap_or_else(|| panic!("row {id}'s command line renders"))
+                .debug_bounds(bg_selector("name", id))
+                .unwrap_or_else(|| panic!("row {id}'s name renders"))
                 .origin
                 .y
         };
@@ -5959,10 +5921,34 @@ mod tests {
             top < middle && middle < bottom,
             "the frame's order is the render order: {top} < {middle} < {bottom}"
         );
+        for id in ["third", "first", "second"] {
+            assert!(
+                visual.debug_bounds(bg_state_mark(id, "ring")).is_some(),
+                "{id} is running, so it draws the ring"
+            );
+            assert!(visual.debug_bounds(bg_state_mark(id, "dot")).is_none());
+            assert!(
+                visual.debug_bounds(bg_selector("cmd", id)).is_none(),
+                "{id} has no command line"
+            );
+        }
+        engine.push_background_frame(vec![
+            process_row("ok", "c1", "true", Some(2), false, Some(0), 1_000),
+            process_row("bad", "c1", "false", Some(9), false, Some(3), 2_000),
+        ]);
+        pump(visual, &runtime);
+        for id in ["ok", "bad"] {
+            assert!(
+                visual.debug_bounds(bg_state_mark(id, "dot")).is_some(),
+                "{id} has exited, so it draws a dot"
+            );
+            assert!(visual.debug_bounds(bg_state_mark(id, "ring")).is_none());
+            assert!(visual.debug_bounds(bg_selector("cmd", id)).is_none());
+        }
     }
 
     #[gpui::test]
-    fn chat_controls_background_long_command_stays_inside_the_panel(cx: &mut gpui::TestAppContext) {
+    fn chat_controls_background_long_name_stays_inside_the_panel(cx: &mut gpui::TestAppContext) {
         let _locale = crate::i18n::tests::locale_lock();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -5973,22 +5959,11 @@ mod tests {
         attach_background_engine(&state, engine.clone(), &runtime, cx);
         let visual = mount(&shell, cx);
         pump(visual, &runtime);
-        // A command far past any sane width (a long command must not break
-        // the panel open).
-        let long_command = format!(
-            "{}--flag={}",
-            "very-long-command-segment-".repeat(12),
-            "a".repeat(80)
-        );
-        engine.push_background_frame(vec![process_row(
-            "long",
-            "bg-chat",
-            &long_command,
-            Some(7),
-            true,
-            None,
-            1_000,
-        )]);
+        // A task name far past any sane width (it must not break the panel
+        // open, and the row stays one line).
+        let mut row = process_row("long", "bg-chat", "npm run dev", Some(7), true, None, 1_000);
+        row["name"] = serde_json::Value::String("n".repeat(120));
+        engine.push_background_frame(vec![row]);
         pump(visual, &runtime);
         let panel = visual
             .debug_bounds("chat-controls-panel")
@@ -5998,15 +5973,23 @@ mod tests {
             "the panel stays at its max width: {:?}",
             panel.size.width
         );
-        let command = visual
-            .debug_bounds("chat-controls-bg-cmd-long")
-            .expect("the command line renders (truncated, full value on hover)");
+        let name = visual
+            .debug_bounds("chat-controls-bg-name-long")
+            .expect("the task name renders (truncated, full command on hover)");
         assert!(
-            command.origin.x >= panel.origin.x
-                && command.origin.x + command.size.width <= panel.origin.x + panel.size.width,
-            "the command stays inside the panel: command {:?} panel {:?}",
-            command,
+            name.origin.x >= panel.origin.x
+                && name.origin.x + name.size.width <= panel.origin.x + panel.size.width,
+            "the name stays inside the panel: name {:?} panel {:?}",
+            name,
             panel
+        );
+        let row = visual
+            .debug_bounds("chat-controls-bg-row-long")
+            .expect("the row renders");
+        assert!(
+            (f32::from(row.size.height) - 28.0).abs() < 1.0,
+            "the row stays a single line: {:?}",
+            row.size.height
         );
         assert!(
             visual.debug_bounds("chat-controls-bg-act-long").is_some(),
@@ -6092,8 +6075,8 @@ mod tests {
         assert!(
             visual
                 .debug_bounds("chat-controls-background-count")
-                .is_some(),
-            "the running count covers both runs"
+                .is_none(),
+            "two runs still draw no running count"
         );
 
         // The first press arms the first run alone.

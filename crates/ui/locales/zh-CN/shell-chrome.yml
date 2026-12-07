@@ -89,10 +89,6 @@ shell_chrome:
       zh-CN: "%{count} 个 agent"
     background_clear:
       zh-CN: 移除
-    background_count:
-      zh-CN: "%{count} 个运行中"
-    background_exited:
-      zh-CN: "退出码 %{code}"
     tooltip_toggle_terminal:
       zh-CN: 切换终端
     tooltip_expand_panel:
