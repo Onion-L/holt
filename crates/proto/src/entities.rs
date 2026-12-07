@@ -187,6 +187,29 @@ pub struct GoalSettingsState {
     pub warning: Option<String>,
 }
 
+/// Engine-owned skill-advertisement configuration (ADR-skill-advertisement-opt-out-is-per-skill-device-setting):
+/// the skill names the `<available_skills>` system-prompt block must omit.
+/// A listed skill stays invocable through `$` mentions and the composer's
+/// `/` menu — only its automatic advertisement is suppressed. Names are
+/// device-wide and deliberately not validated against any catalog at save
+/// time: a skill's roots depend on the chat's cwd, and a stale name for a
+/// since-removed skill is harmless.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSettings {
+    /// Sorted, deduplicated skill names advertised as manual-only.
+    #[serde(default)]
+    pub manual_only_skills: Vec<String>,
+}
+
+/// Skill settings plus the engine's live view of them — the reply shape of
+/// both the read and the save RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSettingsState {
+    pub settings: SkillSettings,
+}
+
 /// One search backend the Settings picker offers (ADR-web-tools-full-text-ungated-pluggable-search), built-in or
 /// user-defined:
 /// `id` is both the backend kind and its entry id, `name` is its label,

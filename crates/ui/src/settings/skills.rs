@@ -1,13 +1,16 @@
 //! The Skills settings page: a master-detail surface over every catalog
 //! entry across the three skill roots. The left column groups the catalog
 //! (personal, project, holt) behind a name/description filter, each row
-//! carrying its mode and enable switch; the right pane shows the selected
-//! skill's root, mode, path, description, and instructions body. Placement
-//! is still the only way IN (a skill becomes available by being placed in a
+//! carrying its mode switch; the right pane shows the selected skill's
+//! root, mode, path, description, and instructions body. Placement is
+//! still the only way IN (a skill becomes available by being placed in a
 //! root), but a disabled skill hides from the `/` menu and a `$` mention
 //! naming it is refused at submit (ADR-skill-invocation-is-an-inline-mention).
 //! The disabled set persists by catalog-unique name in `ui-settings.json`
-//! (`disabledSkills`).
+//! (`disabledSkills`); the manual-only set — skills that stay invocable but
+//! stop costing advertisement context — persists engine-side through
+//! `SaveSkillSettings`
+//! (ADR-skill-advertisement-opt-out-is-per-skill-device-setting).
 
 use std::borrow::Cow;
 
@@ -15,7 +18,9 @@ use gpui::{
     AnyElement, Context, Entity, IntoElement, Render, SharedString, Subscription, Task, Window,
     div, prelude::*, px,
 };
-use holt_proto::{InvalidSkillEntry, ShadowedSkillEntry, SkillEntry, SkillListing, SkillRoot};
+use holt_proto::{
+    InvalidSkillEntry, ShadowedSkillEntry, SkillEntry, SkillListing, SkillRoot, SkillSettingsState,
+};
 use holt_rpc::methods;
 
 use crate::{
@@ -95,6 +100,26 @@ fn file_basename(path: &str) -> String {
         .to_string()
 }
 
+/// The mode a skill shows: the file's frontmatter pin dominates, then the
+/// engine's manual-only record, then the UI disabled set.
+fn skill_mode(skill: &SkillEntry, manual_only: &[String], disabled: &[String]) -> SkillMode {
+    let disabled = disabled.contains(&skill.name);
+    if skill.disable_model_invocation {
+        return if disabled {
+            SkillMode::Disabled
+        } else {
+            SkillMode::ManualOnly
+        };
+    }
+    if manual_only.contains(&skill.name) {
+        SkillMode::ManualOnly
+    } else if disabled {
+        SkillMode::Disabled
+    } else {
+        SkillMode::Auto
+    }
+}
+
 /// A root's display label — the catalog projection of the serialized
 /// `SkillRoot` identity, so both the row's root chip and the
 /// "shadowed by …" status read the same spelling.
@@ -106,11 +131,51 @@ fn root_label(root: SkillRoot) -> Cow<'static, str> {
     }
 }
 
+/// A skill's user-controlled mode
+/// (ADR-skill-advertisement-opt-out-is-per-skill-device-setting): Auto —
+/// advertised in the system prompt and invocable; ManualOnly — invocable
+/// through `$` mentions and the `/` menu but never advertised, so it costs
+/// no context until used; Disabled — hidden from the `/` menu and refused
+/// at submit. A frontmatter `disable-model-invocation` pins the file's
+/// ManualOnly: the pinned row cycles between ManualOnly and Disabled only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillMode {
+    Auto,
+    ManualOnly,
+    Disabled,
+}
+
+impl SkillMode {
+    /// The state a click lands on. A file-pinned skill cannot reach Auto —
+    /// the frontmatter always holds its advertisement back.
+    fn next(self, pinned: bool) -> Self {
+        match (self, pinned) {
+            (SkillMode::Auto, _) => SkillMode::ManualOnly,
+            (SkillMode::ManualOnly, false) => SkillMode::Disabled,
+            (SkillMode::ManualOnly | SkillMode::Disabled, true) => SkillMode::ManualOnly,
+            (SkillMode::Disabled, false) => SkillMode::Auto,
+        }
+    }
+
+    fn label(self) -> Cow<'static, str> {
+        match self {
+            SkillMode::Auto => t!("settings_providers_usage.skills.mode_auto"),
+            SkillMode::ManualOnly => t!("settings_providers_usage.skills.status_manual_only"),
+            SkillMode::Disabled => t!("settings_providers_usage.skills.mode_disabled"),
+        }
+    }
+}
+
 pub struct SkillsPage {
     state: Entity<AppState>,
     listing: Loadable<SkillListing>,
     task: Option<Task<()>>,
-    /// The last enable-switch flip and when it happened. The toggle renders
+    /// The engine's manual-only skill names (`SaveSkillSettings`'s record):
+    /// skills that stay invocable but never ride the system prompt's
+    /// advertisement block. Fetched beside the catalog on load; a save's
+    /// reply (the engine's normalized list) becomes the page's truth.
+    manual_only: Vec<String>,
+    /// The last mode-switch flip and when it happened. The switch renders
     /// its animated variant only inside a short window after the click —
     /// the keyed element's first mount IS the transition — and the static
     /// switch (same end state) outside it, so opening the page or reloading
@@ -162,6 +227,7 @@ impl SkillsPage {
             state,
             listing: Loadable::Idle,
             task: None,
+            manual_only: Vec::new(),
             toggle_flip: None,
             filter,
             _filter_events: filter_events,
@@ -193,6 +259,10 @@ impl SkillsPage {
                 .client()
                 .call(methods::LIST_SKILLS, serde_json::Value::Object(params))
                 .await;
+            let settings_result = engine
+                .client()
+                .call(methods::GET_SKILL_SETTINGS, serde_json::json!({}))
+                .await;
             this.update(cx, |page, cx| {
                 page.listing = match result {
                     Ok(value) => match serde_json::from_value::<SkillListing>(value) {
@@ -217,46 +287,157 @@ impl SkillsPage {
                     ),
                     Err(error) => Loadable::Error(error.to_string()),
                 };
+                // The manual-only record rides the same engine as the
+                // catalog, so a failed read degrades to "everything
+                // advertises" — the pre-record behavior — and the next save
+                // or visit corrects the view.
+                page.manual_only = settings_result
+                    .ok()
+                    .and_then(|value| serde_json::from_value::<SkillSettingsState>(value).ok())
+                    .map(|state| state.settings.manual_only_skills)
+                    .unwrap_or_default();
                 cx.notify();
             })
             .ok();
         }));
     }
 
-    /// Flip one skill's enable switch: a disabled skill hides from the `/`
-    /// menu and a `$` mention naming it is refused at submit.
-    fn set_enabled(&mut self, name: String, file: String, enabled: bool, cx: &mut Context<Self>) {
-        settings::update(SavePolicy::Immediate, cx, |settings| {
-            if enabled {
+    /// Move one skill to `mode`: the disabled set stays a UI preference
+    /// (a disabled skill hides from the `/` menu and a `$` mention naming
+    /// it is refused at submit), while the manual-only set is the engine's
+    /// record — saved through `SaveSkillSettings` and consulted when the
+    /// engine builds the prompt's advertisement block.
+    fn set_mode(&mut self, name: String, file: String, mode: SkillMode, cx: &mut Context<Self>) {
+        settings::update(SavePolicy::Immediate, cx, |settings| match mode {
+            SkillMode::Disabled => {
                 if !settings.disabled_skills.contains(&name) {
                     settings.disabled_skills.push(name.clone());
                     settings.disabled_skills.sort();
                 }
-            } else {
+            }
+            SkillMode::Auto | SkillMode::ManualOnly => {
                 settings.disabled_skills.retain(|n| n != &name);
             }
         });
+        // Optimistic local view, so rapid clicks compose before the reply
+        // lands; the engine's normalized list overwrites it.
+        let mut manual_only = std::mem::take(&mut self.manual_only);
+        match mode {
+            SkillMode::ManualOnly => {
+                if !manual_only.contains(&name) {
+                    manual_only.push(name.clone());
+                }
+            }
+            SkillMode::Auto | SkillMode::Disabled => {
+                manual_only.retain(|n| n != &name);
+            }
+        }
+        self.save_manual_only(manual_only, cx);
         self.toggle_flip = Some((file, std::time::Instant::now()));
         cx.notify();
     }
 
-    /// The switch one skill wears, animated only just after its own flip.
-    fn skill_switch(&self, file: &str, enabled: bool, theme: &Theme) -> gpui::AnyElement {
+    /// Persist the manual-only list through the engine; the reply's
+    /// normalized list becomes the page's truth. A failure leaves the
+    /// optimistic view in place — the next load re-syncs it.
+    fn save_manual_only(&mut self, manual_only: Vec<String>, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        self.manual_only = manual_only.clone();
+        let params = serde_json::json!({ "manualOnlySkills": manual_only });
+        cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(methods::SAVE_SKILL_SETTINGS, params)
+                .await;
+            this.update(cx, |page, cx| {
+                if let Ok(value) = result
+                    && let Ok(state) = serde_json::from_value::<SkillSettingsState>(value)
+                {
+                    page.manual_only = state.settings.manual_only_skills;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The mode switch one skill wears, animated only just after its own
+    /// flip. Track colors carry the middle state: text for Auto, warning
+    /// for ManualOnly, the gray off-track for Disabled — the mode label
+    /// beside it spells the state out either way.
+    fn skill_switch(&self, file: &str, mode: SkillMode, theme: &Theme) -> gpui::AnyElement {
         let animating = self.toggle_flip.as_ref().is_some_and(|(flipped, at)| {
             flipped == file && at.elapsed() < std::time::Duration::from_millis(400)
         });
-        if animating {
-            // The state in the key restarts gpui's element-id-keyed clock,
-            // so the flip plays exactly once as the transition.
-            widgets::animated_toggle_switch(
-                theme,
-                enabled,
-                format!("skill-switch-{file}-{enabled}"),
+        let (to_track, knob_left) = match mode {
+            SkillMode::Auto => (theme.text, false),
+            SkillMode::ManualOnly => (theme.warning_muted, false),
+            SkillMode::Disabled => (ink(0.15), true),
+        };
+        let to_knob = if knob_left { ink(0.7) } else { theme.on_solid };
+        let to_x = if knob_left { 2.0 } else { 16.0 };
+        if !animating {
+            return div()
+                .flex_none()
+                .w(px(32.0))
+                .h(px(18.0))
+                .rounded_full()
+                .bg(to_track)
+                .relative()
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(2.0))
+                        .left(px(to_x))
+                        .size(px(14.0))
+                        .rounded_full()
+                        .bg(to_knob),
+                )
+                .into_any_element();
+        }
+        // The state in the key restarts gpui's element-id-keyed clock, so
+        // the flip plays exactly once as the transition — from the opposite
+        // pole, like the two-state switch it generalizes.
+        let from_x = if knob_left { 16.0 } else { 2.0 };
+        let from_track = if knob_left { theme.text } else { ink(0.15) };
+        let from_knob = if knob_left { theme.on_solid } else { ink(0.7) };
+        let key = format!("skill-switch-{file}-{mode:?}");
+        let knob = div()
+            .absolute()
+            .top(px(2.0))
+            .size(px(14.0))
+            .rounded_full()
+            .with_animation(
+                SharedString::from(format!("{key}-knob")),
+                crate::motion::TOGGLE.animation(),
+                move |knob, progress| {
+                    knob.left(px(crate::motion::lerp(from_x, to_x, progress)))
+                        .bg(crate::motion::mix(from_knob, to_knob, progress))
+                },
+            );
+        div()
+            .flex_none()
+            .w(px(32.0))
+            .h(px(18.0))
+            .child(
+                div()
+                    .w_full()
+                    .h_full()
+                    .rounded_full()
+                    .relative()
+                    .child(knob)
+                    .with_animation(
+                        SharedString::from(format!("{key}-track")),
+                        crate::motion::TOGGLE.animation(),
+                        move |track, progress| {
+                            track.bg(crate::motion::mix(from_track, to_track, progress))
+                        },
+                    ),
             )
             .into_any_element()
-        } else {
-            widgets::toggle_switch(theme, enabled).into_any_element()
-        }
     }
 
     /// One list row: name over description, the mode label and its switch
@@ -264,18 +445,16 @@ impl SkillsPage {
     fn render_row(
         &self,
         row: &SkillRow,
-        enabled: bool,
+        mode: SkillMode,
         selected: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let name = row.name();
         let file = row.file().to_string();
-        let mode: Option<gpui::SharedString> = match row {
-            SkillRow::Ok(skill) if skill.disable_model_invocation => {
-                Some(t!("settings_providers_usage.skills.status_manual_only").into())
-            }
-            SkillRow::Ok(_) => Some(t!("settings_providers_usage.skills.mode_auto").into()),
+        let disabled = mode == SkillMode::Disabled;
+        let mode_label: Option<gpui::SharedString> = match row {
+            SkillRow::Ok(_) => Some(mode.label().into_owned().into()),
             SkillRow::Shadowed(entry) => Some(
                 t!(
                     "settings_providers_usage.skills.status_shadowed",
@@ -299,13 +478,13 @@ impl SkillsPage {
         };
         let description_color = match row {
             SkillRow::Invalid(_) => theme.danger_muted.opacity(0.9),
-            _ if !enabled => theme.text_muted.opacity(0.5),
+            _ if disabled => theme.text_muted.opacity(0.5),
             _ => theme.text_muted,
         };
-        let title_color = if enabled {
-            theme.text
-        } else {
+        let title_color = if disabled {
             theme.text_muted
+        } else {
+            theme.text
         };
         let select_file = file.clone();
         let mut trailing = div()
@@ -314,15 +493,16 @@ impl SkillsPage {
             .flex_row()
             .items_center()
             .gap(px(10.0))
-            .when_some(mode, |trailing, mode| {
+            .when_some(mode_label, |trailing, label| {
                 trailing.child(
                     div()
                         .text_size(crate::typography::ui_rems(11.5))
                         .text_color(mode_color)
-                        .child(mode),
+                        .child(label),
                 )
             });
-        if let SkillRow::Ok(_) = row {
+        if let SkillRow::Ok(skill) = row {
+            let pinned = skill.disable_model_invocation;
             let toggle_name = name.clone();
             let toggle_file = file.clone();
             let toggle_selector = file.clone();
@@ -334,9 +514,14 @@ impl SkillsPage {
                     .cursor_pointer()
                     .on_click(cx.listener(move |page, _, _, cx| {
                         cx.stop_propagation();
-                        page.set_enabled(toggle_name.clone(), toggle_file.clone(), enabled, cx);
+                        page.set_mode(
+                            toggle_name.clone(),
+                            toggle_file.clone(),
+                            mode.next(pinned),
+                            cx,
+                        );
                     }))
-                    .child(self.skill_switch(&file, enabled, theme)),
+                    .child(self.skill_switch(&file, mode, theme)),
             );
         }
         widgets::list_row()
@@ -397,18 +582,13 @@ impl SkillsPage {
         };
         let name = row.name();
         let file = row.file().to_string();
-        let enabled = match row {
-            SkillRow::Ok(_) => {
-                let disabled = settings::current(cx).disabled_skills;
-                !disabled.iter().any(|n| n == &name)
-            }
-            _ => true,
+        let disabled = settings::current(cx).disabled_skills;
+        let mode = match row {
+            SkillRow::Ok(skill) => skill_mode(skill, &self.manual_only, &disabled),
+            _ => SkillMode::Auto,
         };
-        let mode: gpui::SharedString = match row {
-            SkillRow::Ok(skill) if skill.disable_model_invocation => {
-                t!("settings_providers_usage.skills.status_manual_only").into()
-            }
-            SkillRow::Ok(_) => t!("settings_providers_usage.skills.mode_auto").into(),
+        let mode_label: gpui::SharedString = match row {
+            SkillRow::Ok(_) => mode.label().into_owned().into(),
             SkillRow::Shadowed(_) => {
                 t!("settings_providers_usage.skills.status_shadowed", root = "").into()
             }
@@ -436,9 +616,10 @@ impl SkillsPage {
                     .flex_none()
                     .text_size(crate::typography::ui_rems(11.5))
                     .text_color(theme.text_muted.opacity(0.7))
-                    .child(mode),
+                    .child(mode_label),
             );
-        if let SkillRow::Ok(_) = row {
+        if let SkillRow::Ok(skill) = row {
+            let pinned = skill.disable_model_invocation;
             let toggle_name = name.clone();
             let toggle_file = file.clone();
             header = header.child(
@@ -448,9 +629,14 @@ impl SkillsPage {
                     .flex_none()
                     .cursor_pointer()
                     .on_click(cx.listener(move |page, _, _, cx| {
-                        page.set_enabled(toggle_name.clone(), toggle_file.clone(), enabled, cx);
+                        page.set_mode(
+                            toggle_name.clone(),
+                            toggle_file.clone(),
+                            mode.next(pinned),
+                            cx,
+                        );
                     }))
-                    .child(self.skill_switch(&file, enabled, theme)),
+                    .child(self.skill_switch(&file, mode, theme)),
             );
         }
         let info_row = |label: gpui::SharedString,
@@ -498,10 +684,7 @@ impl SkillsPage {
                 .child(info_row(
                     t!("settings_providers_usage.skills.field_mode").into(),
                     match row {
-                        SkillRow::Ok(skill) if skill.disable_model_invocation => {
-                            t!("settings_providers_usage.skills.status_manual_only").into()
-                        }
-                        SkillRow::Ok(_) => t!("settings_providers_usage.skills.mode_auto").into(),
+                        SkillRow::Ok(_) => mode.label().into_owned().into(),
                         SkillRow::Shadowed(entry) => t!(
                             "settings_providers_usage.skills.status_shadowed",
                             root = root_label(entry.shadowed_by)
@@ -684,22 +867,18 @@ impl Render for SkillsPage {
                                     ),
                             );
                             for row in group {
-                                let name = row.name();
-                                let enabled = match row {
-                                    SkillRow::Ok(_) => !disabled.iter().any(|n| n == &name),
-                                    _ => true,
+                                let mode = match row {
+                                    SkillRow::Ok(skill) => {
+                                        skill_mode(skill, &self.manual_only, &disabled)
+                                    }
+                                    _ => SkillMode::Auto,
                                 };
                                 let is_selected = self
                                     .selected
                                     .as_deref()
                                     .is_some_and(|file| file == row.file());
-                                list = list.child(self.render_row(
-                                    row,
-                                    enabled,
-                                    is_selected,
-                                    &theme,
-                                    cx,
-                                ));
+                                list =
+                                    list.child(self.render_row(row, mode, is_selected, &theme, cx));
                             }
                         }
                         if filtered.is_empty() {
@@ -878,19 +1057,59 @@ mod tests {
         }
     }
 
-    /// A fake `ListSkills` engine and a mounted page — the master-detail
-    /// flow needs a real window to measure and click.
-    struct FakeSkillsEngine(serde_json::Value);
+    /// A fake `ListSkills`/skill-settings engine and a mounted page — the
+    /// master-detail flow needs a real window to measure and click.
+    struct FakeSkillsEngine {
+        listing: serde_json::Value,
+        /// The stored manual-only record: GET echoes it, SAVE overwrites it.
+        manual_only: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeSkillsEngine {
+        fn saved_manual_only(&self) -> Vec<String> {
+            self.manual_only
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        }
+    }
 
     #[async_trait::async_trait]
     impl holt_rpc::RpcService for FakeSkillsEngine {
         async fn handle(
             &self,
             method: &str,
-            _params: serde_json::Value,
+            params: serde_json::Value,
         ) -> Result<holt_rpc::RpcReply, holt_rpc::RpcError> {
             if method == methods::LIST_SKILLS {
-                return holt_rpc::RpcReply::value(&self.0);
+                return holt_rpc::RpcReply::value(&self.listing);
+            }
+            if method == methods::GET_SKILL_SETTINGS {
+                let list = self.saved_manual_only();
+                return holt_rpc::RpcReply::value(&serde_json::json!({
+                    "settings": { "manualOnlySkills": list },
+                }));
+            }
+            if method == methods::SAVE_SKILL_SETTINGS {
+                let mut list: Vec<String> = params
+                    .get("manualOnlySkills")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|names| {
+                        names
+                            .iter()
+                            .filter_map(|value| value.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                list.sort();
+                list.dedup();
+                *self
+                    .manual_only
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = list.clone();
+                return holt_rpc::RpcReply::value(&serde_json::json!({
+                    "settings": { "manualOnlySkills": list },
+                }));
             }
             Err(holt_rpc::RpcError::UnknownMethod(method.to_string()))
         }
@@ -906,7 +1125,10 @@ mod tests {
         tokio::runtime::Runtime,
         tempfile::TempDir,
     ) {
-        let engine = std::sync::Arc::new(FakeSkillsEngine(listing));
+        let engine = std::sync::Arc::new(FakeSkillsEngine {
+            listing,
+            manual_only: std::sync::Mutex::new(Vec::new()),
+        });
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -960,7 +1182,7 @@ mod tests {
 
     #[gpui::test]
     fn the_list_opens_empty_and_a_click_toggles_the_detail(cx: &mut gpui::TestAppContext) {
-        let (page, visual, _engine, runtime, _dir) = skills_harness(cx, listing_json());
+        let (page, visual, engine, runtime, _dir) = skills_harness(cx, listing_json());
         pump(visual, &runtime);
 
         assert!(visual.debug_bounds("skills-page").is_some());
@@ -1049,7 +1271,10 @@ mod tests {
             "the filter drops the non-matching row"
         );
 
-        // The row switch writes the disabled set.
+        // The row switch cycles the modes: Auto → ManualOnly saves the
+        // engine-side record and leaves the disabled set alone; ManualOnly
+        // → Disabled writes the disabled set and clears the record;
+        // Disabled → Auto clears both.
         filter.update(visual, |input, cx| input.set_text(String::new(), cx));
         pump(visual, &runtime);
         let toggle = visual
@@ -1058,7 +1283,31 @@ mod tests {
         visual.simulate_click(toggle.center(), Default::default());
         pump(visual, &runtime);
         let disabled = visual.read(|cx| crate::settings::current(cx).disabled_skills.clone());
+        assert!(
+            disabled.is_empty(),
+            "manual-only is not disabled: {disabled:?}"
+        );
+        assert_eq!(engine.saved_manual_only(), vec!["beta".to_string()]);
+        let manual_only = visual.read(|cx| page.read(cx).manual_only.clone());
+        assert_eq!(manual_only, vec!["beta".to_string()]);
+
+        let toggle = visual
+            .debug_bounds("skill-toggle-/roots/beta/SKILL.md")
+            .unwrap();
+        visual.simulate_click(toggle.center(), Default::default());
+        pump(visual, &runtime);
+        let disabled = visual.read(|cx| crate::settings::current(cx).disabled_skills.clone());
         assert!(disabled.iter().any(|name| name == "beta"), "{disabled:?}");
+        assert!(engine.saved_manual_only().is_empty());
+
+        let toggle = visual
+            .debug_bounds("skill-toggle-/roots/beta/SKILL.md")
+            .unwrap();
+        visual.simulate_click(toggle.center(), Default::default());
+        pump(visual, &runtime);
+        let disabled = visual.read(|cx| crate::settings::current(cx).disabled_skills.clone());
+        assert!(disabled.is_empty(), "{disabled:?}");
+        assert!(engine.saved_manual_only().is_empty());
     }
 
     /// With the detail pane open on a narrow window the header's filter

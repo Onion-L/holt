@@ -63,6 +63,7 @@ mod settings_record;
 mod shell_env;
 #[cfg(unix)]
 mod shell_groups;
+mod skill_settings;
 mod skills;
 mod store;
 mod stream;
@@ -192,6 +193,10 @@ struct EngineService {
     /// The skills capability (ADR-skills-referenced-in-place-from-standard-roots/0006): root resolution and catalog
     /// assembly over the upstream loader.
     skills: skills::Skills,
+    /// Engine-owned skill-advertisement settings
+    /// (ADR-skill-advertisement-opt-out-is-per-skill-device-setting): the
+    /// skills the system-prompt block must omit.
+    skill_settings: skill_settings::SkillSettingsStore,
     /// Managed images (pasted screenshots) plus the bounded preview-read and
     /// cleanup surface behind `ReadImage`/`StageImage`/`ReleaseImage`.
     images: Arc<images::ImageStore>,
@@ -341,6 +346,7 @@ impl LocalEngine {
         ));
         let git = git::Git::new();
         let skills = skills::Skills::new(&config.data_dir, config.personal_skills_dir.as_deref());
+        let skill_settings = skill_settings::load(&config.data_dir)?;
         let title_settings = title_settings::load(&config.data_dir)?;
         let goal_settings = goal_settings::load(&config.data_dir)?;
         let mode_default = mode_default::ModeDefaultStore::load(&config.data_dir)?;
@@ -350,6 +356,7 @@ impl LocalEngine {
             config.clock.clone().unwrap_or_default(),
         )?);
         let _ = runtime.routines.set(routines.clone());
+        runtime.set_skill_settings(skill_settings.clone());
         let watch = Arc::new(git_watch::WatchHub::new(
             git.clone(),
             device_id.clone(),
@@ -371,6 +378,7 @@ impl LocalEngine {
                 watch,
                 turn_changes: Arc::new(turn_changes::TurnChanges::new()),
                 skills,
+                skill_settings,
                 images: images::assemble(&config.data_dir),
                 title_settings,
                 goal_settings,

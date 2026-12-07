@@ -111,29 +111,38 @@ impl Catalog {
 
 /// The model-visible skill advertisement (ADR-metadata-only-skill-advertising): a metadata-only
 /// `<available_skills>` block from the upstream formatter, built from the
-/// precedence winners. `disable-model-invocation` entries are filtered
-/// (by the formatter and here, so the budget counts only what renders);
-/// content never enters the block — the model self-serves `SKILL.md`
-/// through the read tool on the advertised location.
+/// precedence winners. `disable-model-invocation` entries and the settings'
+/// manual-only names (ADR-skill-advertisement-opt-out-is-per-skill-device-setting) are
+/// filtered (by the formatter and here, so the budget counts only what
+/// renders); content never enters the block — the model self-serves
+/// `SKILL.md` through the read tool on the advertised location.
 #[cfg(test)]
 pub(crate) fn skills_block(winners: &[(Skill, SkillRoot)]) -> String {
-    render_skills_block(winners, SKILL_LISTING_BUDGET)
+    render_skills_block(winners, SKILL_LISTING_BUDGET, &[])
 }
 
 /// Same catalog with the resolved model's budget: 2% of its context window,
-/// falling back to the fixed unknown-window value.
+/// falling back to the fixed unknown-window value. `manual_only` names are
+/// omitted entirely — a skill set to manual-only keeps its `$`-mention
+/// invocation but stops costing advertisement context.
 pub(crate) fn skills_block_for_context_window(
     winners: &[(Skill, SkillRoot)],
     context_window: Option<u64>,
+    manual_only: &[String],
 ) -> String {
-    render_skills_block(winners, listing_budget(context_window))
+    render_skills_block(winners, listing_budget(context_window), manual_only)
 }
 
-fn render_skills_block(winners: &[(Skill, SkillRoot)], budget: usize) -> String {
+fn render_skills_block(
+    winners: &[(Skill, SkillRoot)],
+    budget: usize,
+    manual_only: &[String],
+) -> String {
     let visible: Vec<Skill> = winners
         .iter()
         .map(|(skill, _)| skill)
         .filter(|skill| !skill.disable_model_invocation.unwrap_or(false))
+        .filter(|skill| !manual_only.contains(&skill.name))
         .cloned()
         .collect();
     if visible.is_empty() {
@@ -559,6 +568,40 @@ mod tests {
     }
 
     #[test]
+    fn skills_block_omits_the_settings_manual_only_names() {
+        let winners = [
+            catalog_skill("grill", "Advertised.", false),
+            catalog_skill("tdd", "Manual-only by setting.", false),
+        ];
+        // Same catalog, only the setting moves: the listed name leaves the
+        // block (ADR-skill-advertisement-opt-out-is-per-skill-device-setting)…
+        let block = skills_block_for_context_window(&winners, None, &["tdd".to_string()]);
+        assert!(block.contains("<name>grill</name>"));
+        assert!(!block.contains("Manual-only by setting."));
+        assert!(!block.contains("<name>tdd</name>"));
+        // …and returns when the name leaves the list.
+        let block = skills_block_for_context_window(&winners, None, &[]);
+        assert!(block.contains("<name>tdd</name>"));
+    }
+
+    #[test]
+    fn manual_only_names_union_with_the_frontmatter_flag() {
+        let winners = [
+            catalog_skill("by_file", "Hidden by frontmatter.", true),
+            catalog_skill("by_setting", "Hidden by setting.", false),
+            catalog_skill("visible", "Shown.", false),
+        ];
+        let block = skills_block_for_context_window(
+            &winners,
+            None,
+            &["by_setting".to_string(), "by_file".to_string()],
+        );
+        assert!(block.contains("<name>visible</name>"));
+        assert!(!block.contains("by_file"));
+        assert!(!block.contains("by_setting"));
+    }
+
+    #[test]
     fn skills_block_is_empty_without_visible_skills() {
         assert_eq!(skills_block(&[]), "");
         assert_eq!(skills_block(&[catalog_skill("hidden", "Nope.", true)]), "");
@@ -687,7 +730,7 @@ mod tests {
         let full = format_skills_for_system_prompt(&visible);
         assert!(full.chars().count() > SKILL_LISTING_BUDGET);
         assert!(full.chars().count() <= 16_000);
-        let block = skills_block_for_context_window(&winners, Some(200_000));
+        let block = skills_block_for_context_window(&winners, Some(200_000), &[]);
         assert_eq!(block, full, "every full description fits at 2%");
     }
 
@@ -696,7 +739,7 @@ mod tests {
         let winners: Vec<(Skill, SkillRoot)> = (0..4)
             .map(|i| catalog_skill(&format!("skill-{i}"), &"abcdefghij".repeat(16), false))
             .collect();
-        let block = render_skills_block(&winners, 1_200);
+        let block = render_skills_block(&winners, 1_200, &[]);
         assert!(block.chars().count() <= 1_200);
         assert_eq!(block.matches("<skill>").count(), 4);
         assert!(!block.contains("<description></description>"));
@@ -729,7 +772,7 @@ mod tests {
         let winners: Vec<(Skill, SkillRoot)> = (0..4)
             .map(|i| catalog_skill(&format!("skill-{i}"), &spicy, false))
             .collect();
-        let block = render_skills_block(&winners, 1_200);
+        let block = render_skills_block(&winners, 1_200, &[]);
         assert!(
             block.chars().count() <= 1_200,
             "rendered {} chars for a 1_200 budget:\n{block}",
@@ -751,7 +794,7 @@ mod tests {
             })
             .collect();
         let minimal_chars = format_skills_for_system_prompt(&minimal).chars().count();
-        let bare = render_skills_block(&winners, minimal_chars);
+        let bare = render_skills_block(&winners, minimal_chars, &[]);
         assert_eq!(bare.chars().count(), minimal_chars);
         assert!(!bare.contains('…'));
         assert!(bare.contains("<description></description>"));

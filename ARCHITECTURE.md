@@ -47,7 +47,7 @@ Method names live in `rpc::methods` (code is the contract). Each family's behavi
 | Permission modes, approvals, questions | `Mutate setChatPermissionMode`, `ResolveApproval`, `SettleQuestion` | [permission-gate](docs/subsystems/permission-gate.md), [conversation-policy](docs/subsystems/conversation-policy.md) |
 | Plan and Provider modes, proposals, key requests | `EnterPlanMode`, `ApplyModelProposal`, `SettleProviderKeyRequest` | [modes](docs/subsystems/modes.md) |
 | Goals and routines | `CreateGoal`, `SetGoalPaused`, `ClearGoal`, `ListRoutines`, `RunRoutineNow` | [goals-routines](docs/subsystems/goals-routines.md) |
-| Catalog: models, commands, skills | `ListModels`, `ListCommands`, `ListSkills` | [prompts-skills](docs/subsystems/prompts-skills.md), [provider-transport](docs/subsystems/provider-transport.md) |
+| Catalog: models, commands, skills | `ListModels`, `ListCommands`, `ListSkills`, `GetSkillSettings`, `SaveSkillSettings` | [prompts-skills](docs/subsystems/prompts-skills.md), [provider-transport](docs/subsystems/provider-transport.md) |
 | Workspace files and images | `ListWorkspaceEntries`, `ReadWorkspaceFile`, `SaveWorkspaceFile`, `StageImage`, `SearchFiles` | [workspace-files](docs/subsystems/workspace-files.md) |
 | Git and Turn change sets | `ListRefs`, `GetCheckoutDiff`, `GetTurnChangeSet`, `RestoreTurnChanges` | [workspace-git](docs/subsystems/workspace-git.md) |
 | Terminals | `OpenTerminal`, `WriteTerminal`, `SubscribeTerminal`, `CloseTerminal` | [terminals](docs/subsystems/terminals.md) |
@@ -76,7 +76,7 @@ Plain JSON/JSONL under the data dir. The records below are engine-owned and writ
 - `turn-changes/<chatId>/<messageId>.json` — workspace-git
 - `subagents/<parentChatId>/` — subagents; its `workflows/<runId>/` — workflows
 - `images/` — workspace-files
-- `mcp.json`, `web-search.json`, `search-backends.json` (user-written), `title-settings.json`, `goal-settings.json`, `permission-mode-default.json`, `routines.json` — their owning pages
+- `mcp.json`, `web-search.json`, `search-backends.json` (user-written), `title-settings.json`, `goal-settings.json`, `skill-settings.json`, `permission-mode-default.json`, `routines.json` — their owning pages
 - `device-id` (plain text), `engine.lock`, `logs/` — shell-registry
 - `ui-settings.json`, `composer-defaults.json`, `agent-identities.json` — the UI's own device preferences, not engine records: written by the UI with the same tmp + rename discipline, and described where they live — [`settings.rs`](crates/ui/src/settings.rs), [`settings/composer.rs`](crates/ui/src/settings/composer.rs), [`agent_avatar.rs`](crates/ui/src/transcript/agent_avatar.rs) (the avatar half in [subagents](docs/subsystems/subagents.md))
 

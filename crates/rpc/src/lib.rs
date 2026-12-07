@@ -202,6 +202,16 @@ pub mod methods {
     /// reply `SkillListing` (invocable entries with source root, shadowed
     /// entries, load diagnostics).
     pub const LIST_SKILLS: &str = "ListSkills";
+    /// Engine-owned skill-advertisement settings
+    /// (ADR-skill-advertisement-opt-out-is-per-skill-device-setting): the
+    /// skill names the system prompt's `<available_skills>` block must
+    /// omit — a listed skill stays invocable through `$` mentions and the
+    /// `/` menu, only its automatic advertisement is suppressed. Get takes
+    /// no params; save params are `holt_proto::SkillSettings` (a list of
+    /// names, normalized by the engine); both reply
+    /// `holt_proto::SkillSettingsState`.
+    pub const GET_SKILL_SETTINGS: &str = "GetSkillSettings";
+    pub const SAVE_SKILL_SETTINGS: &str = "SaveSkillSettings";
     /// Queue one session command for a chat: params `{chatId, command}`,
     /// where `command` is a `holt_doc::commands::SessionCommandPayload`.
     /// Served: `run` (a prompt send), `steer`, `compact`, `interrupt` —

@@ -3,8 +3,9 @@
 
 use holt_doc::MessageRole;
 use holt_proto::{
-    GoalSettings, GoalSettingsState, TitleSettings, TitleSettingsState, TitleSource,
-    WebSearchBackendOption, WebSearchEntryView, WebSearchSettingsState,
+    GoalSettings, GoalSettingsState, SkillSettings, SkillSettingsState, TitleSettings,
+    TitleSettingsState, TitleSource, WebSearchBackendOption, WebSearchEntryView,
+    WebSearchSettingsState,
 };
 use holt_rpc::{RpcError, RpcReply};
 use std::sync::Arc;
@@ -420,6 +421,28 @@ impl EngineService {
             .save(settings)
             .map_err(|error| RpcError::Failed(error.to_string()))?;
         RpcReply::value(&self.title_settings_state().await)
+    }
+
+    /// The skill-advertisement settings view
+    /// (ADR-skill-advertisement-opt-out-is-per-skill-device-setting) — the reply
+    /// shape of both the read and the save RPC.
+    pub(super) fn skill_settings_state(&self) -> SkillSettingsState {
+        SkillSettingsState {
+            settings: self.skill_settings.get(),
+        }
+    }
+
+    pub(super) fn save_skill_settings(
+        &self,
+        params: serde_json::Value,
+    ) -> Result<RpcReply, RpcError> {
+        let mut settings: SkillSettings = serde_json::from_value(params)
+            .map_err(|error| RpcError::BadParams(error.to_string()))?;
+        settings.manual_only_skills = crate::skill_settings::normalize(settings.manual_only_skills);
+        self.skill_settings
+            .save(settings)
+            .map_err(|error| RpcError::Failed(error.to_string()))?;
+        RpcReply::value(&self.skill_settings_state())
     }
 
     // A null (or absent) id turns web search off; saved entries stay.

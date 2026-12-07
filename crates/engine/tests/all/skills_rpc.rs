@@ -6,7 +6,7 @@
 //! call, so entries can appear and disappear mid-test without rebuilds.
 
 use holt_engine::{EngineConfig, LocalEngine};
-use holt_proto::{SkillListing, SkillRoot};
+use holt_proto::{SkillListing, SkillRoot, SkillSettings, SkillSettingsState};
 use holt_rpc::{RpcReply, RpcService, methods};
 use tempfile::TempDir;
 
@@ -237,4 +237,59 @@ async fn ignore_files_keep_entries_out_of_the_catalog() {
         vec!["kept"]
     );
     assert_eq!(listing.invalid, vec![]);
+}
+
+/// The skill-advertisement settings (ADR-skill-advertisement-opt-out-is-per-skill-device-setting) over the real
+/// engine: a fresh machine reads the defaults, a save normalizes and
+/// persists, and the record survives a fresh assemble on the same data dir.
+#[tokio::test]
+async fn skill_settings_round_trip_through_the_real_engine_and_a_restart() {
+    let fixture = Fixture::new();
+    let engine = fixture.engine();
+
+    // Fresh machine (or one that booted before the record existed): the
+    // defaults, an empty list — never an error.
+    let state = skill_settings_get(&engine).await;
+    assert_eq!(state.settings, SkillSettings::default());
+
+    // Save with whitespace, a duplicate, and an empty entry: the engine
+    // normalizes instead of storing them verbatim.
+    let RpcReply::Value(value) = engine
+        .handle(
+            methods::SAVE_SKILL_SETTINGS,
+            serde_json::json!({
+                "manualOnlySkills": ["  tdd  ", "grill-me", "tdd", ""],
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("SaveSkillSettings did not return a value");
+    };
+    let state: SkillSettingsState = serde_json::from_value(value).unwrap();
+    assert_eq!(
+        state.settings.manual_only_skills,
+        vec!["grill-me".to_string(), "tdd".to_string()]
+    );
+
+    // The record is engine-owned (a fresh assemble on the same data dir —
+    // a restart — reads the same settings back).
+    drop(engine);
+    let restarted = fixture.engine();
+    let state = skill_settings_get(&restarted).await;
+    assert_eq!(
+        state.settings.manual_only_skills,
+        vec!["grill-me".to_string(), "tdd".to_string()]
+    );
+}
+
+async fn skill_settings_get(engine: &LocalEngine) -> SkillSettingsState {
+    let RpcReply::Value(value) = engine
+        .handle(methods::GET_SKILL_SETTINGS, serde_json::json!({}))
+        .await
+        .unwrap()
+    else {
+        panic!("GetSkillSettings did not return a value");
+    };
+    serde_json::from_value(value).unwrap()
 }

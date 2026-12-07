@@ -463,6 +463,8 @@ settings_providers_usage:
       zh-CN: 过滤技能…
     mode_auto:
       zh-CN: 自动
+    mode_disabled:
+      zh-CN: 禁用
     field_root:
       zh-CN: 根目录
     field_mode:

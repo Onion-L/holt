@@ -1553,8 +1553,14 @@ impl EngineService {
             .providers
             .resolve_model(provider.as_str(), &model_id)
             .map_err(RpcError::BadParams)?;
-        let (system_prompt, _) =
-            crate::agent::run_system_prompt(&self.skills, &cwd, Some(model.context_window)).await;
+        let manual_only = self.runtime.manual_only_skills();
+        let (system_prompt, _) = crate::agent::run_system_prompt(
+            &self.skills,
+            &cwd,
+            Some(model.context_window),
+            &manual_only,
+        )
+        .await;
         let stream_fn = self
             .runtime
             .stream_fn

@@ -463,6 +463,8 @@ settings_providers_usage:
       en-US: Filter skills...
     mode_auto:
       en-US: auto
+    mode_disabled:
+      en-US: disabled
     field_root:
       en-US: Root
     field_mode:

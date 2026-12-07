@@ -185,20 +185,27 @@ pub(crate) async fn append_workspace_instructions(prompt: &mut String, cwd: &str
 
 /// The run's system prompt plus the catalog it was built from: the
 /// coding-agent template, the workspace's AGENTS.md files, and the
-/// metadata-only skill block (ADR-metadata-only-skill-advertising), from a fresh scan of the chat's
+/// metadata-only skill block (ADR-metadata-only-skill-advertising) — minus the
+/// manual-only names `manual_only` carries — from a fresh scan of the chat's
 /// three roots — so instructions and skills added, edited, or removed since
-/// the last turn are already reflected. The catalog rides along: it is also
-/// what collapses reads of a skill's `SKILL.md` into chips while decoding
-/// tool calls for the transcript.
+/// the last turn are already reflected. The catalog rides along UNFILTERED:
+/// it is also what collapses reads of a skill's `SKILL.md` into chips while
+/// decoding tool calls for the transcript, and a manual-only skill reached
+/// by a `$` mention still reads and collapses.
 pub(crate) async fn run_system_prompt(
     skills: &crate::skills::Skills,
     cwd: &str,
     context_window: Option<u64>,
+    manual_only: &[String],
 ) -> (String, crate::skills::Catalog) {
     let catalog = skills.catalog(Some(cwd)).await;
     let mut prompt = system_prompt(cwd);
     append_workspace_instructions(&mut prompt, cwd).await;
-    let block = crate::skills::skills_block_for_context_window(&catalog.winners, context_window);
+    let block = crate::skills::skills_block_for_context_window(
+        &catalog.winners,
+        context_window,
+        manual_only,
+    );
     if !block.is_empty() {
         prompt.push_str("\n\n");
         prompt.push_str(&block);
@@ -1072,6 +1079,11 @@ pub(crate) struct AgentRuntime {
     /// runtimes assembled without it (narrow tests) simply never see the
     /// tools.
     pub(crate) background: std::sync::OnceLock<Arc<crate::background::BackgroundProcesses>>,
+    /// The skill-advertisement settings store
+    /// (ADR-skill-advertisement-opt-out-is-per-skill-device-setting), set once
+    /// at boot. Runtimes assembled without it (narrow tests) advertise
+    /// every catalog skill — the pre-setting behavior.
+    skill_settings: std::sync::OnceLock<crate::skill_settings::SkillSettingsStore>,
     /// `EngineConfig::exec_shell`: when set, agent commands run through this
     /// program instead of the user's login shell. The app leaves it unset.
     pub(crate) exec_shell: Option<String>,
@@ -1154,8 +1166,26 @@ impl AgentRuntime {
             retry_events: crate::retry_events::RetryEvents::new(),
             routines: std::sync::OnceLock::new(),
             background: std::sync::OnceLock::new(),
+            skill_settings: std::sync::OnceLock::new(),
             exec_shell,
         }
+    }
+
+    /// Wire the skill-advertisement settings store (called once at boot,
+    /// beside the Routine store).
+    pub(crate) fn set_skill_settings(&self, store: crate::skill_settings::SkillSettingsStore) {
+        let _ = self.skill_settings.set(store);
+    }
+
+    /// The manual-only skill names the advertisement block must omit
+    /// (ADR-skill-advertisement-opt-out-is-per-skill-device-setting), read fresh per
+    /// prompt build. Empty before the boot store lands (narrow tests) —
+    /// everything is advertised, the pre-setting behavior.
+    pub(crate) fn manual_only_skills(&self) -> Vec<String> {
+        self.skill_settings
+            .get()
+            .map(|store| store.get().manual_only_skills)
+            .unwrap_or_default()
     }
 
     pub(crate) fn chat(&self, chat_id: &str) -> Arc<ChatRuntime> {
@@ -2144,10 +2174,13 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
     } = run;
     // The run's fresh skill catalog: one scan feeds the system-prompt block
     // AND the transcript's SKILL.md read collapsing — both see the same
-    // live view of the roots.
+    // live view of the roots. The manual-only settings read fresh here too:
+    // they gate only the advertisement block, never the catalog the
+    // collapsing map and mention resolution see.
     *chat.usage.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    let manual_only = runtime.manual_only_skills();
     let (mut system_prompt, catalog) =
-        run_system_prompt(&skills, &cwd, Some(model.context_window)).await;
+        run_system_prompt(&skills, &cwd, Some(model.context_window), &manual_only).await;
     if let Some(child) = &chat.child {
         system_prompt = crate::subagents::system_prompt(
             &child.role,
@@ -2156,6 +2189,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
             search_backend.is_some(),
             child.output.is_some(),
             Some(model.context_window),
+            &manual_only,
         )
         .await;
     }
@@ -3037,7 +3071,7 @@ mod tests {
         std::fs::write(cwd.join("AGENTS.md"), "Leaf rules.").unwrap();
         let skills = crate::skills::Skills::new(&base.path().join("data"), Some(&personal));
 
-        let (prompt, _) = run_system_prompt(&skills, &cwd.to_string_lossy(), None).await;
+        let (prompt, _) = run_system_prompt(&skills, &cwd.to_string_lossy(), None, &[]).await;
         let template = system_prompt(&cwd.to_string_lossy());
         let root_at = prompt.find("Root rules.").expect("root instructions");
         let leaf_at = prompt.find("Leaf rules.").expect("leaf instructions");
@@ -3054,7 +3088,7 @@ mod tests {
             "x".repeat(AGENTS_INSTRUCTIONS_BUDGET * 2),
         )
         .unwrap();
-        let (capped, _) = run_system_prompt(&skills, &cwd.to_string_lossy(), None).await;
+        let (capped, _) = run_system_prompt(&skills, &cwd.to_string_lossy(), None, &[]).await;
         assert!(capped.contains("[instructions truncated]"));
         assert!(
             capped.chars().count() <= template.chars().count() + AGENTS_INSTRUCTIONS_BUDGET + 64
@@ -3078,7 +3112,7 @@ mod tests {
         std::fs::write(cwd.join("AGENTS.md"), "Nearest rules survive.").unwrap();
         let skills = crate::skills::Skills::new(&base.path().join("data"), Some(&personal));
 
-        let (prompt, _) = run_system_prompt(&skills, &cwd.to_string_lossy(), None).await;
+        let (prompt, _) = run_system_prompt(&skills, &cwd.to_string_lossy(), None, &[]).await;
         assert!(prompt.contains("Nearest rules survive."));
         assert!(
             prompt.contains("[instructions truncated]"),
@@ -3142,7 +3176,8 @@ mod tests {
         let skills = crate::skills::Skills::new(&base.path().join("data"), Some(&personal));
 
         // No skills: the template stands alone.
-        let (bare, bare_catalog) = run_system_prompt(&skills, &cwd.to_string_lossy(), None).await;
+        let (bare, bare_catalog) =
+            run_system_prompt(&skills, &cwd.to_string_lossy(), None, &[]).await;
         assert_eq!(bare, system_prompt(&cwd.to_string_lossy()));
         assert!(bare_catalog.winners.is_empty());
 
@@ -3156,7 +3191,7 @@ mod tests {
             "hidden",
             "name: hidden\ndescription: Manual only.\ndisable-model-invocation: true\n",
         );
-        let (prompt, catalog) = run_system_prompt(&skills, &cwd.to_string_lossy(), None).await;
+        let (prompt, catalog) = run_system_prompt(&skills, &cwd.to_string_lossy(), None, &[]).await;
         assert!(prompt.starts_with(&system_prompt(&cwd.to_string_lossy())));
         assert!(prompt.contains("<available_skills>"));
         assert!(prompt.contains("<name>grill</name>"));
@@ -3184,9 +3219,49 @@ mod tests {
                 &format!("name: bulk-{i:03}\ndescription: {long}\n"),
             );
         }
-        let (capped, _) = run_system_prompt(&skills, &cwd.to_string_lossy(), None).await;
+        let (capped, _) = run_system_prompt(&skills, &cwd.to_string_lossy(), None, &[]).await;
         let template_len = system_prompt(&cwd.to_string_lossy()).chars().count();
         assert!(capped.chars().count() <= template_len + 2 + crate::skills::SKILL_LISTING_BUDGET);
+    }
+
+    #[tokio::test]
+    async fn run_system_prompt_omits_manual_only_settings_but_keeps_the_catalog() {
+        let base = tempfile::tempdir().unwrap();
+        let personal = base.path().join("personal");
+        std::fs::create_dir_all(&personal).unwrap();
+        let cwd_path = base.path().join("cwd");
+        let cwd = cwd_path.to_string_lossy().into_owned();
+        write_skill(
+            &personal,
+            "grill",
+            "name: grill\ndescription: Grill a plan.\n",
+        );
+        write_skill(
+            &personal,
+            "tdd",
+            "name: tdd\ndescription: Drive with tests.\n",
+        );
+        let skills = crate::skills::Skills::new(&base.path().join("data"), Some(&personal));
+
+        // The same fresh catalog, only the setting moves: `tdd` leaves the
+        // prompt (ADR-skill-advertisement-opt-out-is-per-skill-device-setting)…
+        let (prompt, catalog) = run_system_prompt(&skills, &cwd, None, &["tdd".to_string()]).await;
+        assert!(prompt.contains("<name>grill</name>"));
+        assert!(!prompt.contains("<name>tdd</name>"));
+        // …while the catalog — the transcript's read-collapse map — stays
+        // complete: a manual-only skill reached by a `$` mention still
+        // reads and collapses.
+        assert!(catalog.winners.iter().any(|(skill, _)| skill.name == "tdd"));
+
+        // The mention path is untouched by the setting: a bare `$tdd`
+        // still resolves against a fresh catalog.
+        let mention = holt_doc::SkillMention {
+            name: "tdd".into(),
+            path: None,
+            range: 0..0,
+        };
+        let resolved = skills.resolve_mention(Some(&cwd), &mention).await.unwrap();
+        assert!(resolved.file_path.ends_with("/tdd/SKILL.md"));
     }
 
     #[test]
