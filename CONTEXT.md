@@ -169,6 +169,15 @@ one word could mean two things. How a term behaves lives on its
 - **Catch-up run**: the single Routine run that stands in for every fire a Routine missed while Holt was not running or the device slept, started at the next opportunity and marked as a catch-up.
   _Avoid_: backfill, replay (missed fires never run one-for-one)
 
+## Background processes
+
+- **Background process**: a long-running command an agent starts with `spawn_background`, detached from its Turn. It belongs to one Chat and does not survive an app restart (ADR-background-processes-carry-a-model-given-name-and-a-read-only-log).
+  _Avoid_: job, task, daemon (those collide with Workflow and Title task)
+- **Task name**: the short name the model gives a background process when it starts it. The UI identifies the process by that name. Names may repeat, so a status listing also carries the process id.
+  _Avoid_: label, title (those are the Chat's title and the Title task)
+- **Process log**: the read-only output of one background process, shown as a right-pane tab.
+  _Avoid_: terminal, console (it cannot take input)
+
 ## Terminals
 
 - **Terminal**: an interactive shell session owned by one Chat and operated directly by the user inside Holt; switching chats or hiding its view keeps it running. It is independent of the agent's bash tool calls and does not automatically contribute to History or Transcript.
