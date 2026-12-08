@@ -167,17 +167,18 @@ fn fade_controls(el: gpui::Stateful<gpui::Div>, id: &'static str) -> AnyElement 
     crate::layer::glass_layer(faded).into_any_element()
 }
 
-/// Temporary avoidance is a pure layout decision. In particular, a docked or
-/// takeover diff never rewrites the device preference. The panel only shows
-/// with the sidebar collapsed, and where it fits beside a conversation of at
-/// least `CHAT_PANEL_MIN`.
+/// Temporary avoidance is a pure layout decision. In particular, an open
+/// right pane or a takeover never rewrites the device preference. The panel
+/// shows while the right pane is closed, and where it fits beside a
+/// conversation of at least `CHAT_PANEL_MIN`. The left sidebar does not
+/// enter this.
 fn chat_controls_panel_expanded(
     preference: bool,
     takeover: bool,
-    sidebar_collapsed: bool,
+    right_pane_closed: bool,
     chat_width: f32,
 ) -> bool {
-    preference && !takeover && sidebar_collapsed && chat_width >= CHAT_PANEL_MIN + MIN_PANEL_WIDTH
+    preference && !takeover && right_pane_closed && chat_width >= CHAT_PANEL_MIN + MIN_PANEL_WIDTH
 }
 
 /// The panel's width: the full 280px while the conversation can spare it,
@@ -470,14 +471,13 @@ impl Shell {
         self.eval_tween(self.chat_controls_inset_tween, target)
     }
 
-    /// Chat Controls are offered only while the sidebar is collapsed. The
-    /// chat list out on the left leaves the conversation too little to
-    /// spare, so the panel hides — a temporary avoidance like takeover, the
-    /// saved open preference untouched — and the Titlebar icon that would
-    /// open it goes with it (user request). The icon's gate and the panel's
-    /// visibility calculation both read this.
-    pub(super) fn chat_controls_available(&self) -> bool {
-        self.settings.sidebar_collapsed
+    /// Chat Controls are offered while the right pane is closed. An open
+    /// right pane hides the panel and the Titlebar icon together — a
+    /// temporary avoidance like takeover, the saved open preference
+    /// untouched. The left sidebar does not. The icon's gate and the
+    /// panel's visibility calculation both read this.
+    pub(super) fn chat_controls_available(&self, cx: &App) -> bool {
+        !self.right_pane_open(cx)
     }
 
     /// The Titlebar highlight and the conversation overlay must agree when
@@ -487,7 +487,7 @@ impl Shell {
         chat_controls_panel_expanded(
             self.settings.state_card_expanded,
             self.right_pane_expanded,
-            self.chat_controls_available(),
+            self.chat_controls_available(cx),
             self.chat_controls_width(viewport_width, cx),
         )
     }
@@ -2207,23 +2207,26 @@ mod tests {
         visual.run_until_parked();
         assert!(visual.debug_bounds("chat-controls-panel").is_some());
 
-        // The sidebar going out is the same temporary avoidance, and takes
-        // the Titlebar icon with it: nothing of Chat Controls stays.
+        // The left sidebar being out leaves the icon and the panel.
         shell.update(visual, |shell, cx| {
             shell.settings.sidebar_collapsed = false;
             cx.notify();
         });
         visual.run_until_parked();
+        assert!(visual.debug_bounds("chat-controls-trigger").is_some());
+        assert!(visual.debug_bounds("chat-controls-panel").is_some());
+        assert!(visual.read(|cx| { crate::settings::current(cx).state_card_expanded }));
+
+        // Opening the right pane hides both, and does not write the preference.
+        shell.update(visual, |shell, cx| shell.toggle_right_pane(cx));
+        visual.run_until_parked();
         assert!(
             visual.debug_bounds("chat-controls-trigger").is_none(),
-            "no icon to open the panel while the sidebar is out"
+            "no icon while the right pane is open"
         );
         assert!(visual.debug_bounds("chat-controls-panel").is_none());
         assert!(visual.read(|cx| { crate::settings::current(cx).state_card_expanded }));
-        shell.update(visual, |shell, cx| {
-            shell.settings.sidebar_collapsed = true;
-            cx.notify();
-        });
+        shell.update(visual, |shell, cx| shell.toggle_right_pane(cx));
         visual.run_until_parked();
         assert!(visual.debug_bounds("chat-controls-trigger").is_some());
         assert!(visual.debug_bounds("chat-controls-panel").is_some());
@@ -2946,8 +2949,8 @@ mod tests {
         assert!(!chat_controls_panel_expanded(false, false, true, 800.0));
         assert!(chat_controls_panel_expanded(true, false, true, 800.0));
         assert!(!chat_controls_panel_expanded(true, true, true, 800.0));
-        // The sidebar out hides the panel at any width — the chat list on
-        // the left already took the column's room.
+        // An open right pane hides the panel at any width. The left sidebar
+        // is not an input here.
         assert!(!chat_controls_panel_expanded(true, false, false, 800.0));
         assert!(!chat_controls_panel_expanded(true, false, false, 10_000.0));
         // The panel shows only where it fits beside a conversation of at
@@ -6225,14 +6228,15 @@ mod tests {
         );
     }
 
-    /// The sidebar going out takes Chat Controls off the table: with the
-    /// panel's preference open, the panel hides, the Titlebar icon that
-    /// opens it goes with it, and the Changes summary's watch is gone on the
-    /// engine's side. Collapsing the sidebar brings both back — the panel
-    /// beside a docked right pane and its file tree, nothing under it, the
-    /// chat keeping its minimum — and no step writes the open preference.
+    /// The right pane opening takes Chat Controls off the table: with the
+    /// panel's preference open and the left sidebar out, the panel hides,
+    /// the Titlebar icon that opens it goes with it, and the Changes
+    /// summary's watch is gone on the engine's side. Closing the right pane
+    /// brings both back — nothing under the panel, the chat keeping its
+    /// minimum — and no step writes the open preference. The left sidebar
+    /// stays out the whole time.
     #[gpui::test]
-    fn chat_controls_yield_while_the_sidebar_is_out(cx: &mut gpui::TestAppContext) {
+    fn chat_controls_yield_while_the_right_pane_is_open(cx: &mut gpui::TestAppContext) {
         let _locale = crate::i18n::tests::locale_lock();
         cx.update(|cx| {
             cx.set_global(Theme::default());
@@ -6266,7 +6270,7 @@ mod tests {
             );
             shell.debug_gate = Some(crate::state::GatePhase::Ready);
             shell.active_chat = "wide".into();
-            shell.settings.sidebar_collapsed = true;
+            shell.settings.sidebar_collapsed = false;
             shell.settings.state_card_expanded = true;
             shell
         });
@@ -6292,42 +6296,41 @@ mod tests {
             )
         }
 
-        // The right pane, docked with its file tree — a plain surface open,
-        // not the takeover that hides the panel. The panel is open beside
-        // it, and the summary's watch is the engine's one subscriber.
-        shell.update(visual, |shell, cx| {
-            let key = shell.panel_key(cx);
-            shell.panels.toggle_changes(&key);
-            cx.notify();
-        });
-        visual.run_until_parked();
-        pump(visual, &runtime);
-        assert_eq!(engine.subscribers(), 1, "the summary subscribed");
-        assert!(visual.debug_bounds("chat-controls-trigger").is_some());
-        assert!(
-            visual.debug_bounds("chat-controls-panel").is_some(),
-            "the panel shows beside a docked pane"
-        );
-
-        // The sidebar goes out, by the Titlebar toggle's own action: the
-        // icon and the panel both leave, the content takes the column back,
-        // and the summary's watch is gone on the engine's side.
-        shell.update(visual, |shell, cx| shell.toggle_sidebar(cx));
+        // Left list out, right pane closed: the icon and the panel both
+        // show, and the summary's watch is the engine's one subscriber.
         visual.run_until_parked();
         pump(visual, &runtime);
         let sidebar = visual
             .debug_bounds("sidebar-new-chat")
             .expect("the chat list is out on the left");
-        let (content, column) = content_and_column(visual);
+        let (_, column) = content_and_column(visual);
         assert!(
             sidebar.right() <= column.left(),
             "the chat list stands beside the column: {sidebar:?} {column:?}"
         );
+        assert_eq!(engine.subscribers(), 1, "the summary subscribed");
+        assert!(visual.debug_bounds("chat-controls-trigger").is_some());
+        assert!(
+            visual.debug_bounds("chat-controls-panel").is_some(),
+            "the panel shows with the left sidebar out"
+        );
+
+        // The right pane opens, by its own toggle: the icon and the panel
+        // both leave, the content takes the column back, and the summary's
+        // watch is gone on the engine's side.
+        shell.update(visual, |shell, cx| shell.toggle_right_pane(cx));
+        visual.run_until_parked();
+        pump(visual, &runtime);
+        let (content, column) = content_and_column(visual);
         assert!(
             visual.debug_bounds("chat-controls-trigger").is_none(),
-            "no icon to open the panel while the sidebar is out"
+            "no icon while the right pane is open"
         );
         assert!(visual.debug_bounds("chat-controls-panel").is_none());
+        assert!(
+            column.right() < px(1_799.0),
+            "the docked pane keeps its share of the window: {column:?}"
+        );
         assert!(
             near(width(content), width(column)),
             "the content owns the whole column again: {content:?} {column:?}"
@@ -6339,7 +6342,9 @@ mod tests {
         );
         shell.read_with(visual, |shell, cx| {
             assert!(shell.chat_controls_watch.is_none(), "no watch task");
-            assert!(!shell.settings.sidebar_collapsed, "left sidebar out");
+            assert!(!shell.settings.sidebar_collapsed, "left sidebar still out");
+            assert!(shell.right_pane_open(cx), "right pane out");
+            assert!(!shell.right_pane_expanded, "not the takeover");
             assert!(
                 shell.settings.state_card_expanded,
                 "the avoidance never writes the preference"
@@ -6347,20 +6352,15 @@ mod tests {
             assert!(!shell.chat_controls_panel_visible(shell.viewport_width, cx));
         });
 
-        // Collapsing the sidebar offers Chat Controls again: the icon is
-        // back, and the still-open panel with it.
-        shell.update(visual, |shell, cx| shell.toggle_sidebar(cx));
+        // Closing the right pane offers Chat Controls again.
+        shell.update(visual, |shell, cx| shell.toggle_right_pane(cx));
         visual.run_until_parked();
         pump(visual, &runtime);
         let panel = visual
             .debug_bounds("chat-controls-panel")
-            .expect("the panel returns beside the docked pane");
+            .expect("the panel returns once the right pane closes");
         let (content, column) = content_and_column(visual);
         assert!(visual.debug_bounds("chat-controls-trigger").is_some());
-        assert!(
-            column.right() < px(1_799.0),
-            "the docked pane keeps its share of the window: {column:?}"
-        );
         assert!(
             content.right() <= panel.left(),
             "nothing lies under the panel"
@@ -6380,10 +6380,8 @@ mod tests {
             "the summary re-arms once the panel shows again"
         );
         shell.read_with(visual, |shell, cx| {
-            assert!(shell.settings.sidebar_collapsed, "left sidebar in");
-            assert!(shell.file_tree_visible, "file tree out");
-            assert!(shell.right_pane_open(cx), "right pane out, docked");
-            assert!(!shell.right_pane_expanded, "not the takeover");
+            assert!(!shell.settings.sidebar_collapsed, "left sidebar still out");
+            assert!(!shell.right_pane_open(cx), "right pane closed");
             assert!(shell.settings.state_card_expanded, "the preference stands");
             assert!(shell.chat_controls_panel_visible(shell.viewport_width, cx));
         });
