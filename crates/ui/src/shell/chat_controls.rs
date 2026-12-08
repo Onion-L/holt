@@ -4018,8 +4018,25 @@ mod tests {
             );
         });
 
-        // Repeat clicks re-aim the SAME tab: no stacking.
+        // Repeat clicks re-aim the SAME tab: no stacking. An open right pane
+        // hides Chat Controls, so each repeat closes it and the summary
+        // hears the frame again before the entry can be clicked.
+        let again = snapshot_list(vec![diff_frame(
+            "checkout-1",
+            "/repo",
+            "+x\n",
+            Some("main"),
+            Some(&"a".repeat(40)),
+        )]);
         for _ in 0..2 {
+            shell.update(visual, |shell, cx| {
+                if shell.right_pane_open(cx) {
+                    shell.toggle_right_pane(cx);
+                }
+            });
+            pump(visual, &runtime);
+            engine.push_diff_frame(again.clone());
+            pump(visual, &runtime);
             let open = visual
                 .debug_bounds("chat-controls-changes-open")
                 .expect("entry still renders");
@@ -4056,8 +4073,8 @@ mod tests {
             "History/Commit pinned tab unaffected"
         );
         // Opening the diff opened the right pane without touching the
-        // persisted Chat Controls preference.
-        assert!(visual.debug_bounds("chat-controls-panel").is_some());
+        // persisted Chat Controls preference. The pane hides the panel.
+        assert!(visual.debug_bounds("chat-controls-panel").is_none());
         visual.update(|_, cx| crate::settings::flush(cx));
         assert!(
             crate::settings::UiSettings::load(dir.path()).state_card_expanded,
@@ -4125,6 +4142,14 @@ mod tests {
                 "and so did the active plate"
             );
         });
+        shell.update(visual, |shell, cx| {
+            if shell.right_pane_open(cx) {
+                shell.toggle_right_pane(cx);
+            }
+        });
+        pump(visual, &runtime);
+        engine.push_diff_frame(again.clone());
+        pump(visual, &runtime);
         let open = visual
             .debug_bounds("chat-controls-changes-open")
             .expect("entry still renders after the tab closed");
@@ -4231,13 +4256,37 @@ mod tests {
         });
         assert_eq!(
             engine.subscribers(),
-            2,
-            "the tab rides the live diff stream beside the summary"
+            1,
+            "the summary yields while the right pane is open; the tab keeps the stream"
         );
 
         // Repeat clean clicks re-aim the same tab — reuse is not a
-        // dirty-frame privilege.
+        // dirty-frame privilege. The open pane hides the entry, so each
+        // repeat closes it and waits for the summary's next frame.
+        let clean = snapshot_list(vec![with_stats(
+            diff_frame(
+                "checkout-1",
+                "/repo",
+                "",
+                Some("main"),
+                Some(&"a".repeat(40)),
+            ),
+            FrameStats {
+                files: 0,
+                additions: 0,
+                deletions: 0,
+                truncated: false,
+            },
+        )]);
         for _ in 0..2 {
+            shell.update(visual, |shell, cx| {
+                if shell.right_pane_open(cx) {
+                    shell.toggle_right_pane(cx);
+                }
+            });
+            pump(visual, &runtime);
+            engine.push_diff_frame(clean.clone());
+            pump(visual, &runtime);
             let open = visual
                 .debug_bounds("chat-controls-changes-open")
                 .expect("entry still renders");
@@ -6617,17 +6666,28 @@ mod tests {
             pump(visual, runtime);
 
             assert_eq!(engine.log_subscribers(), 0, "the live stream is gone");
-            assert!(
-                visual.debug_bounds("chat-controls-bg-row-p1").is_some(),
-                "the process row remains"
-            );
             shell.read_with(visual, |shell, cx| {
                 assert!(shell.process_logs.is_empty());
                 assert!(
                     shell.right_pane_open(cx),
                     "closing the tab leaves the pane open"
                 );
+                assert!(
+                    shell
+                        .state
+                        .read(cx)
+                        .background_processes
+                        .iter()
+                        .any(|row| row.process_id == "p1"),
+                    "closing the tab leaves the process"
+                );
             });
+            shell.update(visual, |shell, cx| shell.toggle_right_pane(cx));
+            pump(visual, runtime);
+            assert!(
+                visual.debug_bounds("chat-controls-bg-row-p1").is_some(),
+                "the process row remains"
+            );
         });
     }
 
@@ -6643,6 +6703,8 @@ mod tests {
             pump(visual, runtime);
 
             push_named_process(engine, false, Some(3));
+            pump(visual, runtime);
+            shell.update(visual, |shell, cx| shell.toggle_right_pane(cx));
             pump(visual, runtime);
             engine.clear_calls();
             let remove = visual

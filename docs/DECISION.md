@@ -1466,9 +1466,10 @@ summary or Goal-blocked badge. The open panel orders Mode, Goal and Todo
 without stacking independent cards. Transcript Goal/Todo parts remain the
 history, Composer remains the only Goal/Mode-draft input surface, and the panel
 calls only the existing Exit/Pause/Resume/confirmed-Stop paths. The open choice
-reuses the device-local `goal_card_expanded` setting, while diff takeover and
-narrow-layout avoidance are render-only and feed the same visibility
-calculation as the trigger's active state.
+reuses the device-local `goal_card_expanded` setting, while an open right
+pane, diff takeover and narrow-layout avoidance are render-only and feed the
+same visibility calculation as the trigger's active state. The left sidebar
+does not hide them.
 
 Rejected: retaining the independent state card and Todo capsule (two lifecycle
 and dismissal models, with stacked or mutually-suppressing surfaces); putting
