@@ -243,12 +243,15 @@ type SidebarChatRows = Vec<(ChatIndicator, holt_proto::Chat)>;
 type ChatGroups = Vec<(Option<SidebarGroup>, SidebarChatRows)>;
 
 /// Group one already-sorted list. Pinned chats keep their flat leading section;
-/// project groups retain first-row order, while timeline and attention buckets
+/// project groups follow the space display order (`space_ranks`, from
+/// [`crate::state::State::spaces_sorted`]) so a message sent in a project never
+/// moves its section (user report), while timeline and attention buckets
 /// always use their defined order regardless of the row sort within them.
 fn group_sidebar_chats(
     rows: SidebarChatRows,
     organization: SidebarOrganization,
     now: DateTime<Utc>,
+    space_ranks: &std::collections::HashMap<&str, usize>,
 ) -> ChatGroups {
     let (pinned, rest): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(_, chat)| chat.pinned);
     let today = now.with_timezone(&Local).date_naive();
@@ -286,6 +289,17 @@ fn group_sidebar_chats(
         grouped.sort_by_key(|(group, _)| match group {
             Some(SidebarGroup::Timeline(bucket)) => bucket.rank(),
             Some(SidebarGroup::Attention(bucket)) => bucket.rank(),
+            _ => 0,
+        });
+    } else {
+        // Project sections hold still at the space display order — the same
+        // rows the space picker and the filter menu list. Sections whose
+        // space the map does not know (the dangling "unknown" pseudo-group)
+        // trail the ranked ones in first-row order (stable sort).
+        grouped.sort_by_key(|(group, _)| match group {
+            Some(SidebarGroup::Project(id)) => {
+                space_ranks.get(id.as_str()).copied().unwrap_or(usize::MAX)
+            }
             _ => 0,
         });
     }
@@ -1547,7 +1561,13 @@ impl Shell {
         chats.sort_by(|left, right| {
             compare_sidebar_chats(self.settings.sidebar_sort, &manual, &left.1, &right.1)
         });
-        group_sidebar_chats(chats, self.settings.sidebar_organization, now)
+        let space_ranks: std::collections::HashMap<&str, usize> = state
+            .spaces_sorted()
+            .iter()
+            .enumerate()
+            .map(|(ix, space)| (space.id.as_str(), ix))
+            .collect();
+        group_sidebar_chats(chats, self.settings.sidebar_organization, now, &space_ranks)
     }
 
     /// Flat top-to-bottom chat ids exactly as [`Self::render_active_rows`]
@@ -3432,6 +3452,43 @@ mod tests {
         assert_eq!(ids, ["fresh", "b", "a"]);
     }
 
+    /// A message send bumps `last_message_at`, which drives the row sort —
+    /// the project sections themselves must stay at the space display order
+    /// (the picker's and filter menu's), with a section whose space the map
+    /// does not know trailing in first-row order.
+    #[test]
+    fn project_sections_follow_space_display_order_not_row_recency() {
+        // Recency puts the zeta chat first; display order ranks alpha first.
+        let rows = vec![
+            (ChatIndicator::Idle, {
+                let mut c = chat_at("zeta-chat", 100, 100);
+                c.space_id = Some("space-zeta".into());
+                c
+            }),
+            (ChatIndicator::Idle, {
+                let mut c = chat_at("alpha-chat", 50, 50);
+                c.space_id = Some("space-alpha".into());
+                c
+            }),
+            // No space: the dangling "unknown" pseudo-group.
+            (ChatIndicator::Idle, chat_at("homeless", 10, 10)),
+        ];
+        let ranks =
+            std::collections::HashMap::from([("space-alpha", 0usize), ("space-zeta", 1usize)]);
+        let groups = group_sidebar_chats(rows, SidebarOrganization::ByProject, Utc::now(), &ranks);
+        let keys: Vec<String> = groups
+            .iter()
+            .map(|(group, _)| group.as_ref().unwrap().collapse_key())
+            .collect();
+        assert_eq!(
+            keys,
+            ["list:space-alpha", "list:space-zeta", "list:unknown"]
+        );
+        // Rows inside a section keep the incoming recency order.
+        let alpha_rows = &groups[0].1;
+        assert_eq!(alpha_rows[0].1.id.as_str(), "alpha-chat");
+    }
+
     #[test]
     fn timeline_buckets_follow_local_calendar_weeks() {
         let today = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap(); // Thursday
@@ -3495,7 +3552,12 @@ mod tests {
             (ChatIndicator::Idle, older),
             (ChatIndicator::Idle, recent),
         ];
-        let groups = group_sidebar_chats(rows, SidebarOrganization::ByTimeline, now);
+        let groups = group_sidebar_chats(
+            rows,
+            SidebarOrganization::ByTimeline,
+            now,
+            &std::collections::HashMap::new(),
+        );
         let keys: Vec<String> = groups
             .iter()
             .map(|(group, _)| group.as_ref().unwrap().collapse_key())
@@ -3548,7 +3610,12 @@ mod tests {
             (ChatIndicator::AwaitingInput, chat("awaiting")),
             (ChatIndicator::Errored, chat("errored")),
         ];
-        let groups = group_sidebar_chats(rows, SidebarOrganization::ByAttention, Utc::now());
+        let groups = group_sidebar_chats(
+            rows,
+            SidebarOrganization::ByAttention,
+            Utc::now(),
+            &std::collections::HashMap::new(),
+        );
         let keys: Vec<String> = groups
             .iter()
             .map(|(group, _)| group.as_ref().unwrap().collapse_key())
