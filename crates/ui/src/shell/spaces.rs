@@ -7,6 +7,7 @@
 //! management (add via the palette; rename/delete via row context menus).
 //! Child module of `shell` so it renders straight off `Shell`'s private state.
 
+use super::chat_list::SidebarDragRow;
 use super::*;
 use crate::i18n::t;
 use crate::pickers::{breadcrumbs, browser_rows, completion_prefix_len, parent_path};
@@ -1632,10 +1633,11 @@ impl Shell {
         let mut slot = 0usize;
         let mut rendered = Vec::new();
         // Drag geometry: each visible row's content y (from the list's top
-        // inset), pinned flag, and group key — the drop math reads it instead
-        // of assuming a flat list, since group chrome offsets the rows.
+        // inset) and the visible span of its group — the drop math reads it
+        // instead of assuming a flat list, since group chrome offsets the
+        // rows and a pointer must not target another project.
         let mut drag_cursor = SIDEBAR_LIST_TOP_INSET;
-        let mut drag_geometry: Vec<(String, f32, bool, Option<String>)> = Vec::new();
+        let mut drag_geometry: Vec<SidebarDragRow> = Vec::new();
         for (group, chats) in groups {
             let total_row_count = chats.len();
             let resting_row_count = sidebar_group_resting_row_count(
@@ -1770,8 +1772,18 @@ impl Shell {
             }
 
             let Some(group) = group else {
-                for (id, pinned) in &row_ids {
-                    drag_geometry.push((id.clone(), drag_cursor, *pinned, None));
+                let group_top = drag_cursor;
+                let group_bottom = group_top
+                    + row_ids.len() as f32 * row_height
+                    + row_ids.len().saturating_sub(1) as f32 * SIDEBAR_LIST_GAP;
+                for (id, _) in &row_ids {
+                    drag_geometry.push(SidebarDragRow {
+                        chat_id: id.clone(),
+                        top: drag_cursor,
+                        group: None,
+                        group_top,
+                        group_bottom,
+                    });
                     drag_cursor += row_height + SIDEBAR_LIST_GAP;
                 }
                 rendered.extend(rendered_rows);
@@ -1985,12 +1997,23 @@ impl Shell {
                 SIDEBAR_DISCLOSURE_SECTION_HEIGHT + if collapsed { 0.0 } else { body_height };
             if !collapsed {
                 // Rows sit under the group's header, offset by its chrome.
-                let mut row_y = drag_cursor
+                // The group's span is the visible section (header through
+                // the last row or the fold row), so hit testing can tell a
+                // pointer over another project from one over this one.
+                let group_top = drag_cursor;
+                let group_bottom = drag_cursor + height;
+                let mut row_y = group_top
                     + SIDEBAR_SECTION_GAP
                     + SIDEBAR_DISCLOSURE_HEADER_HEIGHT
                     + SIDEBAR_DISCLOSURE_BODY_INSET;
-                for (id, pinned) in row_ids.iter().take(resting_row_count) {
-                    drag_geometry.push((id.clone(), row_y, *pinned, Some(collapse_key.clone())));
+                for (id, _) in row_ids.iter().take(resting_row_count) {
+                    drag_geometry.push(SidebarDragRow {
+                        chat_id: id.clone(),
+                        top: row_y,
+                        group: Some(collapse_key.clone()),
+                        group_top,
+                        group_bottom,
+                    });
                     row_y += row_height + SIDEBAR_LIST_GAP;
                 }
             }

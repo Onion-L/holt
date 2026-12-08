@@ -45,11 +45,20 @@ pub(super) struct ChatRowDrag {
     title: SharedString,
 }
 
-/// Live sidebar reorder: the dragged chat and the insertion slot
-/// (`0..=rows`) under the pointer — `None` while it is off the list.
-/// One rendered row's drag geometry: (chat id, content y, pinned, group key
-/// — `None` = the pinned flat section).
-pub(super) type SidebarDragGeometry = std::rc::Rc<Vec<(String, f32, bool, Option<String>)>>;
+/// One rendered session row's place in the sidebar, for the drag's hit testing.
+/// `top` is the row's top in the list's content coordinates; the group's span
+/// is the visible section around it (a project's header included), so a
+/// pointer in another project is outside every row's span.
+#[derive(Clone)]
+pub(super) struct SidebarDragRow {
+    pub chat_id: String,
+    pub top: f32,
+    pub group: Option<String>,
+    pub group_top: f32,
+    pub group_bottom: f32,
+}
+
+pub(super) type SidebarDragGeometry = std::rc::Rc<Vec<SidebarDragRow>>;
 
 pub(super) struct SidebarRowDragState {
     chat_id: String,
@@ -59,24 +68,25 @@ pub(super) struct SidebarRowDragState {
     /// Last drag-move position: the edge autoscroll re-reads it each tick,
     /// since a pointer held still at the edge sends no further moves.
     pointer: Point<Pixels>,
-    /// (chat id, pinned) per rendered row, in on-screen order — the group
-    /// the row belongs to rides the geometry map.
-    rows: std::rc::Rc<Vec<String>>,
     /// Pending edge-autoscroll tick; dropped (cancelled) with the drag.
     scroll_task: Option<Task<()>>,
 }
 
-/// Ghost card following the pointer while a session row drags.
+/// Ghost card following the pointer while a session row drags. It is the
+/// row's own width and height, so the point the user grabbed stays under the
+/// pointer instead of the card hanging off it.
 struct ChatRowGhost {
     title: SharedString,
+    width: f32,
+    height: f32,
 }
 
 impl Render for ChatRowGhost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
         div()
-            .h(px(32.0))
-            .w(px(200.0))
+            .h(px(self.height))
+            .w(px(self.width))
             .px(px(Theme::SPACE_SM))
             .flex()
             .items_center()
@@ -108,14 +118,95 @@ pub fn row_drop_slot(heights: &[f32], gap: f32, y: f32) -> usize {
 }
 
 /// A rendered row's group key (`None` = the pinned flat section).
-fn drag_group_of(
-    geometry: &[(String, f32, bool, Option<String>)],
-    chat_id: &str,
-) -> Option<String> {
+fn drag_group_of(geometry: &[SidebarDragRow], chat_id: &str) -> Option<String> {
     geometry
         .iter()
-        .find(|(id, _, _, _)| id == chat_id)
-        .and_then(|(_, _, _, group)| group.clone())
+        .find(|row| row.chat_id == chat_id)
+        .and_then(|row| row.group.clone())
+}
+
+/// The insertion slot for a row drag at content `y` — within the dragged
+/// row's own group only, and only while `y` is inside that group's visible
+/// section. `None` means the line hides and a release moves nothing, so
+/// pointing into another project never reads as a drop there.
+pub(super) fn sidebar_drop_slot(
+    geometry: &[SidebarDragRow],
+    chat_id: &str,
+    y: f32,
+    row_height: f32,
+) -> Option<usize> {
+    let dragged = geometry.iter().find(|row| row.chat_id == chat_id)?;
+    // A pointer past the list's own first or last group still means the top
+    // or the bottom; past any group in between it means nothing.
+    let mut groups: Vec<Option<&str>> = Vec::new();
+    for row in geometry {
+        if groups.last() != Some(&row.group.as_deref()) {
+            groups.push(row.group.as_deref());
+        }
+    }
+    let at = groups
+        .iter()
+        .position(|group| *group == dragged.group.as_deref())?;
+    if y < dragged.group_top && at > 0 {
+        return None;
+    }
+    if y > dragged.group_bottom && at + 1 < groups.len() {
+        return None;
+    }
+    let group_rows: Vec<&SidebarDragRow> = geometry
+        .iter()
+        .filter(|row| row.group.as_deref() == dragged.group.as_deref())
+        .collect();
+    let first = *group_rows.first()?;
+    let heights = vec![row_height; group_rows.len()];
+    let local = y - first.top;
+    Some(row_drop_slot(&heights, SIDEBAR_LIST_GAP, local).min(group_rows.len()))
+}
+
+/// The insertion line's y in the inner column for `slot`, or `None` when the
+/// move would leave the row where it is. The geometry counts from the
+/// scroller's content top (its top inset included); the line lives in the
+/// inner column below that padding.
+fn sidebar_drop_line_y(
+    geometry: &[SidebarDragRow],
+    chat_id: &str,
+    slot: usize,
+    row_height: f32,
+) -> Option<f32> {
+    let group = drag_group_of(geometry, chat_id);
+    let group_rows: Vec<&SidebarDragRow> = geometry
+        .iter()
+        .filter(|row| row.group.as_deref() == group.as_deref())
+        .collect();
+    let from = group_rows.iter().position(|row| row.chat_id == chat_id)?;
+    if slot == from || slot == from + 1 {
+        return None;
+    }
+    let y = if slot < group_rows.len() {
+        group_rows[slot].top
+    } else {
+        group_rows.last()?.top + row_height
+    };
+    Some(y - SIDEBAR_LIST_TOP_INSET - 1.0)
+}
+
+/// Move `chat_id` within its own group of the every-space manual `order`.
+/// `visible` is the group's rows in on-screen order; ids it holds that `order`
+/// has not ranked yet are appended first, so a newly arrived session keeps
+/// the place the drop line showed. Other groups' ids stay where they were.
+/// `None` when the drop leaves the row where it was.
+pub fn reorder_sidebar_group(
+    mut order: Vec<String>,
+    visible: &[String],
+    chat_id: &str,
+    slot: usize,
+) -> Option<Vec<String>> {
+    for id in visible {
+        if !order.iter().any(|ranked| ranked == id) {
+            order.push(id.clone());
+        }
+    }
+    reorder_manual(order, visible.to_vec(), chat_id, slot)
 }
 
 /// Move `chat_id` to insertion `slot` of the on-screen `visible` list and
@@ -891,6 +982,10 @@ impl Shell {
         let timeline = organization == SidebarOrganization::ByTimeline;
         let attention = organization == SidebarOrganization::ByAttention;
         let detailed = timeline || attention;
+        // The ghost is the row itself, lifted: the row's full width keeps the
+        // grab point under the pointer across the sidebar.
+        let ghost_width = (self.settings.sidebar_width - 2.0 * Theme::SPACE_SM).max(120.0);
+        let ghost_height = self.sidebar_row_height();
         // Activity, not position: the leading slot's mark animates while the
         // session runs. Send-truth overrides: a send unadopted past the
         // grace window is FAILED (explicit, with the transcript's retry
@@ -1360,10 +1455,14 @@ impl Shell {
                     chat_id: id.clone(),
                     title: title.clone(),
                 },
-                |payload, _point, _, cx| {
+                move |payload, _point, _, cx| {
                     let title = payload.title.clone();
                     cx.stop_propagation();
-                    cx.new(|_| ChatRowGhost { title })
+                    cx.new(|_| ChatRowGhost {
+                        title,
+                        width: ghost_width,
+                        height: ghost_height,
+                    })
                 },
             )
             .on_mouse_down(
@@ -1502,14 +1601,11 @@ impl Shell {
         if self.sidebar_drag.is_some() && !cx.has_active_drag() {
             self.sidebar_drag = None;
         }
-        // (chat id, height, pinned) per row, top to bottom — the drop math's
-        // geometry, and pinned rows only reorder among themselves.
-        // Drag geometry from the last render: (chat id, content y, pinned,
-        // group key) in on-screen order. The drop math is group-local — a
-        // session reorders only within its own space group.
+        // Drag geometry from the last render, top to bottom: each row's place
+        // and the visible span of the group it belongs to. The drop math is
+        // group-local — a session reorders only within its own space group,
+        // and a pointer over another project is outside the span.
         let geometry = self.sidebar_drag_geometry.clone().unwrap_or_default();
-        let drag_rows: std::rc::Rc<Vec<String>> =
-            std::rc::Rc::new(geometry.iter().map(|(id, _, _, _)| id.clone()).collect());
         let dragging = self
             .sidebar_drag
             .as_ref()
@@ -1517,25 +1613,10 @@ impl Shell {
         // The insertion line's y — inside the dragged row's own group, and
         // hidden on slots that would leave the row where it is.
         let row_height = self.sidebar_row_height();
-        let drop_line_y = self.sidebar_drag.as_ref().and_then(|drag| {
-            let slot = drag.slot?;
-            let group_rows: Vec<&(String, f32, bool, Option<String>)> = geometry
-                .iter()
-                .filter(|row| row.3 == drag_group_of(&geometry, &drag.chat_id))
-                .collect();
-            let from = group_rows
-                .iter()
-                .position(|(id, _, _, _)| id == &drag.chat_id)?;
-            if slot == from || slot == from + 1 {
-                return None;
-            }
-            let y = if slot < group_rows.len() {
-                group_rows[slot].1
-            } else {
-                group_rows.last()?.1 + row_height
-            };
-            Some(y - 1.0)
-        });
+        let drop_line_y = self
+            .sidebar_drag
+            .as_ref()
+            .and_then(|drag| sidebar_drop_line_y(&geometry, &drag.chat_id, drag.slot?, row_height));
 
         // Resort glide: when the ORDER of a live
         // list changes (new activity resort, grouping flip), surviving rows
@@ -1641,14 +1722,12 @@ impl Shell {
                                 match &mut this.sidebar_drag {
                                     Some(drag) if drag.chat_id == *chat_id => {
                                         drag.pointer = pointer;
-                                        drag.rows = drag_rows.clone();
                                     }
                                     _ => {
                                         this.sidebar_drag = Some(SidebarRowDragState {
                                             chat_id: chat_id.clone(),
                                             slot: None,
                                             pointer,
-                                            rows: drag_rows.clone(),
                                             scroll_task: None,
                                         })
                                     }
@@ -1658,9 +1737,9 @@ impl Shell {
                             },
                         ))
                         .on_drop(cx.listener(|this, payload: &ChatRowDrag, _, cx| {
-                            let slot = this.sidebar_drag.take().and_then(|d| d.slot);
-                            if let Some(slot) = slot {
-                                this.drop_sidebar_row(&payload.chat_id, slot, cx);
+                            let pointer = this.sidebar_drag.take().map(|drag| drag.pointer);
+                            if let Some(pointer) = pointer {
+                                this.drop_sidebar_row(&payload.chat_id, pointer, cx);
                             }
                             cx.notify();
                         }))
@@ -1757,30 +1836,20 @@ impl Shell {
     fn refresh_sidebar_drag_slot(&mut self, cx: &mut Context<Self>) {
         let bounds = self.sidebar_scroll.bounds();
         let offset_y = f32::from(self.sidebar_scroll.offset().y);
+        let row_height = self.sidebar_row_height();
+        let geometry = self.sidebar_drag_geometry.clone();
         let Some(drag) = self.sidebar_drag.as_mut() else {
             return;
         };
         let slot = bounds
             .contains(&drag.pointer)
             .then(|| {
-                // The dragged row's own group, in on-screen order: the
-                // insertion slot is group-local, measured from the group's
-                // first row.
-                let geometry = self.sidebar_drag_geometry.as_ref()?;
-                let group = drag_group_of(geometry, &drag.chat_id)?;
-                let group_rows: Vec<&(String, f32, bool, Option<String>)> = geometry
-                    .iter()
-                    .filter(|row| row.3.as_deref() == Some(group.as_str()))
-                    .collect();
-
+                let geometry = geometry.as_ref()?;
                 let y = f32::from(drag.pointer.y)
                     - f32::from(bounds.top())
                     - offset_y
                     - SIDEBAR_LIST_TOP_INSET;
-                let local_y = y - group_rows.first()?.1;
-                let heights: Vec<f32> = group_rows.iter().map(|row| row.1).collect();
-                let slot = row_drop_slot(&heights, SIDEBAR_LIST_GAP, local_y);
-                Some(slot.min(group_rows.len()))
+                sidebar_drop_slot(geometry, &drag.chat_id, y, row_height)
             })
             .flatten();
         if drag.slot != slot {
@@ -1843,34 +1912,40 @@ impl Shell {
     /// Commit a session-row drop: the on-screen move lands in the stored
     /// manual order, and the sidebar switches to Manual sort.
     /// Commit a session-row drop: the move applies within the dragged row's
-    /// own group, and the stored manual order is the whole on-screen
-    /// sequence with that group's ids replaced — Manual sort then renders
-    /// exactly what the drop line showed.
-    fn drop_sidebar_row(&mut self, chat_id: &str, slot: usize, cx: &mut Context<Self>) {
+    /// own group, and the stored manual order is the every-space sequence
+    /// with that group's ids moved — Manual sort then renders exactly what
+    /// the drop line showed, and a space filter never drops other spaces.
+    fn drop_sidebar_row(&mut self, chat_id: &str, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        let bounds = self.sidebar_scroll.bounds();
+        if !bounds.contains(&pointer) {
+            return;
+        }
         let Some(geometry) = self.sidebar_drag_geometry.clone() else {
+            return;
+        };
+        // The release position decides the drop, and it reads the same
+        // geometry the line just did: a slot measured when the pointer
+        // entered the row cannot outlive a render that moved it.
+        let y = f32::from(pointer.y)
+            - f32::from(bounds.top())
+            - f32::from(self.sidebar_scroll.offset().y)
+            - SIDEBAR_LIST_TOP_INSET;
+        let Some(slot) = sidebar_drop_slot(&geometry, chat_id, y, self.sidebar_row_height()) else {
             return;
         };
         let group = drag_group_of(&geometry, chat_id);
         let group_ids: Vec<String> = geometry
             .iter()
-            .filter(|row| row.3 == group)
-            .map(|(id, _, _, _)| id.clone())
+            .filter(|row| row.group == group)
+            .map(|row| row.chat_id.clone())
             .collect();
-        let Some(new_group) = reorder_manual(group_ids.clone(), group_ids.clone(), chat_id, slot)
-        else {
+        let mut order = self.settings.sidebar_order.clone();
+        if order.is_empty() {
+            order = self.sidebar_order_for(None, cx);
+        }
+        let Some(order) = reorder_sidebar_group(order, &group_ids, chat_id, slot) else {
             return;
         };
-        let mut next = new_group.into_iter();
-        let order: Vec<String> = geometry
-            .iter()
-            .map(|(id, _, _, row_group)| {
-                if *row_group == group {
-                    next.next().unwrap_or_else(|| id.clone())
-                } else {
-                    id.clone()
-                }
-            })
-            .collect();
         self.settings.sidebar_order = order;
         self.settings.sidebar_sort = SidebarSort::Manual;
         self.schedule_save(cx);
@@ -2043,6 +2118,93 @@ mod tests {
         state.update(&mut *cx, |state, _| {
             assert_eq!(state.selected_space.as_deref(), Some("space-a"));
             assert!(state.selected_chat.is_none(), "the canvas is a new session");
+        });
+    }
+
+    /// A release over another project is no drop: the dragged row stays in
+    /// its own group, and only a release inside that group moves it.
+    #[gpui::test]
+    fn dragging_a_session_over_another_project_moves_nothing(cx: &mut gpui::TestAppContext) {
+        use holt_proto::Space;
+
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.spaces = vec![
+                Space {
+                    id: "space-a".into(),
+                    device_id: "d".into(),
+                    path: "/tmp/alpha".into(),
+                    name: Some("Alpha".into()),
+                    git_detected: false,
+                    git_checked_at: None,
+                    checkout_id: None,
+                    created_at: Utc::now(),
+                },
+                Space {
+                    id: "space-b".into(),
+                    device_id: "d".into(),
+                    path: "/tmp/beta".into(),
+                    name: Some("Beta".into()),
+                    git_detected: false,
+                    git_checked_at: None,
+                    checkout_id: None,
+                    created_at: Utc::now(),
+                },
+            ];
+            let row = |id: &str, space: &str| {
+                let mut chat = chat_list_test_chat(id);
+                chat.space_id = Some(space.into());
+                chat.title = Some(id.into());
+                chat
+            };
+            state.chats = vec![
+                row("a1", "space-a"),
+                row("a2", "space-a"),
+                row("b1", "space-b"),
+                row("b2", "space-b"),
+            ];
+            state
+        });
+        let shell = cx.new(|cx| {
+            Shell::new(
+                state.clone(),
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            )
+        });
+        shell.update(cx, |shell, cx| {
+            shell.settings.sidebar_order = ids(&["a1", "a2", "b1", "b2"]);
+            shell.settings.sidebar_sort = SidebarSort::Manual;
+            cx.notify();
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            GroupedSidebarHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.run_until_parked();
+
+        let before = ids(&["a1", "a2", "b1", "b2"]);
+
+        // Over Beta's row: nothing happens.
+        let beta_row = cx.debug_bounds("chat-b1").expect("beta row");
+        shell.update(cx, |shell, cx| {
+            shell.drop_sidebar_row("a1", beta_row.center(), cx);
+            assert_eq!(shell.settings.sidebar_order, before);
+        });
+
+        // Under Alpha's last row: the row moves within Alpha only.
+        let alpha_row = cx.debug_bounds("chat-a2").expect("alpha row");
+        let inside = Point::new(alpha_row.center().x, alpha_row.bottom() - px(2.0));
+        shell.update(cx, |shell, cx| {
+            shell.drop_sidebar_row("a1", inside, cx);
+            assert_eq!(shell.settings.sidebar_order, ids(&["a2", "a1", "b1", "b2"]));
         });
     }
 
@@ -2475,6 +2637,72 @@ mod tests {
         assert_eq!(row_drop_slot(&heights, 2.0, 77.0), 1);
         assert_eq!(row_drop_slot(&heights, 2.0, 78.0), 2);
         assert_eq!(row_drop_slot(&heights, 2.0, 500.0), 3);
+    }
+
+    fn drag_row(
+        chat: &str,
+        top: f32,
+        group: &str,
+        group_top: f32,
+        group_bottom: f32,
+    ) -> SidebarDragRow {
+        SidebarDragRow {
+            chat_id: chat.to_string(),
+            top,
+            group: Some(group.to_string()),
+            group_top,
+            group_bottom,
+        }
+    }
+
+    #[test]
+    fn a_drop_targets_only_the_dragged_rows_own_project() {
+        let geometry = vec![
+            drag_row("a1", 20.0, "a", 0.0, 100.0),
+            drag_row("a2", 56.0, "a", 0.0, 100.0),
+            drag_row("b1", 130.0, "b", 110.0, 200.0),
+            drag_row("b2", 166.0, "b", 110.0, 200.0),
+        ];
+        // Inside A: its header, its rows and its fold row all take a slot.
+        assert_eq!(sidebar_drop_slot(&geometry, "a1", 0.0, 34.0), Some(0));
+        assert_eq!(sidebar_drop_slot(&geometry, "a1", 40.0, 34.0), Some(1));
+        assert_eq!(sidebar_drop_slot(&geometry, "a1", 99.0, 34.0), Some(2));
+        // Above the first group and below the last are still its edges.
+        assert_eq!(sidebar_drop_slot(&geometry, "a1", -10.0, 34.0), Some(0));
+        assert_eq!(sidebar_drop_slot(&geometry, "b1", 300.0, 34.0), Some(2));
+        // Over B — or the gap above it — no slot and no line; nor above
+        // the last group from inside it.
+        assert_eq!(sidebar_drop_slot(&geometry, "a1", 110.0, 34.0), None);
+        assert_eq!(sidebar_drop_slot(&geometry, "a1", 150.0, 34.0), None);
+        assert_eq!(sidebar_drop_slot(&geometry, "a1", 300.0, 34.0), None);
+        assert_eq!(sidebar_drop_slot(&geometry, "b1", -10.0, 34.0), None);
+        // The dragged row not on screen is no target either.
+        assert_eq!(sidebar_drop_slot(&geometry, "gone", 20.0, 34.0), None);
+    }
+
+    #[test]
+    fn the_drop_line_lands_on_the_row_without_the_lists_top_inset() {
+        let geometry = vec![
+            drag_row("a1", 24.0, "a", 0.0, 100.0),
+            drag_row("a2", 60.0, "a", 0.0, 100.0),
+        ];
+        // After a2: a2's top + the row height, less the scroller's inset and
+        // the line's own one-point lift. Without the inset the line paints
+        // four points low, over the row rather than in the gap.
+        assert_eq!(
+            sidebar_drop_line_y(&geometry, "a1", 2, 34.0),
+            Some(60.0 + 34.0 - SIDEBAR_LIST_TOP_INSET - 1.0)
+        );
+        // Slots that leave the row where it is draw no line.
+        assert_eq!(sidebar_drop_line_y(&geometry, "a1", 0, 34.0), None);
+        assert_eq!(sidebar_drop_line_y(&geometry, "a1", 1, 34.0), None);
+    }
+
+    #[test]
+    fn a_group_reorder_keeps_other_groups_where_they_were() {
+        let order = ids(&["a1", "a2", "b1", "b2"]);
+        let moved = reorder_sidebar_group(order, &ids(&["a1", "a2"]), "a1", 2).unwrap();
+        assert_eq!(moved, ids(&["a2", "a1", "b1", "b2"]));
     }
 
     #[test]
