@@ -17,6 +17,7 @@ fn run_request_attachments_survive_command_round_trip() {
         auto_approve: true,
         attachments: vec!["/tmp/a.png".into()],
         worktree: None,
+        workflow_requested: false,
     };
     doc.queue_command(&SessionCommandEntry {
         id: "c1".into(),

@@ -435,6 +435,7 @@ impl Composer {
         // path references do NOT travel alone — an ordinary send consumes
         // them into the prompt (spec: skills receive both reference forms).
         let mut slash = super::slash::parse(&text);
+        let workflow_requested = matches!(slash, super::slash::Parsed::Workflow(_));
         if is_new
             && matches!(slash, super::slash::Parsed::Goal { .. })
             && (self.plan_mode_draft || self.pickers.read(cx).provider_mode_draft)
@@ -804,6 +805,7 @@ impl Composer {
                     auto_approve: false,
                     attachments: Vec::new(),
                     worktree: run_worktree,
+                    workflow_requested,
                 };
                 let (method, mut params) = if let Some(goal_text) = &goal_set {
                     (
@@ -1436,8 +1438,162 @@ mod tests {
         let prompt = create["request"]["prompt"].as_str().unwrap();
         assert!(prompt.starts_with(&crate::goal::with_goal_block("finish the report")));
         assert!(prompt.contains("/tmp/report.txt"));
+        assert!(create["request"].get("workflowRequested").is_none());
         assert_eq!(calls[2].0, methods::SET_GOAL_PAUSED);
         assert_eq!(calls[2].1["paused"], true);
+    }
+
+    #[gpui::test]
+    fn slash_workflow_sets_workflow_requested_and_retries_frozen_payload(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use holt_rpc::methods;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Engine {
+            fail_next_queue: Mutex<bool>,
+            calls: Mutex<Vec<(String, serde_json::Value)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl holt_rpc::RpcService for Engine {
+            async fn handle(
+                &self,
+                method: &str,
+                params: serde_json::Value,
+            ) -> Result<holt_rpc::RpcReply, holt_rpc::RpcError> {
+                if ![
+                    methods::QUEUE_COMMAND,
+                    methods::CREATE_GOAL,
+                    methods::ENTER_PLAN_MODE,
+                    methods::ENTER_PROVIDER_MODE,
+                ]
+                .contains(&method)
+                {
+                    return Err(holt_rpc::RpcError::UnknownMethod(method.to_owned()));
+                }
+                self.calls.lock().unwrap().push((method.to_owned(), params));
+                if method == methods::QUEUE_COMMAND
+                    && std::mem::take(&mut *self.fail_next_queue.lock().unwrap())
+                {
+                    return Err(holt_rpc::RpcError::Failed("transient enqueue error".into()));
+                }
+                holt_rpc::RpcReply::value(&serde_json::json!({}))
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Arc::new(Engine {
+            fail_next_queue: Mutex::new(true),
+            calls: Mutex::new(Vec::new()),
+        });
+        let client = {
+            let _guard = runtime.enter();
+            holt_rpc::memory_client(engine.clone())
+        };
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| {
+            let mut state = crate::state::AppState::new();
+            state.chats.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "c", "deviceId": "d", "archived": false, "cwd": "/tmp",
+                    "createdAt": "2026-10-10T00:00:00Z",
+                    "config": { "provider": "openai", "model": "openai/gpt-5.4" },
+                }))
+                .unwrap(),
+            );
+            state.selected_chat = Some("c".into());
+            state
+        });
+        state.update(cx, |state, cx| state.attach_test_engine(client, cx));
+        let composer = cx.new(|cx| Composer::new(state, cx));
+        let drive = |cx: &mut gpui::TestAppContext| {
+            for _ in 0..8 {
+                runtime.block_on(tokio::task::yield_now());
+                cx.run_until_parked();
+            }
+        };
+
+        // Bare `/workflow` shows usage error and sends nothing.
+        composer.update(cx, |composer, cx| {
+            composer.submit_text("/workflow".into(), cx);
+            assert_eq!(
+                composer.failure.as_ref().map(|f| f.text.as_ref()),
+                Some(t!("composer_input.failure.usage_workflow").as_ref())
+            );
+        });
+        assert!(engine.calls.lock().unwrap().is_empty());
+
+        // `/workflow <task>` fails once, restores directive, and retries the frozen payload.
+        composer.update(cx, |composer, cx| {
+            composer
+                .input
+                .update(cx, |input, cx| input.set_text("/workflow audit engine", cx));
+            composer.on_submit(cx);
+        });
+        drive(cx);
+        composer.update(cx, |composer, cx| {
+            assert_eq!(composer.input.read(cx).text(), "/workflow audit engine");
+            assert!(composer.failure.is_some());
+            composer.on_submit(cx);
+        });
+        drive(cx);
+
+        // Ordinary message and other slash directives must not set workflowRequested.
+        for text in [
+            "please use Workflow tool",
+            "/plan plan the refactor",
+            "/provider configure model",
+            "/compact",
+            "/goal verify workflow",
+        ] {
+            composer.update(cx, |composer, cx| {
+                composer.submit_text(text.into(), cx);
+            });
+            drive(cx);
+        }
+
+        let calls = engine.calls.lock().unwrap();
+        // 0: failed /workflow, 1: retried /workflow
+        assert_eq!(calls[0].0, methods::QUEUE_COMMAND);
+        assert_eq!(
+            calls[0], calls[1],
+            "retry replays the exact frozen /workflow payload"
+        );
+        let wf_req = &calls[0].1["command"]["request"];
+        assert_eq!(wf_req["workflowRequested"], true);
+        let wf_prompt = wf_req["prompt"].as_str().unwrap();
+        assert_eq!(
+            crate::workflow::strip_block(wf_prompt).as_deref(),
+            Some("audit engine")
+        );
+
+        let queue_and_goal_requests: Vec<&serde_json::Value> = calls[2..]
+            .iter()
+            .filter_map(|(method, params)| {
+                if method == methods::QUEUE_COMMAND {
+                    Some(&params["command"]["request"])
+                } else if method == methods::CREATE_GOAL {
+                    Some(&params["request"])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(queue_and_goal_requests.len(), 5);
+        for req_json in queue_and_goal_requests {
+            assert!(
+                req_json.get("workflowRequested").is_none(),
+                "non-workflow request unexpectedly carried workflowRequested: {req_json}"
+            );
+            let parsed: holt_proto::RunRequest =
+                serde_json::from_value(req_json.clone()).expect("deserialize RunRequest");
+            assert!(!parsed.workflow_requested);
+        }
     }
 
     #[test]

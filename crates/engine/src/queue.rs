@@ -58,6 +58,27 @@ pub(crate) struct StartedMessage {
     pub stopped: bool,
 }
 
+/// Whether a pending item may derive Workflow authorization from its marker.
+/// Engine-owned reports and continuations never can, even when a user edits
+/// their text; ordinary user messages can.
+fn workflow_marker_authorization_allowed(item: &PendingMessage) -> bool {
+    item.kind == PendingKind::Ordinary && !item.goal_continuation && item.workflow_result.is_none()
+}
+
+/// Promote a pre-`workflowRequested` ordinary `/workflow` queue item.
+/// Returns whether the item changed; reports, goals, and existing true flags
+/// are deliberately untouched. Pending and started rows share this predicate.
+fn migrate_legacy_workflow_request(item: &mut PendingMessage) -> bool {
+    if workflow_marker_authorization_allowed(item)
+        && !item.request.workflow_requested
+        && holt_proto::prompt_requests_workflow(&item.request.prompt)
+    {
+        item.request.workflow_requested = true;
+        return true;
+    }
+    false
+}
+
 /// How a queued item reaches `start_turn`: admitted from pending, or the
 /// started Turn a restart cut off, relaunched where it stopped
 /// (ADR-turns-resume-from-an-intent-journal).
@@ -217,6 +238,17 @@ impl Queue {
                 };
                 true
             });
+            // Legacy `/workflow` items queued or started before `workflowRequested`
+            // existed carry the exact standalone marker line in `request.prompt`.
+            // Promote only ordinary non-continuation, non-workflow-result rows,
+            // and only commit when something actually changed so ordinary old
+            // queues keep their exact bytes on disk.
+            for item in &mut record.pending {
+                migrated |= migrate_legacy_workflow_request(item);
+            }
+            if let Some(started) = &mut record.started {
+                migrated |= migrate_legacy_workflow_request(&mut started.message);
+            }
             if migrated {
                 // A throwaway channel — commit never publishes; only the
                 // record write matters here.
@@ -887,6 +919,8 @@ impl Queue {
                 if prompt.trim().is_empty() {
                     return Err(RpcError::BadParams("prompt must not be empty".into()));
                 }
+                item.request.workflow_requested = workflow_marker_authorization_allowed(item)
+                    && holt_proto::prompt_requests_workflow(&prompt);
                 item.request.prompt = prompt;
             }
             PendingKind::Compact => {
@@ -2638,6 +2672,260 @@ mod tests {
                 .as_str()
                 .is_some_and(|error| error.contains("injected panic")),
             "{frame}"
+        );
+    }
+
+    #[test]
+    fn workflow_requested_persists_through_enqueue_start_and_reload() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut queue = Queue::load(dir.path(), "chat-1");
+        let mut wf = request(
+            &format!("audit\n\n{}", holt_proto::WORKFLOW_BLOCK_HEADER),
+            "openai/gpt-5.4",
+        );
+        wf.workflow_requested = true;
+        queue
+            .enqueue(wf, "m-wf".into(), PendingKind::Ordinary, None, None, false)
+            .expect("enqueue workflow");
+        let plain = request("plain task", "openai/gpt-5.4");
+        queue
+            .enqueue(
+                plain,
+                "m-plain".into(),
+                PendingKind::Ordinary,
+                None,
+                None,
+                false,
+            )
+            .expect("enqueue plain");
+
+        let mut reloaded = Queue::load(dir.path(), "chat-1");
+        assert!(reloaded.record.pending[0].request.workflow_requested);
+        assert!(!reloaded.record.pending[1].request.workflow_requested);
+
+        reloaded.pause(false).expect("unpause queue");
+        reloaded.start("m-wf", 1).expect("start workflow");
+        let reloaded = Queue::load(dir.path(), "chat-1");
+        assert!(
+            reloaded
+                .record
+                .started
+                .as_ref()
+                .expect("started workflow")
+                .message
+                .request
+                .workflow_requested
+        );
+        assert!(!reloaded.record.pending[0].request.workflow_requested);
+    }
+
+    #[test]
+    fn legacy_workflow_queue_migrates_ordinary_items_without_rewriting_plain_queues() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queues_dir = dir.path().join("queues");
+        std::fs::create_dir_all(&queues_dir).expect("queues dir");
+        let marker = holt_proto::WORKFLOW_BLOCK_HEADER;
+
+        // Legacy file carrying: pending /workflow, started /workflow, plain pending,
+        // and a workflow_result whose body also contains the marker line.
+        let legacy_path = queues_dir.join("chat-legacy.json");
+        let legacy_json = serde_json::json!({
+            "pending": [
+                {
+                    "messageId": "m-wf",
+                    "request": {
+                        "prompt": format!("audit\n\n{marker}"),
+                        "provider": "openai",
+                        "model": "openai/gpt-5.4",
+                        "reasoning": null,
+                        "cwd": "/tmp/project"
+                    },
+                    "kind": "ordinary",
+                    "submittedAt": 1,
+                    "error": null
+                },
+                {
+                    "messageId": "m-plain",
+                    "request": {
+                        "prompt": "please use Workflow tool",
+                        "provider": "openai",
+                        "model": "openai/gpt-5.4",
+                        "reasoning": null,
+                        "cwd": "/tmp/project"
+                    },
+                    "kind": "ordinary",
+                    "submittedAt": 2,
+                    "error": null
+                },
+                {
+                    "messageId": "m-report",
+                    "request": {
+                        "prompt": format!("Report:\n{marker}"),
+                        "provider": "openai",
+                        "model": "openai/gpt-5.4",
+                        "reasoning": null,
+                        "cwd": "/tmp/project"
+                    },
+                    "kind": "ordinary",
+                    "workflowResult": { "name": "audit", "failed": false },
+                    "submittedAt": 3,
+                    "error": null
+                }
+            ],
+            "started": {
+                "message": {
+                    "messageId": "m-started-wf",
+                    "request": {
+                        "prompt": format!("build\n\n{marker}"),
+                        "provider": "openai",
+                        "model": "openai/gpt-5.4",
+                        "reasoning": null,
+                        "cwd": "/tmp/project"
+                    },
+                    "kind": "ordinary",
+                    "submittedAt": 0,
+                    "error": null
+                },
+                "timestamp": 10
+            },
+            "accepted": ["m-started-wf", "m-wf", "m-plain", "m-report"],
+            "paused": true
+        });
+        std::fs::write(&legacy_path, serde_json::to_vec(&legacy_json).unwrap()).expect("write");
+
+        let loaded = Queue::load(dir.path(), "chat-legacy");
+        assert!(loaded.error.is_none(), "{:?}", loaded.error);
+        assert!(loaded.record.pending[0].request.workflow_requested);
+        assert!(!loaded.record.pending[1].request.workflow_requested);
+        assert!(!loaded.record.pending[2].request.workflow_requested);
+        assert!(
+            loaded
+                .record
+                .started
+                .as_ref()
+                .expect("started")
+                .message
+                .request
+                .workflow_requested
+        );
+
+        let disk_after_first = std::fs::read(&legacy_path).expect("read migrated");
+        let reloaded = Queue::load(dir.path(), "chat-legacy");
+        assert_eq!(
+            std::fs::read(&legacy_path).expect("read second"),
+            disk_after_first,
+            "second load must not rewrite an already-migrated queue"
+        );
+        assert!(reloaded.record.pending[0].request.workflow_requested);
+
+        // Plain legacy queue (plus a workflow_result containing the marker) is never rewritten.
+        let plain_path = queues_dir.join("chat-plain.json");
+        let plain_bytes = br#"{"pending":[{"messageId":"m1","request":{"prompt":"ordinary please use workflow","provider":"openai","model":"openai/gpt-5.4","reasoning":null,"cwd":"/tmp"},"kind":"ordinary","submittedAt":1,"error":null},{"messageId":"m2","request":{"prompt":"Report:\nRun this task as a workflow: call the Workflow tool and orchestrate it with subagents.","provider":"openai","model":"openai/gpt-5.4","reasoning":null,"cwd":"/tmp"},"kind":"ordinary","workflowResult":{"name":"w","failed":false},"submittedAt":2,"error":null}],"started":null,"accepted":["m1","m2"],"paused":true}"#;
+        std::fs::write(&plain_path, plain_bytes).expect("write plain");
+        let plain_loaded = Queue::load(dir.path(), "chat-plain");
+        assert!(plain_loaded.error.is_none(), "{:?}", plain_loaded.error);
+        assert!(!plain_loaded.record.pending[0].request.workflow_requested);
+        assert!(!plain_loaded.record.pending[1].request.workflow_requested);
+        assert_eq!(
+            std::fs::read(&plain_path).expect("read plain"),
+            plain_bytes,
+            "plain queue without legacy workflow items must keep exact bytes on disk"
+        );
+    }
+
+    #[test]
+    fn queue_edit_recomputes_workflow_requested_from_exact_marker_line() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut queue = Queue::load(dir.path(), "chat-1");
+        let marker = holt_proto::WORKFLOW_BLOCK_HEADER;
+        let mut wf = request(&format!("task one\n\n{marker}"), "openai/gpt-5.4");
+        wf.workflow_requested = true;
+        queue
+            .enqueue(wf, "m-1".into(), PendingKind::Ordinary, None, None, false)
+            .expect("enqueue");
+
+        // Keeping the exact marker keeps authorization.
+        queue
+            .edit("m-1", format!("task two\n\n{marker}"))
+            .expect("edit keeping marker");
+        assert!(queue.record.pending[0].request.workflow_requested);
+        assert!(
+            Queue::load(dir.path(), "chat-1").record.pending[0]
+                .request
+                .workflow_requested
+        );
+
+        // Substring or quoted marker must revoke authorization.
+        queue
+            .edit("m-1", format!("> {marker}"))
+            .expect("edit to quoted marker");
+        assert!(!queue.record.pending[0].request.workflow_requested);
+
+        queue
+            .edit("m-1", format!("prefix {marker}"))
+            .expect("edit to substring");
+        assert!(!queue.record.pending[0].request.workflow_requested);
+
+        // Removing the marker entirely revokes authorization.
+        queue
+            .edit("m-1", "just do this normally".into())
+            .expect("edit removing marker");
+        assert!(!queue.record.pending[0].request.workflow_requested);
+        assert!(
+            !Queue::load(dir.path(), "chat-1").record.pending[0]
+                .request
+                .workflow_requested
+        );
+
+        // Restoring the exact marker re-authorizes.
+        queue
+            .edit("m-1", format!("task three\n\n{marker}"))
+            .expect("edit restoring marker");
+        assert!(queue.record.pending[0].request.workflow_requested);
+    }
+
+    #[test]
+    fn queue_edit_never_authorizes_workflow_reports_or_goal_continuations() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut queue = Queue::load(dir.path(), "chat-1");
+        let prompt = format!("report\n\n{}", holt_proto::WORKFLOW_BLOCK_HEADER);
+        queue
+            .enqueue_workflow_result(
+                request(&prompt, "openai/gpt-5.4"),
+                "m-report".into(),
+                holt_proto::WorkflowResultMark {
+                    name: "audit".into(),
+                    failed: true,
+                },
+            )
+            .expect("queue report");
+        queue.edit("m-report", prompt.clone()).expect("edit report");
+        assert!(!queue.record.pending[0].request.workflow_requested);
+        assert!(
+            !Queue::load(dir.path(), "chat-1").record.pending[0]
+                .request
+                .workflow_requested
+        );
+
+        let continuation = Queue::goal_work(
+            request(&prompt, "openai/gpt-5.4"),
+            "m-goal".into(),
+            "goal-1".into(),
+            Some(holt_proto::GoalRoundKind::Retry),
+            "retry".into(),
+        );
+        let continuation_id = continuation.message_id.clone();
+        queue.record.pending.push(continuation);
+        queue
+            .edit(&continuation_id, prompt)
+            .expect("edit goal continuation");
+        assert!(
+            queue
+                .record
+                .pending
+                .iter()
+                .find(|item| item.message_id == continuation_id)
+                .is_some_and(|item| !item.request.workflow_requested)
         );
     }
 }

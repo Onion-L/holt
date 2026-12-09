@@ -1340,3 +1340,157 @@ async fn deleting_while_a_turn_runs_removes_the_item_from_execution() {
         .to_string();
     assert!(!transcript.contains("dropped-B"));
 }
+
+#[tokio::test]
+async fn steer_preserves_request_workflow_requested_without_inferring_from_prompt() {
+    let fixture = Fixture::new();
+    let observed_a = Arc::new(tokio::sync::Notify::new());
+    let finish_a = Arc::new(tokio::sync::Notify::new());
+    let gate_plain_steer = Arc::new(tokio::sync::Notify::new());
+    let observed_plain = Arc::new(tokio::sync::Notify::new());
+    let finish_plain = Arc::new(tokio::sync::Notify::new());
+    let gate_wf_steer = Arc::new(tokio::sync::Notify::new());
+    let gate_promoted = Arc::new(tokio::sync::Notify::new());
+    let provider = ScriptedProvider::new(vec![
+        ScriptedReply::Cancelling {
+            observed: observed_a.clone(),
+            finish: finish_a.clone(),
+        },
+        ScriptedReply::gated(gate_plain_steer.clone(), "plain steer answer"),
+        ScriptedReply::Cancelling {
+            observed: observed_plain.clone(),
+            finish: finish_plain.clone(),
+        },
+        ScriptedReply::gated(gate_wf_steer.clone(), "workflow steer answer"),
+        ScriptedReply::gated(gate_promoted.clone(), "promoted workflow answer"),
+    ]);
+    let engine = fixture.engine(&provider);
+    common::setup_chat(&engine, "chat-1").await;
+
+    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "A").await;
+    common::wait_for_requests(&provider, 1).await;
+
+    // 1. Steer with prompt containing Workflow prose/marker text while request.workflowRequested is false:
+    // the engine must NOT infer workflowRequested from prompt text.
+    let marker = holt_proto::WORKFLOW_BLOCK_HEADER;
+    engine
+        .handle(
+            methods::QUEUE_COMMAND,
+            json!({
+                "chatId": "chat-1",
+                "command": {
+                    "kind": "steer",
+                    "prompt": format!("please use Workflow\n\n{marker}"),
+                    "request": {
+                        "prompt": "ignored",
+                        "provider": "openai",
+                        "model": "openai/gpt-5.4",
+                        "reasoning": "high",
+                        "cwd": fixture.cwd(),
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), observed_a.notified())
+        .await
+        .unwrap();
+    finish_a.notify_one();
+    common::wait_for_requests(&provider, 2).await;
+    assert!(
+        !common::started_workflow_requested(fixture.data_dir.path(), "chat-1"),
+        "steer must not synthesize workflowRequested from prompt text"
+    );
+    gate_plain_steer.notify_one();
+    wait_for_queue(&engine, |q| {
+        q["pending"] == json!([]) && q["activeMessageId"].is_null()
+    })
+    .await;
+
+    // 2. Start a Turn, enqueue a workflow pending item, and steer with explicit workflowRequested: true.
+    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "B").await;
+    common::wait_for_requests(&provider, 3).await;
+    engine
+        .handle(
+            methods::QUEUE_COMMAND,
+            json!({
+                "chatId": "chat-1",
+                "command": {
+                    "kind": "run",
+                    "messageId": "m-pending-wf",
+                    "request": {
+                        "prompt": format!("queued wf\n\n{marker}"),
+                        "provider": "openai",
+                        "model": "openai/gpt-5.4",
+                        "reasoning": "high",
+                        "cwd": fixture.cwd(),
+                        "workflowRequested": true,
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let q = queue_state(&engine).await;
+    assert_eq!(q["pending"][0]["request"]["workflowRequested"], true);
+
+    engine
+        .handle(
+            methods::QUEUE_COMMAND,
+            json!({
+                "chatId": "chat-1",
+                "command": {
+                    "kind": "steer",
+                    "prompt": format!("steer wf\n\n{marker}"),
+                    "request": {
+                        "prompt": "ignored",
+                        "provider": "openai",
+                        "model": "openai/gpt-5.4",
+                        "reasoning": "high",
+                        "cwd": fixture.cwd(),
+                        "workflowRequested": true,
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), observed_plain.notified())
+        .await
+        .unwrap();
+    finish_plain.notify_one();
+    common::wait_for_requests(&provider, 4).await;
+    assert!(
+        common::started_workflow_requested(fixture.data_dir.path(), "chat-1"),
+        "steer must preserve explicit workflowRequested: true"
+    );
+
+    // 3. Promote the pending workflow item via Steer { messageId } while gated;
+    // when the promoted item starts, it must keep its workflowRequested: true.
+    engine
+        .handle(
+            methods::QUEUE_COMMAND,
+            json!({
+                "chatId": "chat-1",
+                "command": {
+                    "kind": "steer",
+                    "prompt": "",
+                    "messageId": "m-pending-wf",
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    gate_wf_steer.notify_one();
+    common::wait_for_requests(&provider, 5).await;
+    assert!(
+        common::started_workflow_requested(fixture.data_dir.path(), "chat-1"),
+        "promoted pending item must preserve workflowRequested: true"
+    );
+    gate_promoted.notify_one();
+    wait_for_queue(&engine, |q| {
+        q["pending"] == json!([]) && q["activeMessageId"].is_null()
+    })
+    .await;
+}

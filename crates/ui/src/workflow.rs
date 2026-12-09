@@ -6,8 +6,7 @@
 
 /// The marker sentence the directive's message carries — the model's
 /// instruction. Matched only as a whole trailing block.
-pub const WORKFLOW_BLOCK_HEADER: &str =
-    "Run this task as a workflow: call the Workflow tool and orchestrate it with subagents.";
+pub use holt_proto::WORKFLOW_BLOCK_HEADER;
 
 /// The message `/workflow <task>` queues: the task plus the marker line.
 pub fn with_workflow_block(task: &str) -> String {

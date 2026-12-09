@@ -308,6 +308,32 @@ pub struct RunRequest {
     /// host ignores it and runs in `cwd` (the repo's main checkout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeSpec>,
+    /// This request was explicitly submitted through `/workflow`.
+    ///
+    /// Authoritative source for normal Turn authorization: mounts the
+    /// `Workflow` tool for this Turn only, unlike prompt-text scanning.
+    /// Additive + serde-defaulted for wire compat.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workflow_requested: bool,
+}
+
+/// Marker line appended by `/workflow <task>` to instruct the model and drive
+/// the transcript's `Workflow` directive chip.
+///
+/// The prompt marker is model/UI presentation, not Turn authorization:
+/// normal requests authorize solely through [`RunRequest::workflow_requested`],
+/// and [`prompt_requests_workflow`] is used only for legacy queue migration
+/// and user message edits.
+pub const WORKFLOW_BLOCK_HEADER: &str =
+    "Run this task as a workflow: call the Workflow tool and orchestrate it with subagents.";
+
+/// Whether `prompt` contains [`WORKFLOW_BLOCK_HEADER`] as an exact standalone line.
+///
+/// Normal Turn authorization reads [`RunRequest::workflow_requested`] rather
+/// than scanning model-visible prompt text; this helper serves only legacy
+/// queue migration and user message edit recalculation.
+pub fn prompt_requests_workflow(prompt: &str) -> bool {
+    prompt.lines().any(|line| line == WORKFLOW_BLOCK_HEADER)
 }
 
 /// What a queued item executes as (spec: message queue and Steer, ticket
@@ -1375,5 +1401,56 @@ mod tests {
         assert_eq!(json["worktree"]["repoPath"], "/repos/holt");
         let round: RunRequest = serde_json::from_value(json).unwrap();
         assert_eq!(round.worktree, req.worktree);
+    }
+
+    #[test]
+    fn run_request_workflow_requested_defaults_and_round_trips() {
+        let old = r#"{"prompt":"p","provider":"openai","model":"openai/gpt-5.4","reasoning":null,"cwd":"."}"#;
+        let req: RunRequest = serde_json::from_str(old).unwrap();
+        assert!(!req.workflow_requested);
+        // `false` serializes away so ordinary requests carry no extra key.
+        let json = serde_json::to_value(&req).unwrap();
+        assert!(json.get("workflowRequested").is_none());
+
+        let req = RunRequest {
+            workflow_requested: true,
+            ..req
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["workflowRequested"], true);
+        let round: RunRequest = serde_json::from_value(json).unwrap();
+        assert!(round.workflow_requested);
+    }
+
+    #[test]
+    fn prompt_requests_workflow_matches_exact_standalone_line_only() {
+        assert!(prompt_requests_workflow(WORKFLOW_BLOCK_HEADER));
+        assert!(prompt_requests_workflow(&format!(
+            "audit the engine\n\n{WORKFLOW_BLOCK_HEADER}"
+        )));
+        assert!(prompt_requests_workflow(&format!(
+            "audit the engine\r\n\r\n{WORKFLOW_BLOCK_HEADER}\r\n"
+        )));
+        assert!(prompt_requests_workflow(&format!(
+            "audit the engine\n\n{WORKFLOW_BLOCK_HEADER}\n\nReferenced paths:\n- crates/engine"
+        )));
+
+        // Ordinary prose, substrings, and quoted lines never match.
+        assert!(!prompt_requests_workflow(
+            "请使用 Workflow 工具完成这个任务"
+        ));
+        assert!(!prompt_requests_workflow("please use workflow"));
+        assert!(!prompt_requests_workflow(&format!(
+            "prefix {WORKFLOW_BLOCK_HEADER}"
+        )));
+        assert!(!prompt_requests_workflow(&format!(
+            "{WORKFLOW_BLOCK_HEADER} suffix"
+        )));
+        assert!(!prompt_requests_workflow(&format!(
+            "> {WORKFLOW_BLOCK_HEADER}"
+        )));
+        assert!(!prompt_requests_workflow(&format!(
+            "  {WORKFLOW_BLOCK_HEADER}"
+        )));
     }
 }

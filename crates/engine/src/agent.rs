@@ -1509,6 +1509,9 @@ pub(crate) struct AgentRun {
     /// (ADR-turns-resume-from-an-intent-journal): the prompt is already
     /// recorded, so the loop continues instead of starting from it.
     pub(crate) resume: bool,
+    /// This Turn was explicitly submitted through `/workflow`: mounts the
+    /// `Workflow` tool for this Turn only.
+    pub(crate) workflow_requested: bool,
 }
 
 /// The run's event-sink state: everything the agent-loop event → transcript
@@ -1949,6 +1952,7 @@ pub(crate) struct MainContextAssembly {
     pub(crate) permission_mode: PermissionMode,
     pub(crate) plan_mode: bool,
     pub(crate) provider_mode: bool,
+    pub(crate) workflow_requested: bool,
     /// Real Turns include the MCP snapshot; the first preview pass skips it
     /// so slow servers do not hold back System prompt, skills, and History.
     pub(crate) include_mcp: bool,
@@ -1986,6 +1990,7 @@ pub(crate) async fn assemble_main_context(
         permission_mode,
         plan_mode,
         provider_mode,
+        workflow_requested,
         include_mcp,
         search_backend,
         providers,
@@ -2085,7 +2090,9 @@ pub(crate) async fn assemble_main_context(
             cancel: cancel.clone(),
             attribution: attribution.clone(),
         };
-        tools.push(crate::workflow::tool(delegation.clone()));
+        if workflow_requested {
+            tools.push(crate::workflow::tool(delegation.clone()));
+        }
         tools.push(crate::subagents::tool(delegation));
         tools.push(crate::tools::create_todo_tool());
         if let Some(routines) = runtime.routines.get().cloned() {
@@ -2170,6 +2177,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
         stream_fn,
         attribution,
         resume,
+        workflow_requested,
     } = run;
     // The run's fresh skill catalog: one scan feeds the system-prompt block
     // AND the transcript's SKILL.md read collapsing — both see the same
@@ -2519,6 +2527,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
             permission_mode,
             plan_mode,
             provider_mode,
+            workflow_requested,
             include_mcp: true,
             search_backend,
             providers,
@@ -3455,5 +3464,81 @@ mod tests {
         let loaded = load_transcript(&dir, "chat-1").unwrap();
         assert_eq!(loaded[0].parts.len(), 2);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    async fn assemble_with_flags(
+        plan_mode: bool,
+        provider_mode: bool,
+        workflow_requested: bool,
+    ) -> AssembledMainContext {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(AgentRuntime::new(
+            "device".into(),
+            WorkspaceScope::Local,
+            dir.path().to_path_buf(),
+            vec![session_chat("chat-1")],
+            None,
+            crate::mcp::McpPool::load(dir.path()).unwrap(),
+            None,
+        ));
+        let chat = runtime.chat("chat-1");
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let prompt = system_prompt(&cwd);
+        let stream_fn: holt_core::agent::types::StreamFn =
+            Arc::new(|_, _, _| Err("unused in context assembly".into()));
+        assemble_main_context(
+            prompt,
+            MainContextAssembly {
+                runtime,
+                chat,
+                chat_id: "chat-1".into(),
+                cwd,
+                reasoning: None,
+                model: PiModel::default(),
+                api_key: String::new(),
+                skills: crate::skills::Skills::new(dir.path(), None),
+                permission_mode: PermissionMode::default(),
+                plan_mode,
+                provider_mode,
+                workflow_requested,
+                include_mcp: false,
+                search_backend: None,
+                providers: None,
+                attribution: None,
+                stream_fn,
+                cancel: CancellationToken::new(),
+                base_parts: Arc::new(Mutex::new(Vec::new())),
+                entry_id: "entry-1".into(),
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn workflow_tool_mounts_only_when_workflow_requested_and_mode_allows() {
+        // Ordinary main chat: no Workflow tool or prompt entry, Agent remains.
+        let ordinary = assemble_with_flags(false, false, false).await;
+        assert!(ordinary.tools.iter().any(|tool| tool.name == "Agent"));
+        assert!(!ordinary.tools.iter().any(|tool| tool.name == "Workflow"));
+        assert!(ordinary.system_prompt.contains("`Agent`"));
+        assert!(!ordinary.system_prompt.contains("`Workflow`"));
+
+        // Explicit `/workflow`: both Workflow and Agent mount and appear in the prompt.
+        let explicit = assemble_with_flags(false, false, true).await;
+        assert!(explicit.tools.iter().any(|tool| tool.name == "Agent"));
+        assert!(explicit.tools.iter().any(|tool| tool.name == "Workflow"));
+        assert!(explicit.system_prompt.contains("`Agent`"));
+        assert!(explicit.system_prompt.contains("`Workflow`"));
+
+        // Plan Mode and Provider Mode stay immune even if workflow_requested is true.
+        let planned = assemble_with_flags(true, false, true).await;
+        assert!(!planned.tools.iter().any(|tool| tool.name == "Workflow"));
+        assert!(!planned.tools.iter().any(|tool| tool.name == "Agent"));
+        assert!(!planned.system_prompt.contains("`Workflow`"));
+
+        let provider = assemble_with_flags(false, true, true).await;
+        assert!(!provider.tools.iter().any(|tool| tool.name == "Workflow"));
+        assert!(!provider.tools.iter().any(|tool| tool.name == "Agent"));
+        assert!(!provider.system_prompt.contains("`Workflow`"));
     }
 }

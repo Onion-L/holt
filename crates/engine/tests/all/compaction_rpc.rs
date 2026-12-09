@@ -746,3 +746,60 @@ async fn a_long_turn_compacts_as_often_as_its_rounds_need() {
     let snapshot = common::transcript_snapshot(&engine, "chat-1").await;
     assert_eq!(snapshot.to_string().matches("compactionDivider").count(), 2);
 }
+
+async fn assert_mid_turn_compaction_workflow_gating(workflow_requested: bool) {
+    let fixture = common::Fixture::new();
+    let final_reply = if workflow_requested {
+        "workflow turn after mid-turn compaction"
+    } else {
+        "plain turn after mid-turn compaction"
+    };
+    let provider = ScriptedProvider::new(vec![
+        ScriptedReply::tool_call(
+            "call-1",
+            "bash",
+            serde_json::json!({ "command": "echo round-one" }),
+        ),
+        ScriptedReply::text("mid-turn summary"),
+        ScriptedReply::text(final_reply),
+    ])
+    .with_usage(overflowing_usage());
+    let engine = fixture.engine(&provider);
+    common::setup_ungated_chat(&engine, "chat-1").await;
+    let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
+
+    if workflow_requested {
+        common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "compact mid workflow")
+            .await;
+    } else {
+        common::run_prompt(&engine, "chat-1", &fixture.cwd(), "compact mid plain").await;
+    }
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    for index in [0, 2] {
+        assert_eq!(
+            requests[index].tool_names.iter().any(|n| n == "Workflow"),
+            workflow_requested,
+            "unexpected tool set at request {index}: {:?}",
+            requests[index].tool_names
+        );
+        assert!(requests[index].tool_names.iter().any(|n| n == "Agent"));
+        assert_eq!(
+            requests[index]
+                .system_prompt
+                .as_deref()
+                .is_some_and(|s| s.contains("`Workflow`")),
+            workflow_requested,
+            "unexpected available-tools block at request {index}"
+        );
+    }
+    assert_eq!(requests[1].tools, 0, "the summary mounts no tools");
+}
+
+#[tokio::test]
+async fn mid_turn_compaction_preserves_workflow_gating_for_explicit_and_ordinary_turns() {
+    assert_mid_turn_compaction_workflow_gating(true).await;
+    assert_mid_turn_compaction_workflow_gating(false).await;
+}

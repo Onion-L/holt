@@ -521,6 +521,7 @@ fn captured_request(row: &Chat) -> Option<RunRequest> {
 fn save_run_seed(mut request: RunRequest) -> RunRequest {
     request.prompt.clear();
     request.attachments.clear();
+    request.workflow_requested = false;
     request
 }
 
@@ -1459,6 +1460,7 @@ mod tests {
             auto_approve: false,
             attachments: Vec::new(),
             worktree: None,
+            workflow_requested: false,
         }
     }
 

@@ -377,6 +377,22 @@ impl ScriptedProvider {
         self.requests.lock().unwrap().clone()
     }
 
+    /// Replace a queued scripted text reply before it is consumed, for a
+    /// response that needs an id produced by the engine during the test.
+    pub fn replace_text(&self, previous: &str, replacement: &str) {
+        let mut script = self.script.lock().unwrap();
+        for reply in script.iter_mut() {
+            let ScriptedReply::Text(text) = reply else {
+                continue;
+            };
+            if text == previous {
+                *text = replacement.to_owned();
+                return;
+            }
+        }
+        panic!("scripted text reply {previous:?} was not found");
+    }
+
     /// Replace one queued scripted tool call after the engine has supplied
     /// runtime-derived fixture data such as its Workspace locator.
     pub fn replace_tool_arguments(&self, id: &str, arguments: serde_json::Value) {
@@ -796,6 +812,41 @@ pub async fn setup_ungated_chat(engine: &LocalEngine, chat_id: &str) {
 
 /// Queue a run command exactly as the composer serializes it.
 pub async fn run_prompt(engine: &LocalEngine, chat_id: &str, cwd: &str, prompt: &str) {
+    let payload = serde_json::json!({
+        "chatId": chat_id,
+        "command": {
+            "kind": "run",
+            "messageId": message_id(prompt),
+            "request": {
+                "prompt": prompt,
+                "provider": "openai",
+                "model": "openai/gpt-5.4",
+                "reasoning": null,
+                "modelOptions": {},
+                "cwd": cwd,
+                "sandbox": "workspace-write"
+            }
+        }
+    });
+    assert!(
+        payload["command"]["request"]
+            .get("workflowRequested")
+            .is_none(),
+        "ordinary run_prompt must never set workflowRequested"
+    );
+    let parsed: holt_proto::RunRequest =
+        serde_json::from_value(payload["command"]["request"].clone()).unwrap();
+    assert!(!parsed.workflow_requested);
+    engine
+        .handle(methods::QUEUE_COMMAND, payload)
+        .await
+        .unwrap();
+}
+
+/// Queue an explicit `/workflow <task>` command, keeping the message id bound
+/// to the raw `task` so existing rewind/transcript assertions stay aligned.
+pub async fn run_workflow_prompt(engine: &LocalEngine, chat_id: &str, cwd: &str, task: &str) {
+    let prompt = format!("{task}\n\n{}", holt_proto::WORKFLOW_BLOCK_HEADER);
     engine
         .handle(
             methods::QUEUE_COMMAND,
@@ -803,7 +854,7 @@ pub async fn run_prompt(engine: &LocalEngine, chat_id: &str, cwd: &str, prompt: 
                 "chatId": chat_id,
                 "command": {
                     "kind": "run",
-                    "messageId": message_id(prompt),
+                    "messageId": message_id(task),
                     "request": {
                         "prompt": prompt,
                         "provider": "openai",
@@ -811,13 +862,24 @@ pub async fn run_prompt(engine: &LocalEngine, chat_id: &str, cwd: &str, prompt: 
                         "reasoning": null,
                         "modelOptions": {},
                         "cwd": cwd,
-                        "sandbox": "workspace-write"
+                        "sandbox": "workspace-write",
+                        "workflowRequested": true
                     }
                 }
             }),
         )
         .await
         .unwrap();
+}
+
+/// Read the started request's Workflow authorization from the durable queue.
+pub fn started_workflow_requested(data_dir: &std::path::Path, chat_id: &str) -> bool {
+    let bytes = std::fs::read(data_dir.join("queues").join(format!("{chat_id}.json")))
+        .expect("read queue file");
+    let record: serde_json::Value = serde_json::from_slice(&bytes).expect("parse queue json");
+    record["started"]["message"]["request"]["workflowRequested"]
+        .as_bool()
+        .unwrap_or(false)
 }
 
 /// A filesystem-safe stand-in for a message id (prompt text is not).

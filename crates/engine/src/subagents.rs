@@ -882,6 +882,7 @@ pub(crate) async fn run_child(d: &Delegation, task: ChildTask) -> Result<ChildOu
                 attribution: d.attribution.clone(),
                 stream_fn: Some(stream_fn),
                 resume: false,
+                workflow_requested: false,
             })
             .await,
             crate::agent::TurnEnd::Succeeded

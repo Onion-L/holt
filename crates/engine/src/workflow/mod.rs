@@ -637,8 +637,18 @@ async fn drive(d: Delegation, run: Run) {
             } else {
                 format!("\n\nRecent log:\n{tail}")
             };
+            let resume_args = serde_json::json!({
+                "name": run.name,
+                "resume": run.run_id,
+            });
             format!(
-                "Workflow \"{}\" (run {}) failed: {error}{log}\n\nTo rerun it, call Workflow with resume: \"{}\" (and an edited script if needed); agents that already finished return their saved results.",
+                "Workflow \"{}\" (run {}) failed: {error}{log}\n\n\
+The Workflow tool is intentionally unavailable in this report Turn. Do not call it.\n\
+Explain the failure in the user's language and show this recovery command with the real run id:\n\
+/workflow Resume run {}\n\
+Do not claim that the run was retried or resumed. A new explicitly authorized /workflow Turn\n\
+can reuse the saved plan, script, and journal with Workflow {resume_args}\n\
+and an edited script if needed; agents that already finished return their saved results.",
                 run.name, run.run_id, run.run_id
             )
         }
@@ -965,12 +975,23 @@ mod delivery_tests {
         // Parked, so the delivery only queues — no driver, no model call.
         chat.queue.lock().unwrap().pause(true).unwrap();
 
-        engine.service.deliver_workflow(delivery("chat-1")).unwrap();
+        let mut report = delivery("chat-1");
+        report.prompt = format!(
+            "Workflow \"run\" failed\n\n{}",
+            holt_proto::WORKFLOW_BLOCK_HEADER
+        );
+        engine.service.deliver_workflow(report).unwrap();
         let record: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("queues/chat-1.json")).unwrap())
                 .unwrap();
         assert_eq!(record["pending"].as_array().unwrap().len(), 1);
         assert_eq!(record["pending"][0]["workflowResult"]["name"], "run");
+        assert!(
+            record["pending"][0]["request"]
+                .get("workflowRequested")
+                .is_none(),
+            "report Turn must never carry workflowRequested: {record}"
+        );
         assert!(record["paused"].as_bool().unwrap());
     }
 

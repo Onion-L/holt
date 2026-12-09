@@ -1176,3 +1176,403 @@ async fn a_provider_without_deferral_reports_every_mcp_tool_loaded() {
         "the full schema is large: {frame}"
     );
 }
+
+fn preview_tool_names(snapshot: &Value) -> Vec<String> {
+    snapshot["entries"]
+        .as_array()
+        .expect("snapshot entries")
+        .iter()
+        .find(|entry| entry["kind"] == json!("toolDefinitions"))
+        .and_then(|entry| entry["children"].as_array())
+        .expect("toolDefinitions children")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn preview_system_prompt(snapshot: &Value) -> &str {
+    snapshot["entries"]
+        .as_array()
+        .expect("snapshot entries")
+        .iter()
+        .find(|entry| entry["kind"] == json!("systemPrompt"))
+        .and_then(|entry| entry["content"].as_str())
+        .expect("systemPrompt entry")
+}
+
+#[tokio::test]
+async fn preview_tracks_workflow_requested_on_queue_head_including_both_mcp_phases() {
+    // Part 1: Two-phase MCP preview for both workflowRequested=true and workflowRequested=false
+    // must keep Workflow consistent across the basic pass and the full MCP pass.
+    for workflow_requested in [true, false] {
+        let fixture = Fixture::new();
+        std::fs::write(
+            fixture.data_dir.path().join("mcp.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "mcpServers": {
+                    "slow": {
+                        "command": env!("CARGO_BIN_EXE_mcp_stdio_fixture"),
+                        "env": {
+                            "FIXTURE_SERVER_ID": "slow",
+                            "FIXTURE_STALL_LIST_MS": "500",
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let gate = Arc::new(Notify::new());
+        let provider = ScriptedProvider::new(vec![ScriptedReply::gated(gate.clone(), "hold")]);
+        let engine = Arc::new(fixture.engine(&provider));
+        setup_chat(&engine, "chat-1").await;
+
+        queue_run_on(&engine, &fixture.cwd(), "m-0", "openai/gpt-5.4", "hold").await;
+        wait_for_requests(&provider, 1).await;
+        let prompt = if workflow_requested {
+            format!("audit\n\n{}", holt_proto::WORKFLOW_BLOCK_HEADER)
+        } else {
+            "please use Workflow tool".into()
+        };
+        engine
+            .handle(
+                methods::QUEUE_COMMAND,
+                json!({
+                    "chatId": "chat-1",
+                    "command": {
+                        "kind": "run",
+                        "messageId": "m-head",
+                        "request": {
+                            "prompt": prompt,
+                            "provider": "openai",
+                            "model": "openai/gpt-5.4",
+                            "reasoning": null,
+                            "modelOptions": {},
+                            "cwd": fixture.cwd(),
+                            "sandbox": "workspace-write",
+                            "workflowRequested": workflow_requested
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+
+        let RpcReply::Stream(mut queue) = engine
+            .handle(methods::WATCH_MESSAGE_QUEUE, json!({"chatId": "chat-1"}))
+            .await
+            .unwrap()
+        else {
+            panic!("WatchMessageQueue stream");
+        };
+        engine
+            .handle(
+                methods::QUEUE_COMMAND,
+                json!({"chatId": "chat-1", "command": {"kind": "interrupt"}}),
+            )
+            .await
+            .unwrap();
+        frame_until(&mut queue, |q| {
+            q["paused"] == json!(true)
+                && q["activeMessageId"].is_null()
+                && q["pending"].as_array().is_some_and(|p| p.len() == 1)
+        })
+        .await;
+
+        let mut usage = usage_watch(&engine).await;
+        let for_preview = engine.clone();
+        let preview_call = tokio::spawn(async move {
+            for_preview
+                .handle(methods::PREVIEW_CHAT_CONTEXT, json!({"chatId": "chat-1"}))
+                .await
+        });
+
+        let basic = frame_until(&mut usage, |frame| {
+            frame["context"]["preview"] == json!(true)
+                && frame["context"]["loadingMcpServers"]
+                    .as_array()
+                    .is_some_and(|servers| !servers.is_empty())
+        })
+        .await;
+        let full = frame_until(&mut usage, |frame| {
+            frame["context"]["preview"] == json!(true)
+                && frame["context"]["loadingMcpServers"].is_null()
+        })
+        .await;
+        let RpcReply::Value(reply_full) = preview_call.await.unwrap().unwrap() else {
+            panic!("PreviewChatContext value");
+        };
+
+        for (label, snap) in [
+            ("basic", &basic["context"]),
+            ("full_watch", &full["context"]),
+            ("full_reply", &reply_full),
+        ] {
+            let names = preview_tool_names(snap);
+            assert_eq!(
+                names.iter().any(|n| n == "Workflow"),
+                workflow_requested,
+                "workflow_requested={workflow_requested} {label} tools: {names:?}"
+            );
+            assert!(names.iter().any(|n| n == "Agent"));
+            let system = preview_system_prompt(snap);
+            assert_eq!(
+                system.contains("`Workflow`"),
+                workflow_requested,
+                "workflow_requested={workflow_requested} {label} prompt: {system}"
+            );
+            assert!(system.contains("`Agent`"));
+        }
+        let _ = gate;
+    }
+
+    // Part 2: Queue head transition on one chat (Workflow head -> delete -> ordinary head).
+    let fixture = Fixture::new();
+    let gate = Arc::new(Notify::new());
+    let provider = ScriptedProvider::new(vec![ScriptedReply::gated(gate.clone(), "hold")]);
+    let engine = fixture.engine(&provider);
+    setup_chat(&engine, "chat-1").await;
+
+    queue_run_on(&engine, &fixture.cwd(), "m-0", "openai/gpt-5.4", "hold").await;
+    wait_for_requests(&provider, 1).await;
+    engine
+        .handle(
+            methods::QUEUE_COMMAND,
+            json!({
+                "chatId": "chat-1",
+                "command": {
+                    "kind": "run",
+                    "messageId": "m-wf",
+                    "request": {
+                        "prompt": format!("audit\n\n{}", holt_proto::WORKFLOW_BLOCK_HEADER),
+                        "provider": "openai",
+                        "model": "openai/gpt-5.4",
+                        "reasoning": null,
+                        "modelOptions": {},
+                        "cwd": fixture.cwd(),
+                        "sandbox": "workspace-write",
+                        "workflowRequested": true
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    queue_run_on(
+        &engine,
+        &fixture.cwd(),
+        "m-plain",
+        "openai/gpt-5.4",
+        "please use Workflow tool",
+    )
+    .await;
+
+    let RpcReply::Stream(mut queue) = engine
+        .handle(methods::WATCH_MESSAGE_QUEUE, json!({"chatId": "chat-1"}))
+        .await
+        .unwrap()
+    else {
+        panic!("WatchMessageQueue stream");
+    };
+    engine
+        .handle(
+            methods::QUEUE_COMMAND,
+            json!({"chatId": "chat-1", "command": {"kind": "interrupt"}}),
+        )
+        .await
+        .unwrap();
+    frame_until(&mut queue, |q| {
+        q["paused"] == json!(true)
+            && q["activeMessageId"].is_null()
+            && q["pending"].as_array().is_some_and(|p| p.len() == 2)
+    })
+    .await;
+
+    let RpcReply::Value(wf_preview) = engine
+        .handle(methods::PREVIEW_CHAT_CONTEXT, json!({"chatId": "chat-1"}))
+        .await
+        .unwrap()
+    else {
+        panic!("PreviewChatContext value");
+    };
+    assert!(
+        preview_tool_names(&wf_preview)
+            .iter()
+            .any(|n| n == "Workflow")
+    );
+    assert!(preview_system_prompt(&wf_preview).contains("`Workflow`"));
+
+    engine
+        .handle(
+            methods::DELETE_QUEUED_MESSAGE,
+            json!({"chatId": "chat-1", "messageId": "m-wf"}),
+        )
+        .await
+        .unwrap();
+    frame_until(&mut queue, |q| {
+        q["pending"]
+            .as_array()
+            .is_some_and(|p| p.len() == 1 && p[0]["messageId"] == "m-plain")
+    })
+    .await;
+
+    let RpcReply::Value(plain_preview) = engine
+        .handle(methods::PREVIEW_CHAT_CONTEXT, json!({"chatId": "chat-1"}))
+        .await
+        .unwrap()
+    else {
+        panic!("PreviewChatContext value");
+    };
+    assert!(
+        !preview_tool_names(&plain_preview)
+            .iter()
+            .any(|n| n == "Workflow")
+    );
+    assert!(
+        preview_tool_names(&plain_preview)
+            .iter()
+            .any(|n| n == "Agent")
+    );
+    assert!(!preview_system_prompt(&plain_preview).contains("`Workflow`"));
+    let _ = gate;
+}
+
+#[tokio::test]
+async fn preview_excludes_workflow_for_report_head_and_empty_queue_after_workflow_history() {
+    let fixture = Fixture::new();
+    let child_gate = Arc::new(Notify::new());
+    let provider = ScriptedProvider::new(vec![
+        // 1. Explicit `/workflow` launches a run whose child waits on `child_gate`.
+        ScriptedReply::tool_call(
+            "wf-1",
+            "Workflow",
+            json!({
+                "name": "audit",
+                "plan": {"steps": [{"id": "s", "title": "Run"}]},
+                "script": "return await agent('Sub job', { step: 's' });",
+            }),
+        ),
+        ScriptedReply::text("Launched workflow."),
+        // Report Turn for the successful run.
+        ScriptedReply::text("Report consumed."),
+        // 2. Second explicit `/workflow` whose script fails and reports back.
+        ScriptedReply::tool_call(
+            "wf-2",
+            "Workflow",
+            json!({
+                "name": "failing",
+                "plan": {"steps": [{"id": "s", "title": "Run"}]},
+                "script": "throw new Error('boom');",
+            }),
+        ),
+        ScriptedReply::text("Launched failing."),
+        ScriptedReply::text("Failure reported."),
+        // 3. Ordinary prompt after workflow history and empty queue.
+        ScriptedReply::text("Ordinary reply."),
+    ])
+    .with_chat_script(
+        "Sub job",
+        vec![ScriptedReply::gated(child_gate.clone(), "sub ok")],
+    );
+    let engine = fixture.engine(&provider);
+    setup_chat(&engine, "chat-1").await;
+    let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
+    let RpcReply::Stream(mut queue) = engine
+        .handle(methods::WATCH_MESSAGE_QUEUE, json!({"chatId": "chat-1"}))
+        .await
+        .unwrap()
+    else {
+        panic!("WatchMessageQueue stream");
+    };
+
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "run audit").await;
+    wait_for_requests(&provider, 3).await;
+    wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+
+    // Pause the idle queue so the delivered workflowResult report parks at the head.
+    engine
+        .handle(
+            methods::QUEUE_COMMAND,
+            json!({"chatId": "chat-1", "command": {"kind": "interrupt"}}),
+        )
+        .await
+        .unwrap();
+    frame_until(&mut queue, |q| q["paused"] == json!(true)).await;
+    child_gate.notify_one();
+    frame_until(&mut queue, |q| {
+        q["pending"]
+            .as_array()
+            .is_some_and(|p| p.len() == 1 && p[0]["workflowResult"]["name"] == "audit")
+    })
+    .await;
+
+    // Preview with workflowResult at queue head: must NOT contain Workflow.
+    let RpcReply::Value(report_preview) = engine
+        .handle(methods::PREVIEW_CHAT_CONTEXT, json!({"chatId": "chat-1"}))
+        .await
+        .unwrap()
+    else {
+        panic!("PreviewChatContext value");
+    };
+    let names = preview_tool_names(&report_preview);
+    assert!(!names.iter().any(|n| n == "Workflow"), "{names:?}");
+    assert!(names.iter().any(|n| n == "Agent"));
+    assert!(!preview_system_prompt(&report_preview).contains("`Workflow`"));
+
+    // Continue the queue so the report Turn finishes and the queue becomes empty.
+    engine
+        .handle(methods::CONTINUE_MESSAGE_QUEUE, json!({"chatId": "chat-1"}))
+        .await
+        .unwrap();
+    frame_until(&mut queue, |q| {
+        q["pending"] == json!([]) && q["activeMessageId"].is_null()
+    })
+    .await;
+    wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+
+    // Empty queue after successful workflow + report history: preview must NOT contain Workflow.
+    let RpcReply::Value(empty_after_ok) = engine
+        .handle(methods::PREVIEW_CHAT_CONTEXT, json!({"chatId": "chat-1"}))
+        .await
+        .unwrap()
+    else {
+        panic!("PreviewChatContext value");
+    };
+    let names = preview_tool_names(&empty_after_ok);
+    assert!(!names.iter().any(|n| n == "Workflow"), "{names:?}");
+    assert!(names.iter().any(|n| n == "Agent"));
+    assert!(!preview_system_prompt(&empty_after_ok).contains("`Workflow`"));
+
+    // Also run a failing workflow, let its report settle, and verify empty queue again.
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "run failing").await;
+    wait_for_requests(&provider, 7).await;
+    frame_until(&mut queue, |q| {
+        q["pending"] == json!([]) && q["activeMessageId"].is_null()
+    })
+    .await;
+    wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+
+    let RpcReply::Value(empty_after_fail) = engine
+        .handle(methods::PREVIEW_CHAT_CONTEXT, json!({"chatId": "chat-1"}))
+        .await
+        .unwrap()
+    else {
+        panic!("PreviewChatContext value");
+    };
+    let names = preview_tool_names(&empty_after_fail);
+    assert!(!names.iter().any(|n| n == "Workflow"), "{names:?}");
+    assert!(!preview_system_prompt(&empty_after_fail).contains("`Workflow`"));
+
+    // Send an ordinary message next and verify the real request matches the empty-queue preview.
+    run_prompt(&engine, "chat-1", &fixture.cwd(), "ordinary follow-up").await;
+    wait_for_requests(&provider, 8).await;
+    let actual_ordinary = provider.requests().pop().unwrap();
+    assert_eq!(actual_ordinary.tool_names, names);
+    assert!(!actual_ordinary.tool_names.iter().any(|n| n == "Workflow"));
+    assert!(
+        actual_ordinary
+            .system_prompt
+            .as_deref()
+            .is_some_and(|s| !s.contains("`Workflow`"))
+    );
+}

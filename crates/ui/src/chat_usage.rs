@@ -3339,4 +3339,109 @@ mod tests {
             assert!((occupancy.fraction() - 710.0 / window as f32).abs() < 1e-6);
         });
     }
+
+    /// After an explicit Workflow Turn settles with an empty queue, the UI
+    /// keeps the actual request snapshot rather than replacing it with a
+    /// next-request preview. The following ordinary Turn replaces it with a
+    /// new actual snapshot whose tool set no longer contains Workflow.
+    #[gpui::test]
+    fn actual_workflow_snapshot_is_not_replaced_by_an_empty_queue_preview(cx: &mut TestAppContext) {
+        fn has_workflow(snapshot: &holt_proto::ChatContextSnapshot) -> bool {
+            snapshot.entries.iter().any(|entry| {
+                entry
+                    .children
+                    .iter()
+                    .any(|tool| tool.name.as_deref() == Some("Workflow"))
+            })
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let fixture = crate::engine_fixture::Fixture::new();
+        let provider = crate::engine_fixture::ScriptedProvider::new(vec![
+            crate::engine_fixture::ScriptedReply::text("workflow done"),
+            crate::engine_fixture::ScriptedReply::text("ordinary done"),
+        ]);
+        let engine = Arc::new(fixture.engine(&provider));
+        runtime.block_on(crate::engine_fixture::setup_chat(&engine, "chat-1"));
+        let client = {
+            let _enter = runtime.enter();
+            memory_client(engine.clone())
+        };
+        let state = cx.new(|_| AppState::new());
+        state.update(cx, |state, cx| {
+            state.attach_test_engine(client, cx);
+            state.select_chat(Some("chat-1".into()), cx);
+        });
+        pump(&runtime, cx);
+
+        let mut events = runtime.block_on(async {
+            let RpcReply::Stream(events) = engine
+                .handle(methods::WATCH_TURN_TERMINAL_EVENTS, json!({}))
+                .await
+                .unwrap()
+            else {
+                panic!("missing terminal events");
+            };
+            events
+        });
+        runtime.block_on(crate::engine_fixture::run_workflow_prompt(
+            &engine,
+            "chat-1",
+            &fixture.cwd(),
+            "audit the repo",
+        ));
+        runtime.block_on(crate::engine_fixture::next_frame(&mut events));
+        pump(&runtime, cx);
+        cx.read(|cx| {
+            let snapshot = state
+                .read(cx)
+                .chat_usage
+                .as_ref()
+                .and_then(|usage| usage.context.clone())
+                .expect("actual Workflow snapshot");
+            assert!(!snapshot.preview);
+            assert!(has_workflow(&snapshot));
+        });
+
+        // The queue is empty now. Asking for a preview must not replace the
+        // retained actual report; PreviewChatContext is only for no snapshot.
+        state.update(cx, |_, cx| {
+            cx.spawn(async move |this, cx| request_context_preview(this, cx).await)
+                .detach();
+        });
+        pump(&runtime, cx);
+        cx.read(|cx| {
+            let state = state.read(cx);
+            let snapshot = state
+                .chat_usage
+                .as_ref()
+                .and_then(|usage| usage.context.clone())
+                .expect("retained actual Workflow snapshot");
+            assert!(!snapshot.preview);
+            assert!(has_workflow(&snapshot));
+            assert_eq!(state.context_preview_pending, None);
+        });
+
+        runtime.block_on(crate::engine_fixture::run_prompt(
+            &engine,
+            "chat-1",
+            &fixture.cwd(),
+            "ordinary follow-up",
+        ));
+        runtime.block_on(crate::engine_fixture::next_frame(&mut events));
+        pump(&runtime, cx);
+        cx.read(|cx| {
+            let snapshot = state
+                .read(cx)
+                .chat_usage
+                .as_ref()
+                .and_then(|usage| usage.context.clone())
+                .expect("actual ordinary snapshot");
+            assert!(!snapshot.preview);
+            assert!(!has_workflow(&snapshot));
+        });
+    }
 }

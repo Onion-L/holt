@@ -128,3 +128,107 @@ async fn an_id_that_is_not_the_latest_user_message_is_rejected() {
     assert!(settled.to_string().contains("hello"));
     assert!(settled.to_string().contains("answer"));
 }
+
+#[tokio::test]
+async fn editing_the_latest_workflow_message_updates_workflow_requested_from_marker() {
+    let fixture = Fixture::new();
+    let gate_keep = Arc::new(tokio::sync::Notify::new());
+    let gate_drop = Arc::new(tokio::sync::Notify::new());
+    let gate_prose = Arc::new(tokio::sync::Notify::new());
+    let provider = ScriptedProvider::new(vec![
+        ScriptedReply::text("initial reply"),
+        ScriptedReply::gated(gate_keep.clone(), "reply keeping workflow"),
+        ScriptedReply::gated(gate_drop.clone(), "reply without workflow"),
+        ScriptedReply::gated(gate_prose.clone(), "reply with prose"),
+    ]);
+    let engine = fixture.engine(&provider);
+    common::setup_chat(&engine, "chat-1").await;
+    let (mut transcript, _sessions) = common::subscribe(&engine, "chat-1").await;
+
+    let marker = holt_proto::WORKFLOW_BLOCK_HEADER;
+    let initial_prompt = format!("first workflow\n\n{marker}");
+    engine
+        .handle(
+            methods::QUEUE_COMMAND,
+            json!({
+                "chatId": "chat-1",
+                "command": {
+                    "kind": "run",
+                    "messageId": "m-wf",
+                    "request": {
+                        "prompt": initial_prompt,
+                        "provider": "openai",
+                        "model": "openai/gpt-5.4",
+                        "reasoning": null,
+                        "modelOptions": {},
+                        "cwd": fixture.cwd(),
+                        "workflowRequested": true,
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    common::wait_for_transcript_text(&mut transcript, "initial reply").await;
+    let message_id = latest_user_id(&common::transcript_snapshot(&engine, "chat-1").await);
+
+    // 1. Edit keeping the marker line -> replacement request retains workflowRequested: true.
+    engine
+        .handle(
+            methods::EDIT_LAST_MESSAGE,
+            json!({
+                "chatId": "chat-1",
+                "messageId": message_id,
+                "prompt": format!("second workflow\n\n{marker}"),
+            }),
+        )
+        .await
+        .unwrap();
+    common::wait_for_requests(&provider, 2).await;
+    assert!(
+        common::started_workflow_requested(fixture.data_dir.path(), "chat-1"),
+        "keeping the marker must preserve workflowRequested"
+    );
+    gate_keep.notify_one();
+    common::wait_for_transcript_text(&mut transcript, "reply keeping workflow").await;
+
+    // 2. Edit removing the marker line -> replacement request drops workflowRequested.
+    engine
+        .handle(
+            methods::EDIT_LAST_MESSAGE,
+            json!({
+                "chatId": "chat-1",
+                "messageId": message_id,
+                "prompt": "edited plain prompt",
+            }),
+        )
+        .await
+        .unwrap();
+    common::wait_for_requests(&provider, 3).await;
+    assert!(
+        !common::started_workflow_requested(fixture.data_dir.path(), "chat-1"),
+        "removing the marker must revoke workflowRequested"
+    );
+    gate_drop.notify_one();
+    common::wait_for_transcript_text(&mut transcript, "reply without workflow").await;
+
+    // 3. Edit writing natural-language "Workflow" prose without the marker -> still false.
+    engine
+        .handle(
+            methods::EDIT_LAST_MESSAGE,
+            json!({
+                "chatId": "chat-1",
+                "messageId": message_id,
+                "prompt": "请使用 Workflow 完成这个任务",
+            }),
+        )
+        .await
+        .unwrap();
+    common::wait_for_requests(&provider, 4).await;
+    assert!(
+        !common::started_workflow_requested(fixture.data_dir.path(), "chat-1"),
+        "prose mentioning Workflow must not grant workflowRequested"
+    );
+    gate_prose.notify_one();
+    common::wait_for_transcript_text(&mut transcript, "reply with prose").await;
+}

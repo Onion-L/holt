@@ -105,7 +105,7 @@ async fn a_workflow_runs_in_the_background_and_reports_back() {
     let engine = fixture.engine(&provider);
     common::setup_chat(&engine, "chat-1").await;
     let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
-    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "Audit the repo").await;
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "Audit the repo").await;
 
     // Parent (launch + reply), three children, then the report Turn.
     common::wait_for_requests(&provider, 6).await;
@@ -117,6 +117,12 @@ async fn a_workflow_runs_in_the_background_and_reports_back() {
     common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
 
     let requests = provider.requests();
+    // Both launcher rounds had Workflow; the background report Turn must NOT.
+    assert!(has_workflow_tool(&requests[0]));
+    assert!(has_workflow_tool(&requests[1]));
+    let report_request = requests.last().unwrap();
+    asserts_no_workflow(report_request);
+    assert!(has_agent_tool(report_request));
     // The launch returned at once: the parent's second round saw a
     // "started" result, not the workflow's value.
     let launched = requests[1]
@@ -185,10 +191,11 @@ async fn a_failed_run_reports_its_error_and_a_resume_reuses_finished_agents() {
     let script = "const a = await agent('Audit a', { step: 's' }); \
                   const b = await agent('Audit b', { step: 's' }); \
                   if (b === null) throw new Error('audit b failed'); return [a, b];";
+    let parent_gate = std::sync::Arc::new(tokio::sync::Notify::new());
     let provider = ScriptedProvider::new(vec![
         launch("wf-1", "pair", single(), script, Value::Null),
-        ScriptedReply::text("Waiting."),
-        ScriptedReply::text("It failed; I'll resume."),
+        ScriptedReply::gated(parent_gate.clone(), "Waiting."),
+        ScriptedReply::text("report response placeholder"),
     ])
     .with_chat_script("Audit a", vec![ScriptedReply::text("A ok")])
     .with_chat_script(
@@ -200,7 +207,19 @@ async fn a_failed_run_reports_its_error_and_a_resume_reuses_finished_agents() {
     );
     let engine = fixture.engine(&provider);
     common::setup_chat(&engine, "chat-1").await;
-    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "Audit both").await;
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "Audit both").await;
+    // Hold the parent Turn open while the runtime-generated id is inserted
+    // into the report Turn's scripted assistant response.
+    common::wait_for_requests(&provider, 2).await;
+    let dirs = workflow_dirs(&fixture);
+    let run_id = dirs[0].file_name().unwrap().to_string_lossy().to_string();
+    provider.replace_text(
+        "report response placeholder",
+        &format!(
+            "Workflow \"pair\" failed because Audit b failed. To resume, send:\n/workflow Resume run {run_id}"
+        ),
+    );
+    parent_gate.notify_one();
     common::wait_for_requests(&provider, 5).await;
     wait_for(&engine, |s| {
         parts(s)
@@ -209,21 +228,59 @@ async fn a_failed_run_reports_its_error_and_a_resume_reuses_finished_agents() {
     })
     .await;
     let requests = provider.requests();
-    let report = last_user_text(requests.last().unwrap());
+    let failure_report_request = requests.last().unwrap();
+    asserts_no_workflow(failure_report_request);
+    assert!(has_agent_tool(failure_report_request));
+    let report = last_user_text(failure_report_request);
     assert!(report.contains("failed: "), "{report}");
     assert!(report.contains("audit b failed"), "{report}");
-    let dirs = workflow_dirs(&fixture);
-    let run_id = dirs[0].file_name().unwrap().to_string_lossy().to_string();
     assert!(
-        report.contains(&format!("resume: \"{run_id}\"")),
+        report.contains(
+            "The Workflow tool is intentionally unavailable in this report Turn. Do not call it."
+        ),
         "{report}"
     );
-    wait_for(&engine, |s| {
+    assert!(
+        report.contains(&format!("/workflow Resume run {run_id}")),
+        "{report}"
+    );
+    assert!(
+        report.contains("Do not claim that the run was retried or resumed."),
+        "{report}"
+    );
+    assert!(
+        report.contains(&format!("\"name\":\"pair\",\"resume\":\"{run_id}\"")),
+        "{report}"
+    );
+    let settled = wait_for(&engine, |s| {
         s["reset"].as_array().unwrap().last().unwrap()["status"] == "complete"
     })
     .await;
+    assert!(
+        !settled.to_string().contains("unknown tool"),
+        "failure report must not produce an unknown-tool error: {settled}"
+    );
 
-    // Relaunch the saved plan and script: "Audit a" answers from the journal.
+    let assistant_text = settled["reset"]
+        .as_array()
+        .and_then(|entries| entries.last())
+        .and_then(|entry| entry["parts"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|part| part["kind"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        assistant_text.contains("Audit b failed"),
+        "the final assistant response must explain the failure: {assistant_text}"
+    );
+    assert!(
+        assistant_text.contains(&format!("/workflow Resume run {run_id}")),
+        "the final assistant response must contain the real recovery command: {assistant_text}"
+    );
+
+    // Relaunch the saved plan and script via a new explicit `/workflow`: "Audit a" answers from the journal.
     provider.push(ScriptedReply::tool_call(
         "wf-2",
         "Workflow",
@@ -232,7 +289,13 @@ async fn a_failed_run_reports_its_error_and_a_resume_reuses_finished_agents() {
     provider.push(ScriptedReply::text("Resumed."));
     provider.push(ScriptedReply::text("Both audits are in."));
     let before = provider.requests().len();
-    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "Resume it").await;
+    common::run_workflow_prompt(
+        &engine,
+        "chat-1",
+        &fixture.cwd(),
+        &format!("Resume run {run_id}"),
+    )
+    .await;
     common::wait_for_requests(&provider, before + 4).await;
     let snapshot = wait_for(&engine, |s| {
         part(s, "wf-2").is_some_and(|p| p["subagentStatus"] == "done")
@@ -244,6 +307,8 @@ async fn a_failed_run_reports_its_error_and_a_resume_reuses_finished_agents() {
     })
     .await;
     let requests = provider.requests();
+    assert!(has_workflow_tool(&requests[before]));
+    assert!(has_workflow_tool(&requests[before + 1]));
     let audits_of_a = requests
         .iter()
         .filter(|r| last_user_text(r) == "Audit a")
@@ -253,7 +318,10 @@ async fn a_failed_run_reports_its_error_and_a_resume_reuses_finished_agents() {
     assert_eq!(replayed["subagentStatus"], "done");
     assert!(replayed["subagentRef"].as_str().is_some());
     wait_for_requests_exact(&provider, before + 4).await;
-    let report = last_user_text(provider.requests().last().unwrap());
+    let final_requests = provider.requests();
+    let final_report_request = final_requests.last().unwrap();
+    asserts_no_workflow(final_report_request);
+    let report = last_user_text(final_report_request);
     assert!(report.contains("[\n  \"A ok\",\n  \"B ok\"\n]"), "{report}");
 }
 
@@ -281,7 +349,7 @@ async fn stopping_a_run_cancels_its_agents_without_a_report() {
     let engine = fixture.engine(&provider);
     common::setup_chat(&engine, "chat-1").await;
     let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
-    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "Go slow").await;
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "Go slow").await;
     common::wait_for_requests(&provider, 3).await;
     common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
 
@@ -356,7 +424,7 @@ async fn a_live_run_rides_the_background_process_list_until_it_settles() {
     .with_chat_script("Take forever", vec![ScriptedReply::Silent]);
     let engine = fixture.engine(&provider);
     common::setup_chat(&engine, "chat-1").await;
-    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "Go slow").await;
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "Go slow").await;
     common::wait_for_requests(&provider, 3).await;
 
     // The live run is a workflow row on the chat (issue #77): its handle is
@@ -426,7 +494,7 @@ async fn deleting_the_chat_leaves_no_run_directory_behind() {
     let engine = fixture.engine(&provider);
     common::setup_chat(&engine, "chat-1").await;
     let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
-    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "Go slow").await;
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "Go slow").await;
     common::wait_for_requests(&provider, 3).await;
     common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
     assert_eq!(workflow_dirs(&fixture).len(), 1);
@@ -480,7 +548,7 @@ async fn a_restart_settles_a_live_run_as_failed() {
     .with_chat_script("Take forever", vec![ScriptedReply::Silent]);
     let engine = fixture.engine(&provider);
     common::setup_chat(&engine, "chat-1").await;
-    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "Go slow").await;
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "Go slow").await;
     common::wait_for_requests(&provider, 3).await;
     wait_for(&engine, |s| {
         part(s, "wf-1#item-0").is_some_and(|p| p["subagentStatus"] == "running")
@@ -508,7 +576,7 @@ async fn a_script_that_does_not_parse_fails_the_call() {
     let engine = fixture.engine(&provider);
     common::setup_chat(&engine, "chat-1").await;
     let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
-    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "Run it").await;
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "Run it").await;
     common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
     let requests = provider.requests();
     let result = requests[1]
@@ -534,7 +602,7 @@ async fn refused_launch(arguments: Value) -> String {
     let engine = fixture.engine(&provider);
     common::setup_chat(&engine, "chat-1").await;
     let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
-    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "Run it").await;
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "Run it").await;
     common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
     let requests = provider.requests();
     let result = requests[1]
@@ -580,7 +648,7 @@ async fn a_script_that_leaves_its_plan_fails_the_run() {
     .with_chat_script("Audit a", vec![ScriptedReply::text("A ok")]);
     let engine = fixture.engine(&provider);
     common::setup_chat(&engine, "chat-1").await;
-    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "Run it").await;
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "Run it").await;
     common::wait_for_requests(&provider, 4).await;
     let snapshot = wait_for(&engine, |s| {
         parts(s)
@@ -618,7 +686,7 @@ async fn a_rewind_stops_the_runs_its_cut_turns_launched() {
     let engine = fixture.engine(&provider);
     common::setup_chat(&engine, "chat-1").await;
     let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
-    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "Go slow").await;
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "Go slow").await;
     common::wait_for_requests(&provider, 3).await;
     common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
 
@@ -693,7 +761,7 @@ async fn a_rewind_after_compaction_keeps_a_retained_turns_workflow() {
     let engine = fixture.engine(&provider);
     common::setup_chat(&engine, "chat-1").await;
     let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
-    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "Launch and wait").await;
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "Launch and wait").await;
     common::wait_for_requests(&provider, 3).await;
     common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
 
@@ -740,4 +808,407 @@ async fn a_rewind_after_compaction_keeps_a_retained_turns_workflow() {
         "the kept Turn keeps its run"
     );
     assert!(!snapshot.to_string().contains("Later work"));
+}
+
+fn has_workflow_tool(request: &common::RecordedRequest) -> bool {
+    request.tool_names.iter().any(|name| name == "Workflow")
+}
+
+fn has_agent_tool(request: &common::RecordedRequest) -> bool {
+    request.tool_names.iter().any(|name| name == "Agent")
+}
+
+fn asserts_no_workflow(request: &common::RecordedRequest) {
+    assert!(
+        !has_workflow_tool(request),
+        "Workflow tool must not mount: {:?}",
+        request.tool_names
+    );
+    assert!(
+        !request
+            .tool_descriptions
+            .iter()
+            .any(|desc| desc.contains("QuickJS") || desc.contains("agent()")),
+        "Workflow schema/description must not be sent: {:?}",
+        request.tool_descriptions
+    );
+    let system = request
+        .system_prompt
+        .as_deref()
+        .expect("system prompt present");
+    assert!(
+        !system.contains("`Workflow`"),
+        "available_tools must not list Workflow: {system}"
+    );
+}
+
+#[tokio::test]
+async fn ordinary_turns_omit_workflow_while_explicit_slash_mounts_it_for_that_turn_only() {
+    let fixture = Fixture::new();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedReply::text("plain 1"),
+        ScriptedReply::text("plain 2"),
+        ScriptedReply::text("explicit 1"),
+        ScriptedReply::text("plain 3"),
+        ScriptedReply::text("explicit 2"),
+    ]);
+    let engine = fixture.engine(&provider);
+    common::setup_chat(&engine, "chat-1").await;
+    let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
+
+    // 1. Ordinary prompt asking in prose for Workflow -> no Workflow, Agent remains.
+    common::run_prompt(
+        &engine,
+        "chat-1",
+        &fixture.cwd(),
+        "请使用 Workflow 工具完成",
+    )
+    .await;
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+
+    // 2. Ordinary prompt quoting the exact header line without workflowRequested: true -> still no Workflow.
+    common::run_prompt(
+        &engine,
+        "chat-1",
+        &fixture.cwd(),
+        &format!(
+            "explain this line:\n\n{}",
+            holt_proto::WORKFLOW_BLOCK_HEADER
+        ),
+    )
+    .await;
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+
+    // 3. Explicit `/workflow` -> Workflow mounts with full schema and prompt entry.
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "audit one").await;
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+
+    // 4. Following ordinary message -> does not inherit from history.
+    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "follow up normally").await;
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+
+    // 5. Explicit `/workflow` again -> Workflow mounts again.
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "audit two").await;
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 5);
+
+    for idx in [0, 1, 3] {
+        asserts_no_workflow(&requests[idx]);
+        assert!(
+            has_agent_tool(&requests[idx]),
+            "request {idx} must retain Agent"
+        );
+        assert!(
+            requests[idx]
+                .system_prompt
+                .as_deref()
+                .is_some_and(|s| s.contains("`Agent`"))
+        );
+    }
+
+    for idx in [2, 4] {
+        assert!(
+            has_workflow_tool(&requests[idx]),
+            "request {idx} missing Workflow"
+        );
+        assert!(
+            has_agent_tool(&requests[idx]),
+            "request {idx} missing Agent"
+        );
+        let wf_index = requests[idx]
+            .tool_names
+            .iter()
+            .position(|name| name == "Workflow")
+            .unwrap();
+        let params = &requests[idx].tool_parameters[wf_index];
+        assert!(params["properties"].get("plan").is_some(), "{params}");
+        assert!(params["properties"].get("script").is_some(), "{params}");
+        assert!(params["properties"].get("resume").is_some(), "{params}");
+        assert!(
+            requests[idx]
+                .system_prompt
+                .as_deref()
+                .is_some_and(|s| s.contains("`Workflow`") && s.contains("`Agent`"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn mixed_queue_of_workflow_and_ordinary_requests_isolates_tool_sets() {
+    let fixture = Fixture::new();
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let provider = ScriptedProvider::new(vec![
+        ScriptedReply::gated(gate.clone(), "hold done"),
+        ScriptedReply::text("wf 1 done"),
+        ScriptedReply::text("plain 2 done"),
+        ScriptedReply::text("wf 3 done"),
+    ]);
+    let engine = fixture.engine(&provider);
+    common::setup_chat(&engine, "chat-1").await;
+    let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
+
+    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "hold").await;
+    common::wait_for_requests(&provider, 1).await;
+
+    // Queue workflow, ordinary, workflow behind the held Turn.
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "task 1").await;
+    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "task 2 use workflow").await;
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "task 3").await;
+
+    gate.notify_one();
+    common::wait_for_requests(&provider, 4).await;
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+
+    let requests = provider.requests();
+    asserts_no_workflow(&requests[0]);
+    assert!(has_workflow_tool(&requests[1]));
+    asserts_no_workflow(&requests[2]);
+    assert!(has_workflow_tool(&requests[3]));
+}
+
+#[tokio::test]
+async fn plan_provider_and_subagents_never_mount_workflow_even_with_marker_or_flag() {
+    let fixture = Fixture::new();
+    let provider = ScriptedProvider::new(vec![
+        // 1. Subagent test in normal main chat with /workflow: parent launches child via Agent.
+        ScriptedReply::tool_call(
+            "agent-1",
+            "Agent",
+            json!({
+                "subagent_type": "worker",
+                "description": "Inspect child tools",
+                "prompt": format!("Check child\n\n{}", holt_proto::WORKFLOW_BLOCK_HEADER),
+            }),
+        ),
+        ScriptedReply::text("child reply"),
+        ScriptedReply::text("parent reply"),
+        // 2. Plan mode turn with workflow_requested: true.
+        ScriptedReply::text("plan reply"),
+        // 3. Provider mode turn with workflow_requested: true.
+        ScriptedReply::text("provider reply"),
+    ]);
+    let engine = fixture.engine(&provider);
+    common::setup_chat(&engine, "chat-1").await;
+    let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
+
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "delegate child").await;
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+
+    engine
+        .handle(methods::ENTER_PLAN_MODE, json!({"chatId": "chat-1"}))
+        .await
+        .unwrap();
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "plan with workflow").await;
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+
+    engine
+        .handle(methods::ENTER_PROVIDER_MODE, json!({"chatId": "chat-1"}))
+        .await
+        .unwrap();
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "provider with workflow").await;
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 5);
+    // Parent round 0 + round 2 had Workflow; child (1), plan (3), provider (4) must NOT.
+    assert!(has_workflow_tool(&requests[0]));
+    asserts_no_workflow(&requests[1]);
+    assert!(!has_agent_tool(&requests[1]));
+    assert!(has_workflow_tool(&requests[2]));
+    asserts_no_workflow(&requests[3]);
+    assert!(!has_agent_tool(&requests[3]));
+    asserts_no_workflow(&requests[4]);
+    assert!(!has_agent_tool(&requests[4]));
+}
+
+#[tokio::test]
+async fn automatic_provider_retry_preserves_workflow_gating_on_every_attempt() {
+    use holt_core::ai::types::{
+        AssistantMessage, AssistantMessageEvent, DoneReason, ErrorReason, Model, StopReason,
+        TextContent,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let fixture = Fixture::new();
+    let seen_tools: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let attempt_in_turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let tools_log = Arc::clone(&seen_tools);
+    let prompts_log = Arc::clone(&seen_prompts);
+    let attempts = Arc::clone(&attempt_in_turn);
+    let stream_fn: holt_core::agent::types::StreamFn =
+        Arc::new(move |model: &Model, context, _options| {
+            tools_log.lock().unwrap().push(
+                context
+                    .tools
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect(),
+            );
+            prompts_log
+                .lock()
+                .unwrap()
+                .push(context.system_prompt.clone().unwrap_or_default());
+
+            let stream =
+                holt_core::ai::utils::event_stream::create_assistant_message_event_stream();
+            let mut message = AssistantMessage {
+                api: model.api.clone(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                usage: common::fixed_usage(),
+                timestamp: 1,
+                ..Default::default()
+            };
+            // Attempts 0 and 2 (first attempt of Turn 1 and Turn 2) emit Start + retryable Error.
+            let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n.is_multiple_of(2) {
+                stream.push(AssistantMessageEvent::Start {
+                    partial: message.clone(),
+                });
+                message.stop_reason = StopReason::Error;
+                message.error_message = Some("overloaded_error".into());
+                stream.push(AssistantMessageEvent::Error {
+                    reason: ErrorReason::Error,
+                    error: message,
+                });
+            } else {
+                message.content = vec![holt_core::ai::types::AssistantContent::Text(TextContent {
+                    text: format!("ok attempt {n}"),
+                    ..Default::default()
+                })];
+                message.stop_reason = StopReason::Stop;
+                stream.push(AssistantMessageEvent::Done {
+                    reason: DoneReason::Stop,
+                    message,
+                });
+            }
+            Ok(stream)
+        });
+
+    let engine = holt_engine::LocalEngine::assemble(&holt_engine::EngineConfig {
+        data_dir: fixture.data_dir.path().to_path_buf(),
+        personal_skills_dir: Some(fixture.personal_dir.path().to_path_buf()),
+        stream_fn: Some(stream_fn),
+        search_backend_resolver: None,
+        clock: None,
+        exec_shell: None,
+    })
+    .unwrap();
+    common::setup_chat(&engine, "chat-1").await;
+    let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
+    let RpcReply::Stream(mut notices) = engine
+        .handle(methods::WATCH_TURN_RETRY, json!({}))
+        .await
+        .unwrap()
+    else {
+        panic!("WatchTurnRetry stream");
+    };
+
+    // 1. Authorized `/workflow` Turn retries once: both attempts keep Workflow.
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "retry workflow").await;
+    let notice = common::next_frame(&mut notices).await;
+    engine
+        .handle(
+            methods::RETRY_TURN_NOW,
+            json!({ "chatId": "chat-1", "retryId": notice["retryId"] }),
+        )
+        .await
+        .unwrap();
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+
+    // 2. Ordinary Turn retries once: neither attempt mounts Workflow.
+    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "retry ordinary").await;
+    let notice = common::next_frame(&mut notices).await;
+    engine
+        .handle(
+            methods::RETRY_TURN_NOW,
+            json!({ "chatId": "chat-1", "retryId": notice["retryId"] }),
+        )
+        .await
+        .unwrap();
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+
+    let _ = &mut notices;
+    let tools = seen_tools.lock().unwrap();
+    let prompts = seen_prompts.lock().unwrap();
+    assert_eq!(tools.len(), 4);
+    assert!(tools[0].iter().any(|t| t == "Workflow"));
+    assert!(tools[1].iter().any(|t| t == "Workflow"));
+    assert!(prompts[0].contains("`Workflow`"));
+    assert!(prompts[1].contains("`Workflow`"));
+
+    assert!(!tools[2].iter().any(|t| t == "Workflow"));
+    assert!(!tools[3].iter().any(|t| t == "Workflow"));
+    assert!(tools[2].iter().any(|t| t == "Agent"));
+    assert!(tools[3].iter().any(|t| t == "Agent"));
+    assert!(!prompts[2].contains("`Workflow`"));
+    assert!(!prompts[3].contains("`Workflow`"));
+}
+
+#[tokio::test]
+async fn ordinary_turns_and_empty_preview_do_not_disturb_a_live_workflow() {
+    let fixture = Fixture::new();
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let provider = ScriptedProvider::new(vec![
+        launch(
+            "wf-1",
+            "slow",
+            single(),
+            "return await agent('Hold child', { step: 's' });",
+            Value::Null,
+        ),
+        ScriptedReply::text("Launched."),
+        ScriptedReply::text("Ordinary reply."),
+        ScriptedReply::text("Report handled."),
+    ])
+    .with_chat_script(
+        "Hold child",
+        vec![ScriptedReply::gated(gate.clone(), "child finished")],
+    );
+    let engine = fixture.engine(&provider);
+    common::setup_chat(&engine, "chat-1").await;
+    let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
+
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "start slow").await;
+    common::wait_for_requests(&provider, 3).await;
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+    assert_eq!(background_rows(&engine).await.len(), 1);
+
+    // An ordinary Turn and an empty-queue preview run while the background workflow stays alive.
+    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "check status").await;
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+    let RpcReply::Value(preview) = engine
+        .handle(methods::PREVIEW_CHAT_CONTEXT, json!({"chatId": "chat-1"}))
+        .await
+        .unwrap()
+    else {
+        panic!("PreviewChatContext value");
+    };
+    let preview_tools: Vec<&str> = preview["entries"][1]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(!preview_tools.contains(&"Workflow"), "{preview_tools:?}");
+    assert_eq!(background_rows(&engine).await.len(), 1);
+
+    // Release the child; the workflow delivers its report cleanly (without Workflow tool).
+    gate.notify_one();
+    common::wait_for_requests(&provider, 5).await;
+    wait_for(&engine, |s| {
+        parts(s).iter().any(|p| p["kind"] == "workflowResult")
+            && s["reset"].as_array().unwrap().last().unwrap()["status"] == "complete"
+    })
+    .await;
+    let requests = provider.requests();
+    asserts_no_workflow(&requests[3]);
+    asserts_no_workflow(&requests[4]);
+    assert!(background_rows(&engine).await.is_empty());
 }

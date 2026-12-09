@@ -53,6 +53,7 @@ impl EngineService {
             auto_approve: false,
             attachments: Vec::new(),
             worktree: None,
+            workflow_requested: false,
         }
     }
 
@@ -832,6 +833,7 @@ impl EngineService {
             attribution,
             stream_fn: self.runtime.stream_fn.clone(),
             resume,
+            workflow_requested: request.workflow_requested,
         })
     }
 
@@ -900,6 +902,7 @@ impl EngineService {
                 auto_approve: false,
                 attachments: Vec::new(),
                 worktree: None,
+                workflow_requested: holt_proto::prompt_requests_workflow(&prompt),
             }
         };
 
@@ -1510,6 +1513,9 @@ impl EngineService {
             .unwrap_or_else(|e| e.into_inner())
             .next_request()
             .cloned();
+        let workflow_requested = next
+            .as_ref()
+            .is_some_and(|request| request.workflow_requested);
         let (stored_mode, plan_mode, provider_mode, config, cwd) = {
             let chats = self.runtime.chats.read().unwrap_or_else(|e| e.into_inner());
             let Some(row) = chats.iter().find(|row| row.id == chat_id) else {
@@ -1580,6 +1586,7 @@ impl EngineService {
             permission_mode: stored_mode,
             plan_mode,
             provider_mode,
+            workflow_requested,
             include_mcp: false,
             search_backend: self.search_backend(),
             providers: Some(self.providers.clone()),
@@ -1930,6 +1937,7 @@ mod rewind_tests {
             auto_approve: false,
             attachments: Vec::new(),
             worktree: None,
+            workflow_requested: false,
         };
         {
             let mut queue = chat.queue.lock().unwrap();

@@ -183,3 +183,57 @@ async fn a_turn_whose_prompt_was_compacted_away_still_resumes_once() {
         Some("toolresult")
     );
 }
+
+async fn assert_restart_recovery_workflow_gating(workflow_requested: bool) {
+    let fixture = Fixture::new();
+    let recovered = if workflow_requested {
+        "recovered workflow turn"
+    } else {
+        "recovered plain turn"
+    };
+    let provider =
+        ScriptedProvider::new(vec![ScriptedReply::Silent, ScriptedReply::text(recovered)]);
+    let engine = fixture.engine(&provider);
+    common::setup_chat(&engine, "chat-1").await;
+    if workflow_requested {
+        common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "long workflow").await;
+    } else {
+        common::run_prompt(
+            &engine,
+            "chat-1",
+            &fixture.cwd(),
+            "please use Workflow after restart",
+        )
+        .await;
+    }
+    common::wait_for_requests(&provider, 1).await;
+    drop(engine);
+
+    let engine = fixture.engine(&provider);
+    common::wait_for_transcript(&engine, "chat-1", recovered).await;
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(
+            request.tool_names.iter().any(|n| n == "Workflow"),
+            workflow_requested,
+            "unexpected tool set after restart: {:?}",
+            request.tool_names
+        );
+        assert!(request.tool_names.iter().any(|n| n == "Agent"));
+        assert_eq!(
+            request
+                .system_prompt
+                .as_deref()
+                .is_some_and(|s| s.contains("`Workflow`")),
+            workflow_requested,
+            "unexpected available-tools block after restart"
+        );
+    }
+}
+
+#[tokio::test]
+async fn restart_recovery_preserves_workflow_for_explicit_turn_and_denies_ordinary_turn() {
+    assert_restart_recovery_workflow_gating(true).await;
+    assert_restart_recovery_workflow_gating(false).await;
+}

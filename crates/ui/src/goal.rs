@@ -29,6 +29,7 @@ pub(crate) fn run_request_for_chat(
         auto_approve: false,
         attachments: Vec::new(),
         worktree: None,
+        workflow_requested: false,
     })
 }
 
