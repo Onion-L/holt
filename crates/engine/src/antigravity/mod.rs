@@ -3,6 +3,7 @@
 //! native sessions, and the external Turn executor. The generic ACP wire
 //! lives in `holt-acp`; everything Antigravity-shaped lives here.
 
+pub mod auth;
 pub mod profile;
 pub mod release;
 pub mod runtime;

@@ -128,7 +128,7 @@ pub struct AcpConnection {
     cx: ConnectionTo<Agent>,
     child: Child,
     driver: Option<JoinHandle<agent_client_protocol::Result<()>>>,
-    shutdown: Option<oneshot::Sender<()>>,
+    shutdown: Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
     events: mpsc::UnboundedReceiver<AcpEvent>,
     identity: Option<AgentIdentity>,
 }
@@ -293,7 +293,7 @@ impl AcpConnection {
             cx,
             child,
             driver: Some(driver),
-            shutdown: Some(shutdown_tx),
+            shutdown: Arc::new(std::sync::Mutex::new(Some(shutdown_tx))),
             events: event_rx,
             identity: None,
         })
@@ -351,10 +351,20 @@ impl AcpConnection {
     /// Graceful shutdown: signal the dispatch loop, wait briefly for the
     /// driver, then kill and reap the child. Idempotent-ish: a second
     /// call just reaps.
-    pub async fn shutdown(&mut self) {
-        if let Some(tx) = self.shutdown.take() {
+    /// Signals the dispatch loop to finish without taking `&mut` — the
+    /// auth manager's cancel path races a live `authenticate` on this
+    /// connection. The driver then ends and pending requests resolve as
+    /// closed; combine with [`Self::shutdown`] to also reap the child.
+    pub fn request_close(&self) {
+        if let Ok(mut slot) = self.shutdown.lock()
+            && let Some(tx) = slot.take()
+        {
             let _ = tx.send(());
         }
+    }
+
+    pub async fn shutdown(&mut self) {
+        self.request_close();
         if let Some(driver) = self.driver.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), driver).await;
         }
@@ -365,9 +375,7 @@ impl AcpConnection {
     /// Kills the child without waiting for the dispatch loop (crash-path
     /// cleanup). The driver observes EOF and ends on its own.
     pub async fn terminate(&mut self) {
-        if let Some(tx) = self.shutdown.take() {
-            let _ = tx.send(());
-        }
+        self.request_close();
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
         if let Some(driver) = self.driver.take() {
@@ -378,9 +386,7 @@ impl AcpConnection {
 
 impl Drop for AcpConnection {
     fn drop(&mut self) {
-        if let Some(tx) = self.shutdown.take() {
-            let _ = tx.send(());
-        }
+        self.request_close();
         if let Some(driver) = self.driver.take() {
             driver.abort();
         }

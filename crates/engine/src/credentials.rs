@@ -102,6 +102,21 @@ impl HoltCredentialStore {
         self.entries.lock().await.get(provider_id).cloned()
     }
 
+    /// Removes a stored key (agent-instance sign-out). Missing is
+    /// success; a failed persist restores the entry.
+    pub async fn remove_key(&self, provider_id: &str) -> Result<(), AuthStorageError> {
+        let mut entries = self.entries.lock().await;
+        let previous = entries.remove(provider_id);
+        if previous.is_none() {
+            return Ok(());
+        }
+        if let Err(error) = self.persist(&entries) {
+            entries.insert(provider_id.to_string(), previous.expect("checked above"));
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub async fn configured_ids(&self) -> Vec<String> {
         self.entries.lock().await.keys().cloned().collect()
     }

@@ -415,6 +415,17 @@ pub async fn store_api_key(
         .map_err(|e| err(e.to_string()))
 }
 
+/// Clears an instance's stored API key (sign-out / instance removal).
+pub async fn clear_api_key(
+    credentials: &crate::credentials::HoltCredentialStore,
+    instance_id: &str,
+) -> Result<(), EngineError> {
+    credentials
+        .remove_key(&secret_key(instance_id))
+        .await
+        .map_err(|e| err(e.to_string()))
+}
+
 pub async fn reveal_api_key(
     credentials: &crate::credentials::HoltCredentialStore,
     instance_id: &str,

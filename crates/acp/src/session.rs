@@ -170,6 +170,18 @@ impl AcpConnection {
             .map_err(crate::AcpError::from)
     }
 
+    /// `logout`: ends the runtime's authenticated session for this
+    /// profile. The engine stops the instance's sessions first, then
+    /// wipes its own credential record (task 09).
+    pub async fn logout(&self) -> crate::AcpResult<()> {
+        self.cx()
+            .send_request(crate::schema::LogoutRequest::new())
+            .block_task()
+            .await
+            .map_err(crate::AcpError::from)?;
+        Ok(())
+    }
+
     /// `authenticate` with a runtime-declared method id (task 09).
     pub async fn authenticate(&self, method_id: &str) -> crate::AcpResult<()> {
         self.cx()

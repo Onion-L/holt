@@ -254,6 +254,20 @@ pub struct RuntimeLease {
 }
 
 impl RuntimeLease {
+    #[cfg(test)]
+    pub(crate) fn for_test(path: PathBuf) -> Self {
+        Self {
+            path,
+            version: "1.5.27".into(),
+            digest: String::new(),
+            source: RuntimeSource::Override,
+            _guard: Arc::new(LeaseGuard {
+                counts: Arc::new(Mutex::new(BTreeMap::new())),
+                digest: String::new(),
+            }),
+        }
+    }
+
     /// The environment every `agy` child must carry, layered over the
     /// instance's scrubbed profile env: auto-update stays off unless the
     /// user explicitly updates (task 07 strips it for that one run).
