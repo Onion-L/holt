@@ -25,6 +25,7 @@ pub use holt_proto::{EngineInfo, WorkspaceScope};
 use tokio::sync::watch;
 
 mod agent;
+pub mod agent_sessions;
 pub mod agents;
 mod background;
 mod checkpoints;
