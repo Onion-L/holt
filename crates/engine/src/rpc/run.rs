@@ -466,7 +466,7 @@ impl EngineService {
             })?;
         let (model, api_key) = match &resolved {
             crate::execution::ResolvedExecution::Holt { model, api_key } => {
-                (model.clone(), api_key.clone())
+                ((**model).clone(), api_key.clone())
             }
             crate::execution::ResolvedExecution::Antigravity(antigravity) => {
                 return Err(RpcError::Failed(format!(

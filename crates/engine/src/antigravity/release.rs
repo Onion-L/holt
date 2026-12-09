@@ -14,7 +14,6 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use futures::TryStreamExt as _;
 use sha2::{Digest as _, Sha512};
 use tokio_util::sync::CancellationToken;
 
@@ -474,9 +473,9 @@ fn install_from_bytes(
         }
         std::fs::rename(&temp, &path)
     })();
-    if write.is_err() {
+    if let Err(error) = write {
         let _ = std::fs::remove_file(&temp);
-        return Err(io_err(write.unwrap_err()));
+        return Err(io_err(error));
     }
     Ok(ActiveRelease {
         path,
@@ -545,9 +544,9 @@ fn activate(target_dir: &Path, release: &ActiveRelease) -> ReleaseResult<()> {
         drop(file);
         std::fs::rename(&temp, target_dir.join("active.json"))
     })();
-    if write.is_err() {
+    if let Err(error) = write {
         let _ = std::fs::remove_file(&temp);
-        return Err(io_err(write.unwrap_err()));
+        return Err(io_err(error));
     }
     Ok(())
 }
@@ -605,7 +604,7 @@ pub fn free_space_bytes(path: &Path) -> Option<u64> {
             return None;
         }
         let stat = unsafe { stat.assume_init() };
-        Some((stat.f_bavail as u64).checked_mul(stat.f_frsize as u64)?)
+        (stat.f_bavail as u64).checked_mul(stat.f_frsize)
     }
     #[cfg(windows)]
     {

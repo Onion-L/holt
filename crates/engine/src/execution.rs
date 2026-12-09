@@ -53,8 +53,9 @@ pub struct ResolvedAntigravity {
 #[allow(dead_code)] // the Antigravity variant is constructed once tasks 04–12 land
 pub enum ResolvedExecution {
     Holt {
-        /// The core model handle the Holt loop runs.
-        model: CoreModel,
+        /// The core model handle the Holt loop runs (boxed: the handle
+        /// dwarfs the external variant, and runs clone resolutions).
+        model: Box<CoreModel>,
         /// The provider key paired with the model (one version of the
         /// pair, so a save in flight is never admitted half-applied).
         api_key: String,
@@ -62,6 +63,7 @@ pub enum ResolvedExecution {
     Antigravity(ResolvedAntigravity),
 }
 
+#[allow(dead_code)] // consumed by the external executor (task 12) and handoff (task 15)
 impl ResolvedExecution {
     pub fn is_holt(&self) -> bool {
         matches!(self, ResolvedExecution::Holt { .. })
@@ -111,7 +113,10 @@ pub async fn resolve(
                 AdmissionError::Unavailable(format!("provider {provider} is not configured"))
             })?;
             let model = model.map_err(AdmissionError::BadParams)?;
-            Ok(ResolvedExecution::Holt { model, api_key })
+            Ok(ResolvedExecution::Holt {
+                model: Box::new(model),
+                api_key,
+            })
         }
         AgentRef::Antigravity { instance_id } => resolve_antigravity(instance_id, target),
     }

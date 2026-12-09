@@ -1348,7 +1348,7 @@ impl EngineService {
                 Err(error) => return (false, Some(error.to_string())),
             };
         let (model, api_key) = match resolved {
-            crate::execution::ResolvedExecution::Holt { model, api_key } => (model, api_key),
+            crate::execution::ResolvedExecution::Holt { model, api_key } => (*model, api_key),
             crate::execution::ResolvedExecution::Antigravity(_) => {
                 return (
                     false,

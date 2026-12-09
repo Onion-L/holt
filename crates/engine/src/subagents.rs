@@ -871,7 +871,7 @@ pub(crate) async fn run_child(d: &Delegation, task: ChildTask) -> Result<ChildOu
                 model: d.model.clone(),
                 api_key: d.api_key.clone(),
                 resolved: crate::execution::ResolvedExecution::Holt {
-                    model: d.model.clone(),
+                    model: Box::new(d.model.clone()),
                     api_key: d.api_key.clone(),
                 },
                 timestamp: chrono::Utc::now().timestamp_millis(),

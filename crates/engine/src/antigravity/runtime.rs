@@ -409,13 +409,7 @@ impl RuntimeManager {
         let mut options = holt_acp::ConnectOptions::new(lease.path.clone(), cwd.to_path_buf())
             .env(env)
             .startup_timeout(Duration::from_secs(20));
-        options.args = vec![
-            "acp".into(),
-            "--gemini-dir".into(),
-            profile_dir.display().to_string(),
-            "--app-data-dir".into(),
-            "antigravity-acp".into(),
-        ];
+        options.args = super::profile::acp_args(profile_dir);
         let mut connection = holt_acp::AcpConnection::connect(
             options,
             Arc::new(holt_acp::permissions::DenyAllHandler),
