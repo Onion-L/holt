@@ -255,14 +255,6 @@ fn sidebar_key_order_changed(old: &[(String, f32)], new: &[(String, f32)]) -> bo
 pub(super) const CHAT_ROW_CLUSTER_HEIGHT: f32 = 18.0;
 pub(super) const CHAT_ROW_ACTION_GAP: f32 = 4.0;
 pub(super) const COMPACT_CHAT_TAIL_WIDTH: f32 = 22.0;
-/// Timeline and Attention timestamps (`Mon 15:20`, `Dec 2, 2026`, `5m ago`)
-/// are wider than Project relative times (`5m`) and also fit the three hover
-/// actions (`18 + 4 + 18 + 4 + 18 = 62px`).
-pub(super) const DETAILED_CHAT_TAIL_WIDTH: f32 = 68.0;
-/// Pinned detailed rows show the pin at rest beside the timestamp, so the
-/// outer tail keeps that width on hover to prevent the title from reflowing.
-pub(super) const DETAILED_CHAT_PINNED_TAIL_WIDTH: f32 =
-    DETAILED_CHAT_TAIL_WIDTH + CHAT_ROW_CLUSTER_HEIGHT + CHAT_ROW_ACTION_GAP;
 
 /// Exact project-row height: one centered single-line row — the 18px
 /// identity/action cluster bounds it, with 8px of air above and below. The
@@ -1106,220 +1098,160 @@ impl Shell {
         // dimmed the active row under the pointer (user report).
         let hover_bg = if active_like { selected_wash } else { hover };
         let rest_text = if active_like { text } else { text.opacity(0.8) };
-        // Right cluster: routine marker, PR badge, pin/archive quick actions,
-        // and the relative time — laid out in that order so the time stays
-        // the row's right edge. The buttons' opacity rides the ROW's hover
-        // fade (no occlude — an occluding button would un-hover the row
-        // underneath and flicker; the buttons' stop-propagation clicks are
-        // separation enough), and the jump chip takes the whole cluster
-        // while the hint overlay is up so all nine chips read together.
-        // Both states ride in the same fixed-height slot: the pin/archive
-        // buttons (18px) define the normal cluster, and the jump chip must
-        // not shrink the row when it replaces them — a 1px reflow on every
-        // modifier hold read as the list jittering (user report).
-        // Whether this row is the one under the pointer — the tail swaps
-        // the relative time for its "..." menu while the row is hovered.
+        // Right cluster: routine marker, PR badge, pinned pin, and the
+        // relative time — laid out in that order so the time stays the row's
+        // right edge. The buttons' opacity rides the ROW's hover fade (no
+        // occlude — an occluding button would un-hover the row underneath and
+        // flicker; the buttons' stop-propagation clicks are separation
+        // enough), and the jump chip takes the whole cluster while the hint
+        // overlay is up so all nine chips read together. The chip rides in the
+        // cluster's fixed-height slot so holding the modifier never reflows
+        // the rows (user report: the list jittering on every modifier hold).
+        // Whether this row is the one under the pointer — the row swaps the
+        // relative time for its quick actions while hovered; those actions are
+        // returned separately and floated over the title's tail.
         let hovered = self.session_row_hover.chat_id.as_deref() == Some(id.as_str());
-        let right: AnyElement = if let Some(label) = jump_label {
-            // Cut to the sidebar PR badge's exact cloth (`pull_request_badge`,
-            // Sidebar surface): pinned 16px, px 4, rounded 4, borderless
-            // 0.08-fill with 0.85 text of one tone — neutral here — and the
-            // label in the badge's mono at 10 MEDIUM. Any other geometry
-            // reads as a second badge system on the row.
-            let tone = theme.text_muted;
-            div()
-                .h(px(CHAT_ROW_CLUSTER_HEIGHT))
-                .flex_none()
-                .flex()
-                .items_center()
-                .child(
+        let (right, hover_actions): (AnyElement, Option<AnyElement>) =
+            if let Some(label) = jump_label {
+                // Cut to the sidebar PR badge's exact cloth (`pull_request_badge`,
+                // Sidebar surface): pinned 16px, px 4, rounded 4, borderless
+                // 0.08-fill with 0.85 text of one tone — neutral here — and the
+                // label in the badge's mono at 10 MEDIUM. Any other geometry
+                // reads as a second badge system on the row.
+                let tone = theme.text_muted;
+                (
                     div()
-                        .h(px(16.0))
+                        .h(px(CHAT_ROW_CLUSTER_HEIGHT))
                         .flex_none()
                         .flex()
-                        .flex_row()
                         .items_center()
-                        .px(px(4.0))
-                        .rounded(px(4.0))
-                        .bg(tone.opacity(0.08))
-                        .text_size(crate::typography::ui_rems(10.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(tone.opacity(0.85))
-                        .font_family(theme.font_mono.clone())
-                        .child(label),
-                )
-                .into_any_element()
-        } else {
-            let hover_opacity = motion::hover_t(&fade_key);
-            // Pin: pinned rows wear it permanently (glossary "Pinned (a
-            // chat)"); unpinned rows reveal it on hover. Click toggles —
-            // the same op the context menu's pin row drives.
-            let pin_button = {
-                let pin_id = id.clone();
-                let pin_click = id.clone();
-                div()
-                    .id(SharedString::from(format!("chat-pin-{id}")))
-                    .debug_selector(move || format!("chat-pin-{pin_id}"))
-                    .size(px(CHAT_ROW_CLUSTER_HEIGHT))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .opacity(if pinned { 1.0 } else { hover_opacity })
-                    .hover(|s| s.bg(crate::theme::wash(0.12)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.set_chat_pinned(pin_click.clone(), !pinned, cx);
-                    }))
-                    .tooltip({
-                        let label: SharedString = if pinned {
-                            t!("sidebar_spaces.chat_menu.unpin").into()
-                        } else {
-                            t!("sidebar_spaces.chat_menu.pin").into()
-                        };
-                        move |_, cx| {
-                            cx.new(|_| crate::popover::TextTooltip(label.clone()))
-                                .into()
-                        }
-                    })
-                    .child(
-                        icon(icons::PIN)
-                            .size(px(SIDEBAR_ACTIVE_HARNESS_ICON_SIZE))
-                            .flex_none()
-                            .text_color(if pinned { theme.text_muted } else { subline }),
-                    )
-                    .into_any_element()
-            };
-            // Archive: hover-only quick action; it opens the same confirm
-            // dialog as the context menu's Archive row.
-            let archive_button = {
-                let archive_id = id.clone();
-                let archive_click = id.clone();
-                div()
-                    .id(SharedString::from(format!("chat-archive-{id}")))
-                    .debug_selector(move || format!("chat-archive-{archive_id}"))
-                    .size(px(CHAT_ROW_CLUSTER_HEIGHT))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .opacity(hover_opacity)
-                    .hover(|s| s.bg(crate::theme::wash(0.12)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.request_archive_chat(archive_click.clone(), cx);
-                    }))
-                    .tooltip({
-                        let label: SharedString = t!("sidebar_spaces.chat_menu.archive").into();
-                        move |_, cx| {
-                            cx.new(|_| crate::popover::TextTooltip(label.clone()))
-                                .into()
-                        }
-                    })
-                    .child(
-                        icon(icons::ARCHIVE_MINIMALISTIC)
-                            .size(px(SIDEBAR_ACTIVE_HARNESS_ICON_SIZE))
-                            .flex_none()
-                            .text_color(subline),
-                    )
-                    .into_any_element()
-            };
-            let menu_button = hovered.then(|| {
-                let menu_open_id = id.clone();
-                let menu_selector = id.clone();
-                div()
-                    .id(SharedString::from(format!("chat-menu-{id}")))
-                    .debug_selector(move || format!("chat-menu-{menu_selector}"))
-                    .size(px(CHAT_ROW_CLUSTER_HEIGHT))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .opacity(if detailed { hover_opacity } else { 1.0 })
-                    .hover(|s| s.bg(crate::theme::wash(0.12)))
-                    .on_click(
-                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            let gpui::ClickEvent::Mouse(click) = event else {
-                                return;
-                            };
-                            this.open_chat_menu(
-                                menu_open_id.clone(),
-                                click.up.position,
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .child(
-                        icon(icons::MENU_DOTS)
-                            .size(px(14.0))
-                            .flex_none()
-                            .text_color(theme.text_muted),
-                    )
-                    .into_any_element()
-            });
-            let right_row = div()
-                .h(px(CHAT_ROW_CLUSTER_HEIGHT))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(CHAT_ROW_ACTION_GAP))
-                // A Routine's folded run row: the clock marks it, the count
-                // shows past the first run.
-                .when_some(routine_runs, |el, runs| {
-                    el.child(
-                        icon(icons::CLOCK_CIRCLE)
-                            .size(px(SIDEBAR_ACTIVE_HARNESS_ICON_SIZE))
-                            .flex_none()
-                            .text_color(subline),
-                    )
-                    .when(runs > 1, |el| {
-                        let count_id = id.clone();
-                        el.child(
+                        .child(
                             div()
-                                .id(SharedString::from(format!("chat-runs-{id}")))
-                                .debug_selector(move || format!("chat-runs-{count_id}"))
-                                .text_size(crate::typography::ui_rems(11.0))
-                                .text_color(subline)
-                                .child(SharedString::from(format!("\u{d7}{runs}"))),
+                                .h(px(16.0))
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .px(px(4.0))
+                                .rounded(px(4.0))
+                                .bg(tone.opacity(0.08))
+                                .text_size(crate::typography::ui_rems(10.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(tone.opacity(0.85))
+                                .font_family(theme.font_mono.clone())
+                                .child(label),
                         )
-                    })
-                })
-                .when_some(change_request, |el, summary| {
-                    el.child(crate::change_requests::pull_request_badge(
-                        format!("chat-pr-{id}").into(),
-                        summary,
-                        crate::change_requests::ChangeRequestBadgeSurface::Sidebar,
-                        theme,
-                    ))
-                });
-            if detailed {
-                // Detailed rows fit pin/archive/"..." inside the 68px timestamp
-                // slot on hover so the actions sit 4px apart instead of leaving
-                // a gap before "...". Unhovered pinned rows keep the pin to
-                // the left of the timestamp so the two never collide.
-                let (outside_pin, inside_pin) = if pinned && !hovered {
-                    (Some(pin_button), None)
-                } else {
-                    (None, Some(pin_button))
-                };
-                let menu_cell = if let Some(button) = menu_button {
-                    button
-                } else if hover_opacity > 0.0 {
+                        .into_any_element(),
+                    None,
+                )
+            } else {
+                let hover_opacity = motion::hover_t(&fade_key);
+                // Pin: pinned rows wear it permanently (glossary "Pinned (a
+                // chat)"); unpinned rows reveal it on hover. Click toggles —
+                // the same op the context menu's pin row drives.
+                let pin_button = {
+                    let pin_id = id.clone();
+                    let pin_click = id.clone();
                     div()
+                        .id(SharedString::from(format!("chat-pin-{id}")))
+                        .debug_selector(move || format!("chat-pin-{pin_id}"))
                         .size(px(CHAT_ROW_CLUSTER_HEIGHT))
                         .flex_none()
                         .flex()
                         .items_center()
                         .justify_center()
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .opacity(if pinned { 1.0 } else { hover_opacity })
+                        .hover(|s| s.bg(crate::theme::wash(0.12)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_chat_pinned(pin_click.clone(), !pinned, cx);
+                        }))
+                        .tooltip({
+                            let label: SharedString = if pinned {
+                                t!("sidebar_spaces.chat_menu.unpin").into()
+                            } else {
+                                t!("sidebar_spaces.chat_menu.pin").into()
+                            };
+                            move |_, cx| {
+                                cx.new(|_| crate::popover::TextTooltip(label.clone()))
+                                    .into()
+                            }
+                        })
+                        .child(
+                            icon(icons::PIN)
+                                .size(px(SIDEBAR_ACTIVE_HARNESS_ICON_SIZE))
+                                .flex_none()
+                                .text_color(if pinned { theme.text_muted } else { subline }),
+                        )
+                        .into_any_element()
+                };
+                // Archive: hover-only quick action; it opens the same confirm
+                // dialog as the context menu's Archive row.
+                let archive_button = {
+                    let archive_id = id.clone();
+                    let archive_click = id.clone();
+                    div()
+                        .id(SharedString::from(format!("chat-archive-{id}")))
+                        .debug_selector(move || format!("chat-archive-{archive_id}"))
+                        .size(px(CHAT_ROW_CLUSTER_HEIGHT))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .cursor_pointer()
                         .opacity(hover_opacity)
+                        .hover(|s| s.bg(crate::theme::wash(0.12)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.request_archive_chat(archive_click.clone(), cx);
+                        }))
+                        .tooltip({
+                            let label: SharedString = t!("sidebar_spaces.chat_menu.archive").into();
+                            move |_, cx| {
+                                cx.new(|_| crate::popover::TextTooltip(label.clone()))
+                                    .into()
+                            }
+                        })
+                        .child(
+                            icon(icons::ARCHIVE_MINIMALISTIC)
+                                .size(px(SIDEBAR_ACTIVE_HARNESS_ICON_SIZE))
+                                .flex_none()
+                                .text_color(subline),
+                        )
+                        .into_any_element()
+                };
+                let menu_button = hovered.then(|| {
+                    let menu_open_id = id.clone();
+                    let menu_selector = id.clone();
+                    div()
+                        .id(SharedString::from(format!("chat-menu-{id}")))
+                        .debug_selector(move || format!("chat-menu-{menu_selector}"))
+                        .size(px(CHAT_ROW_CLUSTER_HEIGHT))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .opacity(if detailed { hover_opacity } else { 1.0 })
+                        .hover(|s| s.bg(crate::theme::wash(0.12)))
+                        .on_click(
+                            cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                let gpui::ClickEvent::Mouse(click) = event else {
+                                    return;
+                                };
+                                this.open_chat_menu(
+                                    menu_open_id.clone(),
+                                    click.up.position,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
                         .child(
                             icon(icons::MENU_DOTS)
                                 .size(px(14.0))
@@ -1327,87 +1259,110 @@ impl Shell {
                                 .text_color(theme.text_muted),
                         )
                         .into_any_element()
-                } else {
-                    div()
-                        .size(px(CHAT_ROW_CLUSTER_HEIGHT))
-                        .flex_none()
-                        .into_any_element()
-                };
-                let slot = div()
-                    .relative()
-                    .w(px(DETAILED_CHAT_TAIL_WIDTH))
+                });
+                let mut right_row = div()
                     .h(px(CHAT_ROW_CLUSTER_HEIGHT))
                     .flex_none()
                     .flex()
                     .items_center()
-                    .justify_end()
-                    .when(!pinned || !hovered, |el| {
+                    .gap(px(CHAT_ROW_ACTION_GAP))
+                    // A Routine's folded run row: the clock marks it, the count
+                    // shows past the first run.
+                    .when_some(routine_runs, |el, runs| {
                         el.child(
-                            div()
-                                .text_size(crate::typography::ui_rems(11.0))
-                                .text_color(subline)
-                                .whitespace_nowrap()
-                                .opacity(1.0 - hover_opacity)
-                                .child(time_ago),
+                            icon(icons::CLOCK_CIRCLE)
+                                .size(px(SIDEBAR_ACTIVE_HARNESS_ICON_SIZE))
+                                .flex_none()
+                                .text_color(subline),
                         )
+                        .when(runs > 1, |el| {
+                            let count_id = id.clone();
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("chat-runs-{id}")))
+                                    .debug_selector(move || format!("chat-runs-{count_id}"))
+                                    .text_size(crate::typography::ui_rems(11.0))
+                                    .text_color(subline)
+                                    .child(SharedString::from(format!("\u{d7}{runs}"))),
+                            )
+                        })
                     })
-                    .child(
-                        div()
+                    .when_some(change_request, |el, summary| {
+                        el.child(crate::change_requests::pull_request_badge(
+                            format!("chat-pr-{id}").into(),
+                            summary,
+                            crate::change_requests::ChangeRequestBadgeSurface::Sidebar,
+                            theme,
+                        ))
+                    });
+                if detailed {
+                    // At rest the row owns only the timestamp (pinned rows also
+                    // keep the pin beside it). The hover quick actions float over
+                    // the title's tail — painted above the text and carrying the
+                    // row's own hover fill — instead of reserving a fixed-width
+                    // tail column, so the title keeps that width at all times.
+                    let time = div()
+                        .text_size(crate::typography::ui_rems(11.0))
+                        .text_color(subline)
+                        .whitespace_nowrap()
+                        // The overlay covers it, but hide it outright so a
+                        // long timestamp can never peek past the actions.
+                        .opacity(if hovered { 0.0 } else { 1.0 })
+                        .child(time_ago);
+                    if hovered {
+                        // A pinned row's pin moves into the overlay, but its
+                        // footprint stays inline so hover never reflows the title.
+                        right_row = right_row
+                            .when(pinned, |el| {
+                                el.child(div().size(px(CHAT_ROW_CLUSTER_HEIGHT)).flex_none())
+                            })
+                            .child(time);
+                        let actions = div()
                             .absolute()
-                            .inset_0()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
                             .flex()
                             .items_center()
                             .justify_end()
                             .gap(px(CHAT_ROW_ACTION_GAP))
-                            .children(inside_pin)
+                            .pl(px(Theme::SPACE_SM))
+                            .bg(motion::hover_blend(&fade_key, rest_bg, hover_bg))
+                            .child(pin_button)
                             .child(archive_button)
-                            .child(menu_cell),
-                    );
-                if pinned {
-                    right_row
-                        .child(
-                            div()
-                                .w(px(DETAILED_CHAT_PINNED_TAIL_WIDTH))
-                                .h(px(CHAT_ROW_CLUSTER_HEIGHT))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(CHAT_ROW_ACTION_GAP))
-                                .children(outside_pin)
-                                .child(slot),
-                        )
-                        .into_any_element()
+                            .when_some(menu_button, |el, button| el.child(button))
+                            .into_any_element();
+                        (right_row.into_any_element(), Some(actions))
+                    } else {
+                        right_row = right_row
+                            .when(pinned, |el| el.child(pin_button))
+                            .child(time);
+                        (right_row.into_any_element(), None)
+                    }
                 } else {
-                    right_row.child(slot).into_any_element()
-                }
-            } else {
-                // Project rows keep pin/archive beside the compact 22px tail
-                // slot, which swaps the relative time for "..." on hover so
-                // the title column never reflows.
-                let tail = match menu_button {
-                    Some(button) => button,
-                    None => div()
-                        .text_size(crate::typography::ui_rems(11.0))
-                        .text_color(subline)
-                        .whitespace_nowrap()
-                        .child(time_ago)
-                        .into_any_element(),
-                };
-                right_row
-                    .child(pin_button)
-                    .child(archive_button)
-                    .child(
+                    // Project rows keep pin/archive beside the compact 22px tail
+                    // slot, which swaps the relative time for "..." on hover so
+                    // the title column never reflows.
+                    let tail = match menu_button {
+                        Some(button) => button,
+                        None => div()
+                            .text_size(crate::typography::ui_rems(11.0))
+                            .text_color(subline)
+                            .whitespace_nowrap()
+                            .child(time_ago)
+                            .into_any_element(),
+                    };
+                    let right_row = right_row.child(pin_button).child(archive_button).child(
                         div()
                             .w(px(COMPACT_CHAT_TAIL_WIDTH))
                             .flex_none()
                             .flex()
                             .justify_end()
                             .child(tail),
-                    )
-                    .into_any_element()
-            }
-        };
+                    );
+                    (right_row.into_any_element(), None)
+                }
+            };
         let hover_fade = motion::hover_listener(fade_key.clone());
         let hover_id = id.clone();
         let show_card = self.session_row_hover.is_visible(&id);
@@ -1473,6 +1428,7 @@ impl Shell {
             )
             .child(
                 div()
+                    .relative()
                     .w_full()
                     .flex()
                     .flex_row()
@@ -1520,7 +1476,8 @@ impl Shell {
                                     .child(title),
                             ),
                     )
-                    .child(right),
+                    .child(right)
+                    .when_some(hover_actions, |el, actions| el.child(actions)),
             )
             .into_any_element()
     }
@@ -2453,13 +2410,14 @@ mod tests {
             });
             cx.run_until_parked();
 
-            for (row_sel, title_sel, pin_sel, archive_sel, menu_sel) in [
+            for (row_sel, title_sel, pin_sel, archive_sel, menu_sel, pinned_row) in [
                 (
                     "chat-c-unpinned",
                     "chat-title-c-unpinned",
                     "chat-pin-c-unpinned",
                     "chat-archive-c-unpinned",
                     "chat-menu-c-unpinned",
+                    false,
                 ),
                 (
                     "chat-c-pinned",
@@ -2467,12 +2425,22 @@ mod tests {
                     "chat-pin-c-pinned",
                     "chat-archive-c-pinned",
                     "chat-menu-c-pinned",
+                    true,
                 ),
             ] {
                 let row = cx.debug_bounds(row_sel).expect("detailed row");
                 let title_before = cx.debug_bounds(title_sel).expect("title before hover");
-                assert!(cx.debug_bounds(pin_sel).is_some());
+                // Only pinned rows wear the pin at rest; the unpinned one
+                // appears with the rest of the quick actions on hover.
+                assert_eq!(cx.debug_bounds(pin_sel).is_some(), pinned_row);
                 assert!(cx.debug_bounds(menu_sel).is_none());
+                // Attention rows used to reserve a fixed 68px tail (plus the
+                // pin on pinned rows) even for a short "3h ago"; the title now
+                // runs right up to the timestamp.
+                if organization == SidebarOrganization::ByAttention {
+                    let reserved = if pinned_row { 100.0 } else { 70.0 };
+                    assert!(row.right() - title_before.right() < px(reserved));
+                }
 
                 cx.simulate_mouse_move(row.center(), None, Default::default());
                 cx.run_until_parked();
