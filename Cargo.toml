@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/theme",
     "crates/proto",
+    "crates/acp",
     "crates/doc",
     "crates/engine",
     "crates/rpc",
@@ -21,6 +22,7 @@ publish = false
 
 [workspace.dependencies]
 holt-proto = { path = "crates/proto" }
+holt-acp = { path = "crates/acp" }
 holt-doc = { path = "crates/doc" }
 holt-engine = { path = "crates/engine" }
 holt-rpc = { path = "crates/rpc" }
