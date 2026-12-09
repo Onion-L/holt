@@ -126,10 +126,10 @@ impl InitializeOptions {
 /// the buffered `session/update` stream.
 pub struct AcpConnection {
     cx: ConnectionTo<Agent>,
-    child: Child,
-    driver: Option<JoinHandle<agent_client_protocol::Result<()>>>,
+    child: tokio::sync::Mutex<Child>,
+    driver: Arc<tokio::sync::Mutex<Option<JoinHandle<agent_client_protocol::Result<()>>>>>,
     shutdown: Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
-    events: mpsc::UnboundedReceiver<AcpEvent>,
+    events: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<AcpEvent>>>,
     identity: Option<AgentIdentity>,
 }
 
@@ -291,10 +291,10 @@ impl AcpConnection {
 
         Ok(Self {
             cx,
-            child,
-            driver: Some(driver),
+            child: tokio::sync::Mutex::new(child),
+            driver: Arc::new(tokio::sync::Mutex::new(Some(driver))),
             shutdown: Arc::new(std::sync::Mutex::new(Some(shutdown_tx))),
-            events: event_rx,
+            events: Arc::new(tokio::sync::Mutex::new(event_rx)),
             identity: None,
         })
     }
@@ -334,18 +334,25 @@ impl AcpConnection {
 
     /// The next `session/update` event, or `None` once the agent closed
     /// the stream (process exit / EOF). Events arrive in wire order.
-    pub async fn next_event(&mut self) -> Option<AcpEvent> {
-        self.events.recv().await
+    /// `&self` so an executor sharing the connection (session manager)
+    /// can consume the stream; concurrent callers serialize on the
+    /// receiver lock — there is only ever one turn consuming at a time.
+    pub async fn next_event(&self) -> Option<AcpEvent> {
+        self.events.lock().await.recv().await
     }
 
     /// Whether the agent process is still running.
-    pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+    pub fn is_alive(&self) -> bool {
+        match self.child.try_lock() {
+            Ok(mut child) => matches!(child.try_wait(), Ok(None)),
+            // Locked means a kill/reap is in flight on this handle.
+            Err(_) => false,
+        }
     }
 
     /// The agent process id, for process-tree management by the caller.
     pub fn child_pid(&self) -> Option<u32> {
-        self.child.id()
+        self.child.try_lock().ok().and_then(|child| child.id())
     }
 
     /// Graceful shutdown: signal the dispatch loop, wait briefly for the
@@ -363,22 +370,29 @@ impl AcpConnection {
         }
     }
 
-    pub async fn shutdown(&mut self) {
+    pub async fn shutdown(&self) {
         self.request_close();
-        if let Some(driver) = self.driver.take() {
+        if let Some(driver) = self.driver.lock().await.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), driver).await;
         }
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        self.kill_and_reap().await;
+    }
+
+    async fn kill_and_reap(&self) {
+        // Held across kill/wait awaits on this one child handle; no
+        // other path locks it while awaiting, and tries from
+        // `is_alive` simply observe the locked child briefly.
+        let mut child = self.child.lock().await;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
 
     /// Kills the child without waiting for the dispatch loop (crash-path
     /// cleanup). The driver observes EOF and ends on its own.
-    pub async fn terminate(&mut self) {
+    pub async fn terminate(&self) {
         self.request_close();
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
-        if let Some(driver) = self.driver.take() {
+        self.kill_and_reap().await;
+        if let Some(driver) = self.driver.lock().await.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), driver).await;
         }
     }
@@ -387,7 +401,9 @@ impl AcpConnection {
 impl Drop for AcpConnection {
     fn drop(&mut self) {
         self.request_close();
-        if let Some(driver) = self.driver.take() {
+        if let Ok(mut slot) = self.driver.try_lock()
+            && let Some(driver) = slot.take()
+        {
             driver.abort();
         }
         // `kill_on_drop` on the Child handles the process itself.

@@ -591,7 +591,6 @@ fn validate_callback_url(input: &str) -> Result<reqwest::Url, AuthError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::{AgentKind, AuthConfig, ModelCache};
 
     #[test]
     fn callback_url_validation_is_strict() {

@@ -185,6 +185,32 @@ impl AgentSessionStore {
         Ok(segment_id)
     }
 
+    /// Swaps the native session id inside the *same* segment (crash
+    /// recovery: a `creating` binding whose native session cannot be
+    /// resumed is re-opened under the same segment and opening message).
+    pub fn replace_native_session(
+        &mut self,
+        chat_id: &str,
+        native_session_id: impl Into<String>,
+    ) -> Result<(), EngineError> {
+        let binding = self
+            .bindings
+            .get_mut(chat_id)
+            .ok_or_else(|| err(format!("no agent session binding for chat {chat_id}")))?;
+        let previous = binding.native_session_id.clone();
+        binding.native_session_id = native_session_id.into();
+        match self.persist(chat_id) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.bindings
+                    .get_mut(chat_id)
+                    .expect("checked above")
+                    .native_session_id = previous;
+                Err(error)
+            }
+        }
+    }
+
     pub fn mark_ready(&mut self, chat_id: &str) -> Result<(), EngineError> {
         self.transition(chat_id, SessionBindingState::Ready)
     }

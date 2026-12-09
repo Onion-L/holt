@@ -148,6 +148,17 @@ pub fn parse_config_options(options: &[SessionConfigOption]) -> DiscoveredCatalo
     }
 }
 
+/// The choice id a thinking selector offers for `level`, if it offers
+/// the level at all — the reverse of [`thinking_level_for`] used when
+/// applying a target's reasoning to a live session.
+pub fn choice_for_level(options: &[SessionConfigOption], level: ReasoningLevel) -> Option<String> {
+    let thinking = options.iter().find(|o| is_thinking_option(o))?;
+    select_choices(thinking)
+        .into_iter()
+        .find(|(id, _)| thinking_level_for(id) == Some(level))
+        .map(|(id, _)| id)
+}
+
 /// Folds a discovery into the instance record's cache (the caller
 /// persists via the store, keeping one writer per record).
 pub fn apply_to_cache(record: &mut AgentInstanceRecord, discovered: DiscoveredCatalog) {

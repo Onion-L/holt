@@ -8,3 +8,4 @@ pub mod catalog;
 pub mod profile;
 pub mod release;
 pub mod runtime;
+pub mod session;
