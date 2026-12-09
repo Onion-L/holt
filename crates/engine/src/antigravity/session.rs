@@ -715,7 +715,7 @@ while True:
     #[tokio::test]
     async fn restart_resumes_from_persisted_binding() {
         let dir = tempfile::tempdir().unwrap();
-        let (_data, log, lease) = setup(dir.path());
+        let (_data, _log, lease) = setup(dir.path());
         let cwd = dir.path().to_path_buf();
         let segment;
         {

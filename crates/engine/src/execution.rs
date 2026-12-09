@@ -139,14 +139,17 @@ fn resolve_antigravity(
 
 /// Runs a prepared Turn through its resolved executor. The queue driver
 /// calls this one function; the Holt loop consumes the run exactly as
-/// before, and external runs route to the external executor once it
-/// lands (task 12) instead of falling back to Holt.
+/// before. External runs route to the antigravity executor
+/// (`antigravity::execute`); its queue wiring lands with the service
+/// assembly that owns the session manager (task 19) — until then an
+/// external resolution cannot be constructed by admission at all, so
+/// this arm is a defensive no-fallback failure, never a Holt run.
 pub(crate) async fn dispatch(run: crate::agent::AgentRun) -> TurnEnd {
     match &run.resolved {
         ResolvedExecution::Holt { .. } => crate::agent::run_agent_command(run).await,
         ResolvedExecution::Antigravity(resolved) => TurnEnd::Failed {
             reason: format!(
-                "external agent execution for instance {} is not available yet",
+                "external agent execution for instance {} is not wired yet",
                 resolved.instance_id
             ),
         },

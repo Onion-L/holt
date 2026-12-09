@@ -5,6 +5,7 @@
 
 pub mod auth;
 pub mod catalog;
+pub mod execute;
 pub mod profile;
 pub mod release;
 pub mod runtime;
