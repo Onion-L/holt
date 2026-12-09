@@ -859,7 +859,11 @@ async fn check_transport(
             .cwd
             .clone()
             .ok_or_else(|| "the chat has no working directory".to_string())?;
-        (config.provider.clone(), config.model.clone(), cwd)
+        let provider = config
+            .provider
+            .clone()
+            .ok_or_else(|| "chat has no Holt provider (external Agent target)".to_string())?;
+        (provider, config.model.clone(), cwd)
     };
     // A verifier — like the chat's own model below — takes its endpoint and
     // its key from one version of the pair.
@@ -1451,7 +1455,8 @@ mod tests {
     fn goal_request(data: &tempfile::TempDir) -> RunRequest {
         RunRequest {
             prompt: String::new(),
-            provider: holt_proto::ProviderId("openai".into()),
+            agent: holt_proto::AgentRef::Holt,
+            provider: Some(holt_proto::ProviderId("openai".into())),
             model: "openai/gpt-5.4".into(),
             reasoning: None,
             model_options: serde_json::Map::new(),

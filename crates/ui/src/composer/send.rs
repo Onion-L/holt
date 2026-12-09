@@ -787,14 +787,15 @@ impl Composer {
                 }
                 let compact = matches!(slash, super::slash::Parsed::Compact);
                 let request = RunRequest {
+                    agent: holt_proto::AgentRef::Holt,
                     prompt: if compact {
                         String::new()
                     } else {
                         crate::path_refs::append_references(&content, &references)
                     },
-                    provider: resolved.provider.clone().ok_or_else(|| {
+                    provider: Some(resolved.provider.clone().ok_or_else(|| {
                         t!("composer_input.failure.configure_provider").into_owned()
-                    })?,
+                    })?),
                     model: resolved.model.clone().ok_or_else(|| {
                         t!("composer_input.failure.choose_model").into_owned()
                     })?,

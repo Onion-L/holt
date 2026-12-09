@@ -44,6 +44,7 @@ impl EngineService {
     ) -> RunRequest {
         RunRequest {
             prompt: prompt.to_string(),
+            agent: config.agent.clone(),
             provider: config.provider.clone(),
             model: config.model.clone(),
             reasoning: config.reasoning,
@@ -453,14 +454,19 @@ impl EngineService {
         let resume = admission == crate::queue::Admission::Resume;
         // The model's endpoint and the key enter the run as one version of
         // the pair: a save in flight is never admitted half-applied.
+        let Some(provider_id) = request.provider.clone() else {
+            return Err(RpcError::Failed(
+                "external Agent targets are not dispatched yet (Holt Agent only)".into(),
+            ));
+        };
         let (model, api_key) = self
             .providers
-            .model_with_key(request.provider.as_str(), &request.model)
+            .model_with_key(provider_id.as_str(), &request.model)
             .await;
         let Some(api_key) = api_key else {
             return Err(RpcError::Failed(format!(
                 "provider {} is not configured",
-                request.provider
+                provider_id
             )));
         };
         let model = model.map_err(RpcError::BadParams)?;
@@ -675,6 +681,7 @@ impl EngineService {
                     .map(|config| config.scope)
                     .unwrap_or_default();
                 row.config = Some(ChatConfig {
+                    agent: request.agent.clone(),
                     provider: request.provider.clone(),
                     model: request.model.clone(),
                     reasoning: request.reasoning,
@@ -1320,13 +1327,21 @@ impl EngineService {
         };
         let (provider, model_id, reasoning, cwd) = match (&next, &config) {
             (Some(request), _) => (
-                request.provider.0.clone(),
+                request
+                    .provider
+                    .as_ref()
+                    .map(|p| p.0.clone())
+                    .unwrap_or_default(),
                 request.model.clone(),
                 request.reasoning,
                 request.cwd.clone(),
             ),
             (None, Some(config)) => (
-                config.provider.0.clone(),
+                config
+                    .provider
+                    .as_ref()
+                    .map(|p| p.0.clone())
+                    .unwrap_or_default(),
                 config.model.clone(),
                 config.reasoning,
                 cwd.unwrap_or_else(|| {
@@ -1712,7 +1727,8 @@ mod rewind_tests {
         let chat = Arc::new(ChatRuntime::load(data.path(), "chat-1", "test-device"));
         let request = RunRequest {
             prompt: "resume me".into(),
-            provider: holt_proto::ProviderId("openai".into()),
+            agent: holt_proto::AgentRef::Holt,
+            provider: Some(holt_proto::ProviderId("openai".into())),
             model: "openai/gpt-5.4".into(),
             reasoning: None,
             model_options: serde_json::Map::new(),

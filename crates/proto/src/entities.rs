@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::WorktreeSpec;
-use crate::{PermissionMode, ProviderId, ReasoningLevel};
+use crate::{AgentRef, ExecutionTarget, PermissionMode, ProviderId, ReasoningLevel};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,7 +94,15 @@ pub enum ChatScope {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatConfig {
-    pub provider: ProviderId,
+    /// First-layer Agent choice (REQ-01). Configs stored before external
+    /// Agents existed have no `agent` key and decode as the Holt Agent —
+    /// an upgrade never turns an existing chat external (REQ-42).
+    #[serde(default)]
+    pub agent: AgentRef,
+    /// Holt Agent only; `None` for an external Agent target. Old configs
+    /// carry the provider as a plain string and decode as `Some(..)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderId>,
     pub model: String,
     pub reasoning: Option<ReasoningLevel>,
     #[serde(default)]
@@ -108,6 +116,38 @@ pub struct ChatConfig {
     /// as `normal`.
     #[serde(default)]
     pub scope: ChatScope,
+}
+
+impl ChatConfig {
+    /// The agent/provider/model choice this config runs under (REQ-01).
+    pub fn execution_target(&self) -> ExecutionTarget {
+        ExecutionTarget {
+            agent: self.agent.clone(),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            reasoning: self.reasoning,
+            model_options: self.model_options.clone(),
+        }
+    }
+
+    /// Replace the agent/provider/model choice, keeping permission mode
+    /// and scope. Used by the mid-chat Agent switch (REQ-03).
+    pub fn set_execution_target(&mut self, target: ExecutionTarget) {
+        self.agent = target.agent;
+        self.provider = target.provider;
+        self.model = target.model;
+        self.reasoning = target.reasoning;
+        self.model_options = target.model_options;
+    }
+
+    pub fn validate_target(&self) -> Result<(), String> {
+        self.execution_target().validate()
+    }
+
+    /// The Holt provider id; `None` for an external Agent target.
+    pub fn provider_id(&self) -> Option<&ProviderId> {
+        self.provider.as_ref()
+    }
 }
 
 /// The sidebar title ceiling shared by the first-line fallback, manual
@@ -134,9 +174,16 @@ fn default_title_instruction() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct TitleSettings {
     /// Provider-qualified model id (`"openai/gpt-5.4"`); `None` disables
-    /// automatic titles.
+    /// automatic titles. Legacy Holt-only spelling: when `target` is set it
+    /// wins, and a `model_id` written by an older build reads back as a
+    /// Holt [`ExecutionTarget`] (REQ-41/REQ-42).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
+    /// Explicit auxiliary execution target (REQ-41): an external Agent
+    /// instance/model may run automatic titles. Absent on every settings
+    /// row written before external Agents — `model_id` keeps its meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<ExecutionTarget>,
     /// Style notes sent inside the engine's fixed title framing.
     #[serde(default = "default_title_instruction")]
     pub instruction: String,
@@ -146,8 +193,23 @@ impl Default for TitleSettings {
     fn default() -> Self {
         Self {
             model_id: None,
+            target: None,
             instruction: default_title_instruction(),
         }
+    }
+}
+
+impl TitleSettings {
+    /// The effective title target: the explicit `target` when set, else the
+    /// legacy provider-qualified `model_id` as a Holt target, else `None`
+    /// (automatic titles disabled — the pre-existing semantics).
+    pub fn effective_target(&self) -> Option<ExecutionTarget> {
+        if let Some(target) = &self.target {
+            return Some(target.clone());
+        }
+        self.model_id
+            .as_deref()
+            .and_then(ExecutionTarget::from_qualified_model_id)
     }
 }
 
@@ -167,19 +229,38 @@ pub struct TitleSettingsState {
 /// optional provider-qualified model the goal loop's verification pass
 /// rides instead of the chat's own. `None` — the default — keeps the
 /// zero-config behavior: every chat's verifier runs on its own model.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoalSettings {
     /// Provider-qualified model id (`"kimi/k2"`); `None` = the chat's model.
+    /// Legacy Holt-only spelling, superseded by `target` when both are set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
+    /// Explicit verifier target (REQ-41): an external Agent instance/model
+    /// may verify goals. `None` (with no legacy `model_id`) inherits the
+    /// admitted Turn's execution target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<ExecutionTarget>,
+}
+
+impl GoalSettings {
+    /// The effective verifier override: explicit `target`, else the legacy
+    /// provider-qualified `model_id` as a Holt target, else `None`.
+    pub fn effective_target(&self) -> Option<ExecutionTarget> {
+        if let Some(target) = &self.target {
+            return Some(target.clone());
+        }
+        self.model_id
+            .as_deref()
+            .and_then(ExecutionTarget::from_qualified_model_id)
+    }
 }
 
 /// Goal settings plus the engine's live validation view of them — the
 /// reply shape of both the read and the save RPC. A warning (missing
 /// provider credentials) never blocks goal loops: the verifier silently
 /// falls back to the chat's own model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoalSettingsState {
     pub settings: GoalSettings,
@@ -1467,6 +1548,72 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use serde_json::json;
+
+    #[test]
+    fn chat_config_defaults_to_holt_and_external_round_trips() {
+        // Stored before external Agents: no `agent` key, plain provider.
+        let legacy = json!({
+            "provider": "openai",
+            "model": "openai/gpt-5.4",
+            "reasoning": null,
+        });
+        let config: ChatConfig = serde_json::from_value(legacy).unwrap();
+        assert!(config.agent.is_holt());
+        assert_eq!(config.provider_id().unwrap().as_str(), "openai");
+        assert!(config.validate_target().is_ok());
+
+        // External target: no provider key at all on the wire.
+        let mut external = config.clone();
+        external.set_execution_target(ExecutionTarget::antigravity(
+            "work".into(),
+            "gemini-x".into(),
+            Some(ReasoningLevel::High),
+        ));
+        let value = serde_json::to_value(&external).unwrap();
+        assert!(value.get("provider").is_none(), "{value}");
+        assert_eq!(value["agent"]["kind"], "antigravity");
+        assert_eq!(value["agent"]["instanceId"], "work");
+        let round: ChatConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(round, external);
+        assert!(round.validate_target().is_ok());
+        assert!(round.provider_id().is_none());
+
+        // Permission mode / scope survive a target swap (switch keeps them).
+        let mut with_mode = config;
+        with_mode.permission_mode = PermissionMode::FullAccess;
+        with_mode.set_execution_target(ExecutionTarget::antigravity("w".into(), "m".into(), None));
+        assert_eq!(with_mode.permission_mode, PermissionMode::FullAccess);
+    }
+
+    #[test]
+    fn title_and_goal_settings_read_legacy_model_id_as_holt_target() {
+        let title: TitleSettings = serde_json::from_str(r#"{"modelId":"openai/gpt-5.4"}"#).unwrap();
+        assert_eq!(title.instruction, DEFAULT_TITLE_INSTRUCTION);
+        let target = title
+            .effective_target()
+            .expect("legacy id maps to Holt target");
+        assert!(target.agent.is_holt());
+        assert_eq!(target.provider_id().unwrap().as_str(), "openai");
+        assert_eq!(target.model, "openai/gpt-5.4");
+
+        let goal: GoalSettings = serde_json::from_str(r#"{"modelId":"kimi/k2"}"#).unwrap();
+        assert_eq!(goal.effective_target().unwrap().model, "kimi/k2");
+        assert!(GoalSettings::default().effective_target().is_none());
+
+        // An explicit external target wins over a stale legacy id.
+        let both: GoalSettings = serde_json::from_value(json!({
+            "modelId": "kimi/k2",
+            "target": {
+                "agent": {"kind": "antigravity", "instanceId": "work"},
+                "model": "gemini-x",
+                "reasoning": null,
+            },
+        }))
+        .unwrap();
+        let target = both.effective_target().unwrap();
+        assert_eq!(target.agent.instance_id(), Some("work"));
+        assert!(target.validate().is_ok());
+    }
 
     // Session worktrees (ADR-session-worktrees-are-chat-owned-isolation): rows stored before the field existed
     // decode with `worktree: None`; new rows round-trip the intent.

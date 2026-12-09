@@ -342,7 +342,8 @@ mod tests {
     fn run_request() -> RunRequest {
         RunRequest {
             prompt: "hello".into(),
-            provider: holt_proto::ProviderId("openai".into()),
+            agent: holt_proto::AgentRef::Holt,
+            provider: Some(holt_proto::ProviderId("openai".into())),
             model: "openai/gpt-5.4".into(),
             reasoning: None,
             model_options: Default::default(),

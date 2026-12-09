@@ -262,7 +262,8 @@ fn chat(id: &str, device_id: &str) -> Chat {
         checkout_id: None,
         source_context: None,
         config: Some(ChatConfig {
-            provider: ProviderId("mock".into()),
+            agent: holt_proto::AgentRef::Holt,
+            provider: Some(ProviderId("mock".into())),
             model: "mock-1".into(),
             reasoning: None,
             model_options: Default::default(),
@@ -497,7 +498,10 @@ fn future_provider_chat_rows_keep_their_provider_qualified_config() {
     assert_eq!(chats.len(), 2, "the future-provider row must not vanish");
     let newcomer = chats.iter().find(|c| c.id == "chat-2").expect("visible");
     let config = newcomer.config.as_ref().expect("config remains valid");
-    assert_eq!(config.provider.as_str(), "provider-from-the-future");
+    assert_eq!(
+        config.provider.as_ref().unwrap().as_str(),
+        "provider-from-the-future"
+    );
     assert_eq!(config.model, "novel/model");
     // The well-formed sibling keeps its config untouched.
     assert!(chats.iter().any(|c| c.id == "chat-1" && c.config.is_some()));

@@ -1972,7 +1972,8 @@ mod tests {
             // One row wears a provider mark, the other does not — their title
             // columns must still land on the same x.
             one.config = Some(holt_proto::ChatConfig {
-                provider: holt_proto::ProviderId("anthropic".into()),
+                agent: holt_proto::AgentRef::Holt,
+                provider: Some(holt_proto::ProviderId("anthropic".into())),
                 model: "claude".into(),
                 reasoning: None,
                 model_options: Default::default(),

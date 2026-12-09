@@ -147,7 +147,7 @@ impl Shell {
                         }),
                     )),
                     Some(SharedString::from(folder)),
-                    chat.config.as_ref().map(|c| c.provider.clone()),
+                    chat.config.as_ref().and_then(|c| c.provider.clone()),
                     false,
                 )
             }

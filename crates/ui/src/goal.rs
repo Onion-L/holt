@@ -19,8 +19,9 @@ pub(crate) fn run_request_for_chat(
     }
     let resolved = pickers.resolved(cx);
     Some(RunRequest {
+        agent: holt_proto::AgentRef::Holt,
         prompt: String::new(),
-        provider: resolved.provider?,
+        provider: Some(resolved.provider?),
         model: resolved.model?,
         reasoning: resolved.reasoning,
         model_options: resolved.model_options,

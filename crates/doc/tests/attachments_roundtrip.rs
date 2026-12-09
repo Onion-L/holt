@@ -8,7 +8,8 @@ fn run_request_attachments_survive_command_round_trip() {
     let doc = SessionDoc::init("chat-1").unwrap();
     let request = holt_proto::RunRequest {
         prompt: "p".into(),
-        provider: holt_proto::ProviderId("openai".into()),
+        agent: holt_proto::AgentRef::Holt,
+        provider: Some(holt_proto::ProviderId("openai".into())),
         model: "openai/gpt-5.4".into(),
         reasoning: None,
         model_options: Default::default(),

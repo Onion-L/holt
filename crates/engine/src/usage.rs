@@ -866,9 +866,16 @@ pub(crate) fn watch_snapshot(chat: &ChatRuntime) -> holt_proto::ChatUsage {
         // will actually run — the executing one first, then the head.
         let next_model = {
             let queue = chat.queue.lock().unwrap_or_else(|e| e.into_inner());
-            queue
-                .next_request()
-                .map(|request| wire_model_id(&request.provider.0, &request.model))
+            queue.next_request().map(|request| {
+                wire_model_id(
+                    request
+                        .provider
+                        .as_ref()
+                        .map(|p| p.0.as_str())
+                        .unwrap_or(""),
+                    &request.model,
+                )
+            })
         };
         chat.usage_windows
             .lock()

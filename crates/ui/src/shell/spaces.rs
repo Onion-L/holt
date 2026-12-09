@@ -1760,7 +1760,7 @@ impl Shell {
                     _ => format_time_ago(recency, now).into(),
                 };
                 let is_selected = selected.as_deref() == Some(chat.id.as_str());
-                let provider = chat.config.as_ref().map(|c| c.provider.clone());
+                let provider = chat.config.as_ref().and_then(|c| c.provider.clone());
                 let height = row_height;
                 // Only rows a jump slot can reach wear a chip; row 10 onward
                 // keeps its time-ago.

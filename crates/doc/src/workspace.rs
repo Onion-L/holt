@@ -829,7 +829,8 @@ mod tests {
             checkout_id: None,
             source_context: None,
             config: Some(ChatConfig {
-                provider: ProviderId("mock".into()),
+                agent: holt_proto::AgentRef::Holt,
+                provider: Some(ProviderId("mock".into())),
                 model: "mock-1".into(),
                 reasoning: None,
                 model_options: Default::default(),
@@ -897,7 +898,8 @@ mod tests {
             serde_json::Value::String("1m".into()),
         );
         let config = ChatConfig {
-            provider: ProviderId("anthropic".into()),
+            agent: holt_proto::AgentRef::Holt,
+            provider: Some(ProviderId("anthropic".into())),
             model: "claude-fable-5".into(),
             reasoning: Some(holt_proto::ReasoningLevel::XHigh),
             model_options: options,

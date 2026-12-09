@@ -30,6 +30,7 @@ mod tests {
 
         store
             .save(GoalSettings {
+                target: None,
                 model_id: Some("openai/gpt-5.4-mini".into()),
             })
             .unwrap();

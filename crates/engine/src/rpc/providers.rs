@@ -41,7 +41,7 @@ impl EngineService {
             .config
             .as_ref()?;
         Some(crate::usage::wire_model_id(
-            &config.provider.0,
+            config.provider.as_ref().map(|p| p.0.as_str()).unwrap_or(""),
             &config.model,
         ))
     }

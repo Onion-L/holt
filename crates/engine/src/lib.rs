@@ -1689,7 +1689,7 @@ mod tests {
         {
             let chats = engine.service.runtime.chats.read().unwrap();
             let selection = chats[0].config.as_ref().unwrap();
-            assert_eq!(selection.provider.as_str(), "openai");
+            assert_eq!(selection.provider.as_ref().unwrap().as_str(), "openai");
             assert_eq!(selection.model, "openai/gpt-5.4");
         }
         assert!(

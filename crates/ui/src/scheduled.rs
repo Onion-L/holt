@@ -565,7 +565,8 @@ impl ScheduledPage {
 
     fn pick_model(&mut self, model: &Model, cx: &mut Context<Self>) {
         let config = ChatConfig {
-            provider: model.provider.clone(),
+            agent: holt_proto::AgentRef::Holt,
+            provider: Some(model.provider.clone()),
             model: model.id.clone(),
             reasoning: default_reasoning(&model.reasoning_levels),
             model_options: Default::default(),
@@ -1199,7 +1200,7 @@ impl ScheduledPage {
         let model: SharedString = {
             let pickers = self.pickers.read(cx);
             let (provider, model) = match &picked {
-                Some(config) => (Some(config.provider.clone()), Some(config.model.clone())),
+                Some(config) => (config.provider.clone(), Some(config.model.clone())),
                 None => {
                     let resolved = pickers.resolved(cx);
                     (resolved.provider, resolved.model)

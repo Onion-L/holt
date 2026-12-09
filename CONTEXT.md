@@ -105,10 +105,25 @@ one word could mean two things. How a term behaves lives on its
 - **Search backend**: the external search service Web search queries — one of the built-in vendors (keyless Exa by default, or one carrying the user's own key) or a custom one the user defines in `search-backends.json` — chosen in Settings. Several may be configured; at most one is active. When none is active, the Web search tool is absent from the model's toolset — never an error.
   _Avoid_: search provider (a Provider is a model provider)
 
+## Agents
+
+- **Agent**: the executor of a Turn, owning its base system prompt, model loop, and native tools. Holt provides the built-in **Holt Agent** and can drive an **External Agent** such as Antigravity; a Provider is not an Agent.
+  _Avoid_: provider, runtime (for the executing Agent itself)
+- **Holt Agent**: the built-in Agent whose model source is a Provider and whose execution uses Holt's own system prompt and tool loop.
+  _Avoid_: native provider, default provider
+- **External Agent**: an Agent outside holt-core, driven through its own interface and retaining its base prompt, native tools, and native session state.
+  _Avoid_: external provider, CLI provider, wrapper agent
+- **Agent instance**: one independently configured External Agent account and profile. Multiple instances of one External Agent may coexist without sharing credentials.
+  _Avoid_: account provider, login profile
+- **Agent session**: an External Agent's native conversation state for one uninterrupted span of a Chat's execution by that Agent. It is distinct from the Chat, its Transcript, and Holt's model-facing History.
+  _Avoid_: chat, thread (for the Holt-owned conversation)
+- **Agent handoff**: the Holt-owned context supplied when a Chat changes Agents. It preserves Holt's conversation and current work, not the previous Agent's private session state.
+  _Avoid_: model switch, session transfer
+
 ## Providers and models
 
-- **Provider**: a source of models a chat can run, addressed by id and carrying its auth shape and transport. A Provider is either built into the compiled catalog or user-defined.
-  _Avoid_: vendor (one vendor may expose several Providers — minimax and minimax-cn are two)
+- **Provider**: a source of models the Holt Agent can run, addressed by id and carrying its auth shape and transport. A Provider is either built into the compiled catalog or user-defined.
+  _Avoid_: vendor (one vendor may expose several Providers — minimax and minimax-cn are two), Agent (an Agent executes Turns; a Provider supplies models to the Holt Agent)
 - **Provider catalog**: the single merged set of providers and models that listing, resolution, and requests answer from — compiled entries underneath hand-edited overlay entries underneath live user entries. The compiled base is immutable; that immutability is what Provider reset relies on.
 - **Custom provider**: a Provider the user defined — its own baseUrl, default dialect, and models — never part of the compiled catalog. Its key is entered through Settings-owned key entry, never as chat text.
   _Avoid_: user-defined provider, self-hosted provider, gateway

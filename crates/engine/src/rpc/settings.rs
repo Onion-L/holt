@@ -366,7 +366,10 @@ impl EngineService {
             .map_err(|error| RpcError::BadParams(error.to_string()))?;
         let model_id = self.validate_settings_model_id(settings.model_id)?;
         self.goal_settings
-            .save(GoalSettings { model_id })
+            .save(GoalSettings {
+                model_id,
+                target: settings.target,
+            })
             .map_err(|error| RpcError::Failed(error.to_string()))?;
         RpcReply::value(&self.goal_settings_state().await)
     }

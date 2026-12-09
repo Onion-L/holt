@@ -315,7 +315,8 @@ mod tests {
             checkout_id: None,
             source_context: None,
             config: Some(holt_proto::ChatConfig {
-                provider: holt_proto::ProviderId("anthropic".into()),
+                agent: holt_proto::AgentRef::Holt,
+                provider: Some(holt_proto::ProviderId("anthropic".into())),
                 model: "claude-sonnet-4".into(),
                 reasoning: None,
                 model_options: Default::default(),

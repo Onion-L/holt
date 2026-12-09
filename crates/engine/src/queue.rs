@@ -1340,9 +1340,15 @@ impl EngineService {
         }
         // The model's endpoint and the key enter the run as one version of
         // the pair: a save in flight is never admitted half-applied.
+        let Some(provider_id) = request.provider.clone() else {
+            return (
+                false,
+                Some("external Agent targets are not dispatched yet (Holt Agent only)".to_string()),
+            );
+        };
         let (model, api_key) = self
             .providers
-            .model_with_key(request.provider.as_str(), &request.model)
+            .model_with_key(provider_id.as_str(), &request.model)
             .await;
         let model = match model {
             Ok(model) => model,
@@ -1351,7 +1357,7 @@ impl EngineService {
         let Some(api_key) = api_key else {
             return (
                 false,
-                Some(format!("provider {} is not configured", request.provider)),
+                Some(format!("provider {} is not configured", provider_id)),
             );
         };
         if cancel.is_cancelled() || chat.is_removed() {

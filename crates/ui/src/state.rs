@@ -2658,7 +2658,8 @@ mod tests {
         let mut state = AppState::new();
         state.apply_chats(vec![chat("a", 0, None), chat("b", 1, None)]);
         let config = holt_proto::ChatConfig {
-            provider: holt_proto::ProviderId("anthropic".into()),
+            agent: holt_proto::AgentRef::Holt,
+            provider: Some(holt_proto::ProviderId("anthropic".into())),
             model: "claude-fable-5".into(),
             reasoning: Some(holt_proto::ReasoningLevel::XHigh),
             model_options: serde_json::Map::new(),
@@ -2683,7 +2684,8 @@ mod tests {
         state.apply_chat_config(
             "missing",
             holt_proto::ChatConfig {
-                provider: holt_proto::ProviderId("anthropic".into()),
+                agent: holt_proto::AgentRef::Holt,
+                provider: Some(holt_proto::ProviderId("anthropic".into())),
                 model: "openai/gpt-5.4".into(),
                 reasoning: None,
                 model_options: serde_json::Map::new(),

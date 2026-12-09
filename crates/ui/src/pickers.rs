@@ -432,7 +432,7 @@ impl Pickers {
             .selected_chat_row()
             .and_then(|c| c.config.as_ref())
         {
-            return Some(config.provider.clone());
+            return config.provider.clone();
         }
         // New-chat canvas: the remembered last-used provider (sticky defaults),
         // when the loaded catalog still offers it (its key may have been
@@ -1648,7 +1648,8 @@ mod tests {
             checkout_id: None,
             source_context: None,
             config: Some(ChatConfig {
-                provider: ProviderId(provider.into()),
+                agent: holt_proto::AgentRef::Holt,
+                provider: Some(ProviderId(provider.into())),
                 model: model.into(),
                 reasoning: None,
                 model_options: Default::default(),
@@ -1824,7 +1825,7 @@ mod tests {
             assert!(this.can_send(cx));
             // The persisted config round-trips the same pair.
             let config = resolved.chat_config().expect("a sendable chat config");
-            assert_eq!(config.provider.as_str(), "zai-coding-cn");
+            assert_eq!(config.provider.as_ref().unwrap().as_str(), "zai-coding-cn");
             assert_eq!(config.model, "zai-coding-cn/glm-5.3-flash");
         });
     }

@@ -163,7 +163,12 @@ impl Pickers {
         // Reasoning must stay concrete for whatever model the row now names —
         // same ladder resolution as [`Self::trait_ladder`] (model levels, else
         // the provider's advertised ladder).
-        if let Some(models) = self.models.get(&config.provider).and_then(|l| l.ready()) {
+        let ready_models = config
+            .provider
+            .as_ref()
+            .and_then(|p| self.models.get(p))
+            .and_then(|l| l.ready());
+        if let Some(models) = ready_models {
             let ladder = models
                 .iter()
                 .find(|m| m.id == config.model)

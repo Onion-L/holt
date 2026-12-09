@@ -888,7 +888,8 @@ mod delivery_tests {
             device_id: "d".into(),
             cwd: Some(cwd.into()),
             config: Some(ChatConfig {
-                provider: ProviderId("test".into()),
+                agent: holt_proto::AgentRef::Holt,
+                provider: Some(ProviderId("test".into())),
                 model: "model".into(),
                 reasoning: None,
                 model_options: serde_json::Map::new(),

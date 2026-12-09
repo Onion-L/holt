@@ -438,7 +438,10 @@ impl EngineService {
     /// Why a run on `config` could not start: its model is gone from the
     /// catalog or its provider has no key. Same wording as the queue's.
     async fn model_unavailable(&self, config: &ChatConfig) -> Option<String> {
-        let provider = config.provider.as_str();
+        let Some(provider_id) = config.provider.as_ref() else {
+            return Some("routine runs an external Agent; no Holt provider to check".to_string());
+        };
+        let provider = provider_id.as_str();
         if let Err(error) = self.providers.resolve_model(provider, &config.model) {
             return Some(error);
         }

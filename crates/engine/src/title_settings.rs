@@ -28,6 +28,7 @@ mod tests {
     fn settings(model_id: Option<&str>, instruction: &str) -> TitleSettings {
         TitleSettings {
             model_id: model_id.map(str::to_string),
+            target: None,
             instruction: instruction.to_string(),
         }
     }

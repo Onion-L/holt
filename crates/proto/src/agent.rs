@@ -137,6 +137,147 @@ pub enum ReasoningLevel {
 /// `workspace-write`/`read-only` → `confirm-changes`,
 /// `danger-full-access` → `full-access` — and any other value falls back to
 /// `confirm-changes` (the first-launch default) rather than failing startup.
+/// Which Agent executes a Turn (REQ-01): the built-in Holt Agent, or an
+/// external Agent instance. Distinct from a Provider — a Provider only
+/// supplies models to the Holt Agent; an external Agent keeps its own
+/// base prompt, reasoning loop, native tools, and dynamic model catalog.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum AgentRef {
+    #[default]
+    Holt,
+    #[serde(rename_all = "camelCase")]
+    Antigravity { instance_id: String },
+}
+
+impl AgentRef {
+    pub fn is_holt(&self) -> bool {
+        matches!(self, AgentRef::Holt)
+    }
+    /// The external instance id, or `None` for the Holt Agent.
+    pub fn instance_id(&self) -> Option<&str> {
+        match self {
+            AgentRef::Holt => None,
+            AgentRef::Antigravity { instance_id } => Some(instance_id),
+        }
+    }
+    /// Whether two refs name the same executing Agent/instance. Model and
+    /// reasoning changes within one instance do not change the ref, so a
+    /// switch between refs is exactly the handoff boundary (REQ-05).
+    pub fn same_execution(&self, other: &AgentRef) -> bool {
+        self == other
+    }
+}
+
+/// The frozen execution choice carried by a Chat config, a queued
+/// `RunRequest`, a Routine, and the title/goal auxiliary settings: Agent
+/// first, then (for the Holt Agent) the Provider, the model, and the
+/// reasoning level. For an external Agent `provider` is `None` — never an
+/// empty string or a fake `antigravity` Provider — and `model` is the raw
+/// model value the account's live catalog returned.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionTarget {
+    #[serde(default)]
+    pub agent: AgentRef,
+    /// Holt Agent: required, non-empty. External Agent: must be `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderId>,
+    pub model: String,
+    pub reasoning: Option<ReasoningLevel>,
+    #[serde(default, rename = "modelOptions")]
+    pub model_options: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ExecutionTarget {
+    pub fn holt(provider: ProviderId, model: String, reasoning: Option<ReasoningLevel>) -> Self {
+        Self {
+            agent: AgentRef::Holt,
+            provider: Some(provider),
+            model,
+            reasoning,
+            model_options: serde_json::Map::new(),
+        }
+    }
+
+    pub fn antigravity(
+        instance_id: String,
+        model: String,
+        reasoning: Option<ReasoningLevel>,
+    ) -> Self {
+        Self {
+            agent: AgentRef::Antigravity { instance_id },
+            provider: None,
+            model,
+            reasoning,
+            model_options: serde_json::Map::new(),
+        }
+    }
+
+    /// The Holt provider id, when this target runs on the Holt Agent.
+    pub fn provider_id(&self) -> Option<&ProviderId> {
+        self.provider.as_ref()
+    }
+
+    /// The wire model id legacy settings used ("provider/model") for a Holt
+    /// target; an external target has no provider-qualified id. Holt model
+    /// values in this codebase are already provider-qualified
+    /// (`"openai/gpt-5.4"`), so a model that already carries the prefix is
+    /// returned as-is.
+    pub fn qualified_model_id(&self) -> Option<String> {
+        let provider = self.provider.as_ref()?;
+        if provider.as_str().is_empty() {
+            return None;
+        }
+        let prefix = format!("{}/", provider.as_str());
+        if self.model.starts_with(&prefix) {
+            Some(self.model.clone())
+        } else {
+            Some(format!("{prefix}{}", self.model))
+        }
+    }
+
+    /// Parse a legacy provider-qualified id ("provider/model") into a Holt
+    /// target. The model keeps the whole qualified id — the stored Holt
+    /// model spelling — and the provider is its first segment. `None` when
+    /// the id has no provider/model split.
+    pub fn from_qualified_model_id(id: &str) -> Option<Self> {
+        let (provider, model) = id.split_once('/')?;
+        if provider.is_empty() || model.is_empty() {
+            return None;
+        }
+        Some(Self::holt(
+            ProviderId(provider.to_string()),
+            id.to_string(),
+            None,
+        ))
+    }
+
+    /// REQ-07/REQ-42 guard: the wire shape alone must prove which Agent runs
+    /// the Turn. Holt needs a real Provider; an external Agent must not
+    /// smuggle one in; model (and instance id) must be non-empty.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.model.trim().is_empty() {
+            return Err("execution target model is empty".into());
+        }
+        match &self.agent {
+            AgentRef::Holt => match &self.provider {
+                Some(p) if !p.as_str().trim().is_empty() => Ok(()),
+                _ => Err("Holt Agent target requires a provider".into()),
+            },
+            AgentRef::Antigravity { instance_id } => {
+                if instance_id.trim().is_empty() {
+                    return Err("Antigravity target requires an instance id".into());
+                }
+                if self.provider.is_some() {
+                    return Err("Antigravity target must not carry a provider".into());
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionMode {
@@ -275,8 +416,16 @@ pub struct ModelOptionChoice {
 #[serde(rename_all = "camelCase")]
 pub struct RunRequest {
     pub prompt: String,
-    /// Concrete provider/model pair resolved by the composer before send.
-    pub provider: ProviderId,
+    /// First-layer Agent choice (REQ-01). Absent on every request queued
+    /// before external Agents existed — those decode as the Holt Agent.
+    #[serde(default)]
+    pub agent: AgentRef,
+    /// Concrete provider for the Holt Agent, resolved by the composer
+    /// before send. `None` for an external Agent target (REQ-07: no fake
+    /// provider, no silent fallback); validation lives on
+    /// [`RunRequest::execution_target`] / [`ExecutionTarget::validate`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderId>,
     pub model: String,
     pub reasoning: Option<ReasoningLevel>,
     /// Provider-specific option selections (option id -> choice id), JSON round-tripped.
@@ -315,6 +464,26 @@ pub struct RunRequest {
     /// Additive + serde-defaulted for wire compat.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workflow_requested: bool,
+}
+
+impl RunRequest {
+    /// The frozen agent/provider/model choice this request runs under.
+    /// Queued requests keep the target they were submitted with (REQ-04):
+    /// a later picker change never rewrites them.
+    pub fn execution_target(&self) -> ExecutionTarget {
+        ExecutionTarget {
+            agent: self.agent.clone(),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            reasoning: self.reasoning,
+            model_options: self.model_options.clone(),
+        }
+    }
+
+    /// Validate the agent/provider/model combination (REQ-07).
+    pub fn validate_target(&self) -> Result<(), String> {
+        self.execution_target().validate()
+    }
 }
 
 /// Marker line appended by `/workflow <task>` to instruct the model and drive
@@ -1420,6 +1589,91 @@ mod tests {
         assert_eq!(json["workflowRequested"], true);
         let round: RunRequest = serde_json::from_value(json).unwrap();
         assert!(round.workflow_requested);
+    }
+
+    #[test]
+    fn execution_target_defaults_to_holt_and_validates_combinations() {
+        // Old payloads carry no `agent` key: they are Holt Agent runs
+        // (REQ-42), provider required and present.
+        let old = r#"{"prompt":"p","provider":"openai","model":"openai/gpt-5.4","reasoning":null,"cwd":"."}"#;
+        let req: RunRequest = serde_json::from_str(old).unwrap();
+        assert!(req.agent.is_holt());
+        assert_eq!(req.provider.as_ref().unwrap().as_str(), "openai");
+        assert!(req.validate_target().is_ok());
+        assert_eq!(
+            req.execution_target().qualified_model_id().as_deref(),
+            Some("openai/gpt-5.4")
+        );
+
+        // External target: provider absent/null, instance id rides the ref.
+        let ext = r#"{"prompt":"p","agent":{"kind":"antigravity","instanceId":"work"},"model":"gemini-x","reasoning":"high","cwd":"."}"#;
+        let req: RunRequest = serde_json::from_str(ext).unwrap();
+        assert_eq!(req.agent.instance_id(), Some("work"));
+        assert!(req.provider.is_none());
+        assert!(req.validate_target().is_ok());
+        let json = serde_json::to_value(&req).unwrap();
+        assert!(
+            json.get("provider").is_none(),
+            "external runs carry no provider key: {json}"
+        );
+        let round: RunRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(round, req);
+
+        // Holt without a provider, external with one, empty model/instance:
+        // every combination the wire must not admit fails validation.
+        let bad = |agent: AgentRef, provider: Option<ProviderId>, model: &str| ExecutionTarget {
+            agent,
+            provider,
+            model: model.into(),
+            reasoning: None,
+            model_options: Default::default(),
+        };
+        assert!(bad(AgentRef::Holt, None, "m").validate().is_err());
+        assert!(
+            bad(AgentRef::Holt, Some(ProviderId(" ".into())), "m")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            bad(
+                AgentRef::Antigravity {
+                    instance_id: "i".into()
+                },
+                Some(ProviderId("openai".into())),
+                "m"
+            )
+            .validate()
+            .is_err()
+        );
+        assert!(
+            bad(
+                AgentRef::Antigravity {
+                    instance_id: "".into()
+                },
+                None,
+                "m"
+            )
+            .validate()
+            .is_err()
+        );
+        assert!(
+            bad(AgentRef::Holt, Some(ProviderId("openai".into())), "")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            bad(AgentRef::Holt, Some(ProviderId("openai".into())), "m")
+                .validate()
+                .is_ok()
+        );
+
+        // Legacy qualified ids parse to Holt targets; unqualified ones don't.
+        let parsed = ExecutionTarget::from_qualified_model_id("kimi/k2").unwrap();
+        assert!(parsed.agent.is_holt());
+        assert_eq!(parsed.provider_id().unwrap().as_str(), "kimi");
+        assert_eq!(parsed.model, "kimi/k2");
+        assert!(ExecutionTarget::from_qualified_model_id("k2").is_none());
+        assert!(ExecutionTarget::from_qualified_model_id("/k2").is_none());
     }
 
     #[test]

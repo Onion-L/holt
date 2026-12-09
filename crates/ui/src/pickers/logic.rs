@@ -79,7 +79,8 @@ impl ResolvedRunConfig {
     /// The `ChatConfig` recorded on `Mutate createChat` (needs a known provider).
     pub fn chat_config(&self) -> Option<ChatConfig> {
         Some(ChatConfig {
-            provider: self.provider.clone()?,
+            agent: holt_proto::AgentRef::Holt,
+            provider: Some(self.provider.clone()?),
             model: self.model.clone()?,
             reasoning: self.reasoning,
             model_options: self.model_options.clone(),
