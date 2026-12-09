@@ -11,7 +11,9 @@
 use holt_core::ai::types::Model as CoreModel;
 use holt_proto::{AgentRef, ExecutionTarget, ReasoningLevel};
 
+use crate::EngineService;
 use crate::agent::TurnEnd;
+use crate::antigravity::runtime::RuntimeLease;
 use crate::providers::ProviderAdapter;
 
 /// Why a target could not be admitted. `BadParams` mirrors the wire
@@ -39,11 +41,14 @@ impl std::error::Error for AdmissionError {}
 /// external executor must use verbatim. Filled in by the instance /
 /// runtime / catalog resolution (tasks 04/06/10) and consumed by the
 /// external executor (task 12).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ResolvedAntigravity {
     pub instance_id: String,
     pub model: String,
     pub reasoning: Option<ReasoningLevel>,
+    /// The pinned runtime this Turn's session runs on. Held for the
+    /// whole Turn so an update cannot swap the binary mid-flight.
+    pub lease: RuntimeLease,
 }
 
 /// A target after admission resolution — the value an `AgentRun` carries
@@ -118,41 +123,78 @@ pub async fn resolve(
                 api_key,
             })
         }
-        AgentRef::Antigravity { instance_id } => resolve_antigravity(instance_id, target),
+        AgentRef::Antigravity { instance_id } => Err(AdmissionError::Unavailable(format!(
+            "Antigravity instance {instance_id} needs full service resolution (sign-in/runtime checks)"
+        ))),
     }
 }
 
-/// The external leg of [`resolve`]. Kept as its own function so the
-/// instance/runtime/catalog checks (tasks 04/06/10) slot in behind the
-/// exact admission boundary the Holt leg already passed through. Today
-/// no instance store exists in the engine yet, so every external target
-/// is honestly unavailable rather than silently Holt.
-fn resolve_antigravity(
-    instance_id: &str,
-    _target: &ExecutionTarget,
+/// Resolves a target against the full service (instances, runtime,
+/// catalog, credentials) — the admission path `start_turn` uses. The
+/// external leg validates the instance, its cached catalog, and a
+/// selectable runtime, then pins the lease for the Turn.
+pub async fn resolve_with_service(
+    service: &EngineService,
+    target: &ExecutionTarget,
 ) -> Result<ResolvedExecution, AdmissionError> {
-    Err(AdmissionError::Unavailable(format!(
-        "Antigravity instance {instance_id} is not available: external agent \
-         execution is not installed yet (open Settings → Agents to set it up)"
-    )))
+    target.validate().map_err(AdmissionError::BadParams)?;
+    match &target.agent {
+        AgentRef::Holt => resolve(&service.providers, target).await,
+        AgentRef::Antigravity { instance_id } => {
+            resolve_antigravity_with_service(service, instance_id, target).await
+        }
+    }
+}
+
+async fn resolve_antigravity_with_service(
+    service: &EngineService,
+    instance_id: &str,
+    target: &ExecutionTarget,
+) -> Result<ResolvedExecution, AdmissionError> {
+    let record = {
+        let store = service
+            .agent_instances
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        store
+            .validate_for_execution(instance_id)
+            .map_err(AdmissionError::Unavailable)?
+            .clone()
+    };
+    crate::antigravity::catalog::validate_model(&record, &target.model)
+        .map_err(AdmissionError::Unavailable)?;
+    let stored_key =
+        crate::agents::reveal_api_key(&service.providers.credentials, instance_id).await;
+    let env = crate::antigravity::profile::child_env(
+        &service.data_dir,
+        &record,
+        stored_key.as_deref(),
+        &std::env::vars().collect(),
+    );
+    crate::agents::ensure_profile_dir(&service.data_dir, instance_id)
+        .map_err(|e| AdmissionError::Unavailable(e.to_string()))?;
+    let lease = service
+        .antigravity_runtime
+        .select(&record, env)
+        .await
+        .map_err(|e| AdmissionError::Unavailable(e.to_string()))?;
+    Ok(ResolvedExecution::Antigravity(ResolvedAntigravity {
+        instance_id: instance_id.to_string(),
+        model: target.model.clone(),
+        reasoning: target.reasoning,
+        lease,
+    }))
 }
 
 /// Runs a prepared Turn through its resolved executor. The queue driver
 /// calls this one function; the Holt loop consumes the run exactly as
-/// before. External runs route to the antigravity executor
-/// (`antigravity::execute`); its queue wiring lands with the service
-/// assembly that owns the session manager (task 19) — until then an
-/// external resolution cannot be constructed by admission at all, so
-/// this arm is a defensive no-fallback failure, never a Holt run.
-pub(crate) async fn dispatch(run: crate::agent::AgentRun) -> TurnEnd {
+/// before, and external runs execute against their native session.
+pub(crate) async fn dispatch(service: &EngineService, run: crate::agent::AgentRun) -> TurnEnd {
     match &run.resolved {
         ResolvedExecution::Holt { .. } => crate::agent::run_agent_command(run).await,
-        ResolvedExecution::Antigravity(resolved) => TurnEnd::Failed {
-            reason: format!(
-                "external agent execution for instance {} is not wired yet",
-                resolved.instance_id
-            ),
-        },
+        ResolvedExecution::Antigravity(_) => {
+            crate::antigravity::execute::run_external_turn(service, run).await
+        }
     }
 }
 
@@ -171,16 +213,19 @@ mod tests {
             instance_id: "a".into(),
             model: "m1".into(),
             reasoning: None,
+            lease: crate::antigravity::runtime::RuntimeLease::for_test("/bin/agy".into()),
         });
         let same_instance_other_model = ResolvedExecution::Antigravity(ResolvedAntigravity {
             instance_id: "a".into(),
             model: "m2".into(),
             reasoning: Some(ReasoningLevel::High),
+            lease: crate::antigravity::runtime::RuntimeLease::for_test("/bin/agy".into()),
         });
         let other_instance = ResolvedExecution::Antigravity(ResolvedAntigravity {
             instance_id: "b".into(),
             model: "m1".into(),
             reasoning: None,
+            lease: crate::antigravity::runtime::RuntimeLease::for_test("/bin/agy".into()),
         });
         assert!(!holt.needs_handoff(&same_instance_other_model));
         assert!(holt.needs_handoff(&other_instance));

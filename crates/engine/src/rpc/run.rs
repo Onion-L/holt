@@ -456,7 +456,7 @@ impl EngineService {
         // key enter the run as one version of the pair, and an external
         // target resolves against its instance instead. Everything here
         // fails BEFORE the pending→started checkpoint — no half a Turn.
-        let resolved = crate::execution::resolve(&self.providers, &request.execution_target())
+        let resolved = crate::execution::resolve_with_service(self, &request.execution_target())
             .await
             .map_err(|error| match error {
                 crate::execution::AdmissionError::BadParams(message) => {
@@ -468,11 +468,10 @@ impl EngineService {
             crate::execution::ResolvedExecution::Holt { model, api_key } => {
                 ((**model).clone(), api_key.clone())
             }
-            crate::execution::ResolvedExecution::Antigravity(antigravity) => {
-                return Err(RpcError::Failed(format!(
-                    "Antigravity instance {} is not available yet",
-                    antigravity.instance_id
-                )));
+            crate::execution::ResolvedExecution::Antigravity(_) => {
+                // The external executor never reads model/api_key; the
+                // dummy keeps the shared AgentRun shape honest-empty.
+                (holt_core::ai::types::Model::default(), String::new())
             }
         };
         let now = Utc::now();
@@ -823,6 +822,7 @@ impl EngineService {
         let chat_id = chat_id.to_string();
         Ok(AgentRun {
             runtime,
+            message_id: message_id.clone(),
             chat_id,
             chat,
             prompt,

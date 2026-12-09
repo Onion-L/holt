@@ -1461,6 +1461,9 @@ struct RunBase {
 
 pub(crate) struct AgentRun {
     pub(crate) runtime: Arc<AgentRuntime>,
+    /// The queued user message this run answers — the Turn identity the
+    /// checkpoint windows and change sets key on.
+    pub(crate) message_id: String,
     pub(crate) chat_id: String,
     pub(crate) chat: Arc<ChatRuntime>,
     pub(crate) prompt: String,
@@ -1852,7 +1855,7 @@ fn push_resumed_notice(base_parts: &Mutex<Vec<MessagePart>>) {
 /// (ADR-turns-resume-from-an-intent-journal). A blocked or cancelled call
 /// never runs and records nothing; an intent that cannot be made durable
 /// refuses the call.
-fn journal_tool_intents(
+pub(crate) fn journal_tool_intents(
     gate: holt_core::agent::types::BeforeToolCallFn,
     chat: Arc<ChatRuntime>,
 ) -> holt_core::agent::types::BeforeToolCallFn {
@@ -2163,6 +2166,7 @@ pub(crate) fn run_agent_command(run: AgentRun) -> futures::future::BoxFuture<'st
 async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
     let AgentRun {
         runtime,
+        message_id: _run_message_id,
         chat_id,
         chat,
         prompt,

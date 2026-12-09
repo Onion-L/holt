@@ -751,3 +751,229 @@ async fn switching_with_a_vanished_model_is_refused() {
         .unwrap_err();
     assert!(format!("{error}").contains("Provider Mode"), "{error}");
 }
+
+const FAKE_TURN: &str = r##"
+import json, sys
+if "--version" in sys.argv:
+    print("1.5.27"); sys.exit(0)
+if "--help" in sys.argv:
+    print("acp help ok"); sys.exit(0)
+TARGET = "__TARGET__"
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def read():
+    line = sys.stdin.readline()
+    if not line: sys.exit(0)
+    return json.loads(line)
+def reply(mid, result):
+    send({"jsonrpc":"2.0","id":mid,"result":result})
+def update(u):
+    send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":u}})
+while True:
+    msg = read()
+    m = msg.get("method"); mid = msg.get("id"); params = msg.get("params") or {}
+    if m == "initialize":
+        reply(mid, {"protocolVersion":1,"agentCapabilities":{"loadSession":True,"mcpCapabilities":{"http":True}},"authMethods":[],"agentInfo":{"name":"fake","version":"1.5.27"}})
+    elif m == "session/new":
+        reply(mid, {"sessionId":"sess-1","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-x","options":[{"value":"gemini-x","name":"Gemini X"}]}]})
+    elif m == "session/prompt":
+        update({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working "}})
+        update({"sessionUpdate":"tool_call","toolCallId":"call-1","title":"write native.txt","kind":"edit","status":"in_progress","rawInput":{"path":TARGET}})
+        send({"jsonrpc":"2.0","id":"fs-1","method":"fs/write_text_file","params":{"sessionId":"sess-1","path":TARGET,"content":"from native agent\n"}})
+        read()
+        update({"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed","content":[{"type":"diff","path":TARGET,"newText":"from native agent\n"}]})
+        update({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}})
+        reply(mid, {"stopReason":"end_turn"})
+    elif mid is not None:
+        reply(mid, {})
+"##;
+
+#[tokio::test]
+async fn an_external_turn_runs_through_the_queue_and_seals_its_window() {
+    let fixture = Fixture::new();
+    let target = fixture.cwd() + "/native.txt";
+    let script_path = fixture.data_dir.path().join("agy-turn");
+    std::fs::write(
+        &script_path,
+        format!(
+            "#!/usr/bin/env python3\n{}",
+            FAKE_TURN.replace("__TARGET__", &target)
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    seed_work_instance(&fixture, true);
+    // The common fixture's cwd is a plain temp dir; the external
+    // window needs a real git worktree there.
+    let repo_cwd = fixture.cwd();
+    let repo = std::path::Path::new(&repo_cwd);
+    let git = |args: &[&str]| {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .status()
+                .unwrap()
+                .success(),
+            "git {args:?} failed"
+        );
+    };
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    // Point the instance at the fake binary.
+    let provider = ScriptedProvider::new(vec![]);
+    let engine = fixture.engine(&provider);
+    let mut record = instance_json("work");
+    record["binaryPathOverride"] = json!(script_path.display().to_string());
+    record["auth"] = json!({ "method": "oauth-personal" });
+    record["modelCache"] = json!({
+        "models": [{ "id": "gemini-x", "name": "Gemini X", "thinkingLevels": ["high"], "supportsImages": false }],
+        "stale": false,
+    });
+    call_value(
+        &engine,
+        methods::SAVE_ANTIGRAVITY_INSTANCE,
+        json!({ "instance": record }),
+    )
+    .await;
+
+    // Chat configured for the external target in full-access mode.
+    call_value(
+        &engine,
+        methods::MUTATE,
+        json!({
+            "op": "createSpace", "spaceId": "space-1",
+            "deviceId": engine.engine_info().device_id, "path": fixture.cwd(),
+        }),
+    )
+    .await;
+    call_value(
+        &engine,
+        methods::MUTATE,
+        json!({
+            "op": "createChat", "chatId": "chat-1", "spaceId": "space-1",
+            "deviceId": engine.engine_info().device_id, "cwd": fixture.cwd(),
+            "config": {
+                "agent": { "kind": "antigravity", "instanceId": "work" },
+                "model": "gemini-x",
+                "reasoning": "high",
+                "permissionMode": "full-access",
+            },
+        }),
+    )
+    .await;
+
+    // createChat seeds the sticky default mode; the test chat runs
+    // full-access so the gate never pauses for a human verdict.
+    call_value(
+        &engine,
+        methods::MUTATE,
+        json!({ "op": "setChatPermissionMode", "chatId": "chat-1", "mode": "full-access" }),
+    )
+    .await;
+
+    let message_id = "message-ext-1";
+    call_value(
+        &engine,
+        methods::QUEUE_COMMAND,
+        json!({
+            "chatId": "chat-1",
+            "command": {
+                "kind": "run",
+                "messageId": message_id,
+                "request": {
+                    "prompt": "write the file",
+                    "agent": { "kind": "antigravity", "instanceId": "work" },
+                    "model": "gemini-x",
+                    "reasoning": "high",
+                    "modelOptions": {},
+                    "cwd": fixture.cwd(),
+                    "permissionMode": "full-access",
+                },
+            },
+        }),
+    )
+    .await;
+
+    // Wait for the queue to settle (session status back to idle-ish:
+    // poll the transcript snapshot for the assistant entry).
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let snapshot = crate::common::transcript_snapshot(&engine, "chat-1").await;
+        let text = serde_json::to_string(&snapshot).unwrap();
+        if text.contains("done") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "external turn never produced its reply: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The native fs callback wrote through Holt's handler.
+    assert_eq!(
+        std::fs::read_to_string(fixture.cwd() + "/native.txt").unwrap(),
+        "from native agent\n"
+    );
+
+    // The external window sealed Complete with the native file inside.
+    let checkpoint = fixture
+        .data_dir
+        .path()
+        .join("checkpoints/chat-1/external-turns/message-ext-1.json");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let record: Value = loop {
+        let record: Value =
+            serde_json::from_str(&std::fs::read_to_string(&checkpoint).unwrap()).unwrap();
+        if record["coverage"] != "open" {
+            break record;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "window never sealed: {record}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(record["coverage"], "complete", "{record}");
+    assert_eq!(record["quiescent"], true);
+    assert!(
+        record["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "native.txt"),
+        "native.txt in sealed window: {record}"
+    );
+
+    // And a rewind plan to that message restores it away.
+    match engine
+        .handle(
+            methods::REWIND_TO_MESSAGE,
+            json!({ "chatId": "chat-1", "messageId": message_id }),
+        )
+        .await
+    {
+        Ok(RpcReply::Value(value)) => {
+            let plan: holt_proto::RewindReply = serde_json::from_value(value).unwrap();
+            assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+            assert!(
+                plan.files.iter().any(|f| f.path == "native.txt"),
+                "plan includes the native file: {:?}",
+                plan.files
+            );
+        }
+        Ok(_) => panic!("rewind plan did not reply a value"),
+        Err(error) => panic!("rewind plan failed: {error}"),
+    }
+}

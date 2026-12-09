@@ -1343,7 +1343,7 @@ impl EngineService {
         // Manual compaction is a Holt-side pass over Holt History, so it
         // resolves (and refuses external targets) through the same seam.
         let resolved =
-            match crate::execution::resolve(&self.providers, &request.execution_target()).await {
+            match crate::execution::resolve_with_service(self, &request.execution_target()).await {
                 Ok(resolved) => resolved,
                 Err(error) => return (false, Some(error.to_string())),
             };
@@ -1610,9 +1610,9 @@ impl EngineService {
                                 )
                                 .await;
                             match prepared {
-                                Ok(run) => {
-                                    DriverOutcome::Turn(crate::execution::dispatch(run).await)
-                                }
+                                Ok(run) => DriverOutcome::Turn(
+                                    crate::execution::dispatch(&service, run).await,
+                                ),
                                 Err(error) => DriverOutcome::Settled((
                                     false,
                                     (!cancel.is_cancelled()).then(|| error.to_string()),

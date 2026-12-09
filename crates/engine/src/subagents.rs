@@ -863,6 +863,7 @@ pub(crate) async fn run_child(d: &Delegation, task: ChildTask) -> Result<ChildOu
         matches!(
             crate::agent::run_agent_command(AgentRun {
                 runtime: d.runtime.clone(),
+                message_id: id.clone(),
                 chat_id: id.clone(),
                 chat: child.clone(),
                 prompt,
