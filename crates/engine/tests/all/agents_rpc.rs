@@ -121,3 +121,116 @@ async fn save_rejects_a_record_without_an_auth_method() {
         .await;
     assert!(result.is_err(), "blank auth method must be refused");
 }
+
+const FAKE_DISCOVER: &str = r##"
+import json, sys
+if "--version" in sys.argv:
+    print("1.5.27"); sys.exit(0)
+if "--help" in sys.argv:
+    print("acp help ok"); sys.exit(0)
+LOG = "__LOG__"
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+while True:
+    line = sys.stdin.readline()
+    if not line: sys.exit(0)
+    msg = json.loads(line); m = msg.get("method"); mid = msg.get("id")
+    with open(LOG, "a") as f: f.write(str(m) + "\n")
+    if m == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[],"agentInfo":{"name":"fake","version":"1.5.27"}}})
+    elif m == "session/new":
+        send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"sess-1","configOptions":[
+            {"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-x","options":[{"value":"gemini-x","name":"Gemini X"},{"value":"claude-y","name":"Claude Y"}]},
+            {"id":"thinkingLevel","name":"Thinking","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}
+        ]}})
+    elif mid is not None:
+        send({"jsonrpc":"2.0","id":mid,"result":{}})
+"##;
+
+fn write_fake_discover(fixture: &Fixture, name: &str) -> (String, std::path::PathBuf) {
+    let log = fixture.data_dir.path().join(format!("{name}.log"));
+    let script_path = fixture.data_dir.path().join(name);
+    std::fs::write(
+        &script_path,
+        format!(
+            "#!/usr/bin/env python3\n{}",
+            FAKE_DISCOVER.replace("__LOG__", log.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    (script_path.display().to_string(), log)
+}
+
+#[tokio::test]
+async fn list_agent_models_discovers_caches_and_marks_stale_on_failure() {
+    let fixture = Fixture::new();
+    let (override_path, log) = write_fake_discover(&fixture, "agy-discover");
+    let provider = ScriptedProvider::new(vec![]);
+    let engine = fixture.engine(&provider);
+
+    let mut record = instance_json("work");
+    record["binaryPathOverride"] = json!(override_path);
+    call_value(
+        &engine,
+        methods::SAVE_ANTIGRAVITY_INSTANCE,
+        json!({ "instance": record }),
+    )
+    .await;
+
+    // Refresh discovers over the wire and caches.
+    let reply = call_value(
+        &engine,
+        methods::LIST_AGENT_MODELS,
+        json!({ "instanceId": "work", "refresh": true }),
+    )
+    .await;
+    assert_eq!(reply["instanceId"], "work");
+    assert_eq!(reply["models"].as_array().unwrap().len(), 2);
+    assert_eq!(reply["models"][1]["id"], "claude-y");
+    assert_eq!(reply["models"][0]["thinkingLevels"], json!(["low", "high"]));
+    assert_eq!(reply["stale"], false);
+    assert!(reply["fetchedAt"].as_i64().is_some());
+    let log_after_first = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(log_after_first.matches("session/new").count(), 1);
+
+    // Cached read does not rediscover.
+    let cached = call_value(
+        &engine,
+        methods::LIST_AGENT_MODELS,
+        json!({ "instanceId": "work" }),
+    )
+    .await;
+    assert_eq!(cached["models"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .matches("session/new")
+            .count(),
+        1,
+        "cached reply must not spawn a session"
+    );
+
+    // Point the override at a missing binary: refresh fails, the last
+    // good list is served stale.
+    let mut record = instance_json("work");
+    record["binaryPathOverride"] = json!("/nonexistent/holt-test/agy");
+    call_value(
+        &engine,
+        methods::SAVE_ANTIGRAVITY_INSTANCE,
+        json!({ "instance": record }),
+    )
+    .await;
+    let stale = call_value(
+        &engine,
+        methods::LIST_AGENT_MODELS,
+        json!({ "instanceId": "work", "refresh": true }),
+    )
+    .await;
+    assert_eq!(stale["stale"], true);
+    assert_eq!(stale["models"].as_array().unwrap().len(), 2);
+}
