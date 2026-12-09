@@ -361,6 +361,9 @@ pub struct TerminalPane {
     search_match: bool,
     search_sub: Option<Subscription>,
     mouse_cell: Option<(usize, usize)>,
+    /// Whether this pane reported the current left press to its PTY. Only
+    /// that gesture may report an outside release and consume the event.
+    reported_left_mouse_down: bool,
     focus_subs: Vec<Subscription>,
     stream_notice: Option<String>,
     focus_handle: FocusHandle,
@@ -410,6 +413,7 @@ impl TerminalPane {
             search_match: true,
             search_sub: None,
             mouse_cell: None,
+            reported_left_mouse_down: false,
             focus_subs: Vec::new(),
             stream_notice: None,
             focus_handle: cx.focus_handle(),
@@ -1198,14 +1202,18 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
-        if self.report_mouse(
+        let reported = self.report_mouse(
             event.position,
             Some(event.button),
             false,
             false,
             event.modifiers,
             cx,
-        ) {
+        );
+        if event.button == MouseButton::Left {
+            self.reported_left_mouse_down = reported;
+        }
+        if reported {
             return;
         }
         let Some((point, side)) = self.grid_point_at(event.position, cx) else {
@@ -1332,6 +1340,9 @@ impl TerminalPane {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left {
+            self.reported_left_mouse_down = false;
+        }
         if self.report_mouse(
             event.position,
             Some(event.button),
@@ -1341,6 +1352,29 @@ impl TerminalPane {
             cx,
         ) {
             return;
+        }
+        self.selection_drag = None;
+        self.selection_scroll_task = None;
+        self.scrollbar_drag = None;
+    }
+
+    fn on_mouse_up_out(
+        &mut self,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // This listener sees every window click. Only a press this pane already
+        // reported belongs to the PTY; an unrelated UI click must keep bubbling.
+        if std::mem::take(&mut self.reported_left_mouse_down) {
+            self.report_mouse(
+                event.position,
+                Some(event.button),
+                true,
+                false,
+                event.modifiers,
+                cx,
+            );
         }
         self.selection_drag = None;
         self.selection_scroll_task = None;
@@ -2132,10 +2166,9 @@ impl Render for TerminalPane {
                     .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
                     .on_mouse_move(cx.listener(Self::on_mouse_move))
                     // Bound on the window, not the element: a drag that ends
-                    // outside the panel still has to end the gesture, or the
-                    // next unrelated pointer move keeps extending a selection
-                    // the user let go of.
-                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                    // outside the panel still has to end the gesture. PTY mouse
+                    // reporting is limited to presses that began in this pane.
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_out))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                     .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
                     .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
@@ -2316,6 +2349,144 @@ mod tests {
                 );
             });
         });
+    }
+
+    struct MouseHost {
+        pane: Entity<TerminalPane>,
+        clicks: std::rc::Rc<std::cell::Cell<usize>>,
+        _observe: Subscription,
+    }
+
+    impl Render for MouseHost {
+        fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.clicks.clone();
+            div()
+                .size_full()
+                .flex()
+                .child(
+                    div()
+                        .id("outside-click-target")
+                        .debug_selector(|| "outside-click-target".into())
+                        .w(px(120.))
+                        .h_full()
+                        .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                )
+                .child(div().flex_1().min_w_0().h_full().child(self.pane.clone()))
+        }
+    }
+
+    fn mount_mouse_reporting_pane(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<TerminalPane>,
+        &mut gpui::VisualTestContext,
+        std::rc::Rc<std::cell::Cell<usize>>,
+    ) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let pane = cx.new(|cx| {
+            let mut pane = TerminalPane::new(state, "chat".into(), cx);
+            let mut emulator = Emulator::new(80, 24);
+            emulator.feed(b"\x1b[?1000h\x1b[?1006h");
+            pane.chats.insert(
+                "chat".into(),
+                ChatTabs {
+                    active: 0,
+                    tabs: vec![TerminalTab {
+                        key: 1,
+                        title: "Terminal".into(),
+                        terminal_id: None,
+                        emulator,
+                        exited: None,
+                        last_seq: 0,
+                        coalescer: InputCoalescer::default(),
+                        flush_task: None,
+                        write_task: None,
+                        resize_task: None,
+                        _run: None,
+                    }],
+                },
+            );
+            pane
+        });
+        let clicks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let pane_for_host = pane.clone();
+        let clicks_for_host = clicks.clone();
+        let (_host, visual) = cx.add_window_view(move |_, cx| {
+            let _observe = cx.observe(&pane_for_host, |_, _, cx| cx.notify());
+            MouseHost {
+                pane: pane_for_host,
+                clicks: clicks_for_host,
+                _observe,
+            }
+        });
+        visual.simulate_resize(gpui::size(px(800.), px(600.)));
+        visual.run_until_parked();
+        (pane, visual, clicks)
+    }
+
+    #[gpui::test]
+    fn mouse_reporting_does_not_swallow_unrelated_outside_clicks(cx: &mut gpui::TestAppContext) {
+        let (pane, visual, clicks) = mount_mouse_reporting_pane(cx);
+        let target = visual.debug_bounds("outside-click-target").unwrap();
+
+        visual.simulate_click(target.center(), Default::default());
+        visual.run_until_parked();
+        assert_eq!(clicks.get(), 1, "an ordinary outside click must dispatch");
+
+        visual.simulate_click(
+            target.center(),
+            gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(clicks.get(), 2, "shift-click must keep working too");
+        pane.update(visual, |pane, _| {
+            assert!(
+                pane.tab_mut("chat", 1).unwrap().coalescer.is_empty(),
+                "an unrelated UI click must not write mouse bytes to the PTY"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn mouse_reporting_still_releases_a_terminal_press_outside(cx: &mut gpui::TestAppContext) {
+        let (pane, visual, clicks) = mount_mouse_reporting_pane(cx);
+        let geometry = pane.read_with(visual, |pane, _| pane.geometry.unwrap());
+        let start = gpui::point(
+            geometry.origin.x + px(geometry.cell_w * 2.5),
+            geometry.origin.y + px(geometry.line_h * 1.5),
+        );
+        let outside = visual
+            .debug_bounds("outside-click-target")
+            .unwrap()
+            .center();
+
+        visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        let press = pane.update(visual, |pane, _| {
+            let tab = pane.tab_mut("chat", 1).unwrap();
+            tab.flush_task = None;
+            tab.coalescer.take()
+        });
+        assert!(press.ends_with(b"M"), "missing PTY press: {press:?}");
+
+        visual.simulate_mouse_move(outside, MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(outside, MouseButton::Left, Default::default());
+        let release = pane.update(visual, |pane, _| {
+            let tab = pane.tab_mut("chat", 1).unwrap();
+            tab.flush_task = None;
+            tab.coalescer.take()
+        });
+        assert!(
+            release.ends_with(b"m"),
+            "a terminal-originated drag still needs its PTY release: {release:?}"
+        );
+        assert_eq!(
+            clicks.get(),
+            0,
+            "a drag from the terminal is not a UI click"
+        );
     }
 
     fn test_geometry() -> GridGeometry {
