@@ -15,6 +15,7 @@ use crate::agent::ChatRuntime;
 use crate::local_fs::{list_drives, list_folders, local_device};
 use crate::{EngineService, LocalEngine};
 
+pub(crate) mod agents;
 mod background;
 mod git_surface;
 mod images;
@@ -227,6 +228,21 @@ impl RpcService for EngineService {
                 "deviceId": self.engine_info.device_id,
             })),
             methods::LIST_PROVIDERS => RpcReply::value(&self.providers.providers().await),
+            // External Agents (antigravity-experimental): instance
+            // listing/CRUD here; models + operations in rpc/agents.rs.
+            methods::LIST_AGENTS => self.list_agents().await,
+            methods::WATCH_AGENT_INSTANCES => Ok(self.watch_agent_instances().await),
+            methods::SAVE_ANTIGRAVITY_INSTANCE => self.save_antigravity_instance(params).await,
+            methods::SET_ANTIGRAVITY_EXPERIMENTAL_ENABLED => {
+                self.set_antigravity_experimental_enabled(params).await
+            }
+            methods::SET_AGENT_INSTANCE_ENABLED => self.set_agent_instance_enabled(params).await,
+            methods::REMOVE_ANTIGRAVITY_INSTANCE => self.remove_antigravity_instance(params).await,
+            methods::LIST_AGENT_MODELS => self.list_agent_models(params).await,
+            methods::START_ANTIGRAVITY_OPERATION => self.start_antigravity_operation(params).await,
+            methods::WATCH_ANTIGRAVITY_OPERATIONS => Ok(self.watch_antigravity_operations()),
+            methods::CANCEL_ANTIGRAVITY_OPERATION => self.cancel_antigravity_operation(params),
+            methods::SUBMIT_ANTIGRAVITY_CALLBACK => self.submit_antigravity_callback(params).await,
             methods::SAVE_PROVIDER_KEY => self.save_provider_key(params).await,
             methods::PROBE_PROVIDER => self.probe_provider(params).await,
             methods::REVEAL_PROVIDER_KEY => self.reveal_provider_key(params).await,

@@ -112,6 +112,36 @@ pub mod methods {
     /// Drops every user-written catalog entry for one provider — or for all
     /// providers when `providerId` is absent.
     pub const RESET_PROVIDER_CATALOG: &str = "ResetProviderCatalog";
+    /// External Agents (antigravity-experimental): `ListAgents` replies
+    /// `{experimentalEnabled, agents}` — the built-in Holt Agent first,
+    /// then configured instances. `WatchAgentInstances` streams the
+    /// same reply as instances/runtimes change. `SaveAntigravityInstance`
+    /// params `{instance}` upserts one non-secret instance record;
+    /// `SetAntigravityExperimentalEnabled` params `{enabled}`;
+    /// `SetAgentInstanceEnabled` params `{instanceId, enabled}`;
+    /// `RemoveAntigravityInstance` params `{instanceId}` removes the
+    /// configuration only (profile/secrets have their own lifecycles).
+    pub const LIST_AGENTS: &str = "ListAgents";
+    pub const WATCH_AGENT_INSTANCES: &str = "WatchAgentInstances";
+    pub const SAVE_ANTIGRAVITY_INSTANCE: &str = "SaveAntigravityInstance";
+    pub const SET_ANTIGRAVITY_EXPERIMENTAL_ENABLED: &str = "SetAntigravityExperimentalEnabled";
+    pub const SET_AGENT_INSTANCE_ENABLED: &str = "SetAgentInstanceEnabled";
+    pub const REMOVE_ANTIGRAVITY_INSTANCE: &str = "RemoveAntigravityInstance";
+    /// `ListAgentModels` params `{instanceId, refresh?}` → the instance's
+    /// dynamic catalog (`AgentModelsReply`); a refresh that fails serves
+    /// the last good list marked `stale`.
+    pub const LIST_AGENT_MODELS: &str = "ListAgentModels";
+    /// Long-running Antigravity work (install/update/authenticate/
+    /// sign-out/remove-runtime/refresh-models): `StartAntigravityOperation`
+    /// params `{kind, instanceId?, apiKey?, method?, …}` → `{operationId}`;
+    /// `WatchAntigravityOperations` streams `AntigravityOperationView`
+    /// rows; `CancelAntigravityOperation` params `{operationId}`;
+    /// `SubmitAntigravityCallback` params `{operationId, url}` delivers a
+    /// pasted loopback callback to a waiting login.
+    pub const START_ANTIGRAVITY_OPERATION: &str = "StartAntigravityOperation";
+    pub const WATCH_ANTIGRAVITY_OPERATIONS: &str = "WatchAntigravityOperations";
+    pub const CANCEL_ANTIGRAVITY_OPERATION: &str = "CancelAntigravityOperation";
+    pub const SUBMIT_ANTIGRAVITY_CALLBACK: &str = "SubmitAntigravityCallback";
     /// The proposal card's Write (ADR-provider-mode-is-a-chat-mode): params `{chatId, proposalId}`
     /// execute a proposal the chat stored — re-validated against the
     /// current catalog. The agent never applies; this button does.

@@ -33,6 +33,7 @@ mod permission_gate_rpc;
 mod permission_mode_rpc;
 // The whole file gates its fault-injection tests on unix (chmod-based); the
 // module gate keeps the helpers from going dead on other platforms.
+mod agents_rpc;
 #[cfg(unix)]
 mod persistence_wedge_rpc;
 mod plan_mode_rpc;

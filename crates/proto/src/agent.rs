@@ -278,6 +278,110 @@ impl ExecutionTarget {
     }
 }
 
+/// One row of `ListAgents` / `WatchAgentInstances`: the built-in Holt
+/// Agent first (`id: "holt"`), then every configured external instance.
+/// Runtime/auth fields are projections the engine can prove without
+/// spawning a session (`signed_in: None` = not probed yet — listing
+/// must stay cheap and side-effect free).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInstanceView {
+    pub id: String,
+    pub agent: AgentRef,
+    pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub experimental: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path_override: Option<String>,
+    /// `path` / `managed` / `override` — where the selected runtime
+    /// came from, when one currently resolves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_version: Option<String>,
+    /// `None` until a probe (models/auth operation) proves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_in: Option<bool>,
+    #[serde(default)]
+    pub model_count: usize,
+    #[serde(default)]
+    pub models_stale: bool,
+}
+
+/// The `ListAgents` reply: the experimental opt-in state plus every
+/// agent row. With the feature off (the default), `agents` holds only
+/// the Holt Agent — existing installs see no change (REQ-02).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentListReply {
+    #[serde(default)]
+    pub experimental_enabled: bool,
+    #[serde(default)]
+    pub agents: Vec<AgentInstanceView>,
+}
+
+/// One dynamically discovered model (`ListAgentModels`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentModelView {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub thinking_levels: Vec<ReasoningLevel>,
+    #[serde(default)]
+    pub supports_images: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+}
+
+/// The `ListAgentModels` reply for one instance: its cached catalog,
+/// `stale` when the last successful discovery is being served after a
+/// failed refresh (REQ-21).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentModelsReply {
+    pub instance_id: String,
+    #[serde(default)]
+    pub models: Vec<AgentModelView>,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at: Option<i64>,
+}
+
+/// One row of `WatchAntigravityOperations`: a running or finished
+/// install/auth/update operation with its real progress.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityOperationView {
+    pub id: String,
+    /// `install` / `update` / `authenticate` / `sign-out` /
+    /// `remove-runtime` / `refresh-models`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    /// `running` / `succeeded` / `failed` / `cancelled`.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionMode {

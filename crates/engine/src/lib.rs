@@ -239,7 +239,16 @@ struct EngineService {
     /// runtime selector/prober beside them. Loaded leniently: a
     /// malformed file disables only external Agents, never the engine.
     agent_instances: Arc<RwLock<agents::AgentInstanceStore>>,
+    agent_instances_tx: watch::Sender<serde_json::Value>,
     antigravity_runtime: Arc<antigravity::runtime::RuntimeManager>,
+    antigravity_auth: Arc<antigravity::auth::AuthManager>,
+    antigravity_sessions: Arc<antigravity::session::SessionManager>,
+    antigravity_releases: Arc<antigravity::release::ReleaseManager>,
+    /// Long-running install/auth operations by id (rpc/agents.rs).
+    antigravity_operations: Arc<
+        std::sync::Mutex<std::collections::BTreeMap<String, crate::rpc::agents::LiveOperation>>,
+    >,
+    antigravity_operations_tx: watch::Sender<serde_json::Value>,
     updater: Arc<update::Updater>,
 }
 
@@ -350,6 +359,7 @@ impl LocalEngine {
         // the plaintext-http allowance on the way in.
         let catalog = provider_store::load(&config.data_dir);
         let provider_settings = Arc::new(ProviderSettingsStore::load(&config.data_dir, &catalog)?);
+        let credentials_for_auth = (*credentials).clone();
         let providers = Arc::new(ProviderAdapter::new(
             credentials,
             provider_settings,
@@ -405,9 +415,33 @@ impl LocalEngine {
                 agent_instances: Arc::new(RwLock::new(agents::AgentInstanceStore::load_lenient(
                     &config.data_dir,
                 ))),
+                agent_instances_tx: {
+                    let (tx, _) = watch::channel(serde_json::json!({
+                        "experimentalEnabled": false,
+                        "agents": [],
+                    }));
+                    tx
+                },
                 antigravity_runtime: Arc::new(antigravity::runtime::RuntimeManager::new(
                     &config.data_dir,
                 )),
+                antigravity_auth: Arc::new(antigravity::auth::AuthManager::new(
+                    &config.data_dir,
+                    credentials_for_auth,
+                )),
+                antigravity_sessions: Arc::new(antigravity::session::SessionManager::load(
+                    &config.data_dir,
+                )),
+                antigravity_releases: Arc::new(antigravity::release::ReleaseManager::new(
+                    &config.data_dir,
+                )),
+                antigravity_operations: Arc::new(std::sync::Mutex::new(
+                    std::collections::BTreeMap::new(),
+                )),
+                antigravity_operations_tx: {
+                    let (tx, _) = watch::channel(serde_json::json!([]));
+                    tx
+                },
                 updater: update::Updater::new(),
             },
             _instance_lock: lock,
