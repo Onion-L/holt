@@ -833,6 +833,30 @@ pub(crate) fn set_selected_model(chat: &ChatRuntime, selected: Option<String>) {
     }
 }
 
+/// Records one external runtime's reported context occupancy
+/// (`usage_update {used, size}`): the numerator is the reported used
+/// count verbatim, and the denominator is the reported window for the
+/// model the chat runs next. No token totals are booked — an external
+/// runtime that reports occupancy but no per-request usage has nothing
+/// honest to add to the ledger (REQ-39: never a fabricated zero).
+pub(crate) fn record_external_usage(chat: &ChatRuntime, model: &str, used: u64, size: u64) {
+    let wire = wire_model_id("", model);
+    {
+        let mut windows = chat.usage_windows.lock().unwrap_or_else(|e| e.into_inner());
+        windows.by_model.insert(wire, Some(size));
+    }
+    *chat
+        .usage_last_report
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(LastReport {
+        input: used,
+        cache_read: 0,
+        cache_write: 0,
+    });
+    clear_context_preview(chat);
+    publish(chat);
+}
+
 /// The chat's usage frame: the ledger's running totals over settled batches
 /// AND the running Turn's buffered records (so the number is live before it
 /// settles), plus the occupancy of the request the chat would run next —
@@ -1930,6 +1954,32 @@ mod tests {
         assert!(fresh.usage_last_report.lock().unwrap().is_none());
         let frame = watch_snapshot(&fresh);
         assert!(frame.occupancy.estimated);
+    }
+
+    #[test]
+    fn external_occupancy_drives_the_frame_without_booking_tokens() {
+        let dir = temp_dir();
+        let chat = ChatRuntime::load(&dir, "chat-ext", "device");
+        record_external_usage(&chat, "gemini-x", 41_000, 200_000);
+
+        let frame = watch_snapshot(&chat);
+        assert_eq!(frame.occupancy.tokens, 41_000, "reported used, verbatim");
+        assert_eq!(
+            frame.occupancy.context_window, None,
+            "no selection seeded yet"
+        );
+        assert!(
+            !frame.occupancy.estimated,
+            "a runtime report is measured, not estimated"
+        );
+        assert_eq!(frame.gross, 0, "occupancy is not a token booking");
+        assert_eq!(frame.record_count, 0);
+
+        // Once the selection points at the external model, its reported
+        // window becomes the denominator.
+        set_selected_model(&chat, Some(wire_model_id("", "gemini-x")));
+        let frame = watch_snapshot(&chat);
+        assert_eq!(frame.occupancy.context_window, Some(200_000));
     }
 
     fn prompt_with(rules: &[(&str, &str)], skills: bool) -> String {
