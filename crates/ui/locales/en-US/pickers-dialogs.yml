@@ -84,6 +84,10 @@ pickers_dialogs:
       en-US: Reasoning
     default_badge:
       en-US: Default
+    agent_holt:
+      en-US: Holt Agent
+    agent_experimental:
+      en-US: Experimental
   reasoning:
     minimal:
       en-US: Minimal

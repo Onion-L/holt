@@ -24,7 +24,10 @@ use gpui::{
     Subscription, Task, Window, div, prelude::*, px,
 };
 
-use holt_proto::{ChatUsage, Model, PermissionMode, Provider, ProviderId, ReasoningLevel, RepoRef};
+use holt_proto::{
+    AgentInstanceView, AgentListReply, AgentModelView, AgentRef, ChatUsage, Model, PermissionMode,
+    Provider, ProviderId, ReasoningLevel, RepoRef,
+};
 
 /// Display cap for the ref list (t3code shows pages of 100 with a status
 /// footer; a flat cap + "Showing X of Y refs" reads the same without
@@ -163,6 +166,12 @@ pub struct Pickers {
     model_rail: ModelRail,
     providers: Loadable<Vec<Provider>>,
     models: HashMap<ProviderId, Loadable<Vec<Model>>>,
+    /// External Agent instances (ListAgents) and their dynamic models.
+    /// Loaded lazily on picker open; empty until then (Holt-only UI).
+    agents: Loadable<Vec<holt_proto::AgentInstanceView>>,
+    agent_models: HashMap<String, Loadable<Vec<holt_proto::AgentModelView>>>,
+    agents_task: Option<Task<()>>,
+    agents_experimental: bool,
     refs: Loadable<Vec<RepoRef>>,
     /// Working directory the `refs` slot was listed against (invalidated
     /// when the target moves — a chat with its own folder, a space switch).
@@ -365,6 +374,10 @@ impl Pickers {
             model_rail: ModelRail::default(),
             providers: Loadable::Idle,
             models: HashMap::new(),
+            agents: Loadable::Idle,
+            agent_models: HashMap::new(),
+            agents_task: None,
+            agents_experimental: false,
             refs: Loadable::Idle,
             refs_target: None,
             active: 0,
@@ -553,6 +566,11 @@ impl Pickers {
     }
 
     pub fn can_send(&self, cx: &App) -> bool {
+        // External target: sendability is instance+model, never a
+        // Holt provider (a user may have no Holt provider key at all).
+        if matches!(self.effective_agent(cx), AgentRef::Antigravity { .. }) {
+            return self.resolved(cx).model.is_some();
+        }
         let Some(providers) = self.providers.ready() else {
             return true;
         };
@@ -571,6 +589,9 @@ impl Pickers {
     /// resolves; `Some(true)` = no keyed provider to send with; `Some(false)`
     /// = provider fine but no model.
     pub(crate) fn send_setup_block(&self, cx: &App) -> Option<bool> {
+        if matches!(self.effective_agent(cx), AgentRef::Antigravity { .. }) {
+            return (!self.resolved(cx).model.is_some()).then_some(false);
+        }
         let providers = self.providers.ready()?;
         let offered = offered_providers(providers);
         let provider_ok = self
@@ -606,8 +627,87 @@ impl Pickers {
             .map(|model| model.label.as_str())
     }
 
+    /// The Agent this picker currently targets: the draft pick, else the
+    /// selected chat's own config, else the remembered canvas pick,
+    /// else the Holt Agent — an external Agent is never a silent
+    /// default for an existing chat (REQ-01).
+    pub(crate) fn effective_agent(&self, cx: &App) -> AgentRef {
+        if let Some(agent) = &self.config.agent {
+            return agent.clone();
+        }
+        if let Some(config) = self
+            .state
+            .read(cx)
+            .selected_chat_row()
+            .and_then(|c| c.config.as_ref())
+        {
+            return config.agent.clone();
+        }
+        self.defaults.agent.clone().unwrap_or_default()
+    }
+
+    /// The selected chat's config agent when it is `instance_id`.
+    fn chat_agent_model(&self, cx: &App, instance_id: &str) -> Option<String> {
+        let config = self
+            .state
+            .read(cx)
+            .selected_chat_row()
+            .and_then(|c| c.config.as_ref())?;
+        (config.agent.instance_id() == Some(instance_id)).then(|| config.model.clone())
+    }
+
+    /// The external model the picker currently resolves to: the draft's
+    /// pick for this instance, else the chat's saved model for it, else
+    /// the first catalog row. None while the catalog is unavailable.
+    pub(crate) fn selected_agent_model(
+        &self,
+        cx: &App,
+        instance_id: &str,
+    ) -> Option<holt_proto::AgentModelView> {
+        let models = self.agent_models.get(instance_id)?.ready()?;
+        let picked = match &self.config.agent {
+            Some(AgentRef::Antigravity { instance_id: draft }) if draft == instance_id => {
+                self.config.model.clone()
+            }
+            _ => None,
+        }
+        .or_else(|| self.chat_agent_model(cx, instance_id));
+        picked
+            .as_deref()
+            .and_then(|id| models.iter().find(|m| m.id == id).cloned())
+            .or_else(|| models.first().cloned())
+    }
+
     pub fn resolved(&self, cx: &App) -> ResolvedRunConfig {
+        let agent = self.effective_agent(cx);
+        if let AgentRef::Antigravity { instance_id } = &agent {
+            let model = match &self.config.agent {
+                Some(AgentRef::Antigravity { instance_id: draft }) if draft == instance_id => {
+                    self.config.model.clone()
+                }
+                _ => None,
+            }
+            .or_else(|| self.chat_agent_model(cx, instance_id))
+            .or_else(|| {
+                self.selected_agent_model(cx, instance_id)
+                    .map(|m| m.id.clone())
+            });
+            return ResolvedRunConfig {
+                agent: agent.clone(),
+                provider: None,
+                model,
+                reasoning: self.config.reasoning.or_else(|| {
+                    self.state
+                        .read(cx)
+                        .selected_chat_row()
+                        .and_then(|c| c.config.as_ref())
+                        .and_then(|c| c.reasoning)
+                }),
+                model_options: Default::default(),
+            };
+        }
         ResolvedRunConfig {
+            agent: AgentRef::Holt,
             provider: self.effective_provider(cx),
             model: self
                 .selected_model(cx)
@@ -781,6 +881,7 @@ impl Pickers {
         // provider. Locked chats stay on their own provider.
         if kind == PickerKind::ProviderModel {
             self.model_rail = ModelRail::Provider;
+            self.ensure_agents(false, cx);
         }
         // The keyboard-nav highlight starts ON the selected row — row 0
         // otherwise reads as a second active row (user report).

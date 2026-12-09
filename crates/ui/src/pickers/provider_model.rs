@@ -37,6 +37,7 @@ pub(super) struct ModelRowsKey {
     query: String,
     rail: ModelRail,
     effective: Option<ProviderId>,
+    agent: holt_proto::AgentRef,
     locked: bool,
     catalog_rev: u64,
 }
@@ -53,6 +54,7 @@ pub(super) struct ModelRowData {
 
 impl Pickers {
     fn pick_provider(&mut self, provider: ProviderId, cx: &mut Context<Self>) {
+        self.config.agent = Some(holt_proto::AgentRef::Holt);
         if self.config.provider.as_ref() != Some(&provider) {
             // The remembered model for this provider takes over via the
             // defaults fallback; a foreign pick must not linger.
@@ -70,7 +72,39 @@ impl Pickers {
         cx.notify();
     }
 
+    /// Agent rail pick: Holt restores the provider flow; an instance
+    /// switches the list to its dynamic catalog (loaded on demand).
+    fn pick_agent(&mut self, agent: holt_proto::AgentRef, cx: &mut Context<Self>) {
+        self.config.agent = Some(agent.clone());
+        self.config.model = None;
+        self.config.reasoning = None;
+        self.config.model_options.clear();
+        self.defaults.agent = Some(agent.clone());
+        self.save_defaults();
+        if let holt_proto::AgentRef::Antigravity { instance_id } = &agent {
+            self.ensure_agent_models(instance_id.clone(), cx);
+            // Existing chat: persist the switch now (next Turn runs the
+            // new agent; the running one keeps its snapshot).
+            if self.state.read(cx).selected_chat.is_some() {
+                self.update_chat_config(cx, |config| {
+                    config.agent = agent.clone();
+                    config.provider = None;
+                });
+            }
+        }
+        cx.notify();
+    }
+
     fn pick_model(&mut self, model_id: String, cx: &mut Context<Self>) {
+        // External rows carry synthesized `{instance}/{raw}` ids; the
+        // stored selection is always the raw account model id.
+        let model_id = match self.effective_agent(cx) {
+            holt_proto::AgentRef::Antigravity { instance_id } => model_id
+                .strip_prefix(&format!("{instance_id}/"))
+                .map(str::to_string)
+                .unwrap_or(model_id),
+            holt_proto::AgentRef::Holt => model_id,
+        };
         // The card stays open on a pick (user request): model and traits
         // share one popover now, and adjusting the tray right after choosing
         // a model is the expected flow. Esc, click-out, or the chip close it.
@@ -202,6 +236,11 @@ impl Pickers {
     /// The traits popover's reasoning ladder (model levels, falling back to
     /// the provider's advertised ladder) — shared by render and keyboard nav.
     pub(super) fn trait_ladder(&self, cx: &App) -> Vec<ReasoningLevel> {
+        if let holt_proto::AgentRef::Antigravity { instance_id } = self.effective_agent(cx)
+            && let Some(model) = self.selected_agent_model(cx, &instance_id)
+        {
+            return model.thinking_levels;
+        }
         let Some(model) = self.selected_model(cx) else {
             return Vec::new();
         };
@@ -246,6 +285,7 @@ impl Pickers {
             query: self.search.read(cx).text().trim().to_string(),
             rail: self.model_rail,
             effective: self.effective_provider(cx),
+            agent: self.effective_agent(cx),
             locked: self.provider_locked(cx),
             catalog_rev: self.catalog_rev,
         };
@@ -260,6 +300,52 @@ impl Pickers {
     }
 
     fn visible_model_rows(&self, cx: &App) -> Vec<ModelRowData> {
+        if let holt_proto::AgentRef::Antigravity { instance_id } = self.effective_agent(cx) {
+            let query = self.search.read(cx).text().trim().to_ascii_lowercase();
+            let instance_name = self
+                .agents
+                .ready()
+                .and_then(|agents| {
+                    agents
+                        .iter()
+                        .find(|a| a.id == instance_id)
+                        .map(|a| a.name.clone())
+                })
+                .unwrap_or_else(|| instance_id.clone());
+            let Some(models) = self.agent_models.get(&instance_id).and_then(|l| l.ready()) else {
+                return Vec::new();
+            };
+            return models
+                .iter()
+                .filter(|m| {
+                    query.is_empty()
+                        || m.name.to_ascii_lowercase().contains(&query)
+                        || m.id.to_ascii_lowercase().contains(&query)
+                })
+                .map(|m| ModelRowData {
+                    provider: ProviderId(instance_id.clone()),
+                    provider_name: SharedString::from(instance_name.clone()),
+                    model: Model {
+                        id: format!("{instance_id}/{}", m.id),
+                        provider: ProviderId(instance_id.clone()),
+                        label: m.name.clone(),
+                        description: None,
+                        reasoning_levels: m.thinking_levels.clone(),
+                        default_reasoning: None,
+                        options: Vec::new(),
+                        custom: false,
+                        context_window: m.context_window,
+                        image_capability: if m.supports_images {
+                            holt_proto::ImageCapability::Supported
+                        } else {
+                            holt_proto::ImageCapability::Unsupported
+                        },
+                        max_output_tokens: None,
+                        cost: None,
+                    },
+                })
+                .collect();
+        }
         let effective = self.effective_provider(cx);
         let mut descriptors = self.rail_descriptors(cx);
         if self.provider_locked(cx) {
@@ -627,10 +713,84 @@ impl Pickers {
                 .into_any_element()
         });
 
+        // Agent rail: Holt Agent first, then each external instance
+        // (only once the experimental feature is enabled and instances
+        // exist — otherwise the card is exactly as before).
+        let agent_rail = if self.agents_experimental {
+            self.agents.ready().and_then(|agents| {
+                let has_external = agents.iter().any(|a| !a.agent.is_holt());
+                has_external.then(|| {
+                    let effective = self.effective_agent(cx);
+                    let mut rail = div()
+                        .flex_none()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .border_b_1()
+                        .border_color(crate::theme::hairline(0.08))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0));
+                    for (chip_ix, view) in agents.iter().enumerate() {
+                        let is_current = effective.same_execution(&view.agent);
+                        let picked = view.agent.clone();
+                        let label: SharedString = if view.agent.is_holt() {
+                            t!("pickers_dialogs.provider_model.agent_holt")
+                                .into_owned()
+                                .into()
+                        } else {
+                            view.name.clone().into()
+                        };
+                        let experimental = !view.agent.is_holt();
+                        rail = rail.child(
+                            div()
+                                .id(("agent-chip", chip_ix))
+                                .rounded(px(999.0))
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .when(is_current, |el| el.bg(crate::theme::ink(0.10)))
+                                .when(!is_current, |el| el.cursor_pointer())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pick_agent(picked.clone(), cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(crate::typography::ui_rems(11.0))
+                                        .text_color(if is_current {
+                                            theme.text
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .child(label),
+                                )
+                                .when(experimental, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(crate::typography::ui_rems(9.0))
+                                            .text_color(theme.text_muted)
+                                            .child(SharedString::from(t!(
+                                                "pickers_dialogs.provider_model.agent_experimental"
+                                            ))),
+                                    )
+                                }),
+                        );
+                    }
+                    rail.into_any_element()
+                })
+            })
+        } else {
+            None
+        };
+
         div()
             .flex()
             .flex_col()
             .child(tabs)
+            .children(agent_rail)
             .child(search_row)
             .child(list_host)
             .children(tray)

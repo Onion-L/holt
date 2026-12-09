@@ -8,7 +8,8 @@
 use std::borrow::Cow;
 
 use holt_proto::{
-    ChatConfig, FolderListing, Model, PermissionMode, Provider, ProviderId, ReasoningLevel,
+    AgentRef, ChatConfig, ExecutionTarget, FolderListing, Model, PermissionMode, Provider,
+    ProviderId, ReasoningLevel,
 };
 
 use crate::i18n::t;
@@ -22,6 +23,9 @@ use crate::i18n::t;
 /// + checkout kind) and the run config.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DraftConfig {
+    /// The picked Agent (None = untouched: the chat's config, else the
+    /// remembered default, else Holt — never an external default).
+    pub agent: Option<AgentRef>,
     pub provider: Option<ProviderId>,
     pub model: Option<String>,
     pub reasoning: Option<ReasoningLevel>,
@@ -69,6 +73,10 @@ pub enum CheckoutPlan {
 /// loaded), plus the explicit non-default option picks.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ResolvedRunConfig {
+    /// First-layer execution choice (REQ-01): Holt by default; an
+    /// Antigravity instance makes `provider` None and `model` the raw
+    /// account model id.
+    pub agent: AgentRef,
     pub provider: Option<ProviderId>,
     pub model: Option<String>,
     pub reasoning: Option<ReasoningLevel>,
@@ -76,17 +84,47 @@ pub struct ResolvedRunConfig {
 }
 
 impl ResolvedRunConfig {
-    /// The `ChatConfig` recorded on `Mutate createChat` (needs a known provider).
+    /// The frozen execution target this resolution sends: Holt needs a
+    /// provider; an external instance carries none.
+    pub fn execution_target(&self) -> Option<ExecutionTarget> {
+        let model = self.model.clone()?;
+        match &self.agent {
+            AgentRef::Holt => Some(ExecutionTarget::holt(
+                self.provider.clone()?,
+                model,
+                self.reasoning,
+            )),
+            AgentRef::Antigravity { instance_id } => Some(ExecutionTarget::antigravity(
+                instance_id.clone(),
+                model,
+                self.reasoning,
+            )),
+        }
+    }
+
+    /// The `ChatConfig` recorded on `Mutate createChat` (needs a known
+    /// provider for Holt, a known instance+model for external).
     pub fn chat_config(&self) -> Option<ChatConfig> {
+        let target = self.execution_target()?;
+        // Old configs never decode external: an absent agent is Holt.
+        if target.agent.is_holt() && target.provider.is_none() {
+            return None;
+        }
         Some(ChatConfig {
-            agent: holt_proto::AgentRef::Holt,
-            provider: Some(self.provider.clone()?),
-            model: self.model.clone()?,
-            reasoning: self.reasoning,
+            agent: target.agent.clone(),
+            provider: target.provider.clone(),
+            model: target.model.clone(),
+            reasoning: target.reasoning,
             model_options: self.model_options.clone(),
             permission_mode: PermissionMode::default(),
             scope: Default::default(),
         })
+    }
+
+    /// Whether this resolution may send: Holt needs provider+model;
+    /// external needs instance+model (provider stays None).
+    pub fn can_send(&self) -> bool {
+        self.execution_target().is_some()
     }
 }
 
@@ -802,6 +840,37 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn resolved_external_config_carries_no_provider() {
+        let resolved = ResolvedRunConfig {
+            agent: AgentRef::Antigravity {
+                instance_id: "work".into(),
+            },
+            provider: None,
+            model: Some("gemini-x".into()),
+            reasoning: Some(ReasoningLevel::High),
+            model_options: Default::default(),
+        };
+        assert!(resolved.can_send());
+        let target = resolved.execution_target().unwrap();
+        assert!(target.validate().is_ok());
+        assert!(target.provider.is_none());
+        let config = resolved.chat_config().unwrap();
+        assert_eq!(config.agent.instance_id(), Some("work"));
+        assert!(config.provider.is_none());
+
+        // Holt without a provider still cannot send.
+        let holt = ResolvedRunConfig {
+            agent: AgentRef::Holt,
+            provider: None,
+            model: Some("m".into()),
+            reasoning: None,
+            model_options: Default::default(),
+        };
+        assert!(!holt.can_send());
+        assert!(holt.chat_config().is_none());
+    }
+
     fn resolved_config_requires_provider_and_model() {
         let mut resolved = ResolvedRunConfig::default();
         assert!(resolved.chat_config().is_none());
@@ -813,6 +882,7 @@ mod tests {
     #[test]
     fn chat_config_carries_reasoning_options_and_default_permission_mode() {
         let mut resolved = ResolvedRunConfig {
+            agent: AgentRef::Holt,
             provider: Some(ProviderId("openai".into())),
             model: Some("openai/gpt-5.4".into()),
             reasoning: Some(ReasoningLevel::High),

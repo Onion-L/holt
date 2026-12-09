@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use holt_proto::ReasoningLevel;
+use holt_proto::{AgentRef, ReasoningLevel};
 
 const FILE_NAME: &str = "composer-defaults.json";
 
@@ -45,6 +45,11 @@ pub struct ComposerDefaults {
     /// Last project picked for new sessions (the Home space included —
     /// ADR-home-space-for-project-less-chats's "Work outside a project").
     pub project: Option<String>,
+    /// Last Agent picked on the new-chat canvas. Absent (every
+    /// pre-external-Agents file) reads back as the Holt Agent — the
+    /// remembered pick is only a picker seed, never a chat default:
+    /// an existing chat's own config always wins over this memory.
+    pub agent: Option<AgentRef>,
 }
 
 impl ComposerDefaults {

@@ -84,6 +84,10 @@ pickers_dialogs:
       zh-CN: 推理
     default_badge:
       zh-CN: 默认
+    agent_holt:
+      zh-CN: Holt Agent
+    agent_experimental:
+      zh-CN: 实验性
   reasoning:
     minimal:
       zh-CN: 最低

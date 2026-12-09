@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gpui::Context;
 
-use holt_proto::{Model, Provider, ProviderId, RepoRef};
+use holt_proto::{AgentListReply, Model, Provider, ProviderId, RepoRef};
 use holt_rpc::methods;
 
 use crate::popover::Loadable;
@@ -67,6 +67,90 @@ impl Pickers {
             })
             .ok();
         }));
+    }
+
+    /// Loads ListAgents (Holt + external instances) once per open cycle;
+    /// a forced refresh reloads through Ready so Settings changes land
+    /// without a restart.
+    pub(super) fn ensure_agents(&mut self, force: bool, cx: &mut Context<Self>) {
+        let reload = match self.agents {
+            Loadable::Idle => true,
+            Loadable::Loading => false,
+            Loadable::Ready(_) | Loadable::Error(_) => force,
+        };
+        if !reload {
+            return;
+        }
+        let Some(engine) = self.engine(cx) else {
+            return;
+        };
+        if !matches!(self.agents, Loadable::Ready(_)) {
+            self.agents = Loadable::Loading;
+        }
+        self.agents_task = Some(cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(methods::LIST_AGENTS, serde_json::json!({}))
+                .await;
+            this.update(cx, |pickers, cx| {
+                pickers.agents = match result {
+                    Ok(value) => match serde_json::from_value::<AgentListReply>(value) {
+                        Ok(reply) => {
+                            pickers.agents_experimental = reply.experimental_enabled;
+                            Loadable::Ready(reply.agents)
+                        }
+                        Err(err) => Loadable::Error(err.to_string()),
+                    },
+                    Err(err) => Loadable::Error(err.to_string()),
+                };
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Loads one instance's dynamic catalog (cached engine-side; the
+    /// picker never forces a rediscovery here — refresh lives in
+    /// Settings and the engine's stale handling).
+    pub(super) fn ensure_agent_models(&mut self, instance_id: String, cx: &mut Context<Self>) {
+        let reload = match self.agent_models.get(&instance_id) {
+            None | Some(Loadable::Idle) => true,
+            Some(Loadable::Loading) => false,
+            Some(Loadable::Ready(_)) | Some(Loadable::Error(_)) => false,
+        };
+        if !reload {
+            return;
+        }
+        let Some(engine) = self.engine(cx) else {
+            return;
+        };
+        self.agent_models
+            .insert(instance_id.clone(), Loadable::Loading);
+        cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(
+                    methods::LIST_AGENT_MODELS,
+                    serde_json::json!({ "instanceId": instance_id }),
+                )
+                .await;
+            this.update(cx, |pickers, cx| {
+                pickers.agent_models.insert(
+                    instance_id.clone(),
+                    match result {
+                        Ok(value) => {
+                            match serde_json::from_value::<holt_proto::AgentModelsReply>(value) {
+                                Ok(reply) => Loadable::Ready(reply.models),
+                                Err(err) => Loadable::Error(err.to_string()),
+                            }
+                        }
+                        Err(err) => Loadable::Error(err.to_string()),
+                    },
+                );
+                cx.notify();
+            })
+            .ok();
+        });
     }
 
     /// Kick a model load for the effective provider AND every offered one, in
