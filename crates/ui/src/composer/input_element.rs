@@ -69,13 +69,6 @@ pub(super) struct ComposerTextPrepaint {
     ghost: Option<(Point<Pixels>, SharedString)>,
 }
 
-impl IntoElement for ComposerTextElement {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl gpui::Element for ComposerTextElement {
     type RequestLayoutState = ();
     type PrepaintState = ComposerTextPrepaint;

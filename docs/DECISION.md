@@ -36,7 +36,7 @@ in the same commit.
 | [workspace-git](subsystems/workspace-git.md) | [git2-as-the-git-backend](#git2-as-the-git-backend) · [git-hangs-off-spaces-no-repo-registry](#git-hangs-off-spaces-no-repo-registry) · [branch-is-live-working-tree-state](#branch-is-live-working-tree-state) · [ui-driven-git-writes-agent-surface-stays-read-only](#ui-driven-git-writes-agent-surface-stays-read-only) · [turn-diff-net-change-baseline](#turn-diff-net-change-baseline) · [turn-change-sets-and-review](#turn-change-sets-and-review) · [turn-restore-from-change-records](#turn-restore-from-change-records) · [session-worktrees-are-chat-owned-isolation](#session-worktrees-are-chat-owned-isolation) · [session-worktree-branches-use-readable-stable-names](#session-worktree-branches-use-readable-stable-names) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [step-checkpoints-are-bounded-per-chat](#step-checkpoints-are-bounded-per-chat) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [checkout-diff-carries-head-identity](#checkout-diff-carries-head-identity) · [checkout-diff-watch-gates-on-head-identity-too](#checkout-diff-watch-gates-on-head-identity-too) · [checkout-diff-watch-gates-on-the-summaries-too](#checkout-diff-watch-gates-on-the-summaries-too) · [checkout-diff-watch-retires-an-unreadable-checkout](#checkout-diff-watch-retires-an-unreadable-checkout) · [one-checkout-identity-for-frames-spaces-and-chats](#one-checkout-identity-for-frames-spaces-and-chats) · [checkout-diff-watch-probes-root-presence](#checkout-diff-watch-probes-root-presence) · [checkout-diff-watch-opens-on-one-read](#checkout-diff-watch-opens-on-one-read) · [checkout-diff-watch-takes-its-watch-on-one-directory](#checkout-diff-watch-takes-its-watch-on-one-directory) |
 | [workspace-files](subsystems/workspace-files.md) | [file-editing-state-belongs-to-spaces](#file-editing-state-belongs-to-spaces) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
 | [shell-registry](subsystems/shell-registry.md) | [home-space-for-project-less-chats](#home-space-for-project-less-chats) · [self-update-trust-is-per-platform](#self-update-trust-is-per-platform) · [self-update-swaps-the-install-in-place-from-a-release-manifest](#self-update-swaps-the-install-in-place-from-a-release-manifest) · [chat-controls-changes-reuse-one-canonical-working-tree-tab](#chat-controls-changes-reuse-one-canonical-working-tree-tab) · [stream-receiver-drop-cancels-server-side-at-once](#stream-receiver-drop-cancels-server-side-at-once) |
-| UI, no page | [gpui-kit-owns-the-gpui-stack](#gpui-kit-owns-the-gpui-stack) · [own-send-holds-in-place-when-there-is-reply-room](#own-send-holds-in-place-when-there-is-reply-room) · [main-transcript-is-top-anchored](#main-transcript-is-top-anchored) · [nested-scroll-containers-isolate-wheel-events](#nested-scroll-containers-isolate-wheel-events) · [urls-wrap-after-slashes-never-before](#urls-wrap-after-slashes-never-before) · [ui-strings-live-in-a-compile-time-catalog](#ui-strings-live-in-a-compile-time-catalog) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [background-processes-carry-a-model-given-name-and-a-read-only-log](#background-processes-carry-a-model-given-name-and-a-read-only-log) |
+| UI, no page | [gpui-kit-owns-the-gpui-stack](#gpui-kit-owns-the-gpui-stack) · [own-send-holds-in-place-when-there-is-reply-room](#own-send-holds-in-place-when-there-is-reply-room) · [main-transcript-is-top-anchored](#main-transcript-is-top-anchored) · [nested-scroll-containers-isolate-wheel-events](#nested-scroll-containers-isolate-wheel-events) · [urls-wrap-after-slashes-never-before](#urls-wrap-after-slashes-never-before) · [ui-strings-live-in-a-compile-time-catalog](#ui-strings-live-in-a-compile-time-catalog) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [background-processes-carry-a-model-given-name-and-a-read-only-log](#background-processes-carry-a-model-given-name-and-a-read-only-log) · [main-window-opens-asynchronously](#main-window-opens-asynchronously) |
 
 ---
 
@@ -1862,3 +1862,28 @@ for the attach before it swaps (a fixed wait hides the race and proves
 nothing, what
 [checkout-diff-watch-opens-on-one-read](#checkout-diff-watch-opens-on-one-read)
 rejected).
+
+## main-window-opens-asynchronously
+
+`open_window` hands back a task, and the main window exists only when that
+task resolves — `Shell::new` and its `apply_keymap` run when the task
+executes, no longer synchronously during boot. Boot's `set_menus` and
+`activate` therefore wait for the open: the menu bar snapshots the keymap
+at set time, so setting it before the window exists records the bindings
+as they stood before `apply_keymap` ran and the ⌘-key equivalents go
+missing on every start. Rejected: keeping `set_menus` and `activate` at
+boot beside the other bootstrap calls — the pre-upgrade order, correct
+only while the open was synchronous.
+
+The reopen gate rides the same gap: between `open_window` returning and
+its task running, `cx.windows()` is stale-empty, so two sources landing
+inside it — a double Dock click, a notification click racing a Dock click
+— would each pass the `is_empty()` check and open two main windows. The
+open marks itself before anything can read that list, and an internal
+detached wrapper clears the mark once the open settles, success or
+failure alike: the gate never depends on what the caller does with the
+handed-out task, and dropping that task cancels only the result handoff,
+never the open. Rejected: gating the reopen on `windows().is_empty()`
+alone (the stale gap double-opens), and letting the caller's task own the
+open (a dropped task would strand the gate and silently refuse every
+later Dock/notification rebuild).

@@ -20,8 +20,8 @@
 use std::collections::{HashSet, VecDeque};
 
 use gpui::{
-    App, AppContext as _, Context, Entity, Subscription, SystemNotification,
-    SystemNotificationResponse, Task,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, Result, Subscription,
+    SystemNotification, SystemNotificationResponse, Task,
 };
 use holt_proto::RunOutcome;
 use holt_rpc::methods;
@@ -296,7 +296,7 @@ impl TurnNotificationController {
         // The click always retracts its own banner first — even a stale tag
         // must leave Notification Center. Best-effort: platforms that cannot
         // retract a delivered notification no-op and let it age out.
-        cx.dismiss_system_notification(&chat_id);
+        cx.dismiss_system_notification(&chat_id).detach();
         // Bring Holt forward at the OS level; raising an actual window
         // happens below (a live process can have no window at all).
         cx.activate(true);
@@ -312,15 +312,27 @@ impl TurnNotificationController {
             return;
         }
         // ⌘W on macOS keeps the process alive with no window: rebuild the
-        // normal main window before selecting into it.
+        // normal main window before selecting into it. The window does not
+        // exist until its open task resolves, so raising it waits for that.
+        // A `None` from the opener with the list still empty means another
+        // source (the Dock) already has an open in flight and the shared
+        // gate refused a second one — the window appears in a moment, and
+        // the OS-level activate above already brought Holt forward.
         if cx.windows().is_empty()
             && let Some(open) = cx
                 .try_global::<MainWindowProvider>()
                 .map(|provider| provider.open)
+            && let Some(open) = open(cx)
         {
-            open(cx);
-        }
-        if let Some(window) = cx.windows().first().copied() {
+            cx.spawn(async move |_, cx| {
+                if let Ok(window) = open.await {
+                    window
+                        .update(cx, |_, window, _| window.activate_window())
+                        .ok();
+                }
+            })
+            .detach();
+        } else if let Some(window) = cx.windows().first().copied() {
             window
                 .update(cx, |_, window, _| window.activate_window())
                 .ok();
@@ -343,16 +355,21 @@ impl gpui::Global for TurnNotificationsGlobal {}
 /// How the controller rebuilds the normal main window when a notification
 /// click arrives with no window open. A plain fn pointer (not a closure) so
 /// it can be copied out of the global before `&mut App` is handed back;
-/// `run_app` installs the real window opener, tests install their own.
+/// `run_app` installs the real window opener, tests install their own. The
+/// opener answers `None` when there is nothing to open; otherwise the task
+/// that opens the window, which exists only once that task resolves.
 struct MainWindowProvider {
-    open: fn(&mut App),
+    open: fn(&mut App) -> Option<Task<Result<AnyWindowHandle>>>,
 }
 
 impl gpui::Global for MainWindowProvider {}
 
 /// Register the main-window opener used by notification navigation. Called
 /// once from `run_app` during bootstrap.
-pub fn set_main_window_provider(open: fn(&mut App), cx: &mut App) {
+pub fn set_main_window_provider(
+    open: fn(&mut App) -> Option<Task<Result<AnyWindowHandle>>>,
+    cx: &mut App,
+) {
     cx.set_global(MainWindowProvider { open });
 }
 
@@ -578,19 +595,19 @@ mod tests {
 
     /// Stand-in for the main-window opener `run_app` registers: builds a
     /// blank window where production rebuilds the Shell.
-    fn open_blank_main_window(cx: &mut App) {
+    fn open_blank_main_window(cx: &mut App) -> Option<Task<Result<AnyWindowHandle>>> {
         if !cx.windows().is_empty() {
-            return;
+            return None;
         }
         let bounds = Bounds::maximized(None, cx);
-        cx.open_window(
+        let open = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
             |_, cx| cx.new(|_| BlankView),
-        )
-        .unwrap();
+        );
+        Some(cx.spawn(async move |_| Ok(open.await?.into())))
     }
 
     fn respond(cx: &TestAppContext, tag: &str) {

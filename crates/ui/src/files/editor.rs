@@ -1476,13 +1476,6 @@ struct CodeEditorElement {
     editor: Entity<CodeEditor>,
 }
 
-impl IntoElement for CodeEditorElement {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for CodeEditorElement {
     type RequestLayoutState = ();
     type PrepaintState = ();

@@ -387,6 +387,8 @@ conversation_transcript:
       zh-CN: "%{tokens} / %{window} Tokens"
     tokens_only:
       zh-CN: "%{tokens} Tokens"
+    cache_hit:
+      zh-CN: "缓存 %{percent}"
     category:
       system_prompt:
         zh-CN: System prompt
@@ -417,6 +419,8 @@ conversation_transcript:
         zh-CN: 上下文
       used:
         zh-CN: 已用
+      cache_hit:
+        zh-CN: 缓存命中
       no_repo:
         zh-CN: 未选择仓库
       chart_title:

@@ -82,5 +82,5 @@ Plain JSON/JSONL under the data dir. The records below are engine-owned and writ
 
 ## Provenance
 
-- GPUI comes from `gpui-kit` with its component and asset features disabled; `Cargo.lock` pins the exact `gpui-pre` stack. Holt owns the UI integration and its small Tokio bridge, not a GPUI fork.
+- GPUI comes from `gpui-kit` with its component and asset features disabled; since gpui-kit 0.12 `gpui-pre` and the Linux `x11` backend are opt-in features, so they are listed explicitly and must stay — dropping `x11` silently loses Linux X11 support. `Cargo.lock` pins the exact `gpui-pre` stack, and the toolchain pin in `rust-toolchain.toml` tracks the Rust the `gpui-pre` proc macros require. Holt owns the UI integration and its small Tokio bridge, not a GPUI fork.
 - `LICENSE` is GPL-3.0; the exception is `crates/core`, which keeps the MIT license of the pi packages it was ported from.

@@ -93,6 +93,17 @@ fn estimated_mark(estimated: bool) -> &'static str {
     if estimated { "≈" } else { "" }
 }
 
+/// The chat's main-run cache hit rate: cache reads over prompt tokens
+/// (`input + cacheRead` of the `turn` records — cache writes stay out of the
+/// denominator, matching the device Usage page's metric; providers report
+/// `input` cache-read-exclusive). `None` until a turn carried prompt tokens —
+/// there is no rate to state.
+pub(crate) fn cache_hit_rate(usage: &ChatUsage) -> Option<f64> {
+    let turn = usage.by_kind.get("turn")?;
+    let prompt = turn.input + turn.cache_read;
+    (prompt > 0).then(|| turn.cache_read as f64 / prompt as f64)
+}
+
 /// The ring beside the branch chip. A click pins the card above the composer;
 /// it is deliberately not a hover tooltip, so the report action and the
 /// numbers remain reachable with the pointer. `open` comes from the caller:
@@ -195,7 +206,11 @@ pub(crate) fn card_content(usage: &ChatUsage, theme: &Theme) -> Div {
         .flex_col()
         .gap(px(10.0))
         .text_size(crate::typography::ui_rems(12.0))
-        .child(card_occupancy_header(&occupancy, theme))
+        .child(card_occupancy_header(
+            &occupancy,
+            cache_hit_rate(usage),
+            theme,
+        ))
         .child(context_stacked_bar(
             occupancy.fraction(),
             &categories,
@@ -253,9 +268,12 @@ pub(crate) struct ContextCategoryShare {
 
 /// Semantic hue for each context category — shared by the card's stacked bar
 /// and legend dots, the report's bar chart, and the report's section icons.
-/// Fixed hues come from [`AccentColor::primary`] and semantic tokens so the six
-/// categories stay distinct across light and dark appearances without bypassing
-/// [`Theme`].
+/// Conversation rides [`Theme::accent`] — the color picked in Appearance —
+/// while the rest take fixed hues from [`AccentColor::primary`] and semantic
+/// tokens so the six categories stay distinct across light and dark
+/// appearances without bypassing [`Theme`]. Two presets coincide with the
+/// category whose hue is drawn from them — Holt with tools, Pink with mcp —
+/// an accepted trade that `conversation_follows_the_selected_accent` pins.
 pub(crate) fn category_color(key: &str, theme: &Theme) -> Hsla {
     match key {
         "system" => theme.text_muted,
@@ -263,7 +281,7 @@ pub(crate) fn category_color(key: &str, theme: &Theme) -> Hsla {
         "rules" => theme.success,
         "skills" => theme.warning,
         "mcp" => AccentColor::Pink.primary(theme.appearance),
-        "conversation" => AccentColor::Orange.primary(theme.appearance),
+        "conversation" => theme.accent,
         _ => theme.text_faint,
     }
 }
@@ -350,7 +368,7 @@ pub(crate) fn context_categories(usage: &ChatUsage, theme: &Theme) -> Vec<Contex
     ]
 }
 
-fn card_occupancy_header(occupancy: &Occupancy, theme: &Theme) -> Div {
+fn card_occupancy_header(occupancy: &Occupancy, cache_hit: Option<f64>, theme: &Theme) -> Div {
     let left = match occupancy.window.filter(|window| *window > 0) {
         Some(window) => {
             let pct = percent(occupancy.tokens as f64 / window as f64);
@@ -363,7 +381,7 @@ fn card_occupancy_header(occupancy: &Occupancy, theme: &Theme) -> Div {
     // The `≈` mark follows the frame's `estimated` flag exactly as the report
     // summary's does — a measured occupancy prints bare numbers.
     let mark = estimated_mark(occupancy.estimated);
-    let right = match occupancy.window.filter(|window| *window > 0) {
+    let tokens = match occupancy.window.filter(|window| *window > 0) {
         Some(window) => t!(
             "conversation_transcript.usage.tokens_of_window",
             tokens = format!("{mark}{}", compact_tokens(occupancy.tokens)),
@@ -375,6 +393,18 @@ fn card_occupancy_header(occupancy: &Occupancy, theme: &Theme) -> Div {
             tokens = format!("{mark}{}", compact_tokens(occupancy.tokens))
         )
         .into_owned(),
+    };
+    // The cache hit rides the token line — same muted register, and the row
+    // stays two elements. Hidden until a turn carried prompt tokens.
+    let right = match cache_hit {
+        Some(rate) => format!(
+            "{tokens} · {}",
+            t!(
+                "conversation_transcript.usage.cache_hit",
+                percent = percent(rate)
+            )
+        ),
+        None => tokens,
     };
     div()
         .flex()
@@ -491,25 +521,28 @@ fn category_row(category: &ContextCategoryShare, theme: &Theme) -> gpui::Statefu
         )
 }
 
-/// Repo and branch of the selected chat, plus the occupancy the summary
-/// prints. Kept off the snapshot so a report or a checkout change can refresh
-/// the header without rebuilding the prompt text.
-fn usage_facts(state: &AppState) -> (Occupancy, String) {
+/// Repo and branch of the selected chat, plus the occupancy and cache hit the
+/// summary prints. Kept off the snapshot so a report or a checkout change can
+/// refresh the header without rebuilding the prompt text.
+fn usage_facts(state: &AppState) -> (Occupancy, Option<f64>, String) {
     let chat = state.selected_chat_row();
     let location = checkout_label(
         chat.and_then(|chat| chat.cwd.as_deref()),
         chat.and_then(|chat| chat.branch.as_deref()),
     );
-    let occupancy = state
+    let (occupancy, cache_hit) = state
         .chat_usage
         .as_ref()
-        .map(occupancy_of)
-        .unwrap_or(Occupancy {
-            tokens: 0,
-            window: None,
-            estimated: false,
-        });
-    (occupancy, location)
+        .map(|usage| (occupancy_of(usage), cache_hit_rate(usage)))
+        .unwrap_or((
+            Occupancy {
+                tokens: 0,
+                window: None,
+                estimated: false,
+            },
+            None,
+        ));
+    (occupancy, cache_hit, location)
 }
 
 fn checkout_label(cwd: Option<&str>, branch: Option<&str>) -> String {
@@ -775,6 +808,9 @@ struct ContextRowHeader<'a> {
 pub(crate) struct ContextUsagePanel {
     snapshot: Option<Arc<holt_proto::ChatContextSnapshot>>,
     occupancy: Occupancy,
+    /// The chat's main-run cache hit rate, copied beside the occupancy —
+    /// same frame, same refresh story.
+    cache_hit: Option<f64>,
     /// `repo · branch` for the selected chat, or the localized empty label.
     location: String,
     chat_id: Option<String>,
@@ -798,9 +834,9 @@ impl ContextUsagePanel {
     }
 
     pub(crate) fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let (chat_id, snapshot, occupancy, location) = {
+        let (chat_id, snapshot, occupancy, cache_hit, location) = {
             let state = state.read(cx);
-            let (occupancy, location) = usage_facts(state);
+            let (occupancy, cache_hit, location) = usage_facts(state);
             (
                 state.selected_chat.clone(),
                 state
@@ -808,6 +844,7 @@ impl ContextUsagePanel {
                     .as_ref()
                     .and_then(|usage| usage.context.clone()),
                 occupancy,
+                cache_hit,
                 location,
             )
         };
@@ -827,8 +864,10 @@ impl ContextUsagePanel {
             // the report panel lives, and a frame's own decode already paid
             // the same walk.
             let snapshot_changed = next != this.snapshot.as_ref();
-            let (occupancy, location) = usage_facts(state);
-            let facts_changed = occupancy != this.occupancy || location != this.location;
+            let (occupancy, cache_hit, location) = usage_facts(state);
+            let facts_changed = occupancy != this.occupancy
+                || cache_hit != this.cache_hit
+                || location != this.location;
             if chat_changed {
                 this.chat_id = chat_id;
                 this.expanded = Self::default_expanded();
@@ -840,6 +879,7 @@ impl ContextUsagePanel {
             }
             if facts_changed {
                 this.occupancy = occupancy;
+                this.cache_hit = cache_hit;
                 this.location = location;
             }
             if chat_changed || snapshot_changed || facts_changed {
@@ -849,6 +889,7 @@ impl ContextUsagePanel {
         Self {
             snapshot,
             occupancy,
+            cache_hit,
             location,
             chat_id,
             expanded: Self::default_expanded(),
@@ -1647,6 +1688,12 @@ impl ContextUsagePanel {
                             .child(fact(
                                 t!("conversation_transcript.usage.report.used").into_owned(),
                                 used_value(&self.occupancy),
+                            ))
+                            .child(fact(
+                                t!("conversation_transcript.usage.report.cache_hit").into_owned(),
+                                // Same “no number to state” convention as the
+                                // device Usage page: an em dash, not a zero.
+                                self.cache_hit.map_or_else(|| "—".to_string(), percent),
                             )),
                     )
                     .when(self.occupancy.estimated, |facts| {
@@ -1976,8 +2023,33 @@ mod tests {
     }
 
     #[test]
+    fn cache_hit_rate_reads_the_turn_records() {
+        let _locale = crate::i18n::tests::locale_lock();
+        // reads / (uncached input + reads); the write and the other kinds
+        // stay out of both sides.
+        let usage = decode(json!({
+            "gross": 1000,
+            "byKind": {
+                "turn": {"input": 560, "output": 40, "cacheRead": 200, "cacheWrite": 100},
+                "title": {"input": 1000, "output": 0}
+            },
+            "recordCount": 2
+        }));
+        let rate = cache_hit_rate(&usage).unwrap();
+        assert!((rate - 200.0 / 760.0).abs() < 1e-9);
+
+        // No turn records, or turns without prompt tokens — nothing to state.
+        assert_eq!(cache_hit_rate(&ChatUsage::default()), None);
+        let mut cold = ChatUsage::default();
+        cold.by_kind
+            .insert("turn".to_string(), holt_proto::ChatUsageTokens::default());
+        assert_eq!(cache_hit_rate(&cold), None);
+    }
+
+    #[test]
     fn category_colors_stay_distinct_and_follow_appearance() {
-        let keys = ["system", "tools", "rules", "skills", "mcp", "conversation"];
+        // The five fixed hues stay pairwise distinct in both appearances.
+        let keys = ["system", "tools", "rules", "skills", "mcp"];
         for theme in [Theme::dark(), Theme::light()] {
             let colors: Vec<Hsla> = keys.iter().map(|key| category_color(key, &theme)).collect();
             for (i, left) in colors.iter().enumerate() {
@@ -1991,6 +2063,42 @@ mod tests {
             category_color("tools", &Theme::dark()),
             category_color("tools", &Theme::light())
         );
+    }
+
+    /// Conversation rides the selected accent (user request), so it asserts
+    /// equality rather than a fixed hue. It coincides with a fixed hue when
+    /// the user picks the preset that hue is drawn from — Holt is tools'
+    /// hue, Pink is mcp's — and that coincidence is the accepted trade. Every
+    /// preset is checked: each of the two coincidences is asserted to be the
+    /// only one for its preset, and every other preset keeps conversation
+    /// distinct from all five fixed hues.
+    #[test]
+    fn conversation_follows_the_selected_accent() {
+        for theme in [Theme::dark(), Theme::light()] {
+            assert_eq!(category_color("conversation", &theme), theme.accent);
+        }
+        // `category_color` draws tools and mcp from these two presets.
+        let coinciding = [(AccentColor::Holt, "tools"), (AccentColor::Pink, "mcp")];
+        let keys = ["system", "tools", "rules", "skills", "mcp"];
+        for accent in AccentColor::ALL {
+            for theme in [
+                Theme::dark_with_accent(accent),
+                Theme::light_with_accent(accent),
+            ] {
+                let conversation = category_color("conversation", &theme);
+                assert_eq!(conversation, theme.accent);
+                let coincides: Vec<&str> = keys
+                    .into_iter()
+                    .filter(|key| category_color(key, &theme) == conversation)
+                    .collect();
+                let expected: Vec<&str> = coinciding
+                    .into_iter()
+                    .filter(|&(preset, _)| preset == accent)
+                    .map(|(_, key)| key)
+                    .collect();
+                assert_eq!(coincides, expected, "{accent:?}");
+            }
+        }
     }
 
     /// The ring and the card both paint, at the geometry the bars claim:

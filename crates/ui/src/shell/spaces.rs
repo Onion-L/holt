@@ -244,7 +244,7 @@ type ChatGroups = Vec<(Option<SidebarGroup>, SidebarChatRows)>;
 
 /// Group one already-sorted list. Pinned chats keep their flat leading section;
 /// project groups follow the space display order (`space_ranks`, from
-/// [`crate::state::State::spaces_sorted`]) so a message sent in a project never
+/// [`crate::state::AppState::spaces_sorted`]) so a message sent in a project never
 /// moves its section (user report), while timeline and attention buckets
 /// always use their defined order regardless of the row sort within them.
 fn group_sidebar_chats(

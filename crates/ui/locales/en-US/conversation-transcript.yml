@@ -387,6 +387,8 @@ conversation_transcript:
       en-US: "%{tokens} / %{window} Tokens"
     tokens_only:
       en-US: "%{tokens} Tokens"
+    cache_hit:
+      en-US: "Cache %{percent}"
     category:
       system_prompt:
         en-US: System prompt
@@ -417,6 +419,8 @@ conversation_transcript:
         en-US: Context
       used:
         en-US: Used
+      cache_hit:
+        en-US: Cache hit
       no_repo:
         en-US: No repository
       chart_title:

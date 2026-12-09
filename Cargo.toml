@@ -32,7 +32,7 @@ holt-core = { path = "crates/core" }
 # CRDT
 loro = "1.13"
 
-gpui = { package = "gpui-kit", version = "0.9.1", default-features = false }
+gpui = { package = "gpui-kit", version = "0.13.0", default-features = false, features = ["gpui-pre", "x11"] }
 
 # diffs
 similar = "2"

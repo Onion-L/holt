@@ -1533,7 +1533,7 @@ impl AppState {
         // completion banner (ADR-turn-completion-is-an-engine-owned-event). Best-effort: platforms that cannot
         // retract a delivered notification no-op here and let it age out —
         // nothing surfaces in Holt either way.
-        cx.dismiss_system_notification(chat_id);
+        cx.dismiss_system_notification(chat_id).detach();
         if !chat.unseen() {
             return;
         }
