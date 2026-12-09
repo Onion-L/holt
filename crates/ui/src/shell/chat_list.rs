@@ -1325,8 +1325,12 @@ impl Shell {
                             .items_center()
                             .justify_end()
                             .gap(px(CHAT_ROW_ACTION_GAP))
-                            .pl(px(Theme::SPACE_SM))
-                            .bg(motion::hover_blend(&fade_key, rest_bg, hover_bg))
+                            .px(px(Theme::SPACE_XS))
+                            .rounded(px(6.0))
+                            // Opaque so the covered title tail cannot read
+                            // through the row's translucent hover wash.
+                            .bg(theme.surface_raised)
+                            .opacity(hover_opacity)
                             .child(pin_button)
                             .child(archive_button)
                             .when_some(menu_button, |el, button| el.child(button))
@@ -1364,8 +1368,12 @@ impl Shell {
                             .items_center()
                             .justify_end()
                             .gap(px(CHAT_ROW_ACTION_GAP))
-                            .pl(px(Theme::SPACE_SM))
-                            .bg(motion::hover_blend(&fade_key, rest_bg, hover_bg))
+                            .px(px(Theme::SPACE_XS))
+                            .rounded(px(6.0))
+                            // Opaque so the covered title tail cannot read
+                            // through the row's translucent hover wash.
+                            .bg(theme.surface_raised)
+                            .opacity(hover_opacity)
                             .child(pin_button)
                             .child(archive_button)
                             .when_some(menu_button, |el, button| el.child(button))
