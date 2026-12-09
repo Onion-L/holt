@@ -123,11 +123,45 @@ import ChangelogController from '../components/ChangelogController';
 <div class="wrap">
   <ol class="vers">
 
+    <li class="ver" id="v0.10.3">
+      <div class="vhead">
+        <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.10.3">0.10.3</a>
+        <span class="vdate mono">Dec 9, 2026</span>
+        <span class="stamp mono">current</span>
+      </div>
+      <div class="vgrid">
+        <section class="vcol f">
+          <h3 class="cat mono">Features</h3>
+          <ul>
+            <li>The Workflow tool no longer rides every main-chat Turn: only a prompt that starts with an explicit <code>/workflow &lt;task&gt;</code> mounts it for that Turn, while legacy queued workflow items keep the authorization their command carried</li>
+            <li>Skills that are disabled or set to manual only stay out of the prompt context until a message mentions them, so an inactive skill no longer spends context or advertises its tools</li>
+            <li>Context usage counts MCP tools by loading state — loading, ready, or failed — matching the tools the Turn actually mounts</li>
+            <li>Each skill's mode is picked from a menu that names Auto, manual only and disabled with a line on what each does; a skill pinned by <code>disable-model-invocation</code> offers no Auto and says why</li>
+            <li>Every background process takes a task name when spawned, and each appears as one line — status mark, name, stop and remove — with no command or pid. Its row opens a read-only log that streams the output, marks a gap where output was missed, supports select and copy, and offers retry after a dropped stream</li>
+            <li>Sidebar session titles use the full width up to the relative time at rest; hover trades the time for pin, archive and the menu, and the title ellipsizes right before them — in the Project, Timeline and Attention lists alike</li>
+            <li>Chat Controls yields to the sidebar and to an open right pane, and its saved open preference is left untouched</li>
+            <li>The chat usage view reports the cache hit rate beside its token counts</li>
+            <li>Editing the latest message is retired: Rewind already returns the message to the composer as a draft, so the inline editor and its pen affordance are gone</li>
+          </ul>
+        </section>
+        <section class="vcol x">
+          <h3 class="cat mono">Fixes</h3>
+          <ul>
+            <li>Project groups keep the space picker's display order instead of resorting by row recency after a send, with unknown spaces trailing</li>
+            <li>Dragging a session stays inside its own space group, and the drop line, insertion slot and dragged ghost all match the row</li>
+            <li>The chat column's edge scrims blend with an ordinary desktop rather than its worst case, so the header and footer bands no longer paint as pale strips over a dark window</li>
+            <li>Holt Dark and Light default to opaque surfaces; frost stays a manual Surface choice instead of banding the chat column</li>
+            <li>The composer pill drops its outline while keeping the same height and morph anchors</li>
+            <li>Opening the app can no longer create a second main window when a Dock click races the asynchronous window open</li>
+          </ul>
+        </section>
+      </div>
+    </li>
+
     <li class="ver" id="v0.10.2">
       <div class="vhead">
         <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.10.2">0.10.2</a>
         <span class="vdate mono">Dec 7, 2026</span>
-        <span class="stamp mono">current</span>
       </div>
       <div class="vgrid">
         <section class="vcol f">
