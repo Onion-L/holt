@@ -145,15 +145,25 @@ pub(crate) async fn start(service: &EngineService, params: Value) -> Result<RpcR
             crate::rpc::agents::LiveOperation {
                 view,
                 cancel: cancel.clone(),
+                auth_operation_id: None,
             },
         );
     service.publish_operations();
 
     let service = service.clone();
     let task_operation_id = operation_id.clone();
+    let task_params = params.clone();
     tokio::spawn(async move {
         let operation_id = &task_operation_id;
-        let result = run_operation(&service, &kind, instance_id, operation_id, &cancel).await;
+        let result = run_operation(
+            &service,
+            &kind,
+            instance_id,
+            operation_id,
+            &task_params,
+            &cancel,
+        )
+        .await;
         match result {
             Ok(()) => {
                 service.update_operation(&operation_id, |view| {
@@ -185,6 +195,7 @@ async fn run_operation(
     kind: &str,
     instance_id: Option<String>,
     operation_id: &str,
+    params: &Value,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     match kind {
@@ -201,6 +212,7 @@ async fn run_operation(
                 kind,
                 instance_id,
                 operation_id,
+                params,
                 cancel,
             )
             .await

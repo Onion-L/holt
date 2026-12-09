@@ -26,6 +26,8 @@ use crate::antigravity::runtime::TargetPlatform;
 pub(crate) struct LiveOperation {
     pub view: AntigravityOperationView,
     pub cancel: CancellationToken,
+    /// The AuthManager operation behind an `authenticate` view.
+    pub auth_operation_id: Option<String>,
 }
 
 impl EngineService {
@@ -335,6 +337,7 @@ impl EngineService {
                     LiveOperation {
                         view,
                         cancel: CancellationToken::new(),
+                        auth_operation_id: None,
                     },
                 );
             }

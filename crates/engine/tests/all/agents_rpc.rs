@@ -252,9 +252,44 @@ async fn wait_operation_state(engine: &holt_engine::LocalEngine, want: &str) -> 
         if let Some(op) = ops.iter().find(|op| op["state"] == want) {
             return op.clone();
         }
+        if let Some(op) = ops.iter().find(|op| op["state"] == "failed") {
+            panic!("operation failed early: {op}");
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("operation never reached state {want}");
+}
+
+async fn wait_operation_kind(
+    engine: &holt_engine::LocalEngine,
+    kind: &str,
+    want: &str,
+) -> serde_json::Value {
+    for _ in 0..100 {
+        let RpcReply::Stream(mut watch) = engine
+            .handle(methods::WATCH_ANTIGRAVITY_OPERATIONS, json!({}))
+            .await
+            .unwrap()
+        else {
+            panic!("WatchAntigravityOperations did not stream");
+        };
+        let frame = crate::common::next_frame(&mut watch).await;
+        let ops = frame.as_array().unwrap();
+        if let Some(op) = ops
+            .iter()
+            .find(|op| op["kind"] == kind && op["state"] == want)
+        {
+            return op.clone();
+        }
+        if let Some(op) = ops
+            .iter()
+            .find(|op| op["kind"] == kind && op["state"] == "failed")
+        {
+            panic!("operation {kind} failed: {op}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("operation {kind} never reached state {want}");
 }
 
 #[tokio::test]
@@ -319,4 +354,168 @@ async fn refresh_models_operation_runs_and_cancel_guards() {
         )
         .await;
     assert!(bad_kind.is_err());
+}
+
+const FAKE_AUTH: &str = r##"
+import json, sys
+if "--version" in sys.argv:
+    print("1.5.27"); sys.exit(0)
+if "--help" in sys.argv:
+    print("acp help ok"); sys.exit(0)
+MODE = "__MODE__"
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def reply(mid, result):
+    send({"jsonrpc":"2.0","id":mid,"result":result})
+while True:
+    line = sys.stdin.readline()
+    if not line: sys.exit(0)
+    msg = json.loads(line); m = msg.get("method"); mid = msg.get("id")
+    if m == "initialize":
+        reply(mid, {"protocolVersion":1,"agentCapabilities":{"loadSession":True},"authMethods":[{"id":"oauth-personal","name":"Google"},{"id":"gemini-api-key","name":"Key"}],"agentInfo":{"name":"fake","version":"1.5.27"}})
+    elif m == "authenticate":
+        if MODE == "hang":
+            continue
+        reply(mid, {})
+    elif m == "session/new":
+        reply(mid, {"sessionId":"sess-1","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-x","options":[{"value":"gemini-x","name":"Gemini X"}]}]})
+    elif m == "logout":
+        reply(mid, {})
+    elif mid is not None:
+        reply(mid, {})
+"##;
+
+fn write_fake_auth(fixture: &Fixture, name: &str, mode: &str) -> String {
+    let script_path = fixture.data_dir.path().join(name);
+    std::fs::write(
+        &script_path,
+        format!(
+            "#!/usr/bin/env python3\n{}",
+            FAKE_AUTH.replace("__MODE__", mode)
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    script_path.display().to_string()
+}
+
+async fn save_instance(
+    engine: &holt_engine::LocalEngine,
+    id: &str,
+    method: &str,
+    override_path: &str,
+) {
+    let mut record = instance_json(id);
+    record["auth"] = json!({ "method": method });
+    record["binaryPathOverride"] = json!(override_path);
+    call_value(
+        engine,
+        methods::SAVE_ANTIGRAVITY_INSTANCE,
+        json!({ "instance": record }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn authenticate_operation_api_key_then_sign_out_clears_profile() {
+    let fixture = Fixture::new();
+    let override_path = write_fake_auth(&fixture, "agy-auth", "ok");
+    let provider = ScriptedProvider::new(vec![]);
+    let engine = fixture.engine(&provider);
+    save_instance(&engine, "work", "gemini-api-key", &override_path).await;
+
+    let started = call_value(
+        &engine,
+        methods::START_ANTIGRAVITY_OPERATION,
+        json!({ "kind": "authenticate", "instanceId": "work", "apiKey": "AIza-test" }),
+    )
+    .await;
+    assert!(!started["operationId"].as_str().unwrap().is_empty());
+    wait_operation_state(&engine, "succeeded").await;
+
+    // Models refreshed by the auth success path.
+    let models = call_value(
+        &engine,
+        methods::LIST_AGENT_MODELS,
+        json!({ "instanceId": "work" }),
+    )
+    .await;
+    assert_eq!(models["models"].as_array().unwrap().len(), 1);
+
+    // The profile exists (login touched it)…
+    let profiles = fixture.data_dir.path().join("agent-profiles/antigravity");
+    let profile_dirs: Vec<_> = std::fs::read_dir(&profiles)
+        .map(|rd| rd.flatten().collect())
+        .unwrap_or_default();
+    assert_eq!(profile_dirs.len(), 1, "one profile after login");
+
+    // …and sign-out removes it while the instance record stays.
+    call_value(
+        &engine,
+        methods::START_ANTIGRAVITY_OPERATION,
+        json!({ "kind": "sign-out", "instanceId": "work" }),
+    )
+    .await;
+    wait_operation_kind(&engine, "sign-out", "succeeded").await;
+    let remaining: Vec<_> = std::fs::read_dir(&profiles)
+        .map(|rd| rd.flatten().collect())
+        .unwrap_or_default();
+    assert!(
+        remaining.is_empty(),
+        "profile wiped on sign-out: {remaining:?}"
+    );
+    let listed = call_value(&engine, methods::LIST_AGENTS, json!({})).await;
+    assert_eq!(
+        listed["agents"].as_array().unwrap().len(),
+        2,
+        "instance record stays"
+    );
+}
+
+#[tokio::test]
+async fn authenticate_operation_oauth_succeeds() {
+    let fixture = Fixture::new();
+    let override_path = write_fake_auth(&fixture, "agy-oauth", "ok");
+    let provider = ScriptedProvider::new(vec![]);
+    let engine = fixture.engine(&provider);
+    save_instance(&engine, "personal", "oauth-personal", &override_path).await;
+
+    call_value(
+        &engine,
+        methods::START_ANTIGRAVITY_OPERATION,
+        json!({ "kind": "authenticate", "instanceId": "personal" }),
+    )
+    .await;
+    let done = wait_operation_state(&engine, "succeeded").await;
+    assert_eq!(done["kind"], "authenticate");
+}
+
+#[tokio::test]
+async fn callback_submission_rejects_garbage_and_unknown_operations() {
+    let fixture = Fixture::new();
+    let provider = ScriptedProvider::new(vec![]);
+    let engine = fixture.engine(&provider);
+
+    // No such operation.
+    let unknown = engine
+        .handle(
+            methods::SUBMIT_ANTIGRAVITY_CALLBACK,
+            json!({ "operationId": "nope", "url": "http://localhost:1/auth/callback?code=a&state=b" }),
+        )
+        .await;
+    assert!(unknown.is_err());
+
+    // remove-runtime with nothing installed succeeds as a no-op.
+    call_value(
+        &engine,
+        methods::START_ANTIGRAVITY_OPERATION,
+        json!({ "kind": "remove-runtime" }),
+    )
+    .await;
+    let done = wait_operation_state(&engine, "succeeded").await;
+    assert_eq!(done["kind"], "remove-runtime");
 }
