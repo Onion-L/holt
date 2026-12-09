@@ -30,7 +30,7 @@ const FINAL_FRAME_WATCH_GRACE: std::time::Duration = std::time::Duration::from_m
 
 use crate::{
     EngineService,
-    agent::{ChatRuntime, TurnEnd, run_agent_command},
+    agent::{ChatRuntime, TurnEnd},
 };
 
 /// What one driver iteration produced: a real main-chat Turn's terminal
@@ -1340,25 +1340,23 @@ impl EngineService {
         }
         // The model's endpoint and the key enter the run as one version of
         // the pair: a save in flight is never admitted half-applied.
-        let Some(provider_id) = request.provider.clone() else {
-            return (
-                false,
-                Some("external Agent targets are not dispatched yet (Holt Agent only)".to_string()),
-            );
-        };
-        let (model, api_key) = self
-            .providers
-            .model_with_key(provider_id.as_str(), &request.model)
-            .await;
-        let model = match model {
-            Ok(model) => model,
-            Err(error) => return (false, Some(error.to_string())),
-        };
-        let Some(api_key) = api_key else {
-            return (
-                false,
-                Some(format!("provider {} is not configured", provider_id)),
-            );
+        // Manual compaction is a Holt-side pass over Holt History, so it
+        // resolves (and refuses external targets) through the same seam.
+        let resolved =
+            match crate::execution::resolve(&self.providers, &request.execution_target()).await {
+                Ok(resolved) => resolved,
+                Err(error) => return (false, Some(error.to_string())),
+            };
+        let (model, api_key) = match resolved {
+            crate::execution::ResolvedExecution::Holt { model, api_key } => (model, api_key),
+            crate::execution::ResolvedExecution::Antigravity(_) => {
+                return (
+                    false,
+                    Some(
+                        "manual compaction needs a Holt Agent target for this request".to_string(),
+                    ),
+                );
+            }
         };
         if cancel.is_cancelled() || chat.is_removed() {
             return (false, None);
@@ -1612,7 +1610,9 @@ impl EngineService {
                                 )
                                 .await;
                             match prepared {
-                                Ok(run) => DriverOutcome::Turn(run_agent_command(run).await),
+                                Ok(run) => {
+                                    DriverOutcome::Turn(crate::execution::dispatch(run).await)
+                                }
                                 Err(error) => DriverOutcome::Settled((
                                     false,
                                     (!cancel.is_cancelled()).then(|| error.to_string()),

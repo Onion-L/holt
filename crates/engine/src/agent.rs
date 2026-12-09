@@ -1468,6 +1468,11 @@ pub(crate) struct AgentRun {
     pub(crate) reasoning: Option<ReasoningLevel>,
     pub(crate) model: PiModel,
     pub(crate) api_key: String,
+    /// The admission resolution this run executes under (execution.rs):
+    /// the authoritative dispatch key. `model`/`api_key` remain the Holt
+    /// payload the loop consumes; for an external run they stay empty
+    /// placeholders the external executor never reads.
+    pub(crate) resolved: crate::execution::ResolvedExecution,
     pub(crate) timestamp: i64,
     pub(crate) cancel: CancellationToken,
     /// Root resolution for the run's skill listing (ADR-skills-referenced-in-place-from-standard-roots/0006).
@@ -2165,6 +2170,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
         reasoning,
         model,
         api_key,
+        resolved,
         timestamp,
         cancel,
         skills,
@@ -2179,6 +2185,10 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
         resume,
         workflow_requested,
     } = run;
+    debug_assert!(
+        resolved.is_holt(),
+        "the Holt loop only runs Holt resolutions"
+    );
     // The run's fresh skill catalog: one scan feeds the system-prompt block
     // AND the transcript's SKILL.md read collapsing — both see the same
     // live view of the roots. The manual-only and disabled settings read

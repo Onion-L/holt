@@ -31,6 +31,7 @@ pub mod clock;
 pub mod compaction;
 pub mod credentials;
 mod decode;
+mod execution;
 mod files;
 mod gate;
 mod git;

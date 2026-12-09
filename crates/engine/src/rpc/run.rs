@@ -452,24 +452,29 @@ impl EngineService {
         admission: crate::queue::Admission,
     ) -> Result<AgentRun, RpcError> {
         let resume = admission == crate::queue::Admission::Resume;
-        // The model's endpoint and the key enter the run as one version of
-        // the pair: a save in flight is never admitted half-applied.
-        let Some(provider_id) = request.provider.clone() else {
-            return Err(RpcError::Failed(
-                "external Agent targets are not dispatched yet (Holt Agent only)".into(),
-            ));
+        // Admission resolution (execution.rs): the model's endpoint and
+        // key enter the run as one version of the pair, and an external
+        // target resolves against its instance instead. Everything here
+        // fails BEFORE the pending→started checkpoint — no half a Turn.
+        let resolved = crate::execution::resolve(&self.providers, &request.execution_target())
+            .await
+            .map_err(|error| match error {
+                crate::execution::AdmissionError::BadParams(message) => {
+                    RpcError::BadParams(message)
+                }
+                crate::execution::AdmissionError::Unavailable(message) => RpcError::Failed(message),
+            })?;
+        let (model, api_key) = match &resolved {
+            crate::execution::ResolvedExecution::Holt { model, api_key } => {
+                (model.clone(), api_key.clone())
+            }
+            crate::execution::ResolvedExecution::Antigravity(antigravity) => {
+                return Err(RpcError::Failed(format!(
+                    "Antigravity instance {} is not available yet",
+                    antigravity.instance_id
+                )));
+            }
         };
-        let (model, api_key) = self
-            .providers
-            .model_with_key(provider_id.as_str(), &request.model)
-            .await;
-        let Some(api_key) = api_key else {
-            return Err(RpcError::Failed(format!(
-                "provider {} is not configured",
-                provider_id
-            )));
-        };
-        let model = model.map_err(RpcError::BadParams)?;
         let now = Utc::now();
         let timestamp = now.timestamp_millis().max(
             chat.transcript
@@ -825,6 +830,7 @@ impl EngineService {
             reasoning: request.reasoning,
             model,
             api_key,
+            resolved,
             timestamp,
             cancel,
             skills: self.skills.clone(),
