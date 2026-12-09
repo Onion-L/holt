@@ -254,7 +254,6 @@ fn sidebar_key_order_changed(old: &[(String, f32)], new: &[(String, f32)]) -> bo
 /// the rows.
 pub(super) const CHAT_ROW_CLUSTER_HEIGHT: f32 = 18.0;
 pub(super) const CHAT_ROW_ACTION_GAP: f32 = 4.0;
-pub(super) const COMPACT_CHAT_TAIL_WIDTH: f32 = 22.0;
 
 /// Exact project-row height: one centered single-line row — the 18px
 /// identity/action cluster bounds it, with 8px of air above and below. The
@@ -1340,27 +1339,44 @@ impl Shell {
                         (right_row.into_any_element(), None)
                     }
                 } else {
-                    // Project rows keep pin/archive beside the compact 22px tail
-                    // slot, which swaps the relative time for "..." on hover so
-                    // the title column never reflows.
-                    let tail = match menu_button {
-                        Some(button) => button,
-                        None => div()
-                            .text_size(crate::typography::ui_rems(11.0))
-                            .text_color(subline)
-                            .whitespace_nowrap()
-                            .child(time_ago)
-                            .into_any_element(),
-                    };
-                    let right_row = right_row.child(pin_button).child(archive_button).child(
-                        div()
-                            .w(px(COMPACT_CHAT_TAIL_WIDTH))
-                            .flex_none()
+                    // Project rows: the title runs up to the relative time.
+                    // The hover quick actions float over its tail exactly like
+                    // the detailed rows — the pin keeps its footprint while
+                    // hovered so the title never reflows.
+                    let time = div()
+                        .text_size(crate::typography::ui_rems(11.0))
+                        .text_color(subline)
+                        .whitespace_nowrap()
+                        .opacity(if hovered { 0.0 } else { 1.0 })
+                        .child(time_ago);
+                    if hovered {
+                        right_row = right_row
+                            .when(pinned, |el| {
+                                el.child(div().size(px(CHAT_ROW_CLUSTER_HEIGHT)).flex_none())
+                            })
+                            .child(time);
+                        let actions = div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
                             .flex()
+                            .items_center()
                             .justify_end()
-                            .child(tail),
-                    );
-                    (right_row.into_any_element(), None)
+                            .gap(px(CHAT_ROW_ACTION_GAP))
+                            .pl(px(Theme::SPACE_SM))
+                            .bg(motion::hover_blend(&fade_key, rest_bg, hover_bg))
+                            .child(pin_button)
+                            .child(archive_button)
+                            .when_some(menu_button, |el, button| el.child(button))
+                            .into_any_element();
+                        (right_row.into_any_element(), Some(actions))
+                    } else {
+                        right_row = right_row
+                            .when(pinned, |el| el.child(pin_button))
+                            .child(time);
+                        (right_row.into_any_element(), None)
+                    }
                 }
             };
         let hover_fade = motion::hover_listener(fade_key.clone());

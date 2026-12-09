@@ -4237,8 +4237,8 @@ mod tests {
         });
     }
 
-    /// The pin action mounts on every row — pinned rows wear it permanently,
-    /// unpinned rows reveal it on hover — and a right-click opens the same
+    /// Pinned rows wear the pin permanently, unpinned rows reveal it with the
+    /// rest of the quick actions on hover — and a right-click opens the same
     /// context menu it always did, without selecting the row.
     #[gpui::test]
     fn session_rows_mark_pinned_and_open_the_menu_on_right_click(cx: &mut gpui::TestAppContext) {
@@ -4278,17 +4278,22 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // The pin action mounts on every row; visibility is the hover fade,
-        // not the mount.
+        // The pinned row wears the pin at rest; the unpinned row mounts its
+        // quick actions only while hovered.
         assert!(cx.debug_bounds("chat-pin-kept").is_some());
+        assert!(cx.debug_bounds("chat-pin-plain").is_none());
+        let row_bounds = cx.debug_bounds("chat-plain").expect("the row is rendered");
+        let row = row_bounds.center();
+        // The title uses the tail the hidden quick actions used to reserve:
+        // at rest only the relative time follows it.
+        let title = cx.debug_bounds("chat-title-plain").expect("title");
+        assert!(row_bounds.right() - title.right() < px(60.0));
+        cx.simulate_mouse_move(row, None, Default::default());
+        cx.run_until_parked();
         assert!(cx.debug_bounds("chat-pin-plain").is_some());
 
         // A right-click opens the context menu; the row itself is not
         // activated.
-        let row = cx
-            .debug_bounds("chat-plain")
-            .expect("the row is rendered")
-            .center();
         cx.simulate_mouse_down(row, MouseButton::Right, Default::default());
         cx.run_until_parked();
         shell.read_with(cx, |shell, _| {
