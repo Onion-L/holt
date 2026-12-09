@@ -599,7 +599,7 @@ impl Shell {
     /// transcripts (nested spawns open their own tabs).
     pub(super) fn on_transcript_event(
         &mut self,
-        transcript: Entity<Transcript>,
+        _transcript: Entity<Transcript>,
         event: &TranscriptEvent,
         cx: &mut Context<Self>,
     ) {
@@ -674,17 +674,6 @@ impl Shell {
             }
             TranscriptEvent::StopWorkflow { chat_id, call_id } => {
                 self.stop_workflow(chat_id.clone(), call_id.clone(), cx);
-            }
-            TranscriptEvent::EditLastMessage {
-                chat_id,
-                message_id,
-                text,
-            } => {
-                if self.state.read(cx).selected_chat.as_deref() == Some(chat_id.as_str()) {
-                    transcript.update(cx, |transcript, cx| {
-                        transcript.begin_message_edit(message_id.clone(), text.clone(), cx)
-                    });
-                }
             }
         }
     }

@@ -15,11 +15,6 @@ conversation_transcript:
       en-US: Error
     copied:
       en-US: Copied
-  edit:
-    placeholder:
-      en-US: Edit message
-    send_failed:
-      en-US: "Could not send the edit: %{error}"
   retry:
     label:
       en-US: "Retrying · attempt %{attempt}/%{max}"

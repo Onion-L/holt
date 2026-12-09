@@ -15,9 +15,9 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, BorderStyle, Bounds, ClipboardItem, Context, CursorStyle, Focusable, KeyDownEvent,
-    MouseButton, ObjectFit, SharedString, StyledImage as _, StyledText, Task, TextRun, Window,
-    canvas, div, img, list, point, prelude::*, px, quad, size,
+    AnyElement, BorderStyle, Bounds, ClipboardItem, Context, CursorStyle, MouseButton, ObjectFit,
+    SharedString, StyledImage as _, StyledText, Task, TextRun, Window, canvas, div, img, list,
+    point, prelude::*, px, quad, size,
 };
 use holt_doc::{MessagePart, MessageRole, MessageStatus, SubagentStatus, ToolGateState};
 use holt_proto::ToolCall;
@@ -270,18 +270,17 @@ impl Transcript {
                 // (chat-view.tsx RowView: UserAttachmentStrip then the text
                 // HStack); image-only sends show no bubble at all.
                 let mut column = div().w_full().flex().flex_col();
-                // While this entry is being edited the static attachment
-                // presentation (thumbnails, badges) swaps for the edit
-                // session's removable chip strip: the editor owns the body,
-                // the chips own the lifted path list, and Send recombines.
-                let edit_refs = self
-                    .message_edit
-                    .as_ref()
-                    .filter(|edit| edit.message_id == row.entry_id.as_ref())
-                    .map(|edit| edit.references.clone());
-                if let Some(refs) = edit_refs.as_ref() {
-                    if !refs.is_empty() {
-                        let mut strip = div()
+                if !attachments.is_empty() {
+                    column = column.child(self.render_user_attachments(
+                        &row.id,
+                        &attachments,
+                        targets,
+                        cx,
+                    ));
+                }
+                if !badges.is_empty() {
+                    column = column.child(
+                        div()
                             .w_full()
                             .flex()
                             .flex_row()
@@ -289,128 +288,32 @@ impl Transcript {
                             .justify_end()
                             .items_center()
                             .gap(px(6.0))
-                            .pb(px(6.0));
-                        for (cix, reference) in refs.iter().enumerate() {
-                            let path = reference.path.clone();
-                            strip = strip.child(crate::badges::render_removable_ref(
-                                SharedString::from(format!("{}#edit-ref{cix}", row.id)),
-                                SharedString::from(format!("{}#edit-ref-remove{cix}", row.id)),
-                                reference,
-                                &theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.remove_message_edit_reference(&path, cx);
-                                }),
-                            ));
-                        }
-                        column = column.child(strip);
-                    }
-                } else {
-                    if !attachments.is_empty() {
-                        column = column.child(self.render_user_attachments(
-                            &row.id,
-                            &attachments,
-                            targets,
-                            cx,
-                        ));
-                    }
-                    if !badges.is_empty() {
-                        column = column.child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .justify_end()
-                                .items_center()
-                                .gap(px(6.0))
-                                .pb(px(6.0))
-                                .children(badges.iter().enumerate().map(|(bix, badge)| {
-                                    crate::badges::render(
-                                        SharedString::from(format!("{}#badge{bix}", row.id)),
-                                        badge,
-                                        &theme,
-                                    )
-                                })),
-                        );
-                    }
+                            .pb(px(6.0))
+                            .children(badges.iter().enumerate().map(|(bix, badge)| {
+                                crate::badges::render(
+                                    SharedString::from(format!("{}#badge{bix}", row.id)),
+                                    badge,
+                                    &theme,
+                                )
+                            })),
+                    );
                 }
-                if !text.is_empty()
-                    || skill.is_some()
-                    || self
-                        .message_edit
-                        .as_ref()
-                        .is_some_and(|edit| edit.message_id == row.entry_id.as_ref())
-                {
-                    let inline_editor = self
-                        .message_edit
-                        .as_ref()
-                        .filter(|edit| edit.message_id == row.entry_id.as_ref())
-                        .map(|edit| edit.input.clone());
-                    let edit_state = self
-                        .message_edit
-                        .as_ref()
-                        .filter(|edit| edit.message_id == row.entry_id.as_ref())
-                        .map(|edit| (edit.pending, edit.error.clone()));
-                    if let Some(input) = inline_editor.as_ref()
-                        && self
-                            .message_edit
-                            .as_mut()
-                            .is_some_and(|edit| std::mem::take(&mut edit.focus_pending))
-                    {
-                        // First edit frame: measure now — at the width the
-                        // row's gutters and the bubble's `max_w` cap leave
-                        // the input — so the explicit wrapper height below
-                        // is correct on the FIRST paint instead of snapping
-                        // one frame later. A stale probe width (mid-resize)
-                        // still converges via ViewportChanged.
-                        let list_width = self.list_width.get();
-                        let seed_width = (list_width - 96.0).min(MAX_CONTENT_WIDTH * 0.8) - 32.0;
-                        if seed_width > 0.0 {
-                            input.update(cx, |input, cx| {
-                                input.premeasure(px(seed_width), window, cx)
-                            });
+                if !text.is_empty() || skill.is_some() {
+                    let clicks = BubbleClicks {
+                        image_open: Some(image_open),
+                        skill_open: Some(skill_open),
+                        copy_map,
+                    };
+                    let bubble_child = match (skill, directive_chip) {
+                        (Some(skill), _) => self
+                            .render_user_skill(&row.id, &skill, &text, &mentions, &theme, clicks),
+                        (None, Some(chip)) => {
+                            render_user_directive(&row.id, chip, text, mentions, &theme, clicks)
                         }
-                        window.focus(&input.focus_handle(cx), cx);
-                    }
-                    let editing = inline_editor.is_some();
-                    let bubble_child = if let Some(input) = inline_editor {
-                        // taffy measures the leaf at the unclamped row width
-                        // before applying the bubble's `max_w` clamp and never
-                        // re-aggregates ancestor heights, so a multi-line
-                        // draft would overflow the bubble background. Height
-                        // the wrapper explicitly from the input's own
-                        // measurement (converges via ViewportChanged).
-                        let edit_height = input.read(cx).measured_display_height();
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .h(px(edit_height))
-                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                                if event.keystroke.key == "escape" {
-                                    cx.stop_propagation();
-                                    this.cancel_message_edit(cx);
-                                }
-                            }))
-                            .child(input)
-                            .into_any_element()
-                    } else {
-                        let clicks = BubbleClicks {
-                            image_open: Some(image_open),
-                            skill_open: Some(skill_open),
-                            copy_map,
-                        };
-                        match (skill, directive_chip) {
-                            (Some(skill), _) => self.render_user_skill(
-                                &row.id, &skill, &text, &mentions, &theme, clicks,
-                            ),
-                            (None, Some(chip)) => {
-                                render_user_directive(&row.id, chip, text, mentions, &theme, clicks)
-                            }
-                            (None, None) => user_bubble_text_with_chip(
-                                &row.id, text, mentions, None, &theme, clicks,
-                            )
-                            .into_any_element(),
-                        }
+                        (None, None) => user_bubble_text_with_chip(
+                            &row.id, text, mentions, None, &theme, clicks,
+                        )
+                        .into_any_element(),
                     };
 
                     // `min_w_0` is load-bearing on BOTH the wrapper column (the
@@ -422,9 +325,6 @@ impl Transcript {
                     // clipped line instead of wrapping inside the 80% column cap.
                     let bubble = div()
                         .min_w_0()
-                        // Editing stretches the bubble to its full cap so the
-                        // inline input doesn't shrink-wrap to the text width.
-                        .when(editing, |el| el.w_full())
                         .max_w(px(MAX_CONTENT_WIDTH * 0.8))
                         .bg(crate::theme::user_bubble_bg())
                         .rounded(px(Theme::BUBBLE_RADIUS))
@@ -436,66 +336,11 @@ impl Transcript {
                         .when(pending, |el| el.opacity(0.65))
                         .child(bubble_child);
                     column = column.child(
-                        div().w_full().flex().justify_end().child(
-                            div()
-                                .min_w_0()
-                                .when(editing, |el| el.w_full())
-                                .flex()
-                                .flex_col()
-                                .items_end()
-                                .child(bubble)
-                                .when(editing, |el| {
-                                    let (edit_pending, edit_error) =
-                                        edit_state.clone().unwrap_or((false, None));
-                                    el.when_some(edit_error, |el, error| {
-                                        el.child(
-                                            div()
-                                                .pt(px(6.0))
-                                                .text_size(crate::typography::ui_rems(12.0))
-                                                .text_color(theme.danger_muted)
-                                                .child(error),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .pt(px(6.0))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                crate::popover::btn_ghost(
-                                                    &theme,
-                                                    t!("conversation_transcript.common.cancel")
-                                                        .as_ref(),
-                                                    format!("edit-cancel-hover-{}", row.id),
-                                                )
-                                                .id(SharedString::from(format!(
-                                                    "edit-cancel-{}",
-                                                    row.id
-                                                )))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cancel_message_edit(cx)
-                                                })),
-                                            )
-                                            .child(
-                                                crate::popover::btn_primary(
-                                                    &theme,
-                                                    t!("conversation_transcript.common.send")
-                                                        .as_ref(),
-                                                )
-                                                .id(SharedString::from(format!(
-                                                    "edit-send-{}",
-                                                    row.id
-                                                )))
-                                                .when(edit_pending, |el| el.opacity(0.5))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.submit_message_edit(cx)
-                                                })),
-                                            ),
-                                    )
-                                }),
-                        ),
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_end()
+                            .child(div().min_w_0().flex().flex_col().items_end().child(bubble)),
                     );
                 }
                 column.into_any_element()
@@ -744,47 +589,6 @@ impl Transcript {
         let copied_message = self.copied_message.as_ref() == Some(&row.entry_id);
         let copy_text = row.copy_text.clone();
         let copy_entry_id = row.entry_id.clone();
-        let first_goal_run = matches!(
-            &row.kind,
-            RowKind::User {
-                directive_chip: Some(DirectiveChip::Goal),
-                ..
-            }
-        );
-        let edit_text = if is_user_row
-            && !first_goal_run
-            && self.chat_id.is_some()
-            && self.doc_override.is_none()
-            && self
-                .state
-                .read(cx)
-                .transcript
-                .iter()
-                .rev()
-                .find(|entry| entry.role == MessageRole::User)
-                .is_some_and(|entry| entry.id == row.entry_id.as_ref())
-        {
-            self.state
-                .read(cx)
-                .transcript
-                .iter()
-                .find(|entry| entry.id == row.entry_id.as_ref())
-                .map(|entry| {
-                    entry
-                        .parts
-                        .iter()
-                        .filter_map(|part| match part {
-                            MessagePart::Text { text, .. } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n\n")
-                })
-        } else {
-            None
-        };
-        let edit_entry_id = row.entry_id.clone();
-        let edit_chat_id = self.chat_id.clone().unwrap_or_default();
         // A user row's rewind affordance
         // (ADR-rewind-to-a-message-is-all-or-nothing): the main chat's
         // settled rows only — never a subagent tab, never a pending echo
@@ -814,17 +618,9 @@ impl Transcript {
                 })
         });
         let rewind_entry_id = row.entry_id.clone();
-        // While this entry is being edited inline its hover strip is
-        // replaced by the editor's own Cancel/Send affordance — no
-        // timestamp, edit, or copy affordances underneath it.
         let strip = row
             .timestamp
             .filter(|_| !matches!(row.kind, RowKind::GoalRound { .. }))
-            .filter(|_| {
-                self.message_edit
-                    .as_ref()
-                    .is_none_or(|edit| edit.message_id != row.entry_id.as_ref())
-            })
             .map(|ms| {
                 let timestamp = footer_timestamp(ms, &theme);
                 let copy = copy_text.map(|text| {
@@ -838,39 +634,6 @@ impl Transcript {
                     // buttons' invisible padding already separates the
                     // glyphs, so a wider gap reads as floating icons.
                     .gap(px(4.0));
-                let edit = edit_text.map(|text| {
-                    let entry_id = edit_entry_id.clone();
-                    let chat_id = edit_chat_id.clone();
-                    let fade_key = format!("edit-message-hover-{entry_id}");
-                    let debug_selector = format!("edit-message-{entry_id}");
-                    div()
-                        .id(SharedString::from(format!("edit-message-{entry_id}")))
-                        .debug_selector(move || debug_selector.clone())
-                        .size(px(20.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(Theme::CONTROL_RADIUS))
-                        .cursor_pointer()
-                        .bg(motion::hover_blend(
-                            &fade_key,
-                            gpui::transparent_black(),
-                            crate::theme::ink(0.08),
-                        ))
-                        .on_hover(motion::hover_listener(fade_key))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(TranscriptEvent::EditLastMessage {
-                                chat_id: chat_id.clone(),
-                                message_id: entry_id.to_string(),
-                                text: text.clone(),
-                            });
-                        }))
-                        .child(
-                            crate::icons::icon(crate::icons::PEN)
-                                .size(px(14.0))
-                                .text_color(theme.text_muted),
-                        )
-                });
                 let rewind = rewind_text.map(|text| {
                     let entry_id = rewind_entry_id.clone();
                     let chat_id = rewind_chat.clone().unwrap_or_default();
@@ -886,11 +649,7 @@ impl Transcript {
                         }),
                     )
                 });
-                let metadata = metadata
-                    .child(timestamp)
-                    .children(edit)
-                    .children(copy)
-                    .children(rewind);
+                let metadata = metadata.child(timestamp).children(copy).children(rewind);
                 // The reserved lane is the test surface for the strip's
                 // hover-revealed affordances (its bounds survive the reveal).
                 let lane_id = row.id.clone();
@@ -3013,7 +2772,6 @@ impl Render for Transcript {
             .size_full()
             .with_sizing_behavior(gpui::ListSizingBehavior::Auto);
         let content = list_el.into_any_element();
-        let list_width = self.list_width.clone();
         let root = div()
             .relative()
             .size_full()
@@ -3025,17 +2783,6 @@ impl Render for Transcript {
             // selection registry before any row's text elements re-register
             // (document paint order = selection order; see markdown/render.rs).
             .child(crate::markdown::render::selection_frame_reset())
-            // Layout probe: the root's laid-out width == the list viewport
-            // width (the rail is an absolute overlay). Read by the inline
-            // message edit's first-frame measurement seed.
-            .child(
-                gpui::canvas(
-                    move |bounds, _, _| list_width.set(f32::from(bounds.size.width)),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
             .child(content)
             .child(rail)
             .children(self.render_expanded_workflow(cx));

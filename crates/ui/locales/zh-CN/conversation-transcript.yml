@@ -15,11 +15,6 @@ conversation_transcript:
       zh-CN: 错误
     copied:
       zh-CN: 已复制
-  edit:
-    placeholder:
-      zh-CN: 编辑消息
-    send_failed:
-      zh-CN: "无法发送编辑内容：%{error}"
   retry:
     label:
       zh-CN: "重试中 · 第 %{attempt}/%{max} 次尝试"

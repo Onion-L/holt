@@ -2,8 +2,8 @@
 //!
 //! The Transcript's `TodoCard` remains the durable record. Chat Controls
 //! projects the latest card until the next user record (including a Goal
-//! continuation) retires it; Rewind and EditLastMessage therefore need no
-//! separate invalidation path.
+//! continuation) retires it; Rewind therefore needs no separate invalidation
+//! path.
 
 use gpui::{AnyElement, App, SharedString, div, prelude::*, px};
 use holt_doc::{MessagePart, MessageRole, SessionMessageEntry, TodoCardItem, TodoItemStatus};
@@ -311,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn todo_rewind_and_edit_follow_the_transcript_snapshot() {
+    fn todo_rewind_follows_the_transcript_snapshot() {
         let mut transcript = todo_transcript();
         transcript.push(entry("u2", MessageRole::User, None));
         transcript.push(with_card(
@@ -330,15 +330,6 @@ mod tests {
             current_todo(&transcript).expect("rewound list").card_id,
             "r1#call-1-card"
         );
-
-        // EditLastMessage prunes the response; the just-edited user record is
-        // itself the retirement boundary, even before a replacement Turn.
-        transcript.truncate(1);
-        transcript[0].parts.push(MessagePart::Text {
-            id: "t0".into(),
-            text: "edited prompt".into(),
-        });
-        assert!(current_todo(&transcript).is_none());
     }
 
     #[test]

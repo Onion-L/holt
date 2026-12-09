@@ -455,7 +455,7 @@ pub(crate) fn finish(
         }
     }
     // The cut Turns' change sets describe a working tree that no longer
-    // exists — retracted like an edit-last prune's.
+    // exists — retracted with the cut Turns.
     for message_id in &pending.cut_turns {
         crate::turn_change_store::delete(data_dir, chat_id, message_id);
     }

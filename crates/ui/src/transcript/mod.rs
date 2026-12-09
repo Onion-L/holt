@@ -44,14 +44,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext, ClipboardItem, Context, Entity, ListAlignment, ListOffset, ListScrollEvent,
-    ListState, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, SharedString,
-    Subscription, Task, Window, px,
+    ClipboardItem, Context, Entity, ListAlignment, ListOffset, ListScrollEvent, ListState,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, SharedString, Subscription, Task,
+    Window, px,
 };
 
 use holt_doc::{MessageStatus, SessionMessageEntry};
 
-use crate::composer::{ComposerInput, ComposerInputEvent};
 use crate::markdown::mermaid::{MermaidHost, MermaidStore};
 use crate::markdown::parser::{BlockTree, IncrementalParser};
 use crate::markdown::render::{RenderCache, update_drag_at};
@@ -221,7 +220,6 @@ pub struct Transcript {
     /// don't need it (the pin branch already opens at the end).
     land_end_pending: bool,
     row_cache: HashMap<String, CachedRows>,
-    message_edit: Option<InlineMessageEdit>,
     live_parsers: HashMap<String, IncrementalParser>,
     tree_cache: HashMap<String, (usize, Arc<BlockTree>)>,
     folds: HashMap<SharedString, FoldState>,
@@ -363,28 +361,7 @@ pub struct Transcript {
     /// recently (click "Show full output" after a diff → see the output).
     blob_fetch_order: HashMap<SharedString, u64>,
     blob_fetch_counter: u64,
-    /// Last laid-out width of the transcript root (== the list viewport
-    /// width), recorded by a canvas probe each frame. Seeds the inline
-    /// message edit's first-frame height measurement.
-    list_width: std::rc::Rc<std::cell::Cell<f32>>,
     _observe: Subscription,
-}
-
-struct InlineMessageEdit {
-    message_id: String,
-    input: Entity<ComposerInput>,
-    /// The appended path list lifted out of the raw text at open
-    /// (`split_sent_references`): it never enters the editor's text — it
-    /// renders as the removable chip strip above the bubble, and Send
-    /// re-appends what remains so the edit cannot silently drop the
-    /// message's attachments.
-    references: Vec<crate::path_refs::SentReference>,
-    focus_pending: bool,
-    /// The edit RPC is in flight — Send/Enter stay inert until it settles.
-    pending: bool,
-    /// The last failed submit, surfaced under the editor until the next try.
-    error: Option<SharedString>,
-    _events: Subscription,
 }
 
 /// One sidecar blob fetch's lifecycle.
@@ -431,15 +408,6 @@ pub enum TranscriptEvent {
     /// A written proposal card's "Open in Settings": Settings → Providers
     /// with the provider's organization expanded on that variant.
     OpenProviderSettings { provider_id: String },
-    /// Edit the latest user message in the primary chat. The payload keeps
-    /// the raw text so the editor can split path references and image
-    /// trailers into its chip strip and re-append them on Send; the engine
-    /// validates that the id is still the latest message.
-    EditLastMessage {
-        chat_id: String,
-        message_id: String,
-        text: String,
-    },
     /// A run chat's caption: open its Routine on the Scheduled page.
     OpenRoutine { routine_id: String },
     /// A user row's rewind affordance
@@ -547,7 +515,6 @@ impl Transcript {
             viewport_finalize_scheduled: false,
             viewport_layout_revision: 0,
             row_cache: HashMap::new(),
-            message_edit: None,
             live_parsers: HashMap::new(),
             tree_cache: HashMap::new(),
             folds: HashMap::new(),
@@ -598,7 +565,6 @@ impl Transcript {
             blob_details: HashMap::new(),
             blob_fetch_order: HashMap::new(),
             blob_fetch_counter: 0,
-            list_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             _observe: observe,
         };
         this.sync(cx);
@@ -1724,7 +1690,6 @@ impl Transcript {
             self.highlights.entries.clear();
             self.copied_message = None;
             self.copied_message_clear = None;
-            self.message_edit = None;
             self.list.reset(0);
             self.pending_viewport = None;
             self.viewport_generation = self.viewport_generation.wrapping_add(1);
@@ -2248,146 +2213,6 @@ impl Transcript {
             .ok();
         }));
         cx.notify();
-    }
-
-    pub(super) fn begin_message_edit(
-        &mut self,
-        message_id: String,
-        text: String,
-        cx: &mut Context<Self>,
-    ) {
-        // The payload arrives raw; the editor gets the body only. The
-        // lifted path list becomes the chip strip above the bubble and
-        // re-appends on Send — the `Referenced paths:` transport never
-        // enters the editing text.
-        let (body, references) = crate::path_refs::split_sent_references(&text);
-        let input = cx.new(|cx| {
-            ComposerInput::new(
-                crate::i18n::t!("conversation_transcript.edit.placeholder"),
-                cx,
-            )
-        });
-        input.update(cx, |input, cx| input.set_text(body, cx));
-        let events = cx.subscribe(&input, |this, _, event, cx| match event {
-            ComposerInputEvent::Submitted => this.submit_message_edit(cx),
-            // The bubble heights itself from the input's measured content
-            // height; re-render to pick up fresh measurements.
-            ComposerInputEvent::Edited | ComposerInputEvent::ViewportChanged => cx.notify(),
-            _ => {}
-        });
-        self.message_edit = Some(InlineMessageEdit {
-            message_id,
-            input,
-            references,
-            focus_pending: true,
-            pending: false,
-            error: None,
-            _events: events,
-        });
-        cx.notify();
-    }
-
-    /// Remove one attachment from the message edit's chip strip. The change
-    /// is session-local until Send re-appends what remains; Cancel discards
-    /// it. The doc keeps the path referenced until the engine accepts the
-    /// edit, so managed-file reclaim cannot race the session.
-    pub(super) fn remove_message_edit_reference(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(edit) = self.message_edit.as_mut() else {
-            return;
-        };
-        if crate::path_refs::remove_lifted_reference(&mut edit.references, path) {
-            cx.notify();
-        }
-    }
-
-    fn submit_message_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(chat_id) = self.chat_id.clone() else {
-            return;
-        };
-        let Some(engine) = self.state.read(cx).engine().cloned() else {
-            return;
-        };
-        let Some(edit) = self.message_edit.as_mut() else {
-            return;
-        };
-        if edit.pending {
-            return;
-        }
-        let body = edit.input.read(cx).text().trim().to_string();
-        let prompt = crate::path_refs::append_lifted_references(&body, &edit.references);
-        if prompt.trim().is_empty() {
-            // Body cleared and every attachment removed — nothing left to
-            // send. Surface the reason instead of swallowing the Send.
-            edit.error = Some(crate::path_refs::empty_edit_message().into());
-            cx.notify();
-            return;
-        }
-        let message_id = edit.message_id.clone();
-        edit.pending = true;
-        edit.error = None;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = crate::attachments::call_with_timeout(
-                &engine,
-                cx.background_executor(),
-                holt_rpc::methods::EDIT_LAST_MESSAGE,
-                serde_json::json!({
-                    "chatId": chat_id,
-                    "messageId": message_id,
-                    "prompt": prompt,
-                }),
-                Duration::from_secs(30),
-            )
-            .await;
-            this.update(cx, |this, cx| {
-                // A stale completion (the user cancelled or started another
-                // edit in flight) must not clobber the current editor.
-                let current = this
-                    .message_edit
-                    .as_ref()
-                    .is_some_and(|edit| edit.message_id == message_id);
-                if current {
-                    match result {
-                        Ok(_) => {
-                            this.message_edit = None;
-                            // The pruned Turn's card dies with the edit:
-                            // drop the stale set now instead of waiting for
-                            // the engine's retraction frame, so the
-                            // replacement Turn's frames land on an empty
-                            // slot (the final-freeze guard would otherwise
-                            // keep the pruned Turn's card forever).
-                            this.state.update(cx, |state, cx| {
-                                state.turn_restores.remove(&message_id);
-                                if state.turn_change_sets.remove(&message_id).is_some() {
-                                    cx.notify();
-                                }
-                            });
-                        }
-                        Err(error) => {
-                            if let Some(edit) = this.message_edit.as_mut() {
-                                edit.pending = false;
-                                edit.error = Some(
-                                    crate::i18n::t!(
-                                        "conversation_transcript.edit.send_failed",
-                                        error = error.to_string()
-                                    )
-                                    .into(),
-                                );
-                            }
-                        }
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn cancel_message_edit(&mut self, cx: &mut Context<Self>) {
-        if self.message_edit.take().is_some() {
-            cx.notify();
-        }
     }
 }
 
@@ -3029,105 +2854,6 @@ mod tests {
         );
     }
 
-    /// Only an ordinary latest user message offers the generic edit. The
-    /// opening Goal Run keeps its objective immutable even after admission.
-    #[gpui::test]
-    fn latest_message_edit_hides_the_first_goal_run(cx: &mut gpui::TestAppContext) {
-        use std::{cell::RefCell, rc::Rc};
-
-        use gpui::AppContext as _;
-        cx.update(|cx| cx.set_global(crate::theme::Theme::default()));
-        let state = cx.new(|_| AppState::new());
-        let (transcript, cx) = cx.add_window_view(|_, cx| Transcript::new(state.clone(), cx));
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let sink = events.clone();
-        let _subscription = cx.update(|_, cx| {
-            cx.subscribe(&transcript, move |_, event: &TranscriptEvent, _| {
-                sink.borrow_mut().push(event.clone());
-            })
-        });
-        let user_entry = |text: String| SessionMessageEntry {
-            id: "m-1".into(),
-            role: holt_doc::MessageRole::User,
-            parts: vec![holt_doc::MessagePart::Text {
-                id: "t0".into(),
-                text,
-            }],
-            created_at: 0,
-            device_id: "dev".into(),
-            status: None,
-            continuation_of: None,
-        };
-
-        state.update(cx, |s, cx| {
-            s.selected_chat = Some("chat-1".into());
-            s.transcript = vec![user_entry("ordinary prompt".into())];
-            s.transcript_replayed = true;
-            cx.notify();
-        });
-        cx.run_until_parked();
-        let lane = cx.debug_bounds("meta-strip-m-1").expect("user strip lane");
-        cx.simulate_mouse_move(lane.center(), None, Default::default());
-        cx.run_until_parked();
-        let edit = cx
-            .debug_bounds("edit-message-m-1")
-            .expect("an ordinary latest message is editable");
-        cx.simulate_click(edit.center(), Default::default());
-        assert!(
-            matches!(
-                events.borrow().as_slice(),
-                [TranscriptEvent::EditLastMessage { chat_id, message_id, text }]
-                    if chat_id == "chat-1" && message_id == "m-1" && text == "ordinary prompt"
-            ),
-            "{:?}",
-            events.borrow()
-        );
-
-        state.update(cx, |s, cx| {
-            s.chats = vec![
-                serde_json::from_value(serde_json::json!({
-                    "id": "chat-1", "deviceId": "dev", "archived": false,
-                    "cwd": "/tmp", "createdAt": "2026-10-10T00:00:00Z",
-                    "goal": {
-                        "text": "original objective", "status": "active", "iteration": 0,
-                        "generation": "goal-generation", "noProgress": 0, "evalFailures": 0,
-                        "startedAt": "2026-10-10T00:00:00Z"
-                    }
-                }))
-                .unwrap(),
-            ];
-            s.message_queue = Some(holt_proto::MessageQueue {
-                active_message_id: Some("m-1".into()),
-                goal_activity: Some(holt_proto::GoalActivity {
-                    generation: Some("goal-generation".into()),
-                    phase: holt_proto::GoalActivityPhase::Working,
-                }),
-                ..Default::default()
-            });
-            s.transcript = vec![user_entry(crate::goal::with_goal_block(
-                "original objective",
-            ))];
-            cx.notify();
-        });
-        cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("edit-message-m-1").is_none(),
-            "the admitted opening Goal Run has no generic Edit entry"
-        );
-
-        state.update(cx, |s, cx| {
-            s.chats.clear();
-            s.message_queue = None;
-            s.transcript = vec![user_entry("ordinary again".into())];
-            cx.notify();
-        });
-        cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("edit-message-m-1").is_some(),
-            "hiding a Goal opening does not disable ordinary edits"
-        );
-    }
-
     /// A user row's rewind affordance (ADR-rewind-to-a-message-is-all-or-nothing):
     /// hovering the row reveals it in the metadata strip, it emits the
     /// rewind event with the row's raw text (the composer refill source),
@@ -3323,203 +3049,6 @@ mod tests {
         assert_eq!(single_line("plain"), "plain");
         assert_eq!(single_line(""), "");
         assert_eq!(single_line("\n\n"), "");
-    }
-
-    /// The inline edit splits the path trailer into its chip strip: the
-    /// editor carries the body only, removals shrink the session list, and
-    /// the submit re-appends what remains.
-    #[gpui::test]
-    fn message_edit_lifts_and_reappends_the_path_trailer(cx: &mut gpui::TestAppContext) {
-        use gpui::AppContext as _;
-        use holt_rpc::{RpcError, RpcReply, RpcService, memory_client};
-
-        #[derive(Default)]
-        struct EditEngine {
-            calls: std::sync::Mutex<Vec<serde_json::Value>>,
-        }
-        #[async_trait::async_trait]
-        impl RpcService for EditEngine {
-            async fn handle(
-                &self,
-                method: &str,
-                params: serde_json::Value,
-            ) -> Result<RpcReply, RpcError> {
-                if method == holt_rpc::methods::EDIT_LAST_MESSAGE {
-                    self.calls.lock().unwrap().push(params);
-                    return RpcReply::value(&serde_json::json!({}));
-                }
-                Err(RpcError::UnknownMethod(method.into()))
-            }
-        }
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let engine = std::sync::Arc::new(EditEngine::default());
-        let client = {
-            let _enter = runtime.enter();
-            memory_client(engine.clone())
-        };
-        let pump = |cx: &gpui::VisualTestContext| {
-            for _ in 0..20 {
-                runtime.block_on(async { tokio::task::yield_now().await });
-                cx.run_until_parked();
-            }
-        };
-        let cx = cx.add_empty_window();
-        cx.update(|_, cx| cx.set_global(crate::theme::Theme::default()));
-        let state = cx.new(|_| {
-            let mut s = AppState::new();
-            s.selected_chat = Some("chat-1".into());
-            s.transcript = vec![SessionMessageEntry {
-                id: "m-1".into(),
-                role: holt_doc::MessageRole::User,
-                parts: vec![holt_doc::MessagePart::Text {
-                    id: "t0".into(),
-                    text: "original".into(),
-                }],
-                created_at: 0,
-                device_id: "dev".into(),
-                status: None,
-                continuation_of: None,
-            }];
-            s.transcript_replayed = true;
-            s
-        });
-        state.update(cx, |state, cx| state.attach_test_engine(client, cx));
-        let transcript = cx.new(|cx| Transcript::new(state.clone(), cx));
-
-        transcript.update(cx, |this, cx| {
-            this.begin_message_edit(
-                "m-1".into(),
-                "look at this\n\nReferenced paths:\n- \"/abs/a.png\"\n- \"/abs/b.rs\"".into(),
-                cx,
-            );
-            let edit = this.message_edit.as_ref().expect("editor opens");
-            assert_eq!(edit.input.read(cx).text(), "look at this");
-            assert_eq!(edit.references.len(), 2);
-            this.remove_message_edit_reference("/abs/a.png", cx);
-            assert_eq!(this.message_edit.as_ref().unwrap().references.len(), 1);
-            this.submit_message_edit(cx);
-        });
-        pump(cx);
-        let calls = engine.calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(
-            calls[0]["prompt"], "look at this\n\nReferenced paths:\n- \"/abs/b.rs\"",
-            "Send recombines the body with the remaining attachments"
-        );
-    }
-
-    /// The inline edit's Send/Enter stay inert while its RPC is in flight;
-    /// a failure keeps the editor open and surfaces the error for retry.
-    #[gpui::test]
-    fn message_edit_submit_is_guarded_and_surfaces_failures(cx: &mut gpui::TestAppContext) {
-        use gpui::AppContext as _;
-        use holt_rpc::{RpcError, RpcReply, RpcService, memory_client};
-
-        #[derive(Default)]
-        struct EditEngine {
-            calls: std::sync::Mutex<Vec<serde_json::Value>>,
-            fail: std::sync::atomic::AtomicBool,
-        }
-        #[async_trait::async_trait]
-        impl RpcService for EditEngine {
-            async fn handle(
-                &self,
-                method: &str,
-                params: serde_json::Value,
-            ) -> Result<RpcReply, RpcError> {
-                if method == holt_rpc::methods::EDIT_LAST_MESSAGE {
-                    self.calls.lock().unwrap().push(params);
-                    return if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
-                        Err(RpcError::Failed("engine refused".into()))
-                    } else {
-                        RpcReply::value(&serde_json::json!({}))
-                    };
-                }
-                Err(RpcError::UnknownMethod(method.into()))
-            }
-        }
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let engine = std::sync::Arc::new(EditEngine::default());
-        let client = {
-            let _enter = runtime.enter();
-            memory_client(engine.clone())
-        };
-        let pump = |cx: &gpui::VisualTestContext| {
-            for _ in 0..20 {
-                runtime.block_on(async { tokio::task::yield_now().await });
-                cx.run_until_parked();
-            }
-        };
-        let cx = cx.add_empty_window();
-        cx.update(|_, cx| cx.set_global(crate::theme::Theme::default()));
-        let state = cx.new(|_| {
-            let mut s = AppState::new();
-            s.selected_chat = Some("chat-1".into());
-            s.transcript = vec![SessionMessageEntry {
-                id: "m-1".into(),
-                role: holt_doc::MessageRole::User,
-                parts: vec![holt_doc::MessagePart::Text {
-                    id: "t0".into(),
-                    text: "original".into(),
-                }],
-                created_at: 0,
-                device_id: "dev".into(),
-                status: None,
-                continuation_of: None,
-            }];
-            s.transcript_replayed = true;
-            s
-        });
-        state.update(cx, |state, cx| state.attach_test_engine(client, cx));
-        let transcript = cx.new(|cx| Transcript::new(state.clone(), cx));
-
-        // A second submit while the first is in flight is inert.
-        transcript.update(cx, |this, cx| {
-            this.begin_message_edit("m-1".into(), "original".into(), cx);
-            this.submit_message_edit(cx);
-            assert!(this.message_edit.as_ref().is_some_and(|e| e.pending));
-            this.submit_message_edit(cx);
-        });
-        pump(cx);
-        assert_eq!(engine.calls.lock().unwrap().len(), 1);
-        transcript.update(cx, |this, _| {
-            assert!(this.message_edit.is_none(), "a successful edit closes");
-        });
-
-        // A failure keeps the editor open, disarms the guard, and surfaces
-        // the error until the retry.
-        engine.fail.store(true, std::sync::atomic::Ordering::SeqCst);
-        transcript.update(cx, |this, cx| {
-            this.begin_message_edit("m-1".into(), "original".into(), cx);
-            this.submit_message_edit(cx);
-        });
-        pump(cx);
-        assert_eq!(engine.calls.lock().unwrap().len(), 2);
-        transcript.update(cx, |this, cx| {
-            let edit = this.message_edit.as_ref().expect("failed edit stays open");
-            assert!(!edit.pending);
-            assert!(edit.error.is_some(), "the failure surfaces for retry");
-            this.submit_message_edit(cx);
-            let edit = this.message_edit.as_ref().unwrap();
-            assert!(edit.pending, "the retry re-arms");
-            assert!(edit.error.is_none(), "the retry clears the error");
-        });
-        engine
-            .fail
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        pump(cx);
-        assert_eq!(engine.calls.lock().unwrap().len(), 3);
-        transcript.update(cx, |this, _| {
-            assert!(this.message_edit.is_none(), "the retried edit closes");
-        });
     }
 
     #[gpui::test]

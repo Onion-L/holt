@@ -595,39 +595,3 @@ async fn worktree_reuse_ignores_the_creation_branch() {
     let row = chat_row(&engine, "chat-1").await;
     assert_eq!(row.branch.as_deref(), Some("feature"));
 }
-
-#[tokio::test]
-async fn editing_a_never_ran_message_is_transcript_only() {
-    let fixture = Fixture::new();
-    let repo_dir = TempDir::new().unwrap();
-    setup_repo(repo_dir.path());
-    let repo_path = repo_dir.path().display().to_string();
-
-    let provider = ScriptedProvider::new(vec![]);
-    let engine = fixture.engine(&provider);
-    create_worktree_chat(&engine, "chat-1", &repo_path, "no-such-base").await;
-    queue_run(
-        &engine,
-        "chat-1",
-        "m1",
-        &repo_path,
-        "first draft",
-        Some(json!({ "repoPath": repo_path, "base": "no-such-base" })),
-    )
-    .await;
-    wait_drained(&engine).await;
-
-    // The user entry has no History counterpart (the Turn never ran), so
-    // the edit must rewrite the transcript instead of erroring.
-    engine
-        .handle(
-            methods::EDIT_LAST_MESSAGE,
-            json!({ "chatId": "chat-1", "messageId": "m1", "prompt": "edited" }),
-        )
-        .await
-        .unwrap();
-    let text = transcript(&engine, "chat-1").await;
-    assert!(text.contains("edited"), "{text}");
-    // The edited message has not run yet: still no model request.
-    assert!(provider.requests().is_empty());
-}

@@ -94,10 +94,10 @@ pub(crate) struct TurnChanges {
     final_emitted: Mutex<HashMap<(String, String), Arc<Notify>>>,
     /// Per chat, how many WatchTurnChangeSet subscriptions are live.
     watchers: Mutex<HashMap<String, usize>>,
-    /// Retraction fan-out (ADR-last-message-edit-restarts-a-turn): an edit prunes its Turn from the
-    /// transcript, and the Turn's change set dies with it — live watchers
-    /// learn the (chat, message) id here so a stale card cannot outlive
-    /// the Turn. Live-only, like the terminal events.
+    /// Retraction fan-out (ADR-rewind-to-a-message-is-all-or-nothing): a
+    /// rewind prunes its Turns from the transcript, and their change sets die
+    /// with them — live watchers learn the (chat, message) id here so a stale
+    /// card cannot outlive the Turn. Live-only, like the terminal events.
     retractions: broadcast::Sender<(String, String)>,
 }
 

@@ -661,8 +661,7 @@ impl AppState {
     /// nothing, and a final one that emptied out (net zero at settle)
     /// retires the live card it replaces. Empty retires even a frozen
     /// final: the engine emits one only when the Turn's set is void — a
-    /// net-zero settle, or an edit retracting its pruned Turn (ADR-last-message-edit-restarts-a-turn),
-    /// whose replacement reruns under the same message id.
+    /// net-zero settle, or a pruned Turn's retraction.
     pub fn apply_turn_change_set(&mut self, change_set: holt_proto::TurnChangeSet) {
         if change_set.files.is_empty() {
             self.turn_change_sets.remove(&change_set.message_id);
@@ -2296,9 +2295,9 @@ mod tests {
         s.apply_turn_change_set(turn_change_set("m-3", Final, Vec::new()));
         assert!(!s.turn_change_sets.contains_key("m-3"));
 
-        // An edit retracts its pruned Turn (ADR-last-message-edit-restarts-a-turn): the engine's empty
-        // retraction retires even a frozen final, and the replacement
-        // Turn's frames — live or final — land under the same message id.
+        // A prune retracts its Turn: the engine's empty retraction retires
+        // even a frozen final, and any later Turn's frames — live or final —
+        // land under the same message id.
         s.apply_turn_change_set(turn_change_set("m-4", Final, vec![turn_file("c.rs", 5)]));
         s.apply_turn_change_set(turn_change_set("m-4", Final, Vec::new()));
         assert!(!s.turn_change_sets.contains_key("m-4"));

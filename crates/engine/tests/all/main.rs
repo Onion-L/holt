@@ -14,7 +14,6 @@ mod background_process_rpc;
 mod chat_usage_watch_rpc;
 mod compact_command_rpc;
 mod compaction_rpc;
-mod edit_last_message_rpc;
 mod end_to_end_rpc;
 mod git_rpc;
 mod git_status_rpc;
