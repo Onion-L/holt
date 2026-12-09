@@ -46,6 +46,11 @@ tiktoken-rs = "0.7"
 # its own thread.
 rquickjs = { version = "0.14", features = ["futures"] }
 reqwest.workspace = true
+# Antigravity managed installs (task 07): gzip tarball unpacking with strict
+# entry validation. flate2's rust_backend is pure-Rust (already in the
+# lockfile through the Windows zip arm).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = "0.4"
 htmd = "0.5"
 # The MCP client (ADR-mcp-servers-join-as-engine-clients-behind-the-gate): official SDK, client role only — stdio
 # child transport plus Streamable HTTP. No server role, no macros, no

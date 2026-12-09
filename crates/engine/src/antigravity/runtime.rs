@@ -231,12 +231,12 @@ struct LeaseGuard {
 
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
-        if let Ok(mut counts) = self.counts.lock() {
-            if let Some(count) = counts.get_mut(&self.digest) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    counts.remove(&self.digest);
-                }
+        if let Ok(mut counts) = self.counts.lock()
+            && let Some(count) = counts.get_mut(&self.digest)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.digest);
             }
         }
     }
