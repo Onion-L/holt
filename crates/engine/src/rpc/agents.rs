@@ -377,14 +377,23 @@ impl EngineService {
 
     pub(super) fn cancel_antigravity_operation(&self, params: Value) -> Result<RpcReply, RpcError> {
         let operation_id = required_string(&params, "operationId")?.to_string();
+        let running = self
+            .antigravity_operations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&operation_id)
+            .is_some_and(|live| live.view.state == "running");
         match self.operation_cancel(&operation_id) {
-            Some(cancel) => {
+            Some(cancel) if running => {
                 cancel.cancel();
                 self.update_operation(&operation_id, |view| {
                     view.state = "cancelled".into();
                 });
                 RpcReply::value(&json!({}))
             }
+            Some(_) => Err(RpcError::BadParams(format!(
+                "operation {operation_id} already finished"
+            ))),
             None => Err(RpcError::BadParams(format!(
                 "unknown operation {operation_id}"
             ))),

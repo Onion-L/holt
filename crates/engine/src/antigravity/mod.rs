@@ -4,6 +4,7 @@
 //! lives in `holt-acp`; everything Antigravity-shaped lives here.
 
 pub mod auth;
+pub mod auth_ops;
 pub mod catalog;
 pub mod completion;
 pub mod execute;

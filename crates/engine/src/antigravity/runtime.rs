@@ -320,6 +320,18 @@ impl RuntimeManager {
         read_active_release(&self.managed_dir(target))
     }
 
+    /// How many live leases pin any digest with this prefix (version
+    /// dirs are named by sha512 prefix; leases carry the full digest).
+    pub fn outstanding_leases_for_prefix(&self, prefix: &str) -> usize {
+        self.lease_counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(digest, _)| digest.starts_with(prefix))
+            .map(|(_, count)| *count)
+            .sum()
+    }
+
     /// How many live leases pin `digest` right now (0 = safe to delete).
     pub fn outstanding_leases(&self, digest: &str) -> usize {
         self.lease_counts

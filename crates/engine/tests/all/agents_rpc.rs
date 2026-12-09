@@ -1,6 +1,8 @@
 //! External Agent instance RPC (antigravity-experimental tasks 19–25):
 //! ListAgents/watch/Save/enable/remove over the real engine surface.
 
+use std::time::Duration;
+
 use crate::common::{Fixture, ScriptedProvider};
 use holt_rpc::{RpcReply, RpcService, methods};
 use serde_json::{Value, json};
@@ -233,4 +235,88 @@ async fn list_agent_models_discovers_caches_and_marks_stale_on_failure() {
     .await;
     assert_eq!(stale["stale"], true);
     assert_eq!(stale["models"].as_array().unwrap().len(), 2);
+}
+
+async fn wait_operation_state(engine: &holt_engine::LocalEngine, want: &str) -> serde_json::Value {
+    // Re-subscribing yields the current snapshot as the first frame.
+    for _ in 0..100 {
+        let RpcReply::Stream(mut watch) = engine
+            .handle(methods::WATCH_ANTIGRAVITY_OPERATIONS, json!({}))
+            .await
+            .unwrap()
+        else {
+            panic!("WatchAntigravityOperations did not stream");
+        };
+        let frame = crate::common::next_frame(&mut watch).await;
+        let ops = frame.as_array().unwrap();
+        if let Some(op) = ops.iter().find(|op| op["state"] == want) {
+            return op.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("operation never reached state {want}");
+}
+
+#[tokio::test]
+async fn refresh_models_operation_runs_and_cancel_guards() {
+    let fixture = Fixture::new();
+    let (override_path, _log) = write_fake_discover(&fixture, "agy-discover-op");
+    let provider = ScriptedProvider::new(vec![]);
+    let engine = fixture.engine(&provider);
+
+    let mut record = instance_json("work");
+    record["binaryPathOverride"] = json!(override_path);
+    call_value(
+        &engine,
+        methods::SAVE_ANTIGRAVITY_INSTANCE,
+        json!({ "instance": record }),
+    )
+    .await;
+
+    let started = call_value(
+        &engine,
+        methods::START_ANTIGRAVITY_OPERATION,
+        json!({ "kind": "refresh-models", "instanceId": "work" }),
+    )
+    .await;
+    let operation_id = started["operationId"].as_str().unwrap().to_string();
+    assert!(!operation_id.is_empty());
+
+    let done = wait_operation_state(&engine, "succeeded").await;
+    assert_eq!(done["id"], operation_id);
+    assert_eq!(done["kind"], "refresh-models");
+
+    // The catalog landed.
+    let models = call_value(
+        &engine,
+        methods::LIST_AGENT_MODELS,
+        json!({ "instanceId": "work" }),
+    )
+    .await;
+    assert_eq!(models["models"].as_array().unwrap().len(), 2);
+
+    // Cancelling a finished operation is refused, unknown ids too.
+    let finished = engine
+        .handle(
+            methods::CANCEL_ANTIGRAVITY_OPERATION,
+            json!({ "operationId": operation_id }),
+        )
+        .await;
+    assert!(finished.is_err());
+    let unknown = engine
+        .handle(
+            methods::CANCEL_ANTIGRAVITY_OPERATION,
+            json!({ "operationId": "nope" }),
+        )
+        .await;
+    assert!(unknown.is_err());
+
+    // Unknown kinds are BadParams at start.
+    let bad_kind = engine
+        .handle(
+            methods::START_ANTIGRAVITY_OPERATION,
+            json!({ "kind": "explode" }),
+        )
+        .await;
+    assert!(bad_kind.is_err());
 }

@@ -96,24 +96,188 @@ pub(crate) async fn list_models(
     }
 }
 
-pub(crate) async fn start(_service: &EngineService, params: Value) -> Result<RpcReply, RpcError> {
+pub(crate) async fn start(service: &EngineService, params: Value) -> Result<RpcReply, RpcError> {
     let kind = params
         .get("kind")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    Err(RpcError::BadParams(format!(
-        "unknown antigravity operation kind {kind:?}"
-    )))
+    let instance_id = params
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match kind.as_str() {
+        "install" | "update" | "refresh-models" | "authenticate" | "sign-out"
+        | "remove-runtime" => {}
+        other => {
+            return Err(RpcError::BadParams(format!(
+                "unknown antigravity operation kind {other:?}"
+            )));
+        }
+    }
+
+    // Idempotent starts: a live operation of the same kind+instance is
+    // returned instead of racing a second download/login (REQ-10/16).
+    if let Some(existing) = service
+        .antigravity_operations
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .find(|live| {
+            live.view.state == "running"
+                && live.view.kind == kind
+                && live.view.instance_id == instance_id
+        })
+        .map(|live| live.view.id.clone())
+    {
+        return RpcReply::value(&serde_json::json!({ "operationId": existing }));
+    }
+
+    let (mut view, cancel) = new_operation_view(&kind, instance_id.clone());
+    let operation_id = view.id.clone();
+    view.stage = Some("starting".into());
+    service
+        .antigravity_operations
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            operation_id.clone(),
+            crate::rpc::agents::LiveOperation {
+                view,
+                cancel: cancel.clone(),
+            },
+        );
+    service.publish_operations();
+
+    let service = service.clone();
+    let task_operation_id = operation_id.clone();
+    tokio::spawn(async move {
+        let operation_id = &task_operation_id;
+        let result = run_operation(&service, &kind, instance_id, operation_id, &cancel).await;
+        match result {
+            Ok(()) => {
+                service.update_operation(&operation_id, |view| {
+                    view.state = "succeeded".into();
+                    view.stage = Some("done".into());
+                });
+            }
+            Err(reason) => {
+                if cancel.is_cancelled() {
+                    service.update_operation(&operation_id, |view| {
+                        view.state = "cancelled".into();
+                    });
+                } else {
+                    service.update_operation(&operation_id, |view| {
+                        view.state = "failed".into();
+                        view.error = Some(reason);
+                    });
+                }
+            }
+        }
+        service.publish_instances().await;
+    });
+
+    RpcReply::value(&serde_json::json!({ "operationId": operation_id }))
+}
+
+async fn run_operation(
+    service: &EngineService,
+    kind: &str,
+    instance_id: Option<String>,
+    operation_id: &str,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    match kind {
+        "install" | "update" => install_runtime(service, operation_id, cancel).await,
+        "refresh-models" => {
+            let instance_id =
+                instance_id.ok_or_else(|| "refresh-models requires instanceId".to_string())?;
+            refresh_models(service, &instance_id).await?;
+            Ok(())
+        }
+        "authenticate" | "sign-out" | "remove-runtime" => {
+            crate::antigravity::auth_ops::run_auth_operation(
+                service,
+                kind,
+                instance_id,
+                operation_id,
+                cancel,
+            )
+            .await
+        }
+        other => Err(format!("unknown antigravity operation kind {other:?}")),
+    }
+}
+
+/// Installs (or updates to) the managed runtime for this platform,
+/// streaming real progress into the operation view. On success the
+/// previous version's directory is reclaimed once no lease pins it.
+async fn install_runtime(
+    service: &EngineService,
+    operation_id: &str,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    use crate::antigravity::release::InstallProgress;
+    let target = crate::antigravity::runtime::TargetPlatform::current()
+        .ok_or_else(|| "this platform has no managed Antigravity runtime".to_string())?;
+    let releases = service.antigravity_releases.clone();
+    let service_for_progress = service.clone();
+    let operation_id_owned = operation_id.to_string();
+    let mut last_published = 0u64;
+    let result = releases
+        .install(target, cancel, |progress| {
+            let (stage, downloaded, total) = match &progress {
+                InstallProgress::Downloading { received, total } => {
+                    ("downloading".to_string(), Some(*received), *total)
+                }
+                InstallProgress::Verifying => ("verifying".into(), None, None),
+                InstallProgress::Extracting => ("extracting".into(), None, None),
+                InstallProgress::Probing => ("probing".into(), None, None),
+                InstallProgress::Activating => ("activating".into(), None, None),
+                InstallProgress::Done => ("done".into(), None, None),
+            };
+            // Throttle download heartbeats to ~1MiB steps; stage
+            // changes always publish.
+            let due = downloaded
+                .map(|n| n.saturating_sub(last_published) >= 1024 * 1024)
+                .unwrap_or(true);
+            if !due {
+                return;
+            }
+            if let Some(n) = downloaded {
+                last_published = n;
+            }
+            service_for_progress.update_operation(&operation_id_owned, |view| {
+                view.stage = Some(stage);
+                if downloaded.is_some() {
+                    view.downloaded_bytes = downloaded;
+                }
+                if total.is_some() {
+                    view.total_bytes = total;
+                }
+            });
+        })
+        .await;
+    match result {
+        Ok(_release) => {
+            let runtime = service.antigravity_runtime.clone();
+            let _ = releases.cleanup_inactive(target, |prefix| {
+                runtime.outstanding_leases_for_prefix(prefix) > 0
+            });
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 pub(crate) async fn submit_callback(
-    _service: &EngineService,
-    _params: Value,
+    service: &EngineService,
+    params: Value,
 ) -> Result<RpcReply, RpcError> {
-    Err(RpcError::BadParams(
-        "no auth operation is waiting for a callback".into(),
-    ))
+    crate::antigravity::auth_ops::submit_callback(service, params)
+        .await
+        .map_err(RpcError::BadParams)?;
+    RpcReply::value(&serde_json::json!({}))
 }
 
 pub(crate) fn new_operation_view(
