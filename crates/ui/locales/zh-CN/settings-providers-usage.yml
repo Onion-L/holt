@@ -470,7 +470,7 @@ settings_providers_usage:
     mode_manual_only_hint:
       zh-CN: "只能通过 $ 提及或 / 菜单调用，不通告"
     mode_disabled_hint:
-      zh-CN: "从 / 菜单隐藏，$ 提及会被拒绝"
+      zh-CN: "不通告；从 / 菜单隐藏，$ 提及会被拒绝"
     mode_pinned_hint:
       zh-CN: "SKILL.md 将其固定为仅手动"
     field_root:

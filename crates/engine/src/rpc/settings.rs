@@ -439,6 +439,7 @@ impl EngineService {
         let mut settings: SkillSettings = serde_json::from_value(params)
             .map_err(|error| RpcError::BadParams(error.to_string()))?;
         settings.manual_only_skills = crate::skill_settings::normalize(settings.manual_only_skills);
+        settings.disabled_skills = crate::skill_settings::normalize(settings.disabled_skills);
         self.skill_settings
             .save(settings)
             .map_err(|error| RpcError::Failed(error.to_string()))?;

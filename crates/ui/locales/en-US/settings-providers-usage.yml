@@ -470,7 +470,7 @@ settings_providers_usage:
     mode_manual_only_hint:
       en-US: "`$` or `/` only; never advertised"
     mode_disabled_hint:
-      en-US: "Hidden from `/`; `$` is refused"
+      en-US: "Never advertised; `/` hidden and `$` refused"
     mode_pinned_hint:
       en-US: "Its SKILL.md pins it to manual only"
     field_root:

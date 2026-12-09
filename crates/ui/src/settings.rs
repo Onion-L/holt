@@ -351,10 +351,11 @@ pub struct UiSettings {
     /// The bottom always sinks into the surface; see `chat_backdrop::wash`.
     #[serde(default = "default_chat_backdrop_presence")]
     pub chat_backdrop_presence: f32,
-    /// Skills switched off on the Skills settings page: hidden from the `/`
-    /// menu, and a `$` mention naming one is refused at submit. Names are
-    /// catalog-unique (nearest root wins on collisions), so the bare name is
-    /// the identity. Device-local.
+    /// Skills switched off on the Skills settings page: omitted from automatic
+    /// prompt advertisement through the engine settings mirror, hidden from
+    /// the `/` menu, and refused when a `$` mention names one at submit. Names
+    /// are catalog-unique (nearest root wins on collisions), so the bare name
+    /// is the identity. Device-local.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_skills: Vec<String>,
     /// Per-Space file-sidebar navigation (ADR-file-editing-state-belongs-to-spaces, ticket 05): open file

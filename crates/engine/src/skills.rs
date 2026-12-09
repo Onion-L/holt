@@ -112,9 +112,8 @@ impl Catalog {
 /// The model-visible skill advertisement (ADR-metadata-only-skill-advertising): a metadata-only
 /// `<available_skills>` block from the upstream formatter, built from the
 /// precedence winners. `disable-model-invocation` entries and the settings'
-/// manual-only names (ADR-skill-advertisement-opt-out-is-per-skill-device-setting) are
-/// filtered (by the formatter and here, so the budget counts only what
-/// renders); content never enters the block — the model self-serves
+/// manual-only or disabled names are filtered (by the formatter and here, so
+/// the budget counts only what renders); content never enters the block — the model self-serves
 /// `SKILL.md` through the read tool on the advertised location.
 #[cfg(test)]
 pub(crate) fn skills_block(winners: &[(Skill, SkillRoot)]) -> String {
@@ -122,27 +121,27 @@ pub(crate) fn skills_block(winners: &[(Skill, SkillRoot)]) -> String {
 }
 
 /// Same catalog with the resolved model's budget: 2% of its context window,
-/// falling back to the fixed unknown-window value. `manual_only` names are
-/// omitted entirely — a skill set to manual-only keeps its `$`-mention
-/// invocation but stops costing advertisement context.
+/// falling back to the fixed unknown-window value. `unadvertised` names are
+/// omitted entirely — manual-only and disabled skills stop costing automatic
+/// advertisement context, while manual-only skills keep `$` invocation.
 pub(crate) fn skills_block_for_context_window(
     winners: &[(Skill, SkillRoot)],
     context_window: Option<u64>,
-    manual_only: &[String],
+    unadvertised: &[String],
 ) -> String {
-    render_skills_block(winners, listing_budget(context_window), manual_only)
+    render_skills_block(winners, listing_budget(context_window), unadvertised)
 }
 
 fn render_skills_block(
     winners: &[(Skill, SkillRoot)],
     budget: usize,
-    manual_only: &[String],
+    unadvertised: &[String],
 ) -> String {
     let visible: Vec<Skill> = winners
         .iter()
         .map(|(skill, _)| skill)
         .filter(|skill| !skill.disable_model_invocation.unwrap_or(false))
-        .filter(|skill| !manual_only.contains(&skill.name))
+        .filter(|skill| !unadvertised.contains(&skill.name))
         .cloned()
         .collect();
     if visible.is_empty() {
@@ -582,6 +581,24 @@ mod tests {
         // …and returns when the name leaves the list.
         let block = skills_block_for_context_window(&winners, None, &[]);
         assert!(block.contains("<name>tdd</name>"));
+    }
+
+    #[test]
+    fn skills_block_omits_manual_only_and_disabled_settings() {
+        let winners = [
+            catalog_skill("auto", "Advertised.", false),
+            catalog_skill("manual", "Manual only.", false),
+            catalog_skill("disabled", "Disabled.", false),
+        ];
+        let settings = holt_proto::SkillSettings {
+            manual_only_skills: vec!["manual".into()],
+            disabled_skills: vec!["disabled".into()],
+        };
+        let unadvertised = crate::skill_settings::unadvertised(settings);
+        let block = skills_block_for_context_window(&winners, None, &unadvertised);
+        assert!(block.contains("<name>auto</name>"));
+        assert!(!block.contains("<name>manual</name>"));
+        assert!(!block.contains("<name>disabled</name>"));
     }
 
     #[test]

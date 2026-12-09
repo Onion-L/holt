@@ -119,17 +119,21 @@ demand, and non-skill prompt sections are unchanged.
 
 ## skill-advertisement-opt-out-is-per-skill-device-setting
 
-A skill can be set manual-only: omitted from the `<available_skills>`
-advertisement block while staying invocable through `$` mentions and the
-`/` menu — only its automatic advertisement is suppressed, so an unused
-skill costs no prompt context. The set is per skill (catalog-unique names
-in an engine-owned `skill-settings.json`, read fresh per prompt build,
-normalized on save) and device-wide. Rejected: a single global
-advertisement switch (per-skill subsumes it and keeps common skills
-advertised), per-chat or per-project scope (no project-level settings
-exist, and a scope multiply named would need a third place to look), and
-a UI-only `ui-settings.json` key (the prompt is assembled in the engine —
-a record the engine cannot read breaks the UI/engine record boundary).
+A skill can be manual-only or disabled: both are omitted from the
+`<available_skills>` advertisement block, so neither costs automatic prompt
+context. Manual-only stays invocable through `$` mentions and the `/` menu,
+which injects its full instructions on use; disabled hides from the menu and
+refuses mention submission. The sets are per skill, catalog-unique, and
+device-wide. The engine-owned `skill-settings.json` stores both lists, reads
+them fresh per prompt build, and normalizes them on save. The UI keeps its
+disabled invocation preference in `ui-settings.json` and mirrors it into the
+engine record at engine attachment and every settings save, including
+installations whose disabled list predates the engine field. Rejected: a
+single global advertisement switch (per-skill subsumes it and keeps common
+skills advertised), per-chat or per-project scope (no project-level settings
+exist, and a scope multiply named would need a third place to look), and a
+UI-only key with no engine mirror (the prompt is assembled in the engine — a
+record the engine cannot read breaks the UI/engine record boundary).
 
 ## branch-is-live-working-tree-state
 

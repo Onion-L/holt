@@ -186,7 +186,7 @@ pub(crate) async fn append_workspace_instructions(prompt: &mut String, cwd: &str
 /// The run's system prompt plus the catalog it was built from: the
 /// coding-agent template, the workspace's AGENTS.md files, and the
 /// metadata-only skill block (ADR-metadata-only-skill-advertising) — minus the
-/// manual-only names `manual_only` carries — from a fresh scan of the chat's
+/// manual-only and disabled names `unadvertised` carries — from a fresh scan of the chat's
 /// three roots — so instructions and skills added, edited, or removed since
 /// the last turn are already reflected. The catalog rides along UNFILTERED:
 /// it is also what collapses reads of a skill's `SKILL.md` into chips while
@@ -196,7 +196,7 @@ pub(crate) async fn run_system_prompt(
     skills: &crate::skills::Skills,
     cwd: &str,
     context_window: Option<u64>,
-    manual_only: &[String],
+    unadvertised: &[String],
 ) -> (String, crate::skills::Catalog) {
     let catalog = skills.catalog(Some(cwd)).await;
     let mut prompt = system_prompt(cwd);
@@ -204,7 +204,7 @@ pub(crate) async fn run_system_prompt(
     let block = crate::skills::skills_block_for_context_window(
         &catalog.winners,
         context_window,
-        manual_only,
+        unadvertised,
     );
     if !block.is_empty() {
         prompt.push_str("\n\n");
@@ -1177,14 +1177,13 @@ impl AgentRuntime {
         let _ = self.skill_settings.set(store);
     }
 
-    /// The manual-only skill names the advertisement block must omit
-    /// (ADR-skill-advertisement-opt-out-is-per-skill-device-setting), read fresh per
-    /// prompt build. Empty before the boot store lands (narrow tests) —
-    /// everything is advertised, the pre-setting behavior.
-    pub(crate) fn manual_only_skills(&self) -> Vec<String> {
+    /// The manual-only and disabled skill names the advertisement block must
+    /// omit, read fresh per prompt build. Empty before the boot store lands
+    /// (narrow tests) — everything is advertised, the pre-setting behavior.
+    pub(crate) fn unadvertised_skills(&self) -> Vec<String> {
         self.skill_settings
             .get()
-            .map(|store| store.get().manual_only_skills)
+            .map(|store| crate::skill_settings::unadvertised(store.get()))
             .unwrap_or_default()
     }
 
@@ -2174,13 +2173,13 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
     } = run;
     // The run's fresh skill catalog: one scan feeds the system-prompt block
     // AND the transcript's SKILL.md read collapsing — both see the same
-    // live view of the roots. The manual-only settings read fresh here too:
-    // they gate only the advertisement block, never the catalog the
-    // collapsing map and mention resolution see.
+    // live view of the roots. The manual-only and disabled settings read
+    // fresh here too: they gate only the advertisement block, never the
+    // catalog the collapsing map and manual mention resolution see.
     *chat.usage.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
-    let manual_only = runtime.manual_only_skills();
+    let unadvertised = runtime.unadvertised_skills();
     let (mut system_prompt, catalog) =
-        run_system_prompt(&skills, &cwd, Some(model.context_window), &manual_only).await;
+        run_system_prompt(&skills, &cwd, Some(model.context_window), &unadvertised).await;
     if let Some(child) = &chat.child {
         system_prompt = crate::subagents::system_prompt(
             &child.role,
@@ -2189,7 +2188,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
             search_backend.is_some(),
             child.output.is_some(),
             Some(model.context_window),
-            &manual_only,
+            &unadvertised,
         )
         .await;
     }

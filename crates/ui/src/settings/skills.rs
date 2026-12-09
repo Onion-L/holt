@@ -6,11 +6,10 @@
 //! still the only way IN (a skill becomes available by being placed in a
 //! root), but a disabled skill hides from the `/` menu and a `$` mention
 //! naming it is refused at submit (ADR-skill-invocation-is-an-inline-mention).
-//! The disabled set persists by catalog-unique name in `ui-settings.json`
-//! (`disabledSkills`); the manual-only set — skills that stay invocable but
-//! stop costing advertisement context — persists engine-side through
-//! `SaveSkillSettings`
-//! (ADR-skill-advertisement-opt-out-is-per-skill-device-setting).
+//! Manual-only and disabled skills both stay out of automatic advertisement;
+//! the disabled set persists in `ui-settings.json` for invocation policy and
+//! is mirrored into the engine's `SaveSkillSettings` context filter. The
+//! manual-only set persists engine-side through the same record.
 
 use std::borrow::Cow;
 
@@ -21,7 +20,7 @@ use gpui::{
 use holt_proto::{
     InvalidSkillEntry, ShadowedSkillEntry, SkillEntry, SkillListing, SkillRoot, SkillSettingsState,
 };
-use holt_rpc::methods;
+use holt_rpc::{RpcClient, methods};
 
 use crate::{
     composer::{ComposerInput, ComposerInputEvent},
@@ -109,6 +108,30 @@ fn file_basename(path: &str) -> String {
         .to_string()
 }
 
+/// Mirror the UI's disabled invocation policy into the engine's prompt
+/// filter. Called at engine attachment so installations with an existing
+/// `disabledSkills` list stop advertising those skills before the next Turn.
+/// Older engines without the settings RPC keep their prior behavior.
+pub(crate) async fn sync_disabled_skills(client: &RpcClient, disabled: Vec<String>) {
+    let Ok(value) = client
+        .call(methods::GET_SKILL_SETTINGS, serde_json::json!({}))
+        .await
+    else {
+        return;
+    };
+    let Ok(mut state) = serde_json::from_value::<SkillSettingsState>(value) else {
+        return;
+    };
+    if state.settings.disabled_skills == disabled {
+        return;
+    }
+    state.settings.disabled_skills = disabled;
+    let Ok(params) = serde_json::to_value(state.settings) else {
+        return;
+    };
+    let _ = client.call(methods::SAVE_SKILL_SETTINGS, params).await;
+}
+
 /// The mode a skill shows: the file's frontmatter pin dominates, then the
 /// engine's manual-only record, then the UI disabled set.
 fn skill_mode(skill: &SkillEntry, manual_only: &[String], disabled: &[String]) -> SkillMode {
@@ -144,9 +167,10 @@ fn root_label(root: SkillRoot) -> Cow<'static, str> {
 /// (ADR-skill-advertisement-opt-out-is-per-skill-device-setting): Auto —
 /// advertised in the system prompt and invocable; ManualOnly — invocable
 /// through `$` mentions and the `/` menu but never advertised, so it costs
-/// no context until used; Disabled — hidden from the `/` menu and refused
-/// at submit. A frontmatter `disable-model-invocation` pins the file's
-/// ManualOnly: the pinned skill's menu offers ManualOnly and Disabled only.
+/// no context until used; Disabled — never advertised, hidden from the `/`
+/// menu and refused at submit. A frontmatter `disable-model-invocation` pins
+/// the file's ManualOnly: the pinned skill's menu offers ManualOnly and
+/// Disabled only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SkillMode {
     Auto,
@@ -319,11 +343,10 @@ impl SkillsPage {
         }));
     }
 
-    /// Move one skill to `mode`: the disabled set stays a UI preference
-    /// (a disabled skill hides from the `/` menu and a `$` mention naming
-    /// it is refused at submit), while the manual-only set is the engine's
-    /// record — saved through `SaveSkillSettings` and consulted when the
-    /// engine builds the prompt's advertisement block.
+    /// Move one skill to `mode`: both disabled and manual-only stay out of
+    /// the engine's advertisement block. Disabled also hides from the `/`
+    /// menu and refuses `$` submission; manual-only keeps both invocation
+    /// paths. The UI disabled set is mirrored into the engine settings save.
     fn set_mode(&mut self, name: String, mode: SkillMode, cx: &mut Context<Self>) {
         settings::update(SavePolicy::Immediate, cx, |settings| match mode {
             SkillMode::Disabled => {
@@ -349,19 +372,23 @@ impl SkillsPage {
                 manual_only.retain(|n| n != &name);
             }
         }
-        self.save_manual_only(manual_only, cx);
+        self.save_engine_settings(manual_only, cx);
         cx.notify();
     }
 
-    /// Persist the manual-only list through the engine; the reply's
-    /// normalized list becomes the page's truth. A failure leaves the
+    /// Persist both mode lists through the engine; the reply's normalized
+    /// manual-only list becomes the page's truth. A failure leaves the
     /// optimistic view in place — the next load re-syncs it.
-    fn save_manual_only(&mut self, manual_only: Vec<String>, cx: &mut Context<Self>) {
+    fn save_engine_settings(&mut self, manual_only: Vec<String>, cx: &mut Context<Self>) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
         };
         self.manual_only = manual_only.clone();
-        let params = serde_json::json!({ "manualOnlySkills": manual_only });
+        let disabled = settings::current(cx).disabled_skills.clone();
+        let params = serde_json::json!({
+            "manualOnlySkills": manual_only,
+            "disabledSkills": disabled,
+        });
         cx.spawn(async move |this, cx| {
             let result = engine
                 .client()
@@ -1124,8 +1151,9 @@ mod tests {
     /// master-detail flow needs a real window to measure and click.
     struct FakeSkillsEngine {
         listing: serde_json::Value,
-        /// The stored manual-only record: GET echoes it, SAVE overwrites it.
+        /// The stored engine settings: GET echoes them, SAVE overwrites them.
         manual_only: std::sync::Mutex<Vec<String>>,
+        disabled: std::sync::Mutex<Vec<String>>,
     }
 
     impl FakeSkillsEngine {
@@ -1135,8 +1163,13 @@ mod tests {
                 .unwrap_or_else(|error| error.into_inner())
                 .clone()
         }
+        fn saved_disabled(&self) -> Vec<String> {
+            self.disabled
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        }
     }
-
     #[async_trait::async_trait]
     impl holt_rpc::RpcService for FakeSkillsEngine {
         async fn handle(
@@ -1149,8 +1182,9 @@ mod tests {
             }
             if method == methods::GET_SKILL_SETTINGS {
                 let list = self.saved_manual_only();
+                let disabled = self.saved_disabled();
                 return holt_rpc::RpcReply::value(&serde_json::json!({
-                    "settings": { "manualOnlySkills": list },
+                    "settings": { "manualOnlySkills": list, "disabledSkills": disabled },
                 }));
             }
             if method == methods::SAVE_SKILL_SETTINGS {
@@ -1170,8 +1204,24 @@ mod tests {
                     .manual_only
                     .lock()
                     .unwrap_or_else(|error| error.into_inner()) = list.clone();
+                let mut disabled: Vec<String> = params
+                    .get("disabledSkills")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|names| {
+                        names
+                            .iter()
+                            .filter_map(|value| value.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                disabled.sort();
+                disabled.dedup();
+                *self
+                    .disabled
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = disabled.clone();
                 return holt_rpc::RpcReply::value(&serde_json::json!({
-                    "settings": { "manualOnlySkills": list },
+                    "settings": { "manualOnlySkills": list, "disabledSkills": disabled },
                 }));
             }
             Err(holt_rpc::RpcError::UnknownMethod(method.to_string()))
@@ -1191,6 +1241,7 @@ mod tests {
         let engine = std::sync::Arc::new(FakeSkillsEngine {
             listing,
             manual_only: std::sync::Mutex::new(Vec::new()),
+            disabled: std::sync::Mutex::new(Vec::new()),
         });
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1432,6 +1483,7 @@ mod tests {
         let disabled = visual.read(|cx| crate::settings::current(cx).disabled_skills.clone());
         assert!(disabled.iter().any(|name| name == "beta"), "{disabled:?}");
         assert!(engine.saved_manual_only().is_empty());
+        assert_eq!(engine.saved_disabled(), vec!["beta".to_string()]);
 
         settle_menu_exit(visual);
         open_mode_menu(visual, "skill-mode-/roots/beta/SKILL.md");
@@ -1440,6 +1492,27 @@ mod tests {
         let disabled = visual.read(|cx| crate::settings::current(cx).disabled_skills.clone());
         assert!(disabled.is_empty(), "{disabled:?}");
         assert!(engine.saved_manual_only().is_empty());
+        assert!(engine.saved_disabled().is_empty());
+    }
+
+    #[test]
+    fn existing_disabled_skills_sync_without_erasing_manual_only() {
+        let engine = std::sync::Arc::new(FakeSkillsEngine {
+            listing: listing_json(),
+            manual_only: std::sync::Mutex::new(vec!["tdd".into()]),
+            disabled: std::sync::Mutex::new(Vec::new()),
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = {
+            let _guard = runtime.enter();
+            holt_rpc::memory_client(engine.clone())
+        };
+        runtime.block_on(sync_disabled_skills(&client, vec!["beta".into()]));
+        assert_eq!(engine.saved_manual_only(), vec!["tdd".to_string()]);
+        assert_eq!(engine.saved_disabled(), vec!["beta".to_string()]);
     }
 
     /// A file-pinned skill (`disable-model-invocation`) gets no Auto in its

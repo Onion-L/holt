@@ -189,17 +189,21 @@ pub struct GoalSettingsState {
 
 /// Engine-owned skill-advertisement configuration (ADR-skill-advertisement-opt-out-is-per-skill-device-setting):
 /// the skill names the `<available_skills>` system-prompt block must omit.
-/// A listed skill stays invocable through `$` mentions and the composer's
-/// `/` menu — only its automatic advertisement is suppressed. Names are
-/// device-wide and deliberately not validated against any catalog at save
-/// time: a skill's roots depend on the chat's cwd, and a stale name for a
-/// since-removed skill is harmless.
+/// Manual-only skills stay invocable through `$` mentions and the composer's
+/// `/` menu; disabled skills are also withheld from model context and the UI
+/// refuses their invocation. Names are device-wide and deliberately not
+/// validated against any catalog at save time: a skill's roots depend on the
+/// chat's cwd, and a stale name for a since-removed skill is harmless.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillSettings {
-    /// Sorted, deduplicated skill names advertised as manual-only.
+    /// Sorted, deduplicated skill names marked manual-only.
     #[serde(default)]
     pub manual_only_skills: Vec<String>,
+    /// Sorted, deduplicated skill names disabled by the user. The UI keeps
+    /// its invocation preferences beside this engine-owned context filter.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_skills: Vec<String>,
 }
 
 /// Skill settings plus the engine's live view of them — the reply shape of

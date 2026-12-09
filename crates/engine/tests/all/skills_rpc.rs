@@ -259,6 +259,7 @@ async fn skill_settings_round_trip_through_the_real_engine_and_a_restart() {
             methods::SAVE_SKILL_SETTINGS,
             serde_json::json!({
                 "manualOnlySkills": ["  tdd  ", "grill-me", "tdd", ""],
+                "disabledSkills": [" coach ", "archify", "coach", ""],
             }),
         )
         .await
@@ -271,6 +272,10 @@ async fn skill_settings_round_trip_through_the_real_engine_and_a_restart() {
         state.settings.manual_only_skills,
         vec!["grill-me".to_string(), "tdd".to_string()]
     );
+    assert_eq!(
+        state.settings.disabled_skills,
+        vec!["archify".to_string(), "coach".to_string()]
+    );
 
     // The record is engine-owned (a fresh assemble on the same data dir —
     // a restart — reads the same settings back).
@@ -280,6 +285,10 @@ async fn skill_settings_round_trip_through_the_real_engine_and_a_restart() {
     assert_eq!(
         state.settings.manual_only_skills,
         vec!["grill-me".to_string(), "tdd".to_string()]
+    );
+    assert_eq!(
+        state.settings.disabled_skills,
+        vec!["archify".to_string(), "coach".to_string()]
     );
 }
 

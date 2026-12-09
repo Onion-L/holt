@@ -193,8 +193,7 @@ struct EngineService {
     /// The skills capability (ADR-skills-referenced-in-place-from-standard-roots/0006): root resolution and catalog
     /// assembly over the upstream loader.
     skills: skills::Skills,
-    /// Engine-owned skill-advertisement settings
-    /// (ADR-skill-advertisement-opt-out-is-per-skill-device-setting): the
+    /// Engine-owned skill-advertisement settings: manual-only and disabled
     /// skills the system-prompt block must omit.
     skill_settings: skill_settings::SkillSettingsStore,
     /// Managed images (pasted screenshots) plus the bounded preview-read and

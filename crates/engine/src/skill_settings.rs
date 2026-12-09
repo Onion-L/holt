@@ -1,9 +1,9 @@
 //! Engine-owned skill-advertisement settings
 //! (ADR-skill-advertisement-opt-out-is-per-skill-device-setting): one JSON
 //! record in the data dir, separate from UI settings, mutated only through
-//! the typed RPC surface. A listed skill keeps working through `$` mentions
-//! and the composer's `/` menu — only its automatic advertisement in the
-//! system-prompt block is suppressed.
+//! the typed RPC surface. Manual-only and disabled names are omitted from
+//! the system-prompt advertisement. Manual-only skills keep `$` and `/`
+//! invocation; the UI refuses disabled invocation.
 
 use std::path::Path;
 
@@ -19,19 +19,28 @@ pub(crate) type SkillSettingsStore = SettingsRecord<SkillSettings>;
 /// Normalize a save payload: trim, drop empties, dedupe, sort. Names are
 /// not validated against any catalog — a skill's roots depend on the chat's
 /// cwd, and a stale name for a since-removed skill is harmless.
-pub(crate) fn normalize(mut manual_only: Vec<String>) -> Vec<String> {
-    manual_only.retain(|name| !name.trim().is_empty());
-    for name in &mut manual_only {
+pub(crate) fn normalize(mut names: Vec<String>) -> Vec<String> {
+    names.retain(|name| !name.trim().is_empty());
+    for name in &mut names {
         let trimmed = name.trim().to_string();
         *name = trimmed;
     }
-    manual_only.sort();
-    manual_only.dedup();
-    manual_only
+    names.sort();
+    names.dedup();
+    names
 }
 
 pub(crate) fn load(data_dir: &Path) -> Result<SkillSettingsStore, EngineError> {
     SettingsRecord::load(data_dir, FILE_NAME)
+}
+
+/// The skills withheld from automatic advertisement. Disabled and
+/// manual-only share that prompt behavior while keeping distinct invocation
+/// semantics in the UI.
+pub(crate) fn unadvertised(settings: SkillSettings) -> Vec<String> {
+    let mut names = settings.manual_only_skills;
+    names.extend(settings.disabled_skills);
+    normalize(names)
 }
 
 #[cfg(test)]
@@ -41,6 +50,7 @@ mod tests {
     fn settings(names: &[&str]) -> SkillSettings {
         SkillSettings {
             manual_only_skills: names.iter().map(|name| name.to_string()).collect(),
+            disabled_skills: Vec::new(),
         }
     }
 
@@ -53,6 +63,16 @@ mod tests {
         store.save(settings(&["grill-me", "tdd"])).unwrap();
         let restored = load(dir.path()).unwrap();
         assert_eq!(restored.get(), settings(&["grill-me", "tdd"]));
+    }
+
+    #[test]
+    fn unadvertised_unions_manual_only_and_disabled() {
+        let mut settings = settings(&["tdd"]);
+        settings.disabled_skills = vec!["grill".into(), "tdd".into()];
+        assert_eq!(
+            unadvertised(settings),
+            vec!["grill".to_string(), "tdd".to_string()]
+        );
     }
 
     #[test]

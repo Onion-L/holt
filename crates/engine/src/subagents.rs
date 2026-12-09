@@ -35,7 +35,7 @@ pub(crate) async fn system_prompt(
     web_search: bool,
     structured: bool,
     context_window: Option<u64>,
-    manual_only: &[String],
+    unadvertised: &[String],
 ) -> String {
     // The surface `run_agent_command` actually mounts for a child: the
     // read-only set both roles share — `web_search` only when the parent
@@ -78,7 +78,7 @@ The run ends on that call; a plain-text summary is not accepted.",
     let skills_block = crate::skills::skills_block_for_context_window(
         &catalog.winners,
         context_window,
-        manual_only,
+        unadvertised,
     );
     if !skills_block.is_empty() {
         prompt.push_str("\n\n");

@@ -1242,6 +1242,18 @@ impl AppState {
         self.workspace_scope = Some(engine_info.workspace_scope);
         self.local_device_id = Some(engine_info.device_id.clone());
         self.engine = Some(handle.clone());
+        let disabled_skills = crate::settings::current(cx).disabled_skills.clone();
+        if !disabled_skills.is_empty() {
+            let sync_handle = handle.clone();
+            cx.spawn(async move |_, _| {
+                crate::settings::skills::sync_disabled_skills(
+                    sync_handle.client(),
+                    disabled_skills,
+                )
+                .await;
+            })
+            .detach();
+        }
         let mut watch_tasks = Vec::with_capacity(8);
         watch_tasks.extend([
             spawn_watch(
