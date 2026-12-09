@@ -35,6 +35,7 @@ pub mod compaction;
 pub mod credentials;
 mod decode;
 mod execution;
+pub mod external_checkpoints;
 mod files;
 mod gate;
 mod git;

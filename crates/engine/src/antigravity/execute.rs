@@ -459,7 +459,6 @@ mod tests {
 
     #[test]
     fn tracker_counts_and_terminal_exits() {
-        let tracker = CallTracker::new();
         let guard = CallGuard::new(Arc::new(CallTracker::new()));
         drop(guard);
         let tracker = Arc::new(CallTracker::new());
