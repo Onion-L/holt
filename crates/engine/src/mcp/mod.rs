@@ -12,10 +12,10 @@
 //!
 //! The model-facing surface defers the schemas (ADR-mcp-tool-schemas-defer-through-a-loader): main-chat
 //! Turns also mount a small `mcp_tools` loader and append a synthetic
-//! call/result pair of it to every LLM request, whose `added_tool_names`
-//! marks every mounted MCP tool — providers with deferred-tool support
-//! keep the schemas out of the static context until the model loads and
-//! calls them.
+//! call/result pair of it to every LLM request, whose `deferred_tool_names`
+//! marks every mounted MCP tool without delivering its schema — providers
+//! with deferred-tool support keep the schemas out of the static context
+//! until a real loader result's `added_tool_names` delivers them.
 
 pub(crate) mod config;
 
@@ -649,6 +649,11 @@ fn split_text_content(result: &CallToolResult) -> (String, bool) {
 /// calls pass straight through.
 pub(crate) const LOADER_TOOL_NAME: &str = "mcp_tools";
 
+/// The synthetic bootstrap call's id. It marks the mounted set as deferred
+/// from the first request, and the Context report reads it to tell that pair
+/// from a real `mcp_tools` call — only the latter loads a tool.
+pub(crate) const BOOTSTRAP_CALL_ID: &str = "holt-mcp-bootstrap";
+
 /// Loading is deliberately batch-small: every definition returns the full
 /// description and schema, and a flood defeats the deferral.
 const MAX_LOAD_PER_CALL: usize = 8;
@@ -693,6 +698,20 @@ fn one_line(description: &str) -> String {
     format!("{cut}…")
 }
 
+/// One catalog line: `- name`, plus `: one-line description` when the
+/// description has a first line. The bootstrap catalog text and the Context
+/// report's deferred rows both use this — one spelling, so the report counts
+/// exactly the line the request carries.
+pub(crate) fn catalog_line(name: &str, description: &str) -> String {
+    let mut line = format!("- {name}");
+    let description = one_line(description);
+    if !description.is_empty() {
+        line.push_str(": ");
+        line.push_str(&description);
+    }
+    line
+}
+
 /// The catalog text the bootstrap pair and the loader's empty call share:
 /// names plus one-line descriptions — enough to pick, never enough to
 /// call.
@@ -701,13 +720,8 @@ fn catalog_text(tools: &[MountedTool]) -> String {
         "Mounted MCP tools (schemas are deferred — call {LOADER_TOOL_NAME} with the names you need before calling one):"
     );
     for tool in tools {
-        text.push_str("\n- ");
-        text.push_str(&tool.name);
-        let line = one_line(&tool.description);
-        if !line.is_empty() {
-            text.push_str(": ");
-            text.push_str(&line);
-        }
+        text.push('\n');
+        text.push_str(&catalog_line(&tool.name, &tool.description));
     }
     text
 }
@@ -823,12 +837,12 @@ pub(crate) fn loader_tool(tools: &[AgentTool]) -> AgentTool {
 
 /// The synthetic pair every request of the Turn appends to the LLM view
 /// (ADR-mcp-tool-schemas-defer-through-a-loader): a loader call plus its catalog result, whose
-/// `added_tool_names` marks every mounted MCP tool deferred from the very
-/// first request. LLM-view only — never persisted to the transcript, so a
-/// Turn restart simply re-appends it.
+/// `deferred_tool_names` marks every mounted MCP tool deferred from the very
+/// first request without loading its full definition. LLM-view only — never
+/// persisted to the transcript, so a Turn restart simply re-appends it.
 pub(crate) fn bootstrap_messages(tools: &[AgentTool], model: &Model) -> Vec<Message> {
     let names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
-    let call_id = "holt-mcp-bootstrap";
+    let call_id = BOOTSTRAP_CALL_ID;
     vec![
         Message::Assistant(Box::new(AssistantMessage {
             content: vec![AssistantContent::ToolCall(ToolCall {
@@ -849,7 +863,8 @@ pub(crate) fn bootstrap_messages(tools: &[AgentTool], model: &Model) -> Vec<Mess
                 text: catalog_text(&mounted(tools)),
                 ..Default::default()
             })],
-            added_tool_names: Some(names),
+            added_tool_names: None,
+            deferred_tool_names: Some(names),
             is_error: false,
             timestamp: Utc::now().timestamp_millis(),
             ..Default::default()
@@ -1089,8 +1104,9 @@ mod tests {
         assert_eq!(result.tool_call_id, tool_call.id);
         assert_eq!(result.tool_name, LOADER_TOOL_NAME);
         assert!(!result.is_error);
+        assert_eq!(result.added_tool_names, None);
         assert_eq!(
-            result.added_tool_names,
+            result.deferred_tool_names,
             Some(vec!["mcp__a__x".to_string(), "mcp__b__y".to_string()])
         );
     }

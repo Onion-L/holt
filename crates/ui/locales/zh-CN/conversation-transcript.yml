@@ -399,7 +399,7 @@ conversation_transcript:
       skills:
         zh-CN: 技能
       mcp:
-        zh-CN: "MCP 与动态工具"
+        zh-CN: MCP
       conversation:
         zh-CN: 对话
     report:
@@ -455,6 +455,10 @@ conversation_transcript:
         zh-CN: "助手 %{index}"
       tool_result:
         zh-CN: "工具结果 %{index}"
+      tool_loaded:
+        zh-CN: 已加载
+      tool_deferred:
+        zh-CN: 未加载
       desc:
         system_prompt:
           zh-CN: "系统提示词是 Holt 在每次对话开始时提供给智能体的基础指令，用于定义智能体的语气、基本准则以及工具使用方式。"

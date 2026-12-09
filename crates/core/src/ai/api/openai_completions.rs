@@ -99,10 +99,17 @@ fn get_deferred_tool_names(messages: &[Message]) -> BTreeSet<String> {
     messages
         .iter()
         .filter_map(|message| match message {
-            Message::ToolResult(result) => result.added_tool_names.clone(),
+            Message::ToolResult(result) => Some(result),
             _ => None,
         })
-        .flatten()
+        .flat_map(|result| {
+            result
+                .added_tool_names
+                .iter()
+                .flatten()
+                .chain(result.deferred_tool_names.iter().flatten())
+        })
+        .cloned()
         .collect()
 }
 

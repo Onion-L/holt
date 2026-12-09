@@ -207,6 +207,10 @@ one word could mean two things. How a term behaves lives on its
 - **MCP connection**: the engine-owned live link to one MCP server, shared by every chat on the device. A Turn snapshots the tools its connections offer when the Turn starts.
 - **MCP tool**: a tool an MCP server exposes. The model and the permission rules know it only by its two-level name `mcp__<server>__<tool>` — never bare, never server-less.
   _Avoid_: remote tool, custom tool
+- **Deferred MCP tool**: an MCP tool whose request carries only its catalog line — name and one-line description — because the model's provider keeps its schema out of the static tool list and no `mcp_tools` call has loaded it yet.
+  _Avoid_: unloaded tool, pending tool
+- **Loaded MCP tool**: an MCP tool whose request carries its full definition — handed over by an `mcp_tools` call, or present in the static tool list because the provider does not defer schemas.
+  _Avoid_: active tool, enabled tool
 
 ## `crates/doc` schemas
 

@@ -24,6 +24,7 @@ use holt_core::ai::types::{
     ThinkingFormat, Tool, ToolCall, ToolResultMessage, Transport, Usage, UsageCost, UserContent,
     UserMessage, VercelGatewayRouting,
 };
+use holt_core::ai::utils::deferred_tools::model_defers_tool_schemas;
 use holt_core::ai::utils::estimate::estimate_context_tokens;
 use holt_core::ai::utils::http::{HttpBody, HttpFetch, HttpFetchError, HttpRequest, HttpResponse};
 use serde_json::{Value, json};
@@ -1051,9 +1052,185 @@ async fn leaves_providers_without_deferred_loading_unchanged() {
 }
 
 // ---------------------------------------------------------------------------
-// Token estimation
+// The report's deferral judgement matches what each provider sends
 // ---------------------------------------------------------------------------
 
+/// The static tool names a payload carries, per api family.
+fn static_tool_names(api: &str, payload: &Value) -> Vec<String> {
+    match api {
+        // Anthropic keeps a deferred tool in `tools` but flags it
+        // `defer_loading: true`; only unflagged entries are static.
+        "anthropic-messages" => payload["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter(|tool| tool.get("defer_loading").is_none())
+                    .map(|tool| tool["name"].as_str().unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        "openai-completions" => kimi_tool_names(payload),
+        "google-generative-ai" => payload["config"]["tools"]
+            .as_array()
+            .and_then(|tools| tools.first())
+            .and_then(|tool| tool["functionDeclarations"].as_array())
+            .map(|declarations| {
+                declarations
+                    .iter()
+                    .map(|declaration| declaration["name"].as_str().unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        // openai-responses / openai-codex-responses.
+        _ => openai_tool_names(payload),
+    }
+}
+
+/// `model_defers_tool_schemas` must answer the same question the provider's
+/// own request answers: is the marked `late_tool` absent from the static
+/// tool list? The base tool stays unmarked so the all-marked Anthropic
+/// fallback never muddies the case.
+#[tokio::test]
+async fn the_deferral_judgement_matches_what_each_provider_sends() {
+    let responses_tool_search = Model {
+        provider: "openai-proxy".to_string(),
+        compat: Some(ModelCompat {
+            supports_additional_tools: Some(false),
+            supports_tool_search: Some(true),
+            ..Default::default()
+        }),
+        ..get_model("openai", "gpt-5.4")
+    };
+    let responses_off = get_model("openai", "gpt-5.2");
+    let token = make_codex_token();
+    let models = vec![
+        (get_model("anthropic", "claude-opus-4-6"), "fake-key"),
+        (get_model("anthropic", "claude-haiku-4-5"), "fake-key"),
+        (get_model("openai", "gpt-5.4"), "fake-key"),
+        (responses_tool_search, "fake-key"),
+        (responses_off, "fake-key"),
+        (get_model("openai-codex", "gpt-5.6-sol"), token.as_str()),
+        (get_model("openai-codex", "gpt-5.4"), token.as_str()),
+        (
+            get_model("openai-codex", "gpt-5.3-codex-spark"),
+            token.as_str(),
+        ),
+        (get_model("google", "gemini-3-flash-preview"), "fake-key"),
+    ];
+    let context = make_context_with(
+        &[make_tool("base_tool"), make_tool("late_tool")],
+        &["late_tool"],
+    );
+    for (model, key) in models {
+        let payload = capture_payload(&model, &context, key).await;
+        let static_names = static_tool_names(&model.api, &payload);
+        assert_eq!(
+            model_defers_tool_schemas(&model),
+            !static_names.iter().any(|name| name == "late_tool"),
+            "{} ({}) judged against its static list {static_names:?}",
+            model.id,
+            model.api
+        );
+    }
+
+    // The Kimi branch filters the static list by the marker itself rather
+    // than going through `split_deferred_tools`.
+    for (mode, expected) in [(true, true), (false, false)] {
+        let model = make_kimi_model(mode);
+        let payload = capture_payload(&model, &context, "fake-key").await;
+        assert_eq!(
+            model_defers_tool_schemas(&model),
+            !kimi_tool_names(&payload)
+                .iter()
+                .any(|name| name == "late_tool"),
+            "kimi deferred_tools_mode={mode}"
+        );
+        assert_eq!(model_defers_tool_schemas(&model), expected);
+    }
+}
+
+/// A catalog/bootstrap marker defers the schema without replaying a real
+/// loader result. Provider serializers must not turn this marker into a
+/// tool reference, additional-tools item, tool-search output, or Kimi system
+/// tool message.
+#[tokio::test]
+async fn a_catalog_only_marker_defers_without_delivering_the_schema() {
+    let mut context = make_context(&[make_tool("base_tool"), make_tool("late_tool")]);
+    let Message::ToolResult(result) = &mut context.messages[2] else {
+        panic!("expected the catalog marker's tool result");
+    };
+    result.added_tool_names = None;
+    result.deferred_tool_names = Some(vec!["late_tool".to_string()]);
+
+    let responses_tool_search = Model {
+        provider: "openai-proxy".to_string(),
+        compat: Some(ModelCompat {
+            supports_additional_tools: Some(false),
+            supports_tool_search: Some(true),
+            ..Default::default()
+        }),
+        ..get_model("openai", "gpt-5.4")
+    };
+    let token = make_codex_token();
+    let models = vec![
+        (get_model("anthropic", "claude-opus-4-6"), "fake-key"),
+        (get_model("openai", "gpt-5.4"), "fake-key"),
+        (responses_tool_search, "fake-key"),
+        (get_model("openai-codex", "gpt-5.4"), token.as_str()),
+        (make_kimi_model(true), "fake-key"),
+    ];
+    for (model, key) in models {
+        let payload = capture_payload(&model, &context, key).await;
+        assert!(model_defers_tool_schemas(&model), "{}", model.id);
+        assert!(
+            !static_tool_names(&model.api, &payload)
+                .iter()
+                .any(|name| name == "late_tool"),
+            "{} kept the catalog-only tool static: {payload}",
+            model.id
+        );
+        let delivered = match model.api.as_str() {
+            "anthropic-messages" => find_anthropic_tool_result(&payload)["content"]
+                .as_array()
+                .is_some_and(|content| {
+                    content.iter().any(|block| {
+                        block["type"] == json!("tool_reference")
+                            && block["tool_name"] == json!("late_tool")
+                    })
+                }),
+            "openai-completions" => payload["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["role"] == json!("system")
+                        && message["tools"].as_array().is_some_and(|tools| {
+                            tools
+                                .iter()
+                                .any(|tool| tool["function"]["name"] == json!("late_tool"))
+                        })
+                })
+            }),
+            _ => payload["input"].as_array().is_some_and(|input| {
+                input.iter().any(|item| {
+                    matches!(
+                        item["type"].as_str(),
+                        Some("additional_tools" | "tool_search_output")
+                    ) && item["tools"].as_array().is_some_and(|tools| {
+                        tools.iter().any(|tool| tool["name"] == json!("late_tool"))
+                    })
+                })
+            }),
+        };
+        assert!(
+            !delivered,
+            "{} loaded a catalog-only tool: {payload}",
+            model.id
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Token estimation
+// ---------------------------------------------------------------------------
 #[test]
 fn counts_definitions_marked_after_the_latest_usage_checkpoint() {
     let assistant = AssistantMessage {

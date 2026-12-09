@@ -503,6 +503,7 @@ fn interrupted_tool_result(
         details: None,
         usage: None,
         added_tool_names: None,
+        deferred_tool_names: None,
         is_error: true,
         timestamp: 0,
     }))

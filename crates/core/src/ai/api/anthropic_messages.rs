@@ -261,6 +261,14 @@ pub struct AnthropicCompatResolved {
     pub supports_tool_references: bool,
 }
 
+/// Whether this model's requests keep deferred-marked tools out of the static
+/// tool list, through Anthropic tool references. The public face of
+/// [`get_anthropic_compat`]'s `supports_tool_references` for the Context
+/// report, which asks the same question the provider's `build_params` does.
+pub fn supports_tool_references(model: &Model) -> bool {
+    get_anthropic_compat(model).supports_tool_references
+}
+
 fn get_anthropic_compat(model: &Model) -> AnthropicCompatResolved {
     let compat = model.compat.as_ref();
     let flag = |value: Option<bool>| value.unwrap_or(true);

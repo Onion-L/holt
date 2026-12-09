@@ -185,6 +185,7 @@ pub struct ScriptedProvider {
     /// call never reaches its gate. Routed by the request's trailing user
     /// message (the prompt), which rides every request of that chat's Turn.
     chats: Arc<Mutex<HashMap<String, VecDeque<ScriptedReply>>>>,
+    paused_reply: Option<(usize, Arc<tokio::sync::Notify>)>,
     usage: Usage,
 }
 
@@ -214,6 +215,7 @@ impl ScriptedProvider {
             script: Arc::new(Mutex::new(script.into())),
             title: None,
             chats: Arc::new(Mutex::new(HashMap::new())),
+            paused_reply: None,
             usage: fixed_usage(),
         }
     }
@@ -241,6 +243,16 @@ impl ScriptedProvider {
         self
     }
 
+    /// Pause one zero-based provider reply until the returned notifier is
+    /// triggered. The request is recorded and its context snapshot published
+    /// before the reply waits, so tests can observe a lossy watch frame
+    /// without letting a tool round supersede it.
+    pub fn with_paused_reply(mut self, index: usize) -> (Self, Arc<tokio::sync::Notify>) {
+        let resume = Arc::new(tokio::sync::Notify::new());
+        self.paused_reply = Some((index, Arc::clone(&resume)));
+        (self, resume)
+    }
+
     /// Route Title-task requests — the ones whose system prompt is exactly
     /// `system_prompt` (the engine's fixed framing; see
     /// [`default_title_system_prompt`]) — to their own reply queue.
@@ -265,9 +277,11 @@ impl ScriptedProvider {
         let script = Arc::clone(&self.script);
         let title = self.title.clone();
         let chats = Arc::clone(&self.chats);
+        let paused_reply = self.paused_reply.clone();
         let usage = self.usage.clone();
         Arc::new(move |model: &Model, context: &Context, options| {
-            requests.lock().unwrap().push(RecordedRequest {
+            let mut recorded_requests = requests.lock().unwrap();
+            recorded_requests.push(RecordedRequest {
                 model: model.id.clone(),
                 core_model: model.clone(),
                 reasoning: options
@@ -298,6 +312,8 @@ impl ScriptedProvider {
                     .map(|tool| tool.parameters.clone())
                     .collect(),
             });
+            let request_index = recorded_requests.len() - 1;
+            drop(recorded_requests);
             let reply = match &title {
                 Some(title)
                     if context.system_prompt.as_deref() == Some(title.instruction.as_str()) =>
@@ -329,13 +345,28 @@ impl ScriptedProvider {
             });
             let stream =
                 holt_core::ai::utils::event_stream::create_assistant_message_event_stream();
-            push_reply(
-                &stream,
-                reply,
-                model,
-                &usage,
-                options.and_then(|options| options.base.base.signal.clone()),
-            );
+            if let Some((_, resume)) = paused_reply
+                .as_ref()
+                .filter(|(index, _)| *index == request_index)
+            {
+                let reply_stream = stream.clone();
+                let model = model.clone();
+                let usage = usage.clone();
+                let cancel = options.and_then(|options| options.base.base.signal.clone());
+                let resume = Arc::clone(resume);
+                tokio::spawn(async move {
+                    resume.notified().await;
+                    push_reply(&reply_stream, reply, &model, &usage, cancel);
+                });
+            } else {
+                push_reply(
+                    &stream,
+                    reply,
+                    model,
+                    &usage,
+                    options.and_then(|options| options.base.base.signal.clone()),
+                );
+            }
             Ok(stream)
         })
     }

@@ -1008,6 +1008,7 @@ fn create_tool_result_message(finalized: &FinalizedToolCallOutcome) -> ToolResul
             .as_ref()
             .filter(|names| !names.is_empty())
             .cloned(),
+        deferred_tool_names: None,
         is_error: finalized.is_error,
         timestamp: now_millis(),
     }

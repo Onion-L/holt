@@ -71,6 +71,7 @@ fn downgrade_unsupported_images(messages: &[Message], model: &Model) -> Vec<Mess
                 details: result.details.clone(),
                 usage: result.usage.clone(),
                 added_tool_names: result.added_tool_names.clone(),
+                deferred_tool_names: result.deferred_tool_names.clone(),
                 is_error: result.is_error,
                 timestamp: result.timestamp,
             })),

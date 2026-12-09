@@ -668,6 +668,11 @@ pub struct ToolResultMessage {
     pub usage: Option<Usage>,
     #[serde(rename = "addedToolNames", skip_serializing_if = "Option::is_none")]
     pub added_tool_names: Option<Vec<String>>,
+    /// Names to defer without delivering their schemas through this result.
+    /// Synthetic catalog results use this; a real loader uses
+    /// `added_tool_names`, which both defers and delivers its definitions.
+    #[serde(rename = "deferredToolNames", skip_serializing_if = "Option::is_none")]
+    pub deferred_tool_names: Option<Vec<String>>,
     #[serde(rename = "isError")]
     pub is_error: bool,
     pub timestamp: i64,

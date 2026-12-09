@@ -501,6 +501,10 @@ pub struct ChatContextEntry {
     pub estimated_tokens: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<ChatContextEntry>,
+    /// An MCP tool's loading state in the captured request. Absent on every
+    /// other row, and on an MCP tool row from an engine that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_loading_state: Option<ToolLoadingState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -524,6 +528,23 @@ pub enum ChatContextEntryKind {
     /// unknown kind would fail the whole `ChatUsage` decode and take the
     /// usage numbers down with the report; an `Unknown` entry degrades to a
     /// generic report row instead.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How an MCP tool's definition reaches the model in the captured
+/// request. Only an MCP server group's tool rows carry it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolLoadingState {
+    /// The request carries only the tool's name and one-line
+    /// description (its catalog line), not its schema.
+    Deferred,
+    /// The request carries the tool's full definition.
+    Loaded,
+    /// A newer engine's state this build does not name. Without it one
+    /// unknown state would fail the whole `ChatUsage` decode and take
+    /// the usage numbers down with the report.
     #[serde(other)]
     Unknown,
 }
@@ -1109,6 +1130,7 @@ mod tests {
                     content: "prompt".into(),
                     estimated_tokens: 1,
                     children: Vec::new(),
+                    tool_loading_state: None,
                 }],
             })),
         };
@@ -1120,7 +1142,62 @@ mod tests {
         assert_eq!(value["occupancy"]["estimated"], false);
         assert_eq!(value["context"]["entries"][0]["kind"], "systemPrompt");
         assert_eq!(value["context"]["entries"][0]["estimatedTokens"], 1);
-        assert_eq!(serde_json::from_value::<ChatUsage>(value).unwrap(), frame);
+        assert_eq!(
+            serde_json::from_value::<ChatUsage>(value.clone()).unwrap(),
+            frame
+        );
+
+        // The loading state is absent when unset, camelCased when present,
+        // and an older or newer engine's spelling still decodes.
+        let entry_value = || value["context"]["entries"][0].clone();
+        assert!(
+            entry_value().get("toolLoadingState").is_none(),
+            "an unset loading state leaves no key: {}",
+            entry_value()
+        );
+        let mut with_state = entry_value();
+        with_state["toolLoadingState"] = serde_json::json!("deferred");
+        let decoded: ChatUsage = serde_json::from_value(serde_json::json!({
+            "gross": 780,
+            "context": {
+                "model": "gpt-test",
+                "entries": [with_state],
+            },
+        }))
+        .unwrap();
+        let entry = &decoded.context.as_ref().unwrap().entries[0];
+        assert_eq!(entry.tool_loading_state, Some(ToolLoadingState::Deferred));
+        let mut loaded = entry_value();
+        loaded["toolLoadingState"] = serde_json::json!("loaded");
+        let decoded: ChatUsage = serde_json::from_value(serde_json::json!({
+            "context": { "model": "gpt-test", "entries": [loaded] },
+        }))
+        .unwrap();
+        assert_eq!(
+            decoded.context.unwrap().entries[0].tool_loading_state,
+            Some(ToolLoadingState::Loaded)
+        );
+        let mut older = entry_value();
+        older.as_object_mut().unwrap().remove("toolLoadingState");
+        let decoded: ChatUsage = serde_json::from_value(serde_json::json!({
+            "gross": 42,
+            "context": { "model": "gpt-test", "entries": [older] },
+        }))
+        .unwrap();
+        assert_eq!(decoded.gross, 42);
+        assert_eq!(decoded.context.unwrap().entries[0].tool_loading_state, None);
+        let mut newer = entry_value();
+        newer["toolLoadingState"] = serde_json::json!("someFutureState");
+        let decoded: ChatUsage = serde_json::from_value(serde_json::json!({
+            "gross": 42,
+            "context": { "model": "gpt-test", "entries": [newer] },
+        }))
+        .unwrap();
+        assert_eq!(decoded.gross, 42, "the numbers survive an unknown state");
+        assert_eq!(
+            decoded.context.unwrap().entries[0].tool_loading_state,
+            Some(ToolLoadingState::Unknown)
+        );
 
         // An older engine's frame (nothing but the total) reads as zeros
         // rather than failing the client's decode.

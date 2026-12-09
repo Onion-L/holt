@@ -653,6 +653,7 @@ async fn replays_redacted_reasoning_before_the_tool_use_block_it_belongs_to() {
             details: None,
             usage: None,
             added_tool_names: None,
+            deferred_tool_names: None,
         })),
     ];
     let payload = capture_messages_payload(messages).await;

@@ -270,10 +270,10 @@ pub(crate) struct ContextCategoryShare {
 /// and legend dots, the report's bar chart, and the report's section icons.
 /// Conversation rides [`Theme::accent`] — the color picked in Appearance —
 /// while the rest take fixed hues from [`AccentColor::primary`] and semantic
-/// tokens so the six categories stay distinct across light and dark
-/// appearances without bypassing [`Theme`]. Two presets coincide with the
-/// category whose hue is drawn from them — Holt with tools, Pink with mcp —
-/// an accepted trade that `conversation_follows_the_selected_accent` pins.
+/// tokens so the categories stay distinct across light and dark appearances
+/// without bypassing [`Theme`]. Two presets coincide with the category whose
+/// hue is drawn from them — Holt with tools, Pink with mcp — an accepted trade
+/// that `conversation_follows_the_selected_accent` pins.
 pub(crate) fn category_color(key: &str, theme: &Theme) -> Hsla {
     match key {
         "system" => theme.text_muted,
@@ -312,7 +312,11 @@ pub(crate) fn context_categories(usage: &ChatUsage, theme: &Theme) -> Vec<Contex
                     skills_tokens += entry.estimated_tokens;
                 }
                 Kind::McpServer => {
-                    mcp_tokens += entry.estimated_tokens;
+                    // Loading states explain each tool row in the report;
+                    // the summary keeps one MCP category with their sum.
+                    for child in &entry.children {
+                        mcp_tokens += child.estimated_tokens;
+                    }
                 }
                 Kind::UserMessage | Kind::AssistantMessage | Kind::ToolResult => {
                     conversation_tokens += entry.estimated_tokens;
@@ -328,7 +332,7 @@ pub(crate) fn context_categories(usage: &ChatUsage, theme: &Theme) -> Vec<Contex
         conversation_tokens = usage.occupancy.tokens;
     }
 
-    vec![
+    let mut categories = vec![
         ContextCategoryShare {
             key: "system",
             label: t!("conversation_transcript.usage.category.system_prompt").into_owned(),
@@ -353,19 +357,20 @@ pub(crate) fn context_categories(usage: &ChatUsage, theme: &Theme) -> Vec<Contex
             tokens: skills_tokens,
             color: category_color("skills", theme),
         },
-        ContextCategoryShare {
-            key: "mcp",
-            label: t!("conversation_transcript.usage.category.mcp").into_owned(),
-            tokens: mcp_tokens,
-            color: category_color("mcp", theme),
-        },
-        ContextCategoryShare {
-            key: "conversation",
-            label: t!("conversation_transcript.usage.category.conversation").into_owned(),
-            tokens: conversation_tokens,
-            color: category_color("conversation", theme),
-        },
-    ]
+    ];
+    categories.push(ContextCategoryShare {
+        key: "mcp",
+        label: t!("conversation_transcript.usage.category.mcp").into_owned(),
+        tokens: mcp_tokens,
+        color: category_color("mcp", theme),
+    });
+    categories.push(ContextCategoryShare {
+        key: "conversation",
+        label: t!("conversation_transcript.usage.category.conversation").into_owned(),
+        tokens: conversation_tokens,
+        color: category_color("conversation", theme),
+    });
+    categories
 }
 
 fn card_occupancy_header(occupancy: &Occupancy, cache_hit: Option<f64>, theme: &Theme) -> Div {
@@ -472,14 +477,19 @@ fn context_stacked_bar(fraction: f32, categories: &[ContextCategoryShare], theme
         .child(fill)
 }
 
-fn category_row(category: &ContextCategoryShare, theme: &Theme) -> gpui::Stateful<Div> {
-    let key = category.key;
-    // The popover rows' keys map 1:1 to report section ids except MCP, whose
-    // per-server sections are `mcp-{index}` — the row reveals the first.
-    let section = match key {
+/// The report section a category row reveals. The popover rows' keys map 1:1
+/// to report section ids except MCP, whose per-server sections are
+/// `mcp-{index}` — the MCP row reveals the first.
+fn category_section(key: &str) -> &str {
+    match key {
         "mcp" => "mcp-0",
         other => other,
-    };
+    }
+}
+
+fn category_row(category: &ContextCategoryShare, theme: &Theme) -> gpui::Stateful<Div> {
+    let key = category.key;
+    let section = category_section(key);
     div()
         .id(SharedString::from(format!("usage-category-{key}")))
         .debug_selector(move || format!("usage-category-{key}"))
@@ -1122,10 +1132,23 @@ impl ContextUsagePanel {
                                 .and_then(|prefix| raw_title.strip_prefix(prefix))
                                 .unwrap_or(&raw_title)
                                 .to_string();
+                            // The state rides the title so the row says which
+                            // half of the MCP split it belongs to.
+                            let title = match tool.tool_loading_state {
+                                Some(holt_proto::ToolLoadingState::Loaded) => format!(
+                                    "{clean_title} · {}",
+                                    t!("conversation_transcript.usage.report.tool_loaded")
+                                ),
+                                Some(holt_proto::ToolLoadingState::Deferred) => format!(
+                                    "{clean_title} · {}",
+                                    t!("conversation_transcript.usage.report.tool_deferred")
+                                ),
+                                _ => clean_title,
+                            };
                             ReportItem {
                                 id: tool.id.clone(),
                                 icon: crate::icons::WRENCH,
-                                title: clean_title,
+                                title,
                                 count: None,
                                 estimated_tokens: tool.estimated_tokens,
                                 content: Self::format_tool_content(&tool.content),
@@ -2048,7 +2071,7 @@ mod tests {
 
     #[test]
     fn category_colors_stay_distinct_and_follow_appearance() {
-        // The five fixed hues stay pairwise distinct in both appearances.
+        // The fixed hues stay pairwise distinct in both appearances.
         let keys = ["system", "tools", "rules", "skills", "mcp"];
         for theme in [Theme::dark(), Theme::light()] {
             let colors: Vec<Hsla> = keys.iter().map(|key| category_color(key, &theme)).collect();
@@ -2066,8 +2089,7 @@ mod tests {
     }
 
     /// Conversation rides the selected accent (user request), so it asserts
-    /// equality rather than a fixed hue. It coincides with a fixed hue when
-    /// the user picks the preset that hue is drawn from — Holt is tools'
+    /// equality rather than a fixed hue. It coincides with a fixed hue when    /// the user picks the preset that hue is drawn from — Holt is tools'
     /// hue, Pink is mcp's — and that coincidence is the accepted trade. Every
     /// preset is checked: each of the two coincidences is asserted to be the
     /// only one for its preset, and every other preset keeps conversation
@@ -2101,6 +2123,225 @@ mod tests {
         }
     }
 
+    /// Loaded and deferred MCP tools share one summary category and one
+    /// position in the card's stacked bar.
+    #[test]
+    fn mcp_tokens_combine_loading_states() {
+        let _locale = crate::i18n::tests::locale_lock();
+        let usage = decode(json!({
+            "gross": 0,
+            "occupancy": {"tokens": 0, "contextWindow": null, "estimated": false},
+            "context": {
+                "model": "gpt-test",
+                "preview": false,
+                "entries": [{
+                    "id": "mcp-0",
+                    "kind": "mcpServer",
+                    "name": "srv",
+                    "content": "",
+                    "estimatedTokens": 530,
+                    "children": [
+                        {"id": "mcp-0-tool-0", "kind": "tool", "name": "mcp__srv__echo", "content": "schema", "estimatedTokens": 500, "toolLoadingState": "loaded"},
+                        {"id": "mcp-0-tool-1", "kind": "tool", "name": "mcp__srv__fail", "content": "catalog", "estimatedTokens": 30, "toolLoadingState": "deferred"}
+                    ]
+                }]
+            }
+        }));
+        let categories = context_categories(&usage, &Theme::default());
+        let keys: Vec<&str> = categories.iter().map(|category| category.key).collect();
+        assert!(!categories.iter().any(|c| c.key == "mcp-deferred"));
+        let mcp = categories.iter().find(|c| c.key == "mcp").unwrap();
+        assert_eq!(mcp.tokens, 530);
+        assert_eq!(mcp.label, t!("conversation_transcript.usage.category.mcp"));
+        let skills = keys.iter().position(|key| *key == "skills").unwrap();
+        let mcp_at = keys.iter().position(|key| *key == "mcp").unwrap();
+        let conversation = keys.iter().position(|key| *key == "conversation").unwrap();
+        assert!(skills < mcp_at && mcp_at < conversation);
+    }
+
+    /// A group with no loading states keeps the single MCP row and its old
+    /// label.
+    #[test]
+    fn an_unclassified_mcp_group_keeps_one_mcp_row() {
+        let _locale = crate::i18n::tests::locale_lock();
+        let usage = decode(json!({
+            "gross": 0,
+            "occupancy": {"tokens": 0, "contextWindow": null, "estimated": false},
+            "context": {
+                "model": "gpt-test",
+                "preview": false,
+                "entries": [{
+                    "id": "mcp-0",
+                    "kind": "mcpServer",
+                    "name": "srv",
+                    "content": "",
+                    "estimatedTokens": 70,
+                    "children": [
+                        {"id": "mcp-0-tool-0", "kind": "tool", "name": "mcp__srv__echo", "content": "schema", "estimatedTokens": 70}
+                    ]
+                }]
+            }
+        }));
+        let categories = context_categories(&usage, &Theme::default());
+        assert_eq!(categories.iter().filter(|c| c.key == "mcp").count(), 1);
+        assert!(!categories.iter().any(|c| c.key == "mcp-deferred"));
+        let mcp = categories.iter().find(|c| c.key == "mcp").unwrap();
+        assert_eq!(mcp.tokens, 70);
+        assert_eq!(mcp.label, t!("conversation_transcript.usage.category.mcp"));
+    }
+
+    /// A newer engine's unknown state decodes and counts as plain MCP — it
+    /// never splits the row or fails the frame.
+    #[test]
+    fn an_unknown_loading_state_counts_as_plain_mcp() {
+        let _locale = crate::i18n::tests::locale_lock();
+        let usage = decode(json!({
+            "gross": 10,
+            "occupancy": {"tokens": 10, "contextWindow": null, "estimated": false},
+            "context": {
+                "model": "gpt-test",
+                "preview": false,
+                "entries": [{
+                    "id": "mcp-0",
+                    "kind": "mcpServer",
+                    "name": "srv",
+                    "content": "",
+                    "estimatedTokens": 40,
+                    "children": [
+                        {"id": "mcp-0-tool-0", "kind": "tool", "name": "mcp__srv__echo", "content": "schema", "estimatedTokens": 40, "toolLoadingState": "someFutureState"}
+                    ]
+                }]
+            }
+        }));
+        assert_eq!(usage.gross, 10, "the numbers survive the unknown state");
+        let categories = context_categories(&usage, &Theme::default());
+        assert!(!categories.iter().any(|c| c.key == "mcp-deferred"));
+        assert_eq!(
+            categories.iter().find(|c| c.key == "mcp").unwrap().tokens,
+            40
+        );
+    }
+
+    /// Unknown tokens in a mixed frame keep the whole MCP category generic;
+    /// known states must not relabel them as loaded.
+    #[test]
+    fn a_mixed_unknown_loading_state_keeps_plain_mcp() {
+        let _locale = crate::i18n::tests::locale_lock();
+        let usage = decode(json!({
+            "gross": 10,
+            "occupancy": {"tokens": 10, "contextWindow": null, "estimated": false},
+            "context": {
+                "model": "gpt-test",
+                "preview": false,
+                "entries": [{
+                    "id": "mcp-0",
+                    "kind": "mcpServer",
+                    "name": "srv",
+                    "content": "",
+                    "estimatedTokens": 570,
+                    "children": [
+                        {"id": "mcp-0-tool-0", "kind": "tool", "name": "mcp__srv__loaded", "content": "schema", "estimatedTokens": 500, "toolLoadingState": "loaded"},
+                        {"id": "mcp-0-tool-1", "kind": "tool", "name": "mcp__srv__deferred", "content": "catalog", "estimatedTokens": 30, "toolLoadingState": "deferred"},
+                        {"id": "mcp-0-tool-2", "kind": "tool", "name": "mcp__srv__future", "content": "schema", "estimatedTokens": 40, "toolLoadingState": "someFutureState"}
+                    ]
+                }]
+            }
+        }));
+        let categories = context_categories(&usage, &Theme::default());
+        assert!(!categories.iter().any(|c| c.key == "mcp-deferred"));
+        let mcp = categories.iter().find(|c| c.key == "mcp").unwrap();
+        assert_eq!(mcp.tokens, 570);
+        assert_eq!(mcp.label, t!("conversation_transcript.usage.category.mcp"));
+    }
+
+    /// The MCP row reveals the first server's report section.
+    #[test]
+    fn the_mcp_row_reveals_the_first_server() {
+        assert_eq!(category_section("mcp"), "mcp-0");
+        assert_eq!(category_section("system"), "system");
+    }
+
+    /// The report's MCP tool rows name their loading state; an unclassified
+    /// row carries no marker.
+    #[test]
+    fn mcp_report_rows_carry_their_loading_state() {
+        let _locale = crate::i18n::tests::locale_lock();
+        let snapshot = holt_proto::ChatContextSnapshot {
+            model: "gpt-test".into(),
+            cwd: None,
+            preview: false,
+            loading_mcp_servers: Vec::new(),
+            entries: vec![holt_proto::ChatContextEntry {
+                id: "mcp-0".into(),
+                kind: holt_proto::ChatContextEntryKind::McpServer,
+                name: Some("srv".into()),
+                content: String::new(),
+                estimated_tokens: 100,
+                children: vec![
+                    holt_proto::ChatContextEntry {
+                        id: "mcp-0-tool-0".into(),
+                        kind: holt_proto::ChatContextEntryKind::Tool,
+                        name: Some("mcp__srv__echo".into()),
+                        content: "schema".into(),
+                        estimated_tokens: 60,
+                        children: Vec::new(),
+                        tool_loading_state: Some(holt_proto::ToolLoadingState::Loaded),
+                    },
+                    holt_proto::ChatContextEntry {
+                        id: "mcp-0-tool-1".into(),
+                        kind: holt_proto::ChatContextEntryKind::Tool,
+                        name: Some("mcp__srv__fail".into()),
+                        content: "catalog".into(),
+                        estimated_tokens: 30,
+                        children: Vec::new(),
+                        tool_loading_state: Some(holt_proto::ToolLoadingState::Deferred),
+                    },
+                    holt_proto::ChatContextEntry {
+                        id: "mcp-0-tool-2".into(),
+                        kind: holt_proto::ChatContextEntryKind::Tool,
+                        name: Some("mcp__srv__plain".into()),
+                        content: "schema".into(),
+                        estimated_tokens: 10,
+                        children: Vec::new(),
+                        tool_loading_state: None,
+                    },
+                ],
+                tool_loading_state: None,
+            }],
+        };
+        let sections = ContextUsagePanel::build_sections(&snapshot, &Theme::default());
+        let group = sections
+            .iter()
+            .find(|section| section.id == "mcp-0")
+            .expect("the MCP section");
+        let titles: Vec<&str> = group
+            .children
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect();
+        assert!(
+            titles.contains(
+                &format!(
+                    "echo · {}",
+                    t!("conversation_transcript.usage.report.tool_loaded")
+                )
+                .as_str()
+            ),
+            "{titles:?}"
+        );
+        assert!(
+            titles.contains(
+                &format!(
+                    "fail · {}",
+                    t!("conversation_transcript.usage.report.tool_deferred")
+                )
+                .as_str()
+            ),
+            "{titles:?}"
+        );
+        assert!(titles.contains(&"plain"), "{titles:?}");
+    }
+
     /// The ring and the card both paint, at the geometry the bars claim:
     /// the arc is stroked in a paint pass and the bars only exist on a layout
     /// pass, so this is where a bad fraction, an unset theme global, or a bar
@@ -2131,6 +2372,7 @@ mod tests {
                     content: "system".into(),
                     estimated_tokens: 10000,
                     children: Vec::new(),
+                    tool_loading_state: None,
                 },
                 holt_proto::ChatContextEntry {
                     id: "tools".into(),
@@ -2139,6 +2381,7 @@ mod tests {
                     content: String::new(),
                     estimated_tokens: 10000,
                     children: Vec::new(),
+                    tool_loading_state: None,
                 },
                 holt_proto::ChatContextEntry {
                     id: "message-0".into(),
@@ -2147,6 +2390,7 @@ mod tests {
                     content: "hello".into(),
                     estimated_tokens: 20000,
                     children: Vec::new(),
+                    tool_loading_state: None,
                 },
             ],
         }));
@@ -2192,6 +2436,49 @@ mod tests {
         assert!(visual.debug_bounds("usage-category-skills").is_some());
         assert!(visual.debug_bounds("usage-category-mcp").is_some());
         assert!(visual.debug_bounds("usage-category-conversation").is_some());
+    }
+
+    /// Stateful MCP tools still paint one category and one stacked segment.
+    #[gpui::test]
+    fn the_mcp_category_paints_one_segment(cx: &mut TestAppContext) {
+        let _locale = crate::i18n::tests::locale_lock();
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let usage = decode(json!({
+            "gross": 0,
+            "occupancy": {"tokens": 100, "contextWindow": 1000000, "estimated": false},
+            "context": {
+                "model": "gpt-test",
+                "preview": false,
+                "entries": [{
+                    "id": "mcp-0",
+                    "kind": "mcpServer",
+                    "name": "srv",
+                    "content": "",
+                    "estimatedTokens": 10000,
+                    "children": [
+                        {"id": "mcp-0-tool-0", "kind": "tool", "name": "mcp__srv__echo", "content": "schema", "estimatedTokens": 5000, "toolLoadingState": "loaded"},
+                        {"id": "mcp-0-tool-1", "kind": "tool", "name": "mcp__srv__fail", "content": "catalog", "estimatedTokens": 5000, "toolLoadingState": "deferred"}
+                    ]
+                }]
+            }
+        }));
+        let window = cx.add_window(|_, cx| UsagePreview::new(Some(usage), cx));
+        let mut visual = gpui::VisualTestContext::from_window(*window, cx);
+        assert!(visual.debug_bounds("usage-category-mcp").is_some());
+        assert!(visual.debug_bounds("usage-category-mcp-deferred").is_none());
+        assert!(
+            visual
+                .debug_bounds("usage-category-segment-mcp")
+                .unwrap()
+                .size
+                .width
+                > px(0.0)
+        );
+        assert!(
+            visual
+                .debug_bounds("usage-category-segment-mcp-deferred")
+                .is_none()
+        );
     }
 
     /// A fraction of a measured width, within a pixel of layout rounding.
@@ -2302,6 +2589,7 @@ mod tests {
                 content: String::new(),
                 estimated_tokens: 0,
                 children: Vec::new(),
+                tool_loading_state: None,
             };
         let mcp = entry(holt_proto::ChatContextEntryKind::McpServer, "figma");
         assert_eq!(ContextUsagePanel::entry_title(&mcp), "MCP · figma");
@@ -2330,6 +2618,7 @@ mod tests {
                 content: content.into(),
                 estimated_tokens: 1,
                 children: Vec::new(),
+                tool_loading_state: None,
             }
         };
         use holt_proto::ChatContextEntryKind as Kind;
@@ -2525,6 +2814,7 @@ mod tests {
                             content: "actual system text".into(),
                             estimated_tokens: 20,
                             children: Vec::new(),
+                            tool_loading_state: None,
                         },
                         holt_proto::ChatContextEntry {
                             id: "project-instructions-0".into(),
@@ -2533,6 +2823,7 @@ mod tests {
                             content: "project rules body".into(),
                             estimated_tokens: 5,
                             children: Vec::new(),
+                            tool_loading_state: None,
                         },
                         holt_proto::ChatContextEntry {
                             id: "tools".into(),
@@ -2547,7 +2838,9 @@ mod tests {
                                 content: "actual read schema".into(),
                                 estimated_tokens: 5,
                                 children: Vec::new(),
+                                tool_loading_state: None,
                             }],
+                            tool_loading_state: None,
                         },
                         holt_proto::ChatContextEntry {
                             id: "message-0".into(),
@@ -2556,6 +2849,7 @@ mod tests {
                             content: "actual user text".into(),
                             estimated_tokens: 3,
                             children: Vec::new(),
+                            tool_loading_state: None,
                         },
                         holt_proto::ChatContextEntry {
                             id: "message-1".into(),
@@ -2564,6 +2858,7 @@ mod tests {
                             content: "actual assistant text".into(),
                             estimated_tokens: 4,
                             children: Vec::new(),
+                            tool_loading_state: None,
                         },
                     ],
                 })),
@@ -2691,6 +2986,7 @@ mod tests {
                             content: "system body".into(),
                             estimated_tokens: 2,
                             children: Vec::new(),
+                            tool_loading_state: None,
                         },
                         holt_proto::ChatContextEntry {
                             id: "message-0".into(),
@@ -2699,6 +2995,7 @@ mod tests {
                             content: "user text".into(),
                             estimated_tokens: 3,
                             children: Vec::new(),
+                            tool_loading_state: None,
                         },
                     ],
                 })),

@@ -399,7 +399,7 @@ conversation_transcript:
       skills:
         en-US: Skills
       mcp:
-        en-US: "MCP & dynamic tools"
+        en-US: MCP
       conversation:
         en-US: Conversation
     report:
@@ -455,6 +455,10 @@ conversation_transcript:
         en-US: "Assistant %{index}"
       tool_result:
         en-US: "Tool result %{index}"
+      tool_loaded:
+        en-US: loaded
+      tool_deferred:
+        en-US: deferred
       desc:
         system_prompt:
           en-US: "The system prompt is the set of instructions Holt provides to an agent at the start of every chat. It defines the agent's tone, sets ground rules, and outlines how it should use tools."

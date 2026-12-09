@@ -42,7 +42,7 @@
 //! data dies with the chat; the device stream survives it. Archiving is
 //! best-effort — a failure logs and the delete proceeds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -51,6 +51,9 @@ use holt_core::agent::types::StreamFn;
 use holt_core::ai::types::{
     AssistantMessage, Context, Message, Model, Tool, ToolResultMessage, Usage, UsageCost,
     UserContent,
+};
+use holt_core::ai::utils::deferred_tools::{
+    DeferredToolSplit, model_defers_tool_schemas, split_deferred_tools,
 };
 
 use crate::agent::ChatRuntime;
@@ -366,6 +369,22 @@ fn context_snapshot(
 ) -> holt_proto::ChatContextSnapshot {
     use holt_proto::{ChatContextEntry as Entry, ChatContextEntryKind as Kind};
 
+    // An MCP tool's loading state is derived from the captured Context, never
+    // tracked beside it. The provider's own split says which tools it keeps
+    // out of the static tool list. The bootstrap pair's `deferred_tool_names`
+    // names every mounted tool without delivering its schema. Only a real
+    // loader result's `added_tool_names` marks a definition as handed over.
+    //
+    // A deferred tool counts and shows only its catalog line, which the
+    // bootstrap result row carries in full; that row gives the deferred
+    // rows' share back below so the catalog is counted once. A loaded tool
+    // counts its full schema — and on a provider that does not defer
+    // schemas, every tool is loaded.
+    let split = split_deferred_tools(context, model_defers_tool_schemas(model), |name| {
+        name.to_string()
+    });
+    let loaded = loader_loaded_names(context);
+
     let mut entries = Vec::new();
     // The prompt-side rows broken out of the System prompt: rules files and
     // advertised skills. They are built before the System prompt row because
@@ -394,7 +413,7 @@ fn context_snapshot(
         }
     }
     if !builtins.is_empty() {
-        let children = tool_entries("tool", &builtins);
+        let children = tool_entries("tool", &builtins, |_| None);
         entries.push(Entry {
             id: "tools".into(),
             kind: Kind::ToolDefinitions,
@@ -402,10 +421,13 @@ fn context_snapshot(
             content: String::new(),
             estimated_tokens: children.iter().map(|tool| tool.estimated_tokens).sum(),
             children,
+            tool_loading_state: None,
         });
     }
     for (index, (server, tools)) in servers.into_iter().enumerate() {
-        let children = tool_entries(&format!("mcp-{index}-tool"), &tools);
+        let children = tool_entries(&format!("mcp-{index}-tool"), &tools, |tool| {
+            Some(loading_state(&tool.name, &split, &loaded))
+        });
         entries.push(Entry {
             id: format!("mcp-{index}"),
             kind: Kind::McpServer,
@@ -413,22 +435,41 @@ fn context_snapshot(
             content: String::new(),
             estimated_tokens: children.iter().map(|tool| tool.estimated_tokens).sum(),
             children,
+            tool_loading_state: None,
         });
     }
     entries.extend(prompt_children);
+    // The bootstrap result row carries the whole catalog text, and the
+    // deferred tool rows now count their own catalog lines. Subtract that
+    // share from the row so the catalog is counted once — the same shape as
+    // the System prompt row giving up its rules and skills children.
+    let deferred_catalog_tokens: u64 = entries
+        .iter()
+        .filter(|entry| entry.kind == Kind::McpServer)
+        .flat_map(|entry| entry.children.iter())
+        .filter(|tool| tool.tool_loading_state == Some(holt_proto::ToolLoadingState::Deferred))
+        .map(|tool| tool.estimated_tokens)
+        .sum();
     entries.extend(context.messages.iter().enumerate().map(|(index, message)| {
         let (kind, name) = match message {
             Message::User(_) => (Kind::UserMessage, None),
             Message::Assistant(_) => (Kind::AssistantMessage, None),
             Message::ToolResult(result) => (Kind::ToolResult, Some(result.tool_name.clone())),
         };
+        let mut estimated_tokens = holt_core::ai::utils::estimate::estimate_message_tokens(message);
+        if let Message::ToolResult(result) = message
+            && result.tool_call_id == crate::mcp::BOOTSTRAP_CALL_ID
+        {
+            estimated_tokens = estimated_tokens.saturating_sub(deferred_catalog_tokens);
+        }
         Entry {
             id: format!("message-{index}"),
             kind,
             name,
-            estimated_tokens: holt_core::ai::utils::estimate::estimate_message_tokens(message),
+            estimated_tokens,
             content: message_content(message),
             children: Vec::new(),
+            tool_loading_state: None,
         }
     }));
     holt_proto::ChatContextSnapshot {
@@ -446,20 +487,79 @@ fn mcp_server_name(tool_name: &str) -> Option<&str> {
         .and_then(|name| name.split_once("__").map(|(server, _)| server))
 }
 
-fn tool_entries(prefix: &str, tools: &[Tool]) -> Vec<holt_proto::ChatContextEntry> {
+/// The names a real `mcp_tools` call handed to the model. The bootstrap pair
+/// carries only `deferred_tool_names`, not `added_tool_names`; a failed load
+/// handed nothing over.
+fn loader_loaded_names(context: &Context) -> BTreeSet<String> {
+    let mut loaded = BTreeSet::new();
+    for message in &context.messages {
+        if let Message::ToolResult(result) = message
+            && result.tool_name == crate::mcp::LOADER_TOOL_NAME
+            && result.tool_call_id != crate::mcp::BOOTSTRAP_CALL_ID
+            && !result.is_error
+        {
+            loaded.extend(result.added_tool_names.iter().flatten().cloned());
+        }
+    }
+    loaded
+}
+
+/// One MCP tool's state: deferred only when the provider keeps it out of the
+/// static tool list and no real load has delivered it. An empty immediate
+/// list means the provider moved every marked tool back into the static list
+/// (Anthropic's all-marked fallback), so nothing is deferred.
+fn loading_state(
+    name: &str,
+    split: &DeferredToolSplit,
+    loaded: &BTreeSet<String>,
+) -> holt_proto::ToolLoadingState {
+    if !split.immediate.is_empty() && split.deferred.contains_key(name) && !loaded.contains(name) {
+        holt_proto::ToolLoadingState::Deferred
+    } else {
+        holt_proto::ToolLoadingState::Loaded
+    }
+}
+
+fn tool_entries(
+    prefix: &str,
+    tools: &[Tool],
+    state: impl Fn(&Tool) -> Option<holt_proto::ToolLoadingState>,
+) -> Vec<holt_proto::ChatContextEntry> {
+    use holt_proto::ToolLoadingState;
+
     tools
         .iter()
         .enumerate()
-        .map(|(index, tool)| holt_proto::ChatContextEntry {
-            id: format!("{prefix}-{index}"),
-            kind: holt_proto::ChatContextEntryKind::Tool,
-            name: Some(tool.name.clone()),
-            estimated_tokens: holt_core::ai::utils::estimate::estimate_text_tokens(
-                &serde_json::to_string(tool).unwrap_or_default(),
-            ),
-            content: serde_json::to_string_pretty(tool)
-                .unwrap_or_else(|_| "[unserializable tool]".into()),
-            children: Vec::new(),
+        .map(|(index, tool)| {
+            let state = state(tool);
+            // A deferred tool's request carries only its catalog line, so the
+            // row counts and shows exactly that line; every other tool sends
+            // its full definition.
+            let (estimated_tokens, content) = match state {
+                Some(ToolLoadingState::Deferred) => {
+                    let line = crate::mcp::catalog_line(&tool.name, &tool.description);
+                    (
+                        holt_core::ai::utils::estimate::estimate_text_tokens(&line),
+                        line,
+                    )
+                }
+                _ => (
+                    holt_core::ai::utils::estimate::estimate_text_tokens(
+                        &serde_json::to_string(tool).unwrap_or_default(),
+                    ),
+                    serde_json::to_string_pretty(tool)
+                        .unwrap_or_else(|_| "[unserializable tool]".into()),
+                ),
+            };
+            holt_proto::ChatContextEntry {
+                id: format!("{prefix}-{index}"),
+                kind: holt_proto::ChatContextEntryKind::Tool,
+                name: Some(tool.name.clone()),
+                estimated_tokens,
+                content,
+                children: Vec::new(),
+                tool_loading_state: state,
+            }
         })
         .collect()
 }
@@ -500,6 +600,7 @@ fn skill_entries(prompt: &str) -> Vec<holt_proto::ChatContextEntry> {
             estimated_tokens: holt_core::ai::utils::estimate::estimate_text_tokens(&content),
             content,
             children: Vec::new(),
+            tool_loading_state: None,
         });
         remaining = &skill[end..];
     }
@@ -514,6 +615,7 @@ fn skill_entries(prompt: &str) -> Vec<holt_proto::ChatContextEntry> {
         content: String::new(),
         estimated_tokens,
         children: entries,
+        tool_loading_state: None,
     }]
 }
 
@@ -542,6 +644,7 @@ fn system_prompt_entry(
             .saturating_sub(child_tokens),
         content: prompt.to_string(),
         children: Vec::new(),
+        tool_loading_state: None,
     }
 }
 
@@ -590,6 +693,7 @@ fn project_instructions_entries(prompt: &str) -> Vec<holt_proto::ChatContextEntr
             ),
             content: region[content_start..content_end].trim_end().to_string(),
             children: Vec::new(),
+            tool_loading_state: None,
         });
 
         search_from = content_end;
@@ -1921,5 +2025,360 @@ mod tests {
             holt_core::ai::utils::estimate::estimate_text_tokens(&prompt)
         );
         assert!(system.estimated_tokens > 0);
+    }
+
+    // -----------------------------------------------------------------
+    // MCP tool loading states
+    // -----------------------------------------------------------------
+
+    fn core_tool(name: &str, description: &str) -> Tool {
+        Tool {
+            name: name.to_string(),
+            description: description.to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "q": { "type": "string" } }
+            }),
+            constrained_sampling: None,
+        }
+    }
+
+    fn agent_tool(name: &str, description: &str) -> holt_core::agent::types::AgentTool {
+        holt_core::agent::types::AgentTool {
+            name: name.to_string(),
+            label: name.to_string(),
+            description: description.to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "q": { "type": "string" } }
+            }),
+            constrained_sampling: None,
+            prepare_arguments: None,
+            execution_mode: None,
+            execute: Arc::new(|_, _, _, _| {
+                Box::pin(async { Ok(holt_core::agent::types::AgentToolResult::default()) })
+            }),
+        }
+    }
+
+    /// A provider that keeps marked tools out of the static list.
+    fn delaying_model() -> Model {
+        Model {
+            id: "gpt-test".to_string(),
+            api: "openai-responses".to_string(),
+            provider: "openai".to_string(),
+            compat: Some(holt_core::ai::types::ModelCompat {
+                supports_additional_tools: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// A provider that sends every schema in the static list.
+    fn non_delaying_model() -> Model {
+        Model {
+            id: "gemini-test".to_string(),
+            api: "google-generative-ai".to_string(),
+            provider: "google".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn loader_result(call_id: &str, names: &[&str]) -> Message {
+        Message::ToolResult(Box::new(ToolResultMessage {
+            tool_call_id: call_id.to_string(),
+            tool_name: crate::mcp::LOADER_TOOL_NAME.to_string(),
+            added_tool_names: Some(names.iter().map(|name| name.to_string()).collect()),
+            is_error: false,
+            ..Default::default()
+        }))
+    }
+
+    fn snapshot_with(
+        model: &Model,
+        tools: &[(&str, &str)],
+        extra: Vec<Message>,
+    ) -> holt_proto::ChatContextSnapshot {
+        snapshot_with_builtin(model, tools, extra, true)
+    }
+
+    /// `include_builtin: false` leaves only the marked MCP tools in the
+    /// static list — Anthropic's all-marked fallback, which moves them all
+    /// back out of deferral.
+    fn snapshot_with_builtin(
+        model: &Model,
+        tools: &[(&str, &str)],
+        extra: Vec<Message>,
+        include_builtin: bool,
+    ) -> holt_proto::ChatContextSnapshot {
+        let mounted: Vec<_> = tools
+            .iter()
+            .map(|(name, description)| agent_tool(name, description))
+            .collect();
+        let mut messages = crate::mcp::bootstrap_messages(&mounted, model);
+        messages.extend(extra);
+        let mut core_tools: Vec<Tool> = tools
+            .iter()
+            .map(|(name, description)| core_tool(name, description))
+            .collect();
+        if include_builtin {
+            core_tools.push(core_tool("read", "Read a file."));
+        }
+        let context = Context {
+            system_prompt: None,
+            messages,
+            tools: Some(core_tools),
+        };
+        context_snapshot(model, &context, "/tmp")
+    }
+
+    fn state_of(
+        snapshot: &holt_proto::ChatContextSnapshot,
+        name: &str,
+    ) -> Option<holt_proto::ToolLoadingState> {
+        mcp_child(snapshot, name).tool_loading_state
+    }
+
+    fn mcp_child<'a>(
+        snapshot: &'a holt_proto::ChatContextSnapshot,
+        name: &str,
+    ) -> &'a holt_proto::ChatContextEntry {
+        snapshot
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == holt_proto::ChatContextEntryKind::McpServer)
+            .flat_map(|entry| entry.children.iter())
+            .find(|entry| entry.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("no MCP row for {name}"))
+    }
+
+    /// A description well past the 120-character catalog cap.
+    fn long_mcp_description() -> String {
+        "A very long description that is much bigger than the catalog cap. ".repeat(6)
+    }
+
+    fn full_schema_tokens(name: &str, description: &str) -> u64 {
+        holt_core::ai::utils::estimate::estimate_text_tokens(
+            &serde_json::to_string(&core_tool(name, description)).unwrap(),
+        )
+    }
+
+    /// A real loader result loads exactly the tools it names; the rest stay
+    /// deferred. The loaded one counts its full schema, the deferred one only
+    /// its catalog line.
+    #[test]
+    fn a_loader_result_marks_a_tool_loaded() {
+        let model = delaying_model();
+        let long = long_mcp_description();
+        let snapshot = snapshot_with(
+            &model,
+            &[("mcp__srv__echo", &long), ("mcp__srv__fail", "Fail.")],
+            vec![loader_result("call-real", &["mcp__srv__echo"])],
+        );
+        assert_eq!(
+            state_of(&snapshot, "mcp__srv__echo"),
+            Some(holt_proto::ToolLoadingState::Loaded)
+        );
+        assert_eq!(
+            state_of(&snapshot, "mcp__srv__fail"),
+            Some(holt_proto::ToolLoadingState::Deferred)
+        );
+        let echo = mcp_child(&snapshot, "mcp__srv__echo");
+        assert_eq!(
+            echo.estimated_tokens,
+            full_schema_tokens("mcp__srv__echo", &long)
+        );
+        assert_eq!(
+            echo.content,
+            serde_json::to_string_pretty(&core_tool("mcp__srv__echo", &long)).unwrap()
+        );
+        let fail = mcp_child(&snapshot, "mcp__srv__fail");
+        assert_eq!(
+            fail.estimated_tokens,
+            holt_core::ai::utils::estimate::estimate_text_tokens(&crate::mcp::catalog_line(
+                "mcp__srv__fail",
+                "Fail."
+            ))
+        );
+        assert_eq!(
+            fail.content,
+            crate::mcp::catalog_line("mcp__srv__fail", "Fail.")
+        );
+    }
+
+    /// The bootstrap pair names every mounted tool but loads none: it marks
+    /// deferral, not loading.
+    #[test]
+    fn the_bootstrap_marker_alone_loads_nothing() {
+        let model = delaying_model();
+        let snapshot = snapshot_with(
+            &model,
+            &[("mcp__srv__echo", "Echo."), ("mcp__srv__fail", "Fail.")],
+            Vec::new(),
+        );
+        assert_eq!(
+            state_of(&snapshot, "mcp__srv__echo"),
+            Some(holt_proto::ToolLoadingState::Deferred)
+        );
+        assert_eq!(
+            state_of(&snapshot, "mcp__srv__fail"),
+            Some(holt_proto::ToolLoadingState::Deferred)
+        );
+    }
+
+    /// A provider that does not defer schemas sends every tool in full, so
+    /// every MCP row is loaded and counts its full schema.
+    #[test]
+    fn a_model_without_deferral_loads_every_tool() {
+        let model = non_delaying_model();
+        let long = long_mcp_description();
+        let snapshot = snapshot_with(
+            &model,
+            &[("mcp__srv__echo", &long), ("mcp__srv__fail", "Fail.")],
+            Vec::new(),
+        );
+        for (name, description) in [
+            ("mcp__srv__echo", long.as_str()),
+            ("mcp__srv__fail", "Fail."),
+        ] {
+            assert_eq!(
+                state_of(&snapshot, name),
+                Some(holt_proto::ToolLoadingState::Loaded),
+                "{name}"
+            );
+            assert_eq!(
+                mcp_child(&snapshot, name).estimated_tokens,
+                full_schema_tokens(name, description),
+                "{name}"
+            );
+        }
+    }
+
+    /// Anthropic's all-marked fallback puts every tool back in the static
+    /// list; nothing is deferred.
+    #[test]
+    fn every_tool_marked_makes_them_all_loaded() {
+        let model = delaying_model();
+        let snapshot = snapshot_with_builtin(
+            &model,
+            &[("mcp__srv__echo", "Echo."), ("mcp__srv__fail", "Fail.")],
+            Vec::new(),
+            false,
+        );
+        for name in ["mcp__srv__echo", "mcp__srv__fail"] {
+            assert_eq!(
+                state_of(&snapshot, name),
+                Some(holt_proto::ToolLoadingState::Loaded),
+                "{name}"
+            );
+        }
+    }
+
+    /// Built-in tools carry no loading state: the field only describes MCP
+    /// tools.
+    #[test]
+    fn builtins_carry_no_loading_state() {
+        let model = delaying_model();
+        let context = Context {
+            system_prompt: None,
+            messages: Vec::new(),
+            tools: Some(vec![core_tool("read", "Read a file.")]),
+        };
+        let snapshot = context_snapshot(&model, &context, "/tmp");
+        let tools = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.kind == holt_proto::ChatContextEntryKind::ToolDefinitions)
+            .expect("tool definitions group");
+        assert!(!tools.children.is_empty());
+        assert!(
+            tools
+                .children
+                .iter()
+                .all(|child| child.tool_loading_state.is_none())
+        );
+    }
+
+    /// A deferred tool counts and shows exactly its catalog line, not its
+    /// full schema, and the group sums its children.
+    #[test]
+    fn a_deferred_tool_counts_only_its_catalog_line() {
+        let model = delaying_model();
+        let long = long_mcp_description();
+        let snapshot = snapshot_with(&model, &[("mcp__srv__echo", &long)], Vec::new());
+        let line = crate::mcp::catalog_line("mcp__srv__echo", &long);
+        let child = mcp_child(&snapshot, "mcp__srv__echo");
+        assert_eq!(
+            child.estimated_tokens,
+            holt_core::ai::utils::estimate::estimate_text_tokens(&line)
+        );
+        assert_eq!(child.content, line);
+        assert!(
+            child.estimated_tokens < full_schema_tokens("mcp__srv__echo", &long),
+            "the catalog line is smaller than the full schema"
+        );
+        let group = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.kind == holt_proto::ChatContextEntryKind::McpServer)
+            .expect("MCP group");
+        assert_eq!(
+            group.estimated_tokens,
+            group
+                .children
+                .iter()
+                .map(|tool| tool.estimated_tokens)
+                .sum::<u64>()
+        );
+    }
+
+    /// The bootstrap result row keeps the whole catalog text but gives the
+    /// deferred rows' share back, so the catalog is counted once.
+    #[test]
+    fn the_catalog_is_counted_once() {
+        let model = delaying_model();
+        let long = long_mcp_description();
+        let mounted = vec![
+            agent_tool("mcp__srv__echo", &long),
+            agent_tool("mcp__srv__fail", "Fail."),
+        ];
+        let messages = crate::mcp::bootstrap_messages(&mounted, &model);
+        let bootstrap_result = messages[1].clone();
+        let original = holt_core::ai::utils::estimate::estimate_message_tokens(&bootstrap_result);
+        let context = Context {
+            system_prompt: None,
+            messages,
+            tools: Some(vec![
+                core_tool("mcp__srv__echo", &long),
+                core_tool("mcp__srv__fail", "Fail."),
+                core_tool("read", "Read a file."),
+            ]),
+        };
+        let snapshot = context_snapshot(&model, &context, "/tmp");
+        let row = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.id == "message-1")
+            .expect("the bootstrap result row");
+        assert_eq!(
+            row.content,
+            message_content(&bootstrap_result),
+            "the row still shows the full catalog text"
+        );
+        assert!(row.estimated_tokens <= original);
+        let deferred: Vec<_> = snapshot
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == holt_proto::ChatContextEntryKind::McpServer)
+            .flat_map(|entry| entry.children.iter())
+            .filter(|tool| tool.tool_loading_state == Some(holt_proto::ToolLoadingState::Deferred))
+            .collect();
+        assert_eq!(deferred.len(), 2);
+        let deferred_tokens: u64 = deferred.iter().map(|tool| tool.estimated_tokens).sum();
+        assert!(
+            row.estimated_tokens + deferred_tokens <= original + deferred.len() as u64,
+            "each catalog line rounds up at most one token; more means it was counted twice"
+        );
     }
 }

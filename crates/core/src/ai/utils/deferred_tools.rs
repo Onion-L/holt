@@ -6,8 +6,35 @@ use indexmap::IndexMap;
 
 use crate::ai::types::{AssistantContent, Context, Message, Tool};
 
-/// Port of `splitDeferredTools`: splits current tools into prefix and
-/// transcript-loaded definitions.
+/// Whether the model's provider leaves tools marked for deferred loading out
+/// of its static tool list, sending only a reference or a later tool-search
+/// result instead. Each arm mirrors the switch its provider's `build_params`
+/// passes to [`split_deferred_tools`]; a provider that does not defer sends
+/// every schema in full.
+pub fn model_defers_tool_schemas(model: &crate::ai::types::Model) -> bool {
+    use crate::ai::api;
+    use crate::ai::types::{DeferredToolsMode, known_api};
+    match model.api.as_str() {
+        known_api::ANTHROPIC_MESSAGES => api::anthropic_messages::supports_tool_references(model),
+        known_api::OPENAI_RESPONSES => {
+            let compat = api::openai_responses::get_compat(model);
+            compat.supports_additional_tools || compat.supports_tool_search
+        }
+        known_api::OPENAI_CODEX_RESPONSES => model.compat.as_ref().is_some_and(|compat| {
+            compat.supports_additional_tools == Some(true)
+                || compat.supports_tool_search == Some(true)
+        }),
+        known_api::OPENAI_COMPLETIONS => {
+            api::openai_completions::get_compat(model).deferred_tools_mode
+                == Some(DeferredToolsMode::Kimi)
+        }
+        _ => false,
+    }
+}
+
+/// Port of `splitDeferredTools`: splits current tools into static and
+/// deferred definitions. Added names deliver and defer; deferred-only names
+/// only remove definitions from the static list.
 pub fn split_deferred_tools(
     context: &Context,
     enabled: bool,
@@ -39,7 +66,12 @@ pub fn split_deferred_tools(
                 }
             }
             Message::ToolResult(result) => {
-                for name in result.added_tool_names.iter().flatten() {
+                for name in result
+                    .added_tool_names
+                    .iter()
+                    .flatten()
+                    .chain(result.deferred_tool_names.iter().flatten())
+                {
                     let normalized_name = normalize_name(name);
                     if !used_names.contains(&normalized_name) {
                         deferred_names.insert(normalized_name);
@@ -81,6 +113,7 @@ mod tests {
         AssistantContent, AssistantMessage, RoleAssistant, RoleToolResult, RoleUser, TextContent,
         ToolResultMessage, UserContent, UserMessage,
     };
+    use crate::ai::types::{DeferredToolsMode, known_api};
 
     fn tool(name: &str) -> Tool {
         Tool {
@@ -151,5 +184,105 @@ mod tests {
         let split = split_deferred_tools(&marker_context(&["nope"]), true, |name| name.to_string());
         assert_eq!(split.deferred.len(), 0);
         assert_eq!(split.immediate.len(), 3);
+    }
+
+    fn model(api: &str) -> crate::ai::types::Model {
+        crate::ai::types::Model {
+            id: "test-model".to_string(),
+            api: api.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn anthropic(id: &str) -> crate::ai::types::Model {
+        crate::ai::compat::get_model("anthropic", id)
+            .unwrap_or_else(|| panic!("missing model {id}"))
+    }
+
+    /// Anthropic defers through tool references: first-party Opus and Sonnet
+    /// models yes, Haiku no, and an explicit compat flag overrides either.
+    #[test]
+    fn anthropic_follows_tool_reference_support() {
+        assert!(model_defers_tool_schemas(&anthropic("claude-opus-4-6")));
+        assert!(!model_defers_tool_schemas(&anthropic("claude-haiku-4-5")));
+        let mut off = anthropic("claude-opus-4-6");
+        off.compat = Some(crate::ai::types::ModelCompat {
+            supports_tool_references: Some(false),
+            ..Default::default()
+        });
+        assert!(!model_defers_tool_schemas(&off));
+    }
+
+    /// Responses defers when either flag is on — additional tools or client
+    /// tool search — and sends everything statically with neither.
+    #[test]
+    fn responses_follows_either_flag() {
+        let mut model = model(known_api::OPENAI_RESPONSES);
+        assert!(!model_defers_tool_schemas(&model));
+        model.compat = Some(crate::ai::types::ModelCompat {
+            supports_additional_tools: Some(true),
+            ..Default::default()
+        });
+        assert!(model_defers_tool_schemas(&model));
+        model.compat = Some(crate::ai::types::ModelCompat {
+            supports_additional_tools: Some(false),
+            supports_tool_search: Some(true),
+            ..Default::default()
+        });
+        assert!(model_defers_tool_schemas(&model));
+        model.compat = Some(crate::ai::types::ModelCompat {
+            supports_additional_tools: Some(false),
+            supports_tool_search: Some(false),
+            ..Default::default()
+        });
+        assert!(!model_defers_tool_schemas(&model));
+    }
+
+    /// Codex reads the same two flags straight off the model's compat, and
+    /// its absent compat defers nothing.
+    #[test]
+    fn codex_follows_the_same_two_flags() {
+        let mut model = model(known_api::OPENAI_CODEX_RESPONSES);
+        assert!(!model_defers_tool_schemas(&model));
+        model.compat = Some(crate::ai::types::ModelCompat {
+            supports_tool_search: Some(true),
+            ..Default::default()
+        });
+        assert!(model_defers_tool_schemas(&model));
+        model.compat = Some(crate::ai::types::ModelCompat {
+            supports_additional_tools: Some(true),
+            ..Default::default()
+        });
+        assert!(model_defers_tool_schemas(&model));
+        model.compat = Some(crate::ai::types::ModelCompat {
+            supports_additional_tools: Some(false),
+            supports_tool_search: Some(false),
+            ..Default::default()
+        });
+        assert!(!model_defers_tool_schemas(&model));
+    }
+
+    /// Completions defers only in explicit Kimi mode; auto-detection never
+    /// turns it on.
+    #[test]
+    fn completions_defers_only_in_kimi_mode() {
+        let mut model = model(known_api::OPENAI_COMPLETIONS);
+        assert!(!model_defers_tool_schemas(&model));
+        model.compat = Some(crate::ai::types::ModelCompat {
+            deferred_tools_mode: Some(DeferredToolsMode::Kimi),
+            ..Default::default()
+        });
+        assert!(model_defers_tool_schemas(&model));
+    }
+
+    /// Providers that never call `split_deferred_tools` send every schema.
+    #[test]
+    fn other_apis_never_defer() {
+        assert!(!model_defers_tool_schemas(&model(
+            known_api::GOOGLE_GENERATIVE_AI
+        )));
+        assert!(!model_defers_tool_schemas(&model(
+            known_api::AZURE_OPENAI_RESPONSES
+        )));
     }
 }

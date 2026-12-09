@@ -8,6 +8,12 @@
 //! frame's record count is the runtime's own replay state rather than a
 //! fresh read of the ledger file; the Context report mirrors the latest
 //! main request in order and starts empty after a restart.
+//!
+//! The MCP loading state adds two contracts: a deferred MCP tool counts only
+//! its catalog line until a real `mcp_tools` call loads it, after which the
+//! next request counts its full schema (and a preview still remembers the
+//! load); and a provider whose compat flags do not defer schemas reports
+//! every MCP tool as loaded from the first request.
 
 use crate::common;
 
@@ -937,4 +943,236 @@ async fn an_unwatched_turn_retires_a_stale_actual_snapshot() {
     let mut reopened = usage_watch(&engine).await;
     let frame = next_frame(&mut reopened).await;
     assert!(frame["context"].is_null(), "{frame}");
+}
+
+// ---------------------------------------------------------------------------
+// MCP tool loading states in a real Turn
+// ---------------------------------------------------------------------------
+
+/// The frame's first MCP server group.
+fn mcp_group(frame: &Value) -> Option<&Value> {
+    frame["context"]["entries"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["kind"] == json!("mcpServer"))
+}
+
+/// The first MCP server group inside a bare `ChatContextSnapshot` reply (the
+/// preview RPC returns the snapshot itself, not a watch frame).
+fn snapshot_mcp_group(snapshot: &Value) -> Option<&Value> {
+    snapshot["entries"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["kind"] == json!("mcpServer"))
+}
+
+/// One tool row inside an MCP server group.
+fn mcp_tool<'a>(group: &'a Value, name: &str) -> Option<&'a Value> {
+    group["children"]
+        .as_array()?
+        .iter()
+        .find(|tool| tool["name"] == json!(name))
+}
+
+fn tool_tokens(tool: &Value) -> u64 {
+    tool["estimatedTokens"].as_u64().expect("a tool's estimate")
+}
+
+fn tool_state(tool: &Value) -> Option<&str> {
+    tool["toolLoadingState"].as_str()
+}
+
+/// Write the verbose-description MCP fixture the loader tests share.
+fn write_verbose_mcp_fixture(fixture: &Fixture) {
+    std::fs::write(
+        fixture.data_dir.path().join("mcp.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "mcpServers": {
+                "srv": {
+                    "command": env!("CARGO_BIN_EXE_mcp_stdio_fixture"),
+                    "env": { "FIXTURE_VERBOSE_DESCRIPTION": "1" },
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+/// The PRD's four scenarios end to end: a new chat's tools are deferred and
+/// count their catalog lines; a real `mcp_tools` call loads one; the next
+/// request counts its full schema; and the turn's preview still remembers the
+/// load.
+#[tokio::test]
+async fn a_deferred_mcp_tool_counts_at_catalog_size_until_a_loader_call_loads_it() {
+    let fixture = Fixture::new();
+    write_verbose_mcp_fixture(&fixture);
+    let (provider, release_loader_reply) = ScriptedProvider::new(vec![
+        ScriptedReply::tool_call("call-1", "mcp_tools", json!({"names": ["mcp__srv__echo"]})),
+        ScriptedReply::text("done"),
+    ])
+    .with_paused_reply(0);
+    let engine = fixture.engine(&provider);
+    setup_chat(&engine, "chat-1").await;
+    let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
+    let mut usage = usage_watch(&engine).await;
+
+    // Request one: every MCP tool is deferred and small.
+    run_prompt(&engine, "chat-1", &fixture.cwd(), "load it").await;
+    let first = frame_until(&mut usage, |frame| {
+        frame["context"]["preview"] == json!(false)
+            && mcp_group(frame).is_some_and(|group| {
+                mcp_tool(group, "mcp__srv__echo")
+                    .is_some_and(|tool| tool_state(tool) == Some("deferred"))
+            })
+    })
+    .await;
+    let group = mcp_group(&first).unwrap();
+    let echo_before = tool_tokens(mcp_tool(group, "mcp__srv__echo").unwrap());
+    let fail_before = tool_tokens(mcp_tool(group, "mcp__srv__fail").unwrap());
+    assert_eq!(
+        tool_state(mcp_tool(group, "mcp__srv__echo").unwrap()),
+        Some("deferred"),
+        "{first}"
+    );
+    assert_eq!(
+        tool_state(mcp_tool(group, "mcp__srv__fail").unwrap()),
+        Some("deferred"),
+        "{first}"
+    );
+    assert!(echo_before < 100, "a catalog line is small: {first}");
+    assert!(fail_before < 100, "a catalog line is small: {first}");
+    assert_eq!(
+        group["estimatedTokens"].as_u64().unwrap(),
+        echo_before + fail_before,
+        "the group sums its children: {first}"
+    );
+
+    // The next request in the same Turn, after the loader call: echo is
+    // loaded, fail stays deferred.
+    release_loader_reply.notify_one();
+    let second = frame_until(&mut usage, |frame| {
+        frame["context"]["preview"] == json!(false)
+            && mcp_group(frame).is_some_and(|group| {
+                mcp_tool(group, "mcp__srv__echo")
+                    .is_some_and(|tool| tool_state(tool) == Some("loaded"))
+            })
+    })
+    .await;
+    let group = mcp_group(&second).unwrap();
+    let echo_after = tool_tokens(mcp_tool(group, "mcp__srv__echo").unwrap());
+    let fail_after = tool_tokens(mcp_tool(group, "mcp__srv__fail").unwrap());
+    assert!(
+        echo_after > 400,
+        "the full schema is large: {echo_after}\n{second}"
+    );
+    assert!(
+        echo_after >= echo_before * 5,
+        "2 KB of description against 120 characters: {echo_before} -> {echo_after}"
+    );
+    assert_eq!(
+        tool_state(mcp_tool(group, "mcp__srv__fail").unwrap()),
+        Some("deferred"),
+        "{second}"
+    );
+    assert_eq!(fail_after, fail_before, "the unloaded tool is unchanged");
+    // The real loader call's result row is in the conversation.
+    assert!(
+        second["context"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |entry| entry["kind"] == json!("toolResult") && entry["name"] == json!("mcp_tools")
+            ),
+        "the loader result is a conversation row: {second}"
+    );
+
+    wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+
+    // The preview after the Turn still knows which tool was loaded — the
+    // record is the persisted loader result, not process state.
+    let RpcReply::Value(preview) = engine
+        .handle(methods::PREVIEW_CHAT_CONTEXT, json!({"chatId": "chat-1"}))
+        .await
+        .unwrap()
+    else {
+        panic!("PreviewChatContext did not return a value");
+    };
+    let group = snapshot_mcp_group(&preview).expect("the preview carries MCP groups");
+    assert_eq!(
+        tool_state(mcp_tool(group, "mcp__srv__echo").unwrap()),
+        Some("loaded"),
+        "{preview}"
+    );
+    assert_eq!(
+        tool_state(mcp_tool(group, "mcp__srv__fail").unwrap()),
+        Some("deferred"),
+        "{preview}"
+    );
+}
+
+/// A provider that does not defer schemas sends every MCP tool in full, so
+/// the report must count them as loaded rather than under-reporting.
+#[tokio::test]
+async fn a_provider_without_deferral_reports_every_mcp_tool_loaded() {
+    let fixture = Fixture::new();
+    write_verbose_mcp_fixture(&fixture);
+    let provider = ScriptedProvider::new(vec![ScriptedReply::text("done")]);
+    let engine = fixture.engine(&provider);
+    setup_chat(&engine, "chat-1").await;
+    engine
+        .handle(
+            methods::SAVE_MODEL_RECORD,
+            json!({
+                "providerId": "openai",
+                "record": {
+                    "id": "gpt-static",
+                    "name": "GPT Static",
+                    "api": "openai-responses",
+                    "provider": "openai",
+                    "baseUrl": "https://api.openai.com/v1",
+                    "reasoning": true,
+                    "input": ["text", "image"],
+                    "cost": { "input": 2.5, "output": 15, "cacheRead": 0.25, "cacheWrite": 0 },
+                    "compat": {
+                        "supportsStrictMode": true,
+                        "supportsOpenAIGrammarTools": true,
+                        "supportsAdditionalTools": false,
+                        "supportsToolSearch": false
+                    },
+                    "contextWindow": 272_000,
+                    "maxTokens": 128_000
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let mut usage = usage_watch(&engine).await;
+    queue_run_on(
+        &engine,
+        &fixture.cwd(),
+        "m-static",
+        "openai/gpt-static",
+        "hello",
+    )
+    .await;
+
+    let frame = frame_until(&mut usage, |frame| {
+        frame["context"]["preview"] == json!(false)
+            && mcp_group(frame).is_some_and(|group| {
+                mcp_tool(group, "mcp__srv__echo")
+                    .is_some_and(|tool| tool_state(tool) == Some("loaded"))
+            })
+    })
+    .await;
+    let group = mcp_group(&frame).unwrap();
+    for name in ["mcp__srv__echo", "mcp__srv__fail"] {
+        let tool = mcp_tool(group, name).unwrap();
+        assert_eq!(tool_state(tool), Some("loaded"), "{name}: {frame}");
+    }
+    assert!(
+        tool_tokens(mcp_tool(group, "mcp__srv__echo").unwrap()) > 400,
+        "the full schema is large: {frame}"
+    );
 }
