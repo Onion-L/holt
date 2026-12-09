@@ -27,6 +27,7 @@ use tokio::sync::watch;
 mod agent;
 pub mod agent_sessions;
 pub mod agents;
+pub mod antigravity;
 mod background;
 mod checkpoints;
 pub mod clock;
