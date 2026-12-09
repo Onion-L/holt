@@ -32,6 +32,83 @@ settings_providers_usage:
         en-US: "%{count} archived sessions will be permanently deleted. This can’t be undone."
     cancel:
       en-US: Cancel
+  agents:
+    page_title:
+      en-US: Agents
+    page_subtitle:
+      en-US: External agents keep their own prompt and tools; Holt keeps the workspace, approvals, and recovery.
+    loading:
+      en-US: Loading agents…
+    experimental_title:
+      en-US: Antigravity (experimental)
+    experimental_hint:
+      en-US: Drive chats with the Antigravity agent on your own accounts. Off by default; existing chats are unaffected.
+    runtime_title:
+      en-US: Antigravity runtime
+    install_runtime:
+      en-US: Install runtime
+    update_runtime:
+      en-US: Update runtime
+    instances_label:
+      en-US: Instances
+    experimental_badge:
+      en-US: Experimental
+    disabled_badge:
+      en-US: Disabled
+    auth_label:
+      en-US: Auth
+    models_label:
+      en-US: Models
+    models_stale:
+      en-US: catalog stale
+    authenticate:
+      en-US: Authenticate
+    refresh_models:
+      en-US: Refresh models
+    sign_out:
+      en-US: Sign out
+    remove:
+      en-US: Remove
+    remove_confirm:
+      en-US: Confirm remove
+    cancel:
+      en-US: Cancel
+    auth_oauth_personal:
+      en-US: Google account
+    auth_oauth_business:
+      en-US: Gemini Enterprise
+    auth_api_key:
+      en-US: Gemini API key
+    auth_agent_platform:
+      en-US: Agent Platform (Vertex AI)
+    project_label:
+      en-US: GCP project
+    location_label:
+      en-US: Location
+    api_key_label:
+      en-US: API key
+    sign_in:
+      en-US: Sign in
+    callback_label:
+      en-US: Paste the callback URL if the browser did not finish
+    submit_callback:
+      en-US: Submit callback URL
+    add_label:
+      en-US: Add instance
+    name_label:
+      en-US: Instance name
+    add_instance:
+      en-US: Add instance
+    name_placeholder:
+      en-US: Work account
+    project_placeholder:
+      en-US: my-gcp-project
+    location_placeholder:
+      en-US: us-central1
+    api_key_placeholder:
+      en-US: AIza…
+    callback_placeholder:
+      en-US: http://localhost:…/auth/callback?code=…&state=…
   mcp:
     page_title:
       en-US: MCP Servers

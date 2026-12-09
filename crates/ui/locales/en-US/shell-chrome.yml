@@ -109,6 +109,8 @@ shell_chrome:
       en-US: General
     providers:
       en-US: Providers
+    agents:
+      en-US: Agents
     appearance:
       en-US: Appearance
     shortcuts:

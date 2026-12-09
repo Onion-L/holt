@@ -32,6 +32,83 @@ settings_providers_usage:
         zh-CN: "将永久删除 %{count} 个已归档会话。此操作无法撤销。"
     cancel:
       zh-CN: 取消
+  agents:
+    page_title:
+      zh-CN: 智能体
+    page_subtitle:
+      zh-CN: 外部智能体保留自己的提示词与工具；Holt 保留工作区、审批与恢复能力。
+    loading:
+      zh-CN: 正在加载智能体…
+    experimental_title:
+      zh-CN: Antigravity（实验性）
+    experimental_hint:
+      zh-CN: 用你自己的账号在对话中使用 Antigravity 智能体。默认关闭，不影响已有对话。
+    runtime_title:
+      zh-CN: Antigravity 运行时
+    install_runtime:
+      zh-CN: 安装运行时
+    update_runtime:
+      zh-CN: 更新运行时
+    instances_label:
+      zh-CN: 实例
+    experimental_badge:
+      zh-CN: 实验性
+    disabled_badge:
+      zh-CN: 已禁用
+    auth_label:
+      zh-CN: 登录方式
+    models_label:
+      zh-CN: 模型
+    models_stale:
+      zh-CN: 目录可能过期
+    authenticate:
+      zh-CN: 登录
+    refresh_models:
+      zh-CN: 刷新模型
+    sign_out:
+      zh-CN: 退出登录
+    remove:
+      zh-CN: 移除
+    remove_confirm:
+      zh-CN: 确认移除
+    cancel:
+      zh-CN: 取消
+    auth_oauth_personal:
+      zh-CN: Google 账号
+    auth_oauth_business:
+      zh-CN: Gemini Enterprise
+    auth_api_key:
+      zh-CN: Gemini API 密钥
+    auth_agent_platform:
+      zh-CN: Agent Platform（Vertex AI）
+    project_label:
+      zh-CN: GCP 项目
+    location_label:
+      zh-CN: 位置
+    api_key_label:
+      zh-CN: API 密钥
+    sign_in:
+      zh-CN: 登录
+    callback_label:
+      zh-CN: 浏览器未完成时，粘贴回调 URL
+    submit_callback:
+      zh-CN: 提交回调 URL
+    add_label:
+      zh-CN: 添加实例
+    name_label:
+      zh-CN: 实例名称
+    add_instance:
+      zh-CN: 添加实例
+    name_placeholder:
+      zh-CN: 工作账号
+    project_placeholder:
+      zh-CN: my-gcp-project
+    location_placeholder:
+      zh-CN: us-central1
+    api_key_placeholder:
+      zh-CN: AIza…
+    callback_placeholder:
+      zh-CN: http://localhost:…/auth/callback?code=…&state=…
   mcp:
     page_title:
       zh-CN: MCP 服务器

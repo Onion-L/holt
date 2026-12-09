@@ -437,6 +437,7 @@ fn session_row_card_layer(card: SessionRowCard, theme: &Theme) -> AnyElement {
 fn settings_nav_label(section: SettingsSection) -> std::borrow::Cow<'static, str> {
     match section {
         SettingsSection::Providers => t!("sidebar_spaces.settings_nav.providers"),
+        SettingsSection::Agents => t!("sidebar_spaces.settings_nav.agents"),
         SettingsSection::Appearance => t!("sidebar_spaces.settings_nav.appearance"),
         SettingsSection::Shortcuts => t!("sidebar_spaces.settings_nav.shortcuts"),
         SettingsSection::Skills => t!("sidebar_spaces.settings_nav.skills"),
@@ -586,6 +587,7 @@ impl Shell {
     ) -> AnyElement {
         let section_icon = |item: SettingsSection| match item {
             SettingsSection::Providers => icons::KEY_MINIMALISTIC,
+            SettingsSection::Agents => icons::BOT,
             SettingsSection::Appearance => icons::TUNING,
             SettingsSection::Shortcuts => icons::KEYBOARD,
             SettingsSection::Skills => icons::WIDGET,

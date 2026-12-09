@@ -15,6 +15,7 @@ use std::time::Duration;
 use gpui::{App, Global, Modifiers, Task};
 use serde::{Deserialize, Serialize};
 
+pub mod agents;
 pub mod appearance;
 pub mod archived;
 pub mod composer;

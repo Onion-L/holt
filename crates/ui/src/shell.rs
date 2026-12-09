@@ -240,6 +240,7 @@ pub fn apply_keymap(cx: &mut App, keymap: &KeymapConfig) {
 pub enum SettingsSection {
     General,
     Providers,
+    Agents,
     Appearance,
     Shortcuts,
     Skills,
@@ -248,9 +249,10 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 7] = [
+    pub const ALL: [SettingsSection; 8] = [
         SettingsSection::General,
         SettingsSection::Providers,
+        SettingsSection::Agents,
         SettingsSection::Appearance,
         SettingsSection::Shortcuts,
         SettingsSection::Skills,
@@ -266,6 +268,7 @@ impl SettingsSection {
         match self {
             SettingsSection::General => "general",
             SettingsSection::Providers => "providers",
+            SettingsSection::Agents => "agents",
             SettingsSection::Appearance => "appearance",
             SettingsSection::Shortcuts => "shortcuts",
             SettingsSection::Skills => "skills",
@@ -280,6 +283,7 @@ impl SettingsSection {
     pub fn label(self) -> Cow<'static, str> {
         match self {
             SettingsSection::Providers => t!("shell_chrome.settings_section.providers"),
+            SettingsSection::Agents => t!("shell_chrome.settings_section.agents"),
             SettingsSection::Appearance => t!("shell_chrome.settings_section.appearance"),
             SettingsSection::Shortcuts => t!("shell_chrome.settings_section.shortcuts"),
             SettingsSection::Skills => t!("shell_chrome.settings_section.skills"),
@@ -514,6 +518,8 @@ pub struct Shell {
     appearance_page: Option<Entity<AppearancePage>>,
     shortcuts_page: Option<Entity<ShortcutsPage>>,
     providers_page: Option<Entity<ProvidersPage>>,
+    agents_page: Option<Entity<crate::settings::agents::AgentsPage>>,
+    agents_sub: Option<gpui::Subscription>,
     providers_sub: Option<Subscription>,
     skills_page: Option<Entity<crate::settings::skills::SkillsPage>>,
     mcp_page: Option<Entity<crate::settings::mcp::McpPage>>,
@@ -929,6 +935,8 @@ impl Shell {
             appearance_page: None,
             shortcuts_page: None,
             providers_page: None,
+            agents_page: None,
+            agents_sub: None,
             providers_sub: None,
             skills_page: None,
             general_page: None,
@@ -1429,6 +1437,37 @@ impl Shell {
     fn settings_outlet(&mut self, section: SettingsSection, cx: &mut Context<Self>) -> AnyElement {
         match section {
             SettingsSection::Providers => self.providers_page(cx).into_any_element(),
+            SettingsSection::Agents => {
+                if self.agents_page.is_none() {
+                    let state = self.state.clone();
+                    let page = cx.new(|cx| crate::settings::agents::AgentsPage::new(state, cx));
+                    self.agents_sub = Some(cx.subscribe(
+                        &page,
+                        |this: &mut Shell,
+                         _,
+                         event: &crate::settings::agents::AgentsPageEvent,
+                         cx| {
+                            match event {
+                                crate::settings::agents::AgentsPageEvent::Error(message) => {
+                                    this.show_provider_error(message.clone().into(), cx);
+                                }
+                                crate::settings::agents::AgentsPageEvent::Saved(message) => {
+                                    this.push_holt_notice(
+                                        crate::shell::HoltNoticeKind::Success,
+                                        message.clone().into(),
+                                        cx,
+                                    );
+                                }
+                            }
+                        },
+                    ));
+                    self.agents_page = Some(page);
+                }
+                match &self.agents_page {
+                    Some(page) => page.clone().into_any_element(),
+                    None => Empty.into_any_element(),
+                }
+            }
             SettingsSection::Appearance => {
                 if self.appearance_page.is_none() {
                     self.appearance_page = Some(cx.new(AppearancePage::new));

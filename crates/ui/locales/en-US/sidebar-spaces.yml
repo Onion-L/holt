@@ -132,6 +132,8 @@ sidebar_spaces:
   settings_nav:
     providers:
       en-US: Providers
+    agents:
+      en-US: Agents
     appearance:
       en-US: Appearance
     shortcuts:
