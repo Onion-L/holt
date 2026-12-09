@@ -437,9 +437,18 @@ impl EngineService {
 
     /// Why a run on `config` could not start: its model is gone from the
     /// catalog or its provider has no key. Same wording as the queue's.
+    ///
+    /// An external (Antigravity) target validates against its instance
+    /// store, model cache, and runtime instead (REQ-27): a missing or
+    /// disabled instance and an unprobeable runtime read
+    /// `agent_unavailable`, a vanished model reads `model_unavailable`
+    /// — and no substitute target is ever created.
     async fn model_unavailable(&self, config: &ChatConfig) -> Option<String> {
+        if let holt_proto::AgentRef::Antigravity { instance_id } = &config.agent {
+            return self.antigravity_unavailable(instance_id, config).await;
+        }
         let Some(provider_id) = config.provider.as_ref() else {
-            return Some("routine runs an external Agent; no Holt provider to check".to_string());
+            return Some("agent_unavailable: Holt Agent target carries no provider".to_string());
         };
         let provider = provider_id.as_str();
         if let Err(error) = self.providers.resolve_model(provider, &config.model) {
@@ -453,6 +462,41 @@ impl EngineService {
             .is_none()
         {
             return Some(format!("provider {provider} is not configured"));
+        }
+        None
+    }
+
+    /// The external leg of `model_unavailable`: instance enabled →
+    /// model still in the cached catalog → runtime selectable. Each
+    /// failure names its repair instead of falling back (REQ-07/27).
+    async fn antigravity_unavailable(
+        &self,
+        instance_id: &str,
+        config: &ChatConfig,
+    ) -> Option<String> {
+        let record = {
+            let store = self
+                .agent_instances
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            match store.validate_for_execution(instance_id) {
+                Ok(record) => record.clone(),
+                Err(reason) => return Some(format!("agent_unavailable: {reason}")),
+            }
+        };
+        if let Err(reason) = crate::antigravity::catalog::validate_model(&record, &config.model) {
+            return Some(format!("model_unavailable: {reason}"));
+        }
+        let stored_key =
+            crate::agents::reveal_api_key(&self.providers.credentials, instance_id).await;
+        let env = crate::antigravity::profile::child_env(
+            &self.data_dir,
+            &record,
+            stored_key.as_deref(),
+            &std::env::vars().collect(),
+        );
+        if let Err(error) = self.antigravity_runtime.select(&record, env).await {
+            return Some(format!("agent_unavailable: {error}"));
         }
         None
     }

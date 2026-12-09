@@ -1159,3 +1159,150 @@ async fn a_one_time_routine_fires_once_then_has_no_next_fire() {
     assert!(fired["nextFireAt"].is_null());
     assert_eq!(fired["runs"][0]["missedFires"], 0);
 }
+
+/// Seeds `agent-instances.json` (one Antigravity instance, experimental
+/// on) before engine assembly, the way Settings would have left it.
+fn seed_instances(
+    fixture: &Fixture,
+    enabled: bool,
+    model_cached: bool,
+    binary_override: Option<&str>,
+) {
+    let models = if model_cached {
+        json!([{
+            "id": "gemini-x",
+            "name": "Gemini X",
+            "thinkingLevels": ["high"],
+            "supportsImages": false,
+        }])
+    } else {
+        json!([])
+    };
+    let mut record = json!({
+        "id": "work",
+        "kind": "antigravity",
+        "name": "Work",
+        "enabled": enabled,
+        "auth": { "method": "oauth-personal" },
+        "modelCache": { "models": models, "stale": false },
+        "createdAt": 1,
+        "updatedAt": 1,
+    });
+    if let Some(path) = binary_override {
+        record["binaryPathOverride"] = json!(path);
+    }
+    let file = json!({
+        "experimentalEnabled": true,
+        "instances": { "work": record },
+    });
+    std::fs::write(
+        fixture.data_dir.path().join("agent-instances.json"),
+        serde_json::to_string(&file).unwrap(),
+    )
+    .unwrap();
+}
+
+fn external_create_params() -> Value {
+    let mut params = create_params(json!({}));
+    params["config"] = json!({
+        "agent": { "kind": "antigravity", "instanceId": "work" },
+        "model": "gemini-x",
+        "reasoning": "high",
+        "permissionMode": "confirm-changes",
+    });
+    params
+}
+
+async fn run_now_result(engine: &LocalEngine, routine_id: &str) -> Result<String, RpcError> {
+    match engine
+        .handle(methods::RUN_ROUTINE_NOW, json!({ "routineId": routine_id }))
+        .await
+    {
+        Ok(RpcReply::Value(value)) => Ok(value["chatId"].as_str().unwrap().to_string()),
+        Err(error) => Err(error),
+        Ok(_) => panic!("RunRoutineNow did not reply a value"),
+    }
+}
+
+#[tokio::test]
+async fn an_antigravity_routine_without_a_catalog_fails_as_model_unavailable() {
+    let fixture = Fixture::new();
+    seed_instances(&fixture, true, false, None);
+    let provider = ScriptedProvider::new(vec![]);
+    let engine = setup(&fixture, &provider).await;
+
+    let RpcReply::Value(routine) = engine
+        .handle(methods::CREATE_ROUTINE, external_create_params())
+        .await
+        .unwrap()
+    else {
+        panic!("CreateRoutine did not reply a value");
+    };
+    // The target round-trips as external — never reinterpreted as Holt.
+    assert_eq!(routine["config"]["agent"]["kind"], "antigravity");
+    assert!(routine["config"].get("provider").is_none());
+
+    let error = run_now_result(&engine, routine["id"].as_str().unwrap())
+        .await
+        .unwrap_err();
+    let RpcError::Failed(message) = error else {
+        panic!("expected a failed fire, got {error:?}");
+    };
+    assert!(message.contains("model_unavailable"), "{message}");
+
+    let routines = list(&engine).await;
+    let run = &routines[0]["runs"][0];
+    assert_eq!(run["outcome"], "failed");
+    assert!(
+        run["note"].as_str().unwrap().contains("model_unavailable"),
+        "run note records the refusal: {run}"
+    );
+    assert!(run["chatId"].is_null(), "no substitute chat is created");
+}
+
+#[tokio::test]
+async fn a_disabled_antigravity_instance_fails_as_agent_unavailable() {
+    let fixture = Fixture::new();
+    seed_instances(&fixture, false, true, None);
+    let provider = ScriptedProvider::new(vec![]);
+    let engine = setup(&fixture, &provider).await;
+
+    let RpcReply::Value(routine) = engine
+        .handle(methods::CREATE_ROUTINE, external_create_params())
+        .await
+        .unwrap()
+    else {
+        panic!("CreateRoutine did not reply a value");
+    };
+    let error = run_now_result(&engine, routine["id"].as_str().unwrap())
+        .await
+        .unwrap_err();
+    let RpcError::Failed(message) = error else {
+        panic!("expected a failed fire, got {error:?}");
+    };
+    assert!(message.contains("agent_unavailable"), "{message}");
+    assert!(message.contains("disabled"), "{message}");
+}
+
+#[tokio::test]
+async fn an_unprobeable_runtime_fails_as_agent_unavailable() {
+    let fixture = Fixture::new();
+    seed_instances(&fixture, true, true, Some("/nonexistent/holt-test/agy"));
+    let provider = ScriptedProvider::new(vec![]);
+    let engine = setup(&fixture, &provider).await;
+
+    let RpcReply::Value(routine) = engine
+        .handle(methods::CREATE_ROUTINE, external_create_params())
+        .await
+        .unwrap()
+    else {
+        panic!("CreateRoutine did not reply a value");
+    };
+    let error = run_now_result(&engine, routine["id"].as_str().unwrap())
+        .await
+        .unwrap_err();
+    let RpcError::Failed(message) = error else {
+        panic!("expected a failed fire, got {error:?}");
+    };
+    assert!(message.contains("agent_unavailable"), "{message}");
+}

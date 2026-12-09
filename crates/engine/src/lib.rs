@@ -235,6 +235,11 @@ struct EngineService {
     /// The Turn terminal event dispatcher (ADR-turn-completion-is-an-engine-owned-event): fire-and-forget
     /// fan-out of durably settled main-chat Turn outcomes.
     turn_events: turn_events::TurnEvents,
+    /// Antigravity instance records (agent-instances.json) and the
+    /// runtime selector/prober beside them. Loaded leniently: a
+    /// malformed file disables only external Agents, never the engine.
+    agent_instances: Arc<RwLock<agents::AgentInstanceStore>>,
+    antigravity_runtime: Arc<antigravity::runtime::RuntimeManager>,
     updater: Arc<update::Updater>,
 }
 
@@ -397,6 +402,12 @@ impl LocalEngine {
                 terminals: Arc::new(terminals::Terminals::default()),
                 background,
                 turn_events: turn_events::TurnEvents::new(),
+                agent_instances: Arc::new(RwLock::new(agents::AgentInstanceStore::load_lenient(
+                    &config.data_dir,
+                ))),
+                antigravity_runtime: Arc::new(antigravity::runtime::RuntimeManager::new(
+                    &config.data_dir,
+                )),
                 updater: update::Updater::new(),
             },
             _instance_lock: lock,
