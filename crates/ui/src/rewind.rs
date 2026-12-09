@@ -216,6 +216,9 @@ pub(crate) fn rewind_question(plan: &RewindReply) -> (Cow<'static, str>, String,
                     RewindConflictReason::Unsafe => {
                         t!("conversation_transcript.rewind.conflict_unsafe")
                     }
+                    RewindConflictReason::Unrecorded => {
+                        t!("conversation_transcript.rewind.conflict_unrecorded")
+                    }
                 };
                 t!(
                     "conversation_transcript.rewind.conflict_line",

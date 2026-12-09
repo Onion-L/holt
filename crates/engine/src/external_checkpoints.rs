@@ -54,6 +54,7 @@ pub(crate) struct ExternalTurnCheckpoint {
     pub files: Vec<CheckpointFile>,
 }
 
+#[allow(dead_code)]
 impl ExternalTurnCheckpoint {
     fn new(message_id: &str, coverage: Coverage) -> Self {
         Self {
@@ -66,12 +67,12 @@ impl ExternalTurnCheckpoint {
         }
     }
 
-    pub fn is_restorable(&self) -> bool {
+    pub(crate) fn is_restorable(&self) -> bool {
         self.coverage == Coverage::Complete
     }
 
     /// The recorded refusal reason for an incomplete/open checkpoint.
-    pub fn refusal_reason(&self) -> String {
+    pub(crate) fn refusal_reason(&self) -> String {
         match self.coverage {
             Coverage::Complete => "checkpoint is complete".into(),
             Coverage::Open => "external Turn was still open (interrupted before it settled)".into(),
@@ -89,20 +90,21 @@ pub(crate) struct ExternalCheckpointStore {
     dir: PathBuf,
 }
 
+#[allow(dead_code)] // exercised by tests now; the executor wiring (task 19) is the production caller
 impl ExternalCheckpointStore {
-    pub fn new(data_dir: &Path, chat_id: &str) -> Option<Self> {
+    pub(crate) fn new(data_dir: &Path, chat_id: &str) -> Option<Self> {
         crate::checkpoints::chat_dir(data_dir, chat_id).map(|chat_dir| Self {
             dir: chat_dir.join("external-turns"),
         })
     }
 
-    pub fn dir(&self) -> &Path {
+    pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
 
     /// The chat object store the window blobs live in (shared with
     /// StepLog, so rewind reads one store).
-    pub fn objects_dir(&self) -> PathBuf {
+    pub(crate) fn objects_dir(&self) -> PathBuf {
         self.dir
             .parent()
             .expect("external-turns sits in the chat dir")
@@ -114,7 +116,7 @@ impl ExternalCheckpointStore {
             .then(|| self.dir.join(format!("{message_id}.json")))
     }
 
-    pub fn save(&self, record: &ExternalTurnCheckpoint) -> Result<(), String> {
+    pub(crate) fn save(&self, record: &ExternalTurnCheckpoint) -> Result<(), String> {
         let path = self
             .path_for(&record.message_id)
             .ok_or_else(|| format!("message id {} cannot name a checkpoint", record.message_id))?;
@@ -133,7 +135,7 @@ impl ExternalCheckpointStore {
         write.map_err(|e| format!("write external checkpoint: {e}"))
     }
 
-    pub fn load(&self, message_id: &str) -> Option<ExternalTurnCheckpoint> {
+    pub(crate) fn load(&self, message_id: &str) -> Option<ExternalTurnCheckpoint> {
         let path = self.path_for(message_id)?;
         let bytes = std::fs::read(path).ok()?;
         serde_json::from_slice(&bytes).ok()
@@ -142,7 +144,7 @@ impl ExternalCheckpointStore {
     /// Every stored checkpoint, message-id order. Corrupt files are
     /// skipped (their absence reads as missing coverage downstream —
     /// the safe direction).
-    pub fn list(&self) -> Vec<ExternalTurnCheckpoint> {
+    pub(crate) fn list(&self) -> Vec<ExternalTurnCheckpoint> {
         let mut out = Vec::new();
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return out;
@@ -163,7 +165,7 @@ impl ExternalCheckpointStore {
         out
     }
 
-    pub fn delete(&self, message_id: &str) {
+    pub(crate) fn delete(&self, message_id: &str) {
         if let Some(path) = self.path_for(message_id) {
             let _ = std::fs::remove_file(path);
         }
@@ -179,12 +181,13 @@ pub(crate) struct ExternalTurnWindow {
     message_id: String,
 }
 
+#[allow(dead_code)] // driven by the external executor wiring (task 19)
 impl ExternalTurnWindow {
     /// Opens the window before the first external side effect: captures
     /// HEAD and stores the before-side of every uncommitted path. A
     /// non-Git folder (or store failure) yields a window with no start —
     /// the Turn still runs, but it can never seal Complete.
-    pub async fn open(
+    pub(crate) async fn open(
         git: Git,
         data_dir: &Path,
         chat_id: &str,
@@ -222,7 +225,11 @@ impl ExternalTurnWindow {
     /// executor's proof that nothing is still running; `reason`
     /// overrides the incomplete explanation when the caller knows more
     /// (permission bypass, still-active background work, …).
-    pub async fn seal(self, quiescent: bool, reason: Option<String>) -> ExternalTurnCheckpoint {
+    pub(crate) async fn seal(
+        self,
+        quiescent: bool,
+        reason: Option<String>,
+    ) -> ExternalTurnCheckpoint {
         let mut record = ExternalTurnCheckpoint::new(&self.message_id, Coverage::Incomplete);
         record.head = self.head();
         record.quiescent = quiescent;

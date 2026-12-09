@@ -157,6 +157,82 @@ fn side_bytes(store: &Path, side: &CheckpointSide) -> Result<Option<Vec<u8>>, ()
     }
 }
 
+/// The synthetic step a Complete external checkpoint contributes to the
+/// unified undo list: its files net against Holt steps in Turn order,
+/// so a path an external Turn then a Holt Turn touched goes back to the
+/// first before-side and expects the last after-side, exactly like
+/// Holt-only files. The `external:` id never matches a StepLog entry —
+/// `finish` dropping it from the log is a no-op by design.
+pub(crate) fn external_step(
+    checkpoint: &crate::external_checkpoints::ExternalTurnCheckpoint,
+) -> Step {
+    Step {
+        message_id: checkpoint.message_id.clone(),
+        tool_call_id: format!("external:{}", checkpoint.message_id),
+        tool_name: "antigravity".into(),
+        timestamp: 0,
+        interrupted: false,
+        files: checkpoint.files.clone(),
+    }
+}
+
+/// Whole-rewind validation over the cut Turns' external checkpoints
+/// (tech-design §3.10): any Open/Incomplete checkpoint refuses the
+/// entire rewind — no partial file restore, no conversation cut. A
+/// *missing* record for a Turn that sits between checkpointed Turns is
+/// the same refusal: coverage gaps are never read as "no changes".
+/// `cut` is (message_id, record-if-any) in transcript order.
+pub(crate) fn validate_cut_external(
+    cut: &[(
+        String,
+        Option<crate::external_checkpoints::ExternalTurnCheckpoint>,
+    )],
+) -> Result<(), String> {
+    use crate::external_checkpoints::Coverage;
+    let mut first_checkpointed: Option<usize> = None;
+    let mut last_checkpointed: Option<usize> = None;
+    for (index, (message_id, record)) in cut.iter().enumerate() {
+        let Some(record) = record else { continue };
+        first_checkpointed.get_or_insert(index);
+        last_checkpointed = Some(index);
+        if record.coverage != Coverage::Complete {
+            return Err(format!(
+                "cannot rewind past external Turn {message_id}: {}",
+                record.refusal_reason()
+            ));
+        }
+    }
+    if let (Some(first), Some(last)) = (first_checkpointed, last_checkpointed) {
+        for (index, (message_id, record)) in cut.iter().enumerate() {
+            if index > first && index < last && record.is_none() {
+                return Err(format!(
+                    "cannot rewind past external Turn {message_id}: its checkpoint record is missing, so its file changes cannot be proven"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Conflicts for worktree paths no recorded step or external
+/// checkpoint explains: a write landed that Holt never measured, so
+/// the rewind cannot prove those files' expected state. `explained`
+/// is every path any record in the chat names.
+pub(crate) fn unrecorded_conflicts(
+    changed_paths: &HashSet<String>,
+    explained_paths: &HashSet<String>,
+) -> Vec<RewindConflict> {
+    let mut conflicts: Vec<RewindConflict> = changed_paths
+        .difference(explained_paths)
+        .map(|path| RewindConflict {
+            path: path.clone(),
+            reason: RewindConflictReason::Unrecorded,
+        })
+        .collect();
+    conflicts.sort_by(|a, b| a.path.cmp(&b.path));
+    conflicts
+}
+
 /// One file write of a confirmed rewind: the repo-relative path and the
 /// side it goes back to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -590,5 +666,174 @@ mod tests {
         assert_eq!(changes[0].path, "a");
         assert_eq!(changes[0].target, blob("a0"));
         assert_eq!(changes[0].expected, blob("a2"));
+    }
+}
+
+#[cfg(test)]
+mod external_tests {
+    use super::*;
+    use crate::external_checkpoints::{Coverage, ExternalTurnCheckpoint};
+    use crate::git::CheckpointFile;
+
+    fn checkpoint(
+        message_id: &str,
+        coverage: Coverage,
+        reason: Option<&str>,
+    ) -> ExternalTurnCheckpoint {
+        ExternalTurnCheckpoint {
+            message_id: message_id.into(),
+            coverage,
+            reason: reason.map(str::to_string),
+            quiescent: coverage == Coverage::Complete,
+            head: None,
+            files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn incomplete_or_open_external_turns_refuse_the_whole_rewind() {
+        let cut = vec![
+            (
+                "m1".to_string(),
+                Some(checkpoint("m1", Coverage::Complete, None)),
+            ),
+            (
+                "m2".to_string(),
+                Some(checkpoint(
+                    "m2",
+                    Coverage::Incomplete,
+                    Some("background still writing"),
+                )),
+            ),
+        ];
+        let error = validate_cut_external(&cut).unwrap_err();
+        assert!(
+            error.contains("m2") && error.contains("background still writing"),
+            "{error}"
+        );
+
+        let open = vec![(
+            "m1".to_string(),
+            Some(checkpoint("m1", Coverage::Open, None)),
+        )];
+        assert!(
+            validate_cut_external(&open)
+                .unwrap_err()
+                .contains("still open")
+        );
+    }
+
+    #[test]
+    fn a_missing_record_between_checkpointed_turns_refuses() {
+        let cut = vec![
+            (
+                "m1".to_string(),
+                Some(checkpoint("m1", Coverage::Complete, None)),
+            ),
+            ("m2".to_string(), None),
+            (
+                "m3".to_string(),
+                Some(checkpoint("m3", Coverage::Complete, None)),
+            ),
+        ];
+        let error = validate_cut_external(&cut).unwrap_err();
+        assert!(error.contains("m2") && error.contains("missing"), "{error}");
+
+        // Gaps at the ends are ordinary Holt Turns.
+        let ends = vec![
+            ("m0".to_string(), None),
+            (
+                "m1".to_string(),
+                Some(checkpoint("m1", Coverage::Complete, None)),
+            ),
+            ("m2".to_string(), None),
+        ];
+        assert!(validate_cut_external(&ends).is_ok());
+        // No external coverage at all: plain Holt rewind proceeds.
+        assert!(validate_cut_external(&[("m1".to_string(), None)]).is_ok());
+    }
+
+    #[test]
+    fn unrecorded_paths_are_named_conflicts() {
+        let changed: HashSet<String> = ["a.txt".into(), "mystery.txt".into()].into_iter().collect();
+        let explained: HashSet<String> = ["a.txt".into()].into_iter().collect();
+        let conflicts = unrecorded_conflicts(&changed, &explained);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].path, "mystery.txt");
+        assert_eq!(conflicts[0].reason, RewindConflictReason::Unrecorded);
+    }
+
+    fn store_with_blobs(dir: &Path, blobs: &[(&[u8], String)]) -> PathBuf {
+        let store = dir.join("objects");
+        let repo = git2::Repository::init_bare(&store).unwrap();
+        for (bytes, _slot) in blobs {
+            repo.blob(bytes).unwrap();
+        }
+        store
+    }
+
+    fn blob_id(store: &Path, bytes: &[u8]) -> String {
+        let repo = git2::Repository::open_bare(store).unwrap();
+        repo.blob(bytes).unwrap().to_string()
+    }
+
+    #[test]
+    fn plan_restores_external_files_and_refuses_moved_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let store = store_with_blobs(dir.path(), &[]);
+
+        let after_id = blob_id(&store, b"native content\n");
+        let before_id = blob_id(&store, b"original\n");
+        std::fs::write(workdir.join("ext.txt"), "native content\n").unwrap();
+        std::fs::write(workdir.join("gone.txt"), "temp\n").unwrap();
+
+        let mut record = checkpoint("m-ext", Coverage::Complete, None);
+        record.files = vec![
+            CheckpointFile {
+                path: "ext.txt".into(),
+                before: CheckpointSide::Blob { id: before_id },
+                after: CheckpointSide::Blob {
+                    id: after_id.clone(),
+                },
+            },
+            CheckpointFile {
+                path: "gone.txt".into(),
+                before: CheckpointSide::Absent,
+                after: CheckpointSide::Blob {
+                    id: blob_id(&store, b"temp\n"),
+                },
+            },
+        ];
+        let undone = vec![external_step(&record)];
+        let workdir = workdir.canonicalize().unwrap();
+        let (reply, writes) = plan(&workdir, &store, &undone);
+        assert!(reply.conflicts.is_empty(), "{:?}", reply.conflicts);
+        assert_eq!(reply.files.len(), 2);
+        assert_eq!(writes.len(), 2);
+        assert!(
+            writes
+                .iter()
+                .any(|w| w.path == "gone.txt" && w.target == CheckpointSide::Absent),
+            "created-then-cut file deletes: {writes:?}"
+        );
+
+        // A manual edit after the external Turn: whole plan refuses
+        // that path as Changed (nothing written by plan itself).
+        std::fs::write(workdir.join("ext.txt"), "manual edit\n").unwrap();
+        let (reply2, writes2) = plan(&workdir, &store, &undone);
+        assert_eq!(reply2.conflicts.len(), 1);
+        assert_eq!(reply2.conflicts[0].path, "ext.txt");
+        assert_eq!(reply2.conflicts[0].reason, RewindConflictReason::Changed);
+        assert_eq!(
+            writes2.len(),
+            1,
+            "clean paths still plan; apply is gated upstream"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workdir.join("ext.txt")).unwrap(),
+            "manual edit\n"
+        );
     }
 }

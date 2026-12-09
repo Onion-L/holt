@@ -2812,3 +2812,148 @@ async fn a_compacted_message_refuses_with_its_own_reason() {
     gate.notify_one();
     settle_queue(&engine, "chat-1", true).await;
 }
+
+/// Seeds one external-turn checkpoint record for `message_id` the way a
+/// settled native Turn would leave it: blob in the chat object store,
+/// record JSON under external-turns/. Returns nothing; the file the
+/// record describes must already exist in the repo at its after state.
+fn seed_external_checkpoint(
+    fixture: &Fixture,
+    message_id: &str,
+    coverage: &str,
+    reason: Option<&str>,
+) {
+    let objects = fixture.data_dir.path().join("checkpoints/chat-1/objects");
+    let repo = git2::Repository::open_bare(&objects)
+        .or_else(|_| git2::Repository::init_bare(&objects))
+        .unwrap();
+    let after_id = repo.blob(b"native content\n").unwrap().to_string();
+    let dir = fixture
+        .data_dir
+        .path()
+        .join("checkpoints/chat-1/external-turns");
+    std::fs::create_dir_all(&dir).unwrap();
+    let record = serde_json::json!({
+        "messageId": message_id,
+        "coverage": coverage,
+        "reason": reason,
+        "quiescent": coverage == "complete",
+        "files": [{
+            "path": "native.txt",
+            "before": { "kind": "absent" },
+            "after": { "kind": "blob", "id": after_id },
+        }],
+    });
+    std::fs::write(
+        dir.join(format!("{message_id}.json")),
+        serde_json::to_string(&record).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_rewind_restores_external_turn_files_with_holt_steps() {
+    use holt_proto::{RewindAction, RewindFile};
+    let fixture = Fixture::new();
+    let provider = three_step_provider(vec![ScriptedReply::text("after the rewind")]);
+    let engine = fixture.engine(&provider);
+    setup(&fixture, &engine).await;
+    grant_full_access(&engine, "chat-1").await;
+    run_prompt(&engine, "chat-1", &fixture.repo_path(), "three steps").await;
+    settle_queue(&engine, "chat-1", true).await;
+
+    // The native edit lands as the same Turn settles: file + Complete
+    // external checkpoint naming it.
+    std::fs::write(fixture.path("native.txt"), "native content\n").unwrap();
+    let message_id = common::message_id("three steps");
+    seed_external_checkpoint(&fixture, &message_id, "complete", None);
+
+    let plan = rewind_plan(&engine, &message_id).await;
+    assert!(plan.conflicts.is_empty(), "conflicts: {:?}", plan.conflicts);
+    let mut files = plan.files.clone();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    assert!(
+        files.contains(&RewindFile {
+            path: "native.txt".into(),
+            action: RewindAction::Delete,
+        }),
+        "external file joins the plan: {files:?}"
+    );
+
+    let done = rewind_confirm(&engine, &plan.plan_id).await.unwrap();
+    assert!(done.applied);
+    assert!(!fixture.path("native.txt").exists(), "native file rewound");
+    assert!(!fixture.path("a.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("README.md")).unwrap(),
+        "hello\n"
+    );
+}
+
+#[tokio::test]
+async fn an_incomplete_external_turn_refuses_the_whole_rewind() {
+    let fixture = Fixture::new();
+    let provider = three_step_provider(vec![]);
+    let engine = fixture.engine(&provider);
+    setup(&fixture, &engine).await;
+    grant_full_access(&engine, "chat-1").await;
+    run_prompt(&engine, "chat-1", &fixture.repo_path(), "three steps").await;
+    settle_queue(&engine, "chat-1", true).await;
+
+    std::fs::write(fixture.path("native.txt"), "native content\n").unwrap();
+    let message_id = common::message_id("three steps");
+    seed_external_checkpoint(
+        &fixture,
+        &message_id,
+        "incomplete",
+        Some("background activity may still be writing"),
+    );
+
+    let error = rewind_plan_result(&engine, &message_id).await.unwrap_err();
+    let RpcError::Failed(message) = error else {
+        panic!("expected a failed plan, got {error:?}");
+    };
+    assert!(
+        message.contains("background activity"),
+        "refusal names the reason: {message}"
+    );
+    // Nothing moved: files and conversation intact.
+    assert!(fixture.path("native.txt").exists());
+    assert!(fixture.path("a.txt").exists());
+    let snapshot = common::transcript_snapshot(&engine, "chat-1").await;
+    assert!(
+        !snapshot["reset"].as_array().unwrap().is_empty()
+            || common::transcript_tool_ids(&snapshot).len() > 0,
+        "conversation not cut: {snapshot}"
+    );
+}
+
+#[tokio::test]
+async fn an_unrecorded_write_blocks_an_external_rewind_plan() {
+    let fixture = Fixture::new();
+    let provider = three_step_provider(vec![]);
+    let engine = fixture.engine(&provider);
+    setup(&fixture, &engine).await;
+    grant_full_access(&engine, "chat-1").await;
+    run_prompt(&engine, "chat-1", &fixture.repo_path(), "three steps").await;
+    settle_queue(&engine, "chat-1", true).await;
+
+    std::fs::write(fixture.path("native.txt"), "native content\n").unwrap();
+    let message_id = common::message_id("three steps");
+    seed_external_checkpoint(&fixture, &message_id, "complete", None);
+    // A write no record explains.
+    std::fs::write(fixture.path("mystery.txt"), "unrecorded\n").unwrap();
+
+    let plan = rewind_plan(&engine, &message_id).await;
+    assert!(
+        plan.conflicts
+            .iter()
+            .any(|c| c.path == "mystery.txt"
+                && c.reason == holt_proto::RewindConflictReason::Unrecorded),
+        "conflicts: {:?}",
+        plan.conflicts
+    );
+    assert!(plan.plan_id.is_empty(), "a refused plan never stages");
+    assert!(fixture.path("mystery.txt").exists());
+    assert!(fixture.path("a.txt").exists(), "nothing applied");
+}

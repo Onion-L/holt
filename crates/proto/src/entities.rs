@@ -1360,6 +1360,10 @@ pub enum RewindConflictReason {
     NotStored,
     /// The path would leave the work tree.
     Unsafe,
+    /// The work tree holds a change no recorded step or external Turn
+    /// checkpoint explains (an unrecorded write landed after the cut
+    /// point) — rewind cannot prove what the file should go back to.
+    Unrecorded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

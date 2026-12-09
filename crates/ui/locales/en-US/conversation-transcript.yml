@@ -180,6 +180,8 @@ conversation_transcript:
       en-US: content was not saved
     conflict_unsafe:
       en-US: outside the working tree
+    conflict_unrecorded:
+      en-US: changed outside any recorded Turn
     conflict_line:
       en-US: "%{path} — %{reason}"
     removed_intro:

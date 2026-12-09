@@ -948,19 +948,59 @@ impl EngineService {
             message_id,
         )
         .map_err(RpcError::Failed)?;
+        // External Turns cut here carry their own checkpoints: an
+        // Open/Incomplete one refuses the whole rewind before anything
+        // is planned (tech-design §3.10), and Complete ones join the undo
+        // list as synthetic steps in Turn order.
+        let ext_store =
+            crate::external_checkpoints::ExternalCheckpointStore::new(&self.data_dir, chat_id);
+        let cut_external: Vec<(
+            String,
+            Option<crate::external_checkpoints::ExternalTurnCheckpoint>,
+        )> = cut_turns
+            .iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    ext_store.as_ref().and_then(|store| store.load(id)),
+                )
+            })
+            .collect();
+        crate::rewind::validate_cut_external(&cut_external).map_err(RpcError::Failed)?;
+        let external_involved = ext_store
+            .as_ref()
+            .is_some_and(|store| !store.list().is_empty())
+            || cut_external.iter().any(|(_, record)| record.is_some());
+
         // A step of a cut Turn is undone by the Turn's own identity —
         // subagent steps carry the parent's message id. The clock clause
         // sweeps orphans a pruned Turn left in the log, which no transcript
         // entry names anymore.
         let cut_ids: std::collections::HashSet<&str> =
             cut_turns.iter().map(String::as_str).collect();
-        let undone: Vec<_> = crate::checkpoints::load(&self.data_dir, chat_id)
-            .into_iter()
-            .filter(|step| {
-                cut_ids.contains(step.message_id.as_str())
-                    || (step.timestamp > cut.boundary && !cut.retained.contains(&step.tool_call_id))
-            })
-            .collect();
+        let all_steps = crate::checkpoints::load(&self.data_dir, chat_id);
+        let mut undone: Vec<crate::checkpoints::Step> = Vec::new();
+        for turn in &cut_turns {
+            undone.extend(
+                all_steps
+                    .iter()
+                    .filter(|step| &step.message_id == turn)
+                    .cloned(),
+            );
+            if let Some((_, Some(record))) = cut_external.iter().find(|(id, _)| id == turn) {
+                undone.push(crate::rewind::external_step(record));
+            }
+        }
+        undone.extend(
+            all_steps
+                .iter()
+                .filter(|step| {
+                    !cut_ids.contains(step.message_id.as_str())
+                        && step.timestamp > cut.boundary
+                        && !cut.retained.contains(&step.tool_call_id)
+                })
+                .cloned(),
+        );
         let (mut reply, writes, workdir) = if undone.is_empty() {
             let reply = holt_proto::RewindReply {
                 plan_id: String::new(),
@@ -997,6 +1037,30 @@ impl EngineService {
             .map_err(|error| RpcError::Failed(format!("rewind task failed: {error}")))?;
             reply.turns = cut_turns.len();
             reply.steps = undone.len();
+            // Writes no record explains refuse the plan: with external
+            // coverage in play, an unmeasured change means the window
+            // cannot prove the tree the checkpoints describe.
+            if external_involved {
+                let changed: std::collections::HashSet<String> = self
+                    .git
+                    .changed_sections(&root)
+                    .await
+                    .keys()
+                    .cloned()
+                    .collect();
+                let mut explained: std::collections::HashSet<String> = all_steps
+                    .iter()
+                    .flat_map(|step| step.files.iter().map(|f| f.path.clone()))
+                    .collect();
+                if let Some(store) = &ext_store {
+                    for record in store.list() {
+                        explained.extend(record.files.into_iter().map(|f| f.path));
+                    }
+                }
+                reply
+                    .conflicts
+                    .extend(crate::rewind::unrecorded_conflicts(&changed, &explained));
+            }
             (reply, writes, Some(workdir))
         };
         // What a confirm will do around the cut — the dialog's own lines.

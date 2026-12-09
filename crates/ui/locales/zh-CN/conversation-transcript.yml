@@ -180,6 +180,8 @@ conversation_transcript:
       zh-CN: 内容未保存
     conflict_unsafe:
       zh-CN: 在工作树之外
+    conflict_unrecorded:
+      zh-CN: 在已记录的 Turn 之外发生了变化
     conflict_line:
       zh-CN: "%{path} — %{reason}"
     removed_intro:
