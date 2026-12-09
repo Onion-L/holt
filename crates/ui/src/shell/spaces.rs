@@ -1628,6 +1628,16 @@ impl Shell {
             .collect()
     }
 
+    /// Every id in one chat's group in the current sort, including rows hidden
+    /// by a disclosure. Drag geometry only holds rendered rows, so a drop reads
+    /// this complete sequence instead of assigning ranks to just the preview.
+    pub(super) fn sidebar_group_order(&self, chat_id: &str, cx: &App) -> Option<Vec<String>> {
+        self.sidebar_chat_groups(self.settings.space_filter.as_deref(), cx)
+            .into_iter()
+            .find(|(_, rows)| rows.iter().any(|(_, chat)| chat.id == chat_id))
+            .map(|(_, rows)| rows.into_iter().map(|(_, chat)| chat.id).collect())
+    }
+
     /// The sidebar's Sessions list: every session (idle included) of the
     /// filter space — or all spaces under "All" — sorted and grouped by the
     /// selected view. Rows are keyed for the FLIP resort glide.

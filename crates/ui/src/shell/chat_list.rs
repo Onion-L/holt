@@ -191,22 +191,22 @@ fn sidebar_drop_line_y(
 }
 
 /// Move `chat_id` within its own group of the every-space manual `order`.
-/// `visible` is the group's rows in on-screen order; ids it holds that `order`
-/// has not ranked yet are appended first, so a newly arrived session keeps
-/// the place the drop line showed. Other groups' ids stay where they were.
+/// `group` contains every row in the group's current display order, including
+/// rows behind a disclosure. Missing ids are appended before the move. Other
+/// groups' ids stay where they were.
 /// `None` when the drop leaves the row where it was.
 pub fn reorder_sidebar_group(
     mut order: Vec<String>,
-    visible: &[String],
+    group: &[String],
     chat_id: &str,
     slot: usize,
 ) -> Option<Vec<String>> {
-    for id in visible {
+    for id in group {
         if !order.iter().any(|ranked| ranked == id) {
             order.push(id.clone());
         }
     }
-    reorder_manual(order, visible.to_vec(), chat_id, slot)
+    reorder_manual(order, group.to_vec(), chat_id, slot)
 }
 
 /// Move `chat_id` to insertion `slot` of the on-screen `visible` list and
@@ -1830,12 +1830,10 @@ impl Shell {
         self.schedule_sidebar_drag_scroll(cx);
     }
 
-    /// Commit a session-row drop: the on-screen move lands in the stored
-    /// manual order, and the sidebar switches to Manual sort.
-    /// Commit a session-row drop: the move applies within the dragged row's
-    /// own group, and the stored manual order is the every-space sequence
-    /// with that group's ids moved — Manual sort then renders exactly what
-    /// the drop line showed, and a space filter never drops other spaces.
+    /// Commit a session-row drop within the dragged row's own group. Both the
+    /// full group and the every-space baseline use the sort on screen at the
+    /// release, so switching to Manual cannot resurrect an older order or
+    /// promote disclosure-hidden rows ahead of the drop target.
     fn drop_sidebar_row(&mut self, chat_id: &str, pointer: Point<Pixels>, cx: &mut Context<Self>) {
         let bounds = self.sidebar_scroll.bounds();
         if !bounds.contains(&pointer) {
@@ -1854,16 +1852,10 @@ impl Shell {
         let Some(slot) = sidebar_drop_slot(&geometry, chat_id, y, self.sidebar_row_height()) else {
             return;
         };
-        let group = drag_group_of(&geometry, chat_id);
-        let group_ids: Vec<String> = geometry
-            .iter()
-            .filter(|row| row.group == group)
-            .map(|row| row.chat_id.clone())
-            .collect();
-        let mut order = self.settings.sidebar_order.clone();
-        if order.is_empty() {
-            order = self.sidebar_order_for(None, cx);
-        }
+        let Some(group_ids) = self.sidebar_group_order(chat_id, cx) else {
+            return;
+        };
+        let order = self.sidebar_order_for(None, cx);
         let Some(order) = reorder_sidebar_group(order, &group_ids, chat_id, slot) else {
             return;
         };
@@ -1901,6 +1893,46 @@ mod tests {
             self.shell
                 .update(cx, |shell, cx| shell.render_chat_sidebar(&theme, cx))
         }
+    }
+
+    /// One project whose rows are `a0` through `aN` in recency order.
+    fn recency_drop_shell(cx: &mut gpui::TestAppContext, row_count: usize) -> Entity<Shell> {
+        use holt_proto::Space;
+
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.spaces = vec![Space {
+                id: "space-a".into(),
+                device_id: "d".into(),
+                path: "/tmp/alpha".into(),
+                name: Some("Alpha".into()),
+                git_detected: false,
+                git_checked_at: None,
+                checkout_id: None,
+                created_at: Utc::now(),
+            }];
+            state.chats = (0..row_count)
+                .map(|ix| {
+                    let mut chat = chat_list_test_chat(&format!("a{ix}"));
+                    let at = Utc::now() + chrono::Duration::seconds(100 - ix as i64);
+                    chat.created_at = at;
+                    chat.last_message_at = Some(at);
+                    chat.space_id = Some("space-a".into());
+                    chat
+                })
+                .collect();
+            state
+        });
+        cx.new(|cx| {
+            Shell::new(
+                state.clone(),
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            )
+        })
     }
 
     /// Sessions file under their space's collapsible header: one group per
@@ -2126,6 +2158,87 @@ mod tests {
         shell.update(cx, |shell, cx| {
             shell.drop_sidebar_row("a1", inside, cx);
             assert_eq!(shell.settings.sidebar_order, ids(&["a2", "a1", "b1", "b2"]));
+        });
+    }
+
+    /// A first drop in a folded project ranks the whole group, not just the
+    /// five rendered preview rows; otherwise Manual promotes the unranked tail.
+    #[gpui::test]
+    fn first_drop_in_a_folded_project_keeps_the_target_second(cx: &mut gpui::TestAppContext) {
+        let shell = recency_drop_shell(cx, 11);
+        shell.update(cx, |shell, cx| {
+            shell.settings.sidebar_order = ids(&["a0"]);
+            shell.settings.sidebar_sort = SidebarSort::LastUpdated;
+            cx.notify();
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            GroupedSidebarHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.run_until_parked();
+
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(
+                shell
+                    .sidebar_drag_geometry
+                    .as_ref()
+                    .map(|geometry| geometry.len()),
+                Some(5),
+                "the project starts folded to its five-row preview"
+            );
+        });
+        let second = cx.debug_bounds("chat-a1").expect("second row");
+        let inside = Point::new(second.center().x, second.bottom() - px(2.0));
+        shell.update(cx, |shell, cx| {
+            shell.drop_sidebar_row("a0", inside, cx);
+            assert_eq!(
+                shell.sidebar_order_for(None, cx),
+                ids(&[
+                    "a1", "a0", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10",
+                ])
+            );
+            assert_eq!(shell.settings.sidebar_order.len(), 11);
+        });
+    }
+
+    /// A drop from a non-Manual view starts from that view's order, rather
+    /// than restoring a stale Manual sequence around the new neighbour.
+    #[gpui::test]
+    fn first_drop_from_recency_ignores_stale_manual_order(cx: &mut gpui::TestAppContext) {
+        let shell = recency_drop_shell(cx, 4);
+        shell.update(cx, |shell, cx| {
+            shell.settings.sidebar_order = ids(&["a3", "a2", "a1", "a0"]);
+            shell.settings.sidebar_sort = SidebarSort::LastUpdated;
+            cx.notify();
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            GroupedSidebarHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.run_until_parked();
+
+        shell.update(cx, |shell, cx| {
+            assert_eq!(
+                shell.sidebar_order_for(None, cx),
+                ids(&["a0", "a1", "a2", "a3"])
+            );
+        });
+        let second = cx.debug_bounds("chat-a1").expect("second row");
+        let inside = Point::new(second.center().x, second.bottom() - px(2.0));
+        shell.update(cx, |shell, cx| {
+            shell.drop_sidebar_row("a0", inside, cx);
+            assert_eq!(
+                shell.sidebar_order_for(None, cx),
+                ids(&["a1", "a0", "a2", "a3"])
+            );
         });
     }
 
