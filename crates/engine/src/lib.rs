@@ -43,6 +43,7 @@ mod git_status_watch;
 mod git_watch;
 mod goal;
 mod goal_settings;
+pub mod handoff;
 mod history;
 pub mod host_mcp;
 pub mod images;
