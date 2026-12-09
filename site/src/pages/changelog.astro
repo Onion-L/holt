@@ -123,11 +123,34 @@ import ChangelogController from '../components/ChangelogController';
 <div class="wrap">
   <ol class="vers">
 
+    <li class="ver" id="v0.10.4">
+      <div class="vhead">
+        <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.10.4">0.10.4</a>
+        <span class="vdate mono">Dec 10, 2026</span>
+        <span class="stamp mono">current</span>
+      </div>
+      <div class="vgrid">
+        <section class="vcol f">
+          <h3 class="cat mono">Features</h3>
+          <ul>
+            <li>Nothing new in this release — it ships fixes only.</li>
+          </ul>
+        </section>
+        <section class="vcol x">
+          <h3 class="cat mono">Fixes</h3>
+          <ul>
+            <li>Dropping a session in a folded project keeps the row where the drop line shows it: the move ranks the group's full sorted order, including sessions behind the disclosure, instead of only the preview rows</li>
+            <li>Dragging a session from a sort other than Manual starts from the order on screen at release, so the switch to Manual no longer restores an older sequence around the new neighbour</li>
+            <li>Clicks and releases outside a terminal pane work normally while the program is in mouse-reporting mode: a press inside still receives its release, and unrelated UI clicks are no longer swallowed</li>
+          </ul>
+        </section>
+      </div>
+    </li>
+
     <li class="ver" id="v0.10.3">
       <div class="vhead">
         <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.10.3">0.10.3</a>
         <span class="vdate mono">Dec 9, 2026</span>
-        <span class="stamp mono">current</span>
       </div>
       <div class="vgrid">
         <section class="vcol f">
