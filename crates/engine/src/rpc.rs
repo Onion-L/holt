@@ -427,7 +427,7 @@ impl RpcService for EngineService {
             methods::MUTATE
                 if params.get("op").and_then(|op| op.as_str()) == Some("setChatConfig") =>
             {
-                self.set_chat_config(params)
+                self.set_chat_config(params).await
             }
             methods::MUTATE
                 if params.get("op").and_then(|op| op.as_str()) == Some("setChatPermissionMode") =>

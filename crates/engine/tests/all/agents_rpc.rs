@@ -545,3 +545,209 @@ async fn there_is_no_default_instance_holt_is_always_first() {
     assert_eq!(agents[0]["agent"]["kind"], "holt");
     assert_eq!(agents[1]["agent"]["kind"], "antigravity");
 }
+
+/// Seeds agent-instances.json (one "work" instance, gemini-x cached)
+/// before engine assembly.
+fn seed_work_instance(fixture: &Fixture, experimental: bool) {
+    let file = json!({
+        "experimentalEnabled": experimental,
+        "instances": {
+            "work": {
+                "id": "work",
+                "kind": "antigravity",
+                "name": "Work",
+                "enabled": true,
+                "auth": { "method": "oauth-personal" },
+                "modelCache": {
+                    "models": [{
+                        "id": "gemini-x",
+                        "name": "Gemini X",
+                        "thinkingLevels": ["high"],
+                        "supportsImages": false,
+                    }],
+                    "stale": false,
+                },
+                "createdAt": 1,
+                "updatedAt": 1,
+            }
+        },
+    });
+    std::fs::write(
+        fixture.data_dir.path().join("agent-instances.json"),
+        serde_json::to_string(&file).unwrap(),
+    )
+    .unwrap();
+}
+
+fn holt_config() -> Value {
+    json!({
+        "provider": "openai",
+        "model": "openai/gpt-5.4",
+        "reasoning": null,
+        "permissionMode": "confirm-changes",
+    })
+}
+
+fn external_config(instance: &str, model: &str) -> Value {
+    json!({
+        "agent": { "kind": "antigravity", "instanceId": instance },
+        "model": model,
+        "reasoning": "high",
+        "permissionMode": "confirm-changes",
+    })
+}
+
+async fn create_chat_with_config(
+    engine: &holt_engine::LocalEngine,
+    fixture: &Fixture,
+    config: Value,
+) {
+    // Space registration mirrors routines_rpc::setup's shape.
+    call_value(
+        engine,
+        methods::MUTATE,
+        json!({
+            "op": "createSpace",
+            "spaceId": "space-1",
+            "deviceId": engine.engine_info().device_id,
+            "path": fixture.cwd(),
+        }),
+    )
+    .await;
+    call_value(
+        engine,
+        methods::MUTATE,
+        json!({
+            "op": "createChat",
+            "chatId": "chat-1",
+            "spaceId": "space-1",
+            "deviceId": engine.engine_info().device_id,
+            "cwd": fixture.cwd(),
+            "config": config,
+        }),
+    )
+    .await;
+}
+
+async fn set_config(
+    engine: &holt_engine::LocalEngine,
+    config: Value,
+) -> Result<serde_json::Value, holt_rpc::RpcError> {
+    match engine
+        .handle(
+            methods::MUTATE,
+            json!({ "op": "setChatConfig", "chatId": "chat-1", "config": config }),
+        )
+        .await
+    {
+        Ok(RpcReply::Value(value)) => Ok(value),
+        Err(error) => Err(error),
+        Ok(_) => panic!("setChatConfig did not reply a value"),
+    }
+}
+
+#[tokio::test]
+async fn switching_to_an_unknown_instance_is_refused() {
+    let fixture = Fixture::new();
+    seed_work_instance(&fixture, true);
+    let provider = ScriptedProvider::new(vec![]);
+    let engine = fixture.engine(&provider);
+    create_chat_with_config(&engine, &fixture, holt_config()).await;
+
+    let error = set_config(&engine, external_config("ghost", "gemini-x"))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("unknown Antigravity instance")
+            || format!("{error}").contains("ghost"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn switching_requires_explicit_permission_change_from_auto_review() {
+    let fixture = Fixture::new();
+    let provider = ScriptedProvider::new(vec![]);
+    // Instance exists (seeded cache with gemini-x) but experimental off.
+    seed_work_instance(&fixture, false);
+    let engine = fixture.engine(&provider);
+    create_chat_with_config(&engine, &fixture, holt_config()).await;
+
+    // Experimental off → refused with the enable path named.
+    let error = set_config(&engine, external_config("work", "gemini-x"))
+        .await
+        .unwrap_err();
+    assert!(format!("{error}").contains("not enabled"), "{error}");
+
+    call_value(
+        &engine,
+        methods::SET_ANTIGRAVITY_EXPERIMENTAL_ENABLED,
+        json!({ "enabled": true }),
+    )
+    .await;
+
+    // Auto review on the stored chat blocks the switch…
+    call_value(
+        &engine,
+        methods::MUTATE,
+        json!({ "op": "setChatPermissionMode", "chatId": "chat-1", "mode": "auto-review" }),
+    )
+    .await;
+    let error = set_config(&engine, external_config("work", "gemini-x"))
+        .await
+        .unwrap_err();
+    assert!(format!("{error}").contains("Auto review"), "{error}");
+
+    // …until the user explicitly changes the mode first.
+    call_value(
+        &engine,
+        methods::MUTATE,
+        json!({ "op": "setChatPermissionMode", "chatId": "chat-1", "mode": "confirm-changes" }),
+    )
+    .await;
+    set_config(&engine, external_config("work", "gemini-x"))
+        .await
+        .expect("switch lands after explicit mode change");
+
+    // And Auto review can no longer be entered on the external chat.
+    let error = engine
+        .handle(
+            methods::MUTATE,
+            json!({ "op": "setChatPermissionMode", "chatId": "chat-1", "mode": "auto-review" }),
+        )
+        .await;
+    assert!(error.is_err());
+}
+
+#[tokio::test]
+async fn switching_with_a_vanished_model_is_refused() {
+    let fixture = Fixture::new();
+    seed_work_instance(&fixture, true);
+    let provider = ScriptedProvider::new(vec![]);
+    let engine = fixture.engine(&provider);
+    create_chat_with_config(&engine, &fixture, holt_config()).await;
+    call_value(
+        &engine,
+        methods::SET_ANTIGRAVITY_EXPERIMENTAL_ENABLED,
+        json!({ "enabled": true }),
+    )
+    .await;
+
+    let error = set_config(&engine, external_config("work", "gpt-removed"))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error}").contains("gpt-removed"),
+        "model refusal names the model: {error}"
+    );
+
+    // Provider Mode blocks the switch too.
+    engine
+        .handle(methods::ENTER_PROVIDER_MODE, json!({ "chatId": "chat-1" }))
+        .await
+        .unwrap();
+    let error = set_config(&engine, external_config("work", "gemini-x"))
+        .await
+        .unwrap_err();
+    assert!(format!("{error}").contains("Provider Mode"), "{error}");
+}

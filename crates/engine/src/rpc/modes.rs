@@ -50,6 +50,18 @@ impl EngineService {
                 .find(|chat| chat.id == chat_id)
                 .ok_or_else(|| RpcError::BadParams("unknown chat".into()))?;
             if let Some(config) = chat.config.as_mut() {
+                // External Agents expose only Confirm changes / Full
+                // access (REQ-31): Auto review can never be entered
+                // while the chat runs one, symmetric to the switch
+                // validation in set_chat_config.
+                if matches!(config.agent, holt_proto::AgentRef::Antigravity { .. })
+                    && mode == holt_proto::PermissionMode::AutoReview
+                {
+                    return Err(RpcError::BadParams(
+                        "external Agents do not support Auto review; switch to Confirm changes or Full access first"
+                            .into(),
+                    ));
+                }
                 config.permission_mode = mode;
             }
             persist_chats(&self.data_dir, &chats)

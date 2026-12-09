@@ -458,7 +458,10 @@ impl EngineService {
         RpcReply::value(&serde_json::json!({}))
     }
 
-    pub(super) fn set_chat_config(&self, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+    pub(super) async fn set_chat_config(
+        &self,
+        params: serde_json::Value,
+    ) -> Result<RpcReply, RpcError> {
         let chat_id = required_string(&params, "chatId")?;
         let mut config: ChatConfig = serde_json::from_value(
             params
@@ -467,29 +470,79 @@ impl EngineService {
                 .ok_or_else(|| RpcError::BadParams("config is required".into()))?,
         )
         .map_err(|error| RpcError::BadParams(error.to_string()))?;
-        let mut chats = self
-            .runtime
-            .chats
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        let chat = chats
-            .iter_mut()
-            .find(|chat| chat.id == chat_id)
-            .ok_or_else(|| RpcError::BadParams("unknown chat".into()))?;
-        // Same rule as the run-acceptance write: the permission mode is not
-        // this payload's to move (ADR-permission-modes-gate-mutations-no-os-sandbox) — the stored mode survives
-        // whole-config rewrites, and a config-less row inherits the sticky
-        // default instead of whatever tier the writer defaulted.
-        config.permission_mode = chat
-            .config
-            .as_ref()
-            .map(|stored| stored.permission_mode)
-            .unwrap_or_else(|| self.mode_default.get());
-        chat.config = Some(config);
-        persist_chats(&self.data_dir, &chats)
-            .map_err(|error| RpcError::Failed(error.to_string()))?;
-        drop(chats);
+        // Locked section: validations read the stored row, then the
+        // new config lands and persists before the guard drops (the
+        // close of a retired segment awaits below, outside the lock).
+        let crossed_boundary = {
+            let mut chats = self
+                .runtime
+                .chats
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            let chat = chats
+                .iter_mut()
+                .find(|chat| chat.id == chat_id)
+                .ok_or_else(|| RpcError::BadParams("unknown chat".into()))?;
+            // Same rule as the run-acceptance write: the permission mode is not
+            // this payload's to move (ADR-permission-modes-gate-mutations-no-os-sandbox) — the stored mode survives
+            // whole-config rewrites, and a config-less row inherits the sticky
+            // default instead of whatever tier the writer defaulted.
+            config.permission_mode = chat
+                .config
+                .as_ref()
+                .map(|stored| stored.permission_mode)
+                .unwrap_or_else(|| self.mode_default.get());
+            // Agent-switch validation (REQ-03/07/30/31): the stored config
+            // must never describe a Turn admission would refuse. External
+            // targets need a live instance, a still-offered model (when a
+            // catalog exists), no Provider Mode, and no Auto review — the
+            // user changes those explicitly; nothing is silently lowered.
+            config.validate_target().map_err(RpcError::BadParams)?;
+            let previous_agent = chat.config.as_ref().map(|stored| stored.agent.clone());
+            if let holt_proto::AgentRef::Antigravity { instance_id } = &config.agent {
+                if chat.provider_mode {
+                    return Err(RpcError::BadParams(
+                        "exit Provider Mode before switching to an external Agent".into(),
+                    ));
+                }
+                if config.permission_mode == holt_proto::PermissionMode::AutoReview {
+                    return Err(RpcError::BadParams(
+                        "external Agents do not support Auto review; switch to Confirm changes or Full access first"
+                            .into(),
+                    ));
+                }
+                let record = {
+                    let store = self
+                        .agent_instances
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    store
+                        .validate_for_execution(instance_id)
+                        .map_err(RpcError::BadParams)?
+                        .clone()
+                };
+                if !record.model_cache.models.is_empty()
+                    && let Err(reason) =
+                        crate::antigravity::catalog::validate_model(&record, &config.model)
+                {
+                    return Err(RpcError::BadParams(reason));
+                }
+            }
+            let crossed = previous_agent
+                .as_ref()
+                .is_some_and(|previous| !previous.same_execution(&config.agent));
+            chat.config = Some(config);
+            persist_chats(&self.data_dir, &chats)
+                .map_err(|error| RpcError::Failed(error.to_string()))?;
+            crossed
+        };
         self.runtime.publish_chats();
+        if crossed_boundary {
+            // The old segment's connection ends now; its binding is
+            // retired (replacing → closed) lazily by the next Turn's
+            // ensure, which opens the new segment with a handoff.
+            self.antigravity_sessions.close_idle(&chat_id).await;
+        }
         // The picker moves the occupancy denominator: with an empty queue the
         // selection's window is what the next request is measured against.
         self.refresh_selected_model(chat_id);
