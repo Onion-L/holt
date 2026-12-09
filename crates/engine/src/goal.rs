@@ -831,17 +831,46 @@ pub(crate) fn cancel_check(chat: &ChatRuntime) {
     }
 }
 
-/// The verifier's transport: the configured verifier model first (the
+/// Which execution target verifies goals for a chat (REQ-41): the
+/// goal settings' explicit target when set (legacy `model_id` reads
+/// back as a Holt target), else the chat's own current target — an
+/// Antigravity chat's verifier inherits its instance and model rather
+/// than forcing a Holt provider.
+pub(crate) fn verifier_target(
+    service: &EngineService,
+    config: &holt_proto::ChatConfig,
+) -> holt_proto::ExecutionTarget {
+    service
+        .goal_settings
+        .get()
+        .effective_target()
+        .unwrap_or_else(|| config.execution_target())
+}
+
+enum VerifierTransport {
+    Holt {
+        model: holt_core::ai::types::Model,
+        api_key: String,
+        cwd: String,
+    },
+    Antigravity {
+        target: holt_proto::ExecutionTarget,
+        cwd: String,
+    },
+}
+
+/// The verifier's transport: the configured verifier target first (the
 /// ADR-goal-mode-verified-loop-at-turn-settle follow-up — a separate judge, ideally on another provider so
 /// the loop's blind spots are not the judge's too), else the chat's own
-/// model resolved fresh from the row's captured config. A configured model
-/// that no longer resolves — or whose provider lost its key — falls back
-/// to the chat's own: the loop never stalls on settings drift.
+/// target resolved fresh from the row's captured config. A configured
+/// *Holt* model that no longer resolves — or whose provider lost its
+/// key — falls back to the chat's own: the loop never stalls on
+/// settings drift. An external target never falls back to Holt.
 async fn check_transport(
     service: &EngineService,
     chat_id: &str,
-) -> Result<(holt_core::ai::types::Model, String, String), String> {
-    let (provider, model_id, cwd) = {
+) -> Result<VerifierTransport, String> {
+    let (config, cwd) = {
         let chats = service
             .runtime
             .chats
@@ -853,36 +882,68 @@ async fn check_transport(
             .ok_or_else(|| "unknown chat".to_string())?;
         let config = row
             .config
-            .as_ref()
+            .clone()
             .ok_or_else(|| "the chat has no captured model settings".to_string())?;
         let cwd = row
             .cwd
             .clone()
             .ok_or_else(|| "the chat has no working directory".to_string())?;
-        let provider = config
-            .provider
-            .clone()
-            .ok_or_else(|| "chat has no Holt provider (external Agent target)".to_string())?;
-        (provider, config.model.clone(), cwd)
+        (config, cwd)
     };
-    // A verifier — like the chat's own model below — takes its endpoint and
-    // its key from one version of the pair.
-    if let Some(verifier_id) = service.goal_settings.get().model_id.as_deref()
-        && let Some((verifier_provider, _)) = verifier_id.split_once('/')
+
+    // A configured Holt verifier (legacy model_id or explicit target)
+    // wins when it still resolves, exactly as before.
+    let settings_target = service.goal_settings.get().effective_target();
+    if let Some(target) = &settings_target
+        && target.agent.is_holt()
+        && let Some(provider) = target.provider.as_ref()
+        && let Some(qualified) = target.qualified_model_id()
         && let (Ok(model), Some(api_key)) = service
             .providers
-            .model_with_key(verifier_provider, verifier_id)
+            .model_with_key(provider.as_str(), &qualified)
             .await
     {
-        return Ok((model, api_key, cwd));
+        return Ok(VerifierTransport::Holt {
+            model,
+            api_key,
+            cwd,
+        });
     }
-    let (model, api_key) = service
-        .providers
-        .model_with_key(provider.as_str(), &model_id)
-        .await;
-    let model = model.map_err(|error| error.to_string())?;
-    let api_key = api_key.ok_or_else(|| format!("provider {provider} is not configured"))?;
-    Ok((model, api_key, cwd))
+
+    // Fallback after a failed configured-Holt attempt is the *chat's*
+    // target, never the settings target that just failed to resolve
+    // (the loop must not stall on settings drift). An external
+    // settings target, or no settings target at all, resolves through
+    // `verifier_target` (settings wins, else the chat's own target).
+    let target = match &settings_target {
+        Some(target) if target.agent.is_holt() => config.execution_target(),
+        _ => verifier_target(service, &config),
+    };
+    match &target.agent {
+        holt_proto::AgentRef::Antigravity { .. } => {
+            Ok(VerifierTransport::Antigravity { target, cwd })
+        }
+        holt_proto::AgentRef::Holt => {
+            let provider = target
+                .provider
+                .clone()
+                .ok_or_else(|| "chat has no Holt provider (external Agent target)".to_string())?;
+            // A verifier — like the chat's own model below — takes its
+            // endpoint and its key from one version of the pair.
+            let (model, api_key) = service
+                .providers
+                .model_with_key(provider.as_str(), &target.model)
+                .await;
+            let model = model.map_err(|error| error.to_string())?;
+            let api_key =
+                api_key.ok_or_else(|| format!("provider {provider} is not configured"))?;
+            Ok(VerifierTransport::Holt {
+                model,
+                api_key,
+                cwd,
+            })
+        }
+    }
 }
 
 /// The partial message the newest non-terminal event carries — the best
@@ -923,6 +984,64 @@ fn book_burned_usage(
     crate::usage::record_goal_check(chat, &message);
 }
 
+/// The external verifier leg: resolve instance + runtime, then one
+/// disposable completion. Any failure is a verifier failure for the
+/// loop's existing consecutive-failure accounting — never a Holt
+/// fallback (REQ-41).
+async fn external_verifier_text(
+    service: &EngineService,
+    target: &holt_proto::ExecutionTarget,
+    system_appendix: &str,
+    prompt: &str,
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    let instance_id = target
+        .agent
+        .instance_id()
+        .ok_or_else(|| "verifier target has no instance".to_string())?
+        .to_string();
+    let record = {
+        let store = service
+            .agent_instances
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        store
+            .validate_for_execution(&instance_id)
+            .map_err(|e| e.to_string())?
+            .clone()
+    };
+    crate::antigravity::catalog::validate_model(&record, &target.model)?;
+    let stored_key =
+        crate::agents::reveal_api_key(&service.providers.credentials, &instance_id).await;
+    let env = crate::antigravity::profile::child_env(
+        &service.data_dir,
+        &record,
+        stored_key.as_deref(),
+        &std::env::vars().collect(),
+    );
+    let lease = service
+        .antigravity_runtime
+        .select(&record, env.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    let profile_dir = crate::agents::profile_dir(&service.data_dir, &instance_id);
+    crate::antigravity::completion::complete_text(
+        &lease,
+        &env,
+        &profile_dir,
+        Some(&target.model),
+        Some(
+            target
+                .reasoning
+                .unwrap_or(holt_proto::ReasoningLevel::Minimal),
+        ),
+        Some(system_appendix),
+        prompt,
+        cancel,
+    )
+    .await
+}
+
 /// One verification pass: a single completion, no tools, bounded tokens,
 /// silent provider retries (the auto-review pass's shape). The reply is
 /// booked to the chat's ledger immediately — the Turn's batch settled
@@ -935,7 +1054,7 @@ async fn run_check(
     change_set: Option<&TurnChangeSet>,
     cancel: &CancellationToken,
 ) -> Result<GoalCheckReport, String> {
-    let (model, api_key, cwd) = tokio::select! {
+    let transport = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err("cancelled".into()),
         transport = check_transport(service, &chat.chat_id) => transport?,
@@ -957,6 +1076,32 @@ async fn run_check(
             evidence
         }
     );
+    // External verifier: a disposable Antigravity session completes the
+    // same prompt; the strict verdict parser gates its reply exactly as
+    // the Holt transport's (the base prompt never relaxes COMPLETE).
+    let (model, api_key, cwd) = match transport {
+        VerifierTransport::Antigravity { target, cwd } => {
+            let system_prompt = verifier_system_prompt(&cwd);
+            let text = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("cancelled".into()),
+                _ = tokio::time::sleep(GOAL_CHECK_TIMEOUT) => {
+                    return Err(format!(
+                        "the verifier did not answer within {} seconds",
+                        GOAL_CHECK_TIMEOUT.as_secs()
+                    ));
+                }
+                result = external_verifier_text(service, &target, &system_prompt, &prompt, cancel) => result?,
+            };
+            return parse_check_report(&text)
+                .ok_or_else(|| format!("garbled verdict: {}", truncate(&text, 200)));
+        }
+        VerifierTransport::Holt {
+            model,
+            api_key,
+            cwd,
+        } => (model, api_key, cwd),
+    };
     let mut options = holt_core::ai::types::SimpleStreamOptions::default();
     // The judge doesn't solve, it checks: pin the lowest reasoning level
     // (pi maps Minimal to each provider's floor) and leave headroom for the
