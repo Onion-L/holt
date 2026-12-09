@@ -44,6 +44,7 @@ mod git_watch;
 mod goal;
 mod goal_settings;
 mod history;
+pub mod host_mcp;
 pub mod images;
 pub mod instance_lock;
 mod local_fs;

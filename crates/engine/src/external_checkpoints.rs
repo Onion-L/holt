@@ -29,7 +29,7 @@ use crate::git::{CheckpointFile, CheckpointSide, Git, WindowStart};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum Coverage {
+pub(crate) enum Coverage {
     Open,
     Complete,
     Incomplete,
@@ -37,7 +37,7 @@ pub enum Coverage {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ExternalTurnCheckpoint {
+pub(crate) struct ExternalTurnCheckpoint {
     pub message_id: String,
     pub coverage: Coverage,
     /// Why coverage is incomplete (human-readable, shown by rewind).
@@ -85,7 +85,7 @@ impl ExternalTurnCheckpoint {
 
 /// Per-chat persistence: `checkpoints/<chatId>/external-turns/<messageId>.json`.
 #[derive(Debug, Clone)]
-pub struct ExternalCheckpointStore {
+pub(crate) struct ExternalCheckpointStore {
     dir: PathBuf,
 }
 
@@ -171,7 +171,7 @@ impl ExternalCheckpointStore {
 }
 
 /// One Turn's open window. `open` at admission, `seal` at settle.
-pub struct ExternalTurnWindow {
+pub(crate) struct ExternalTurnWindow {
     store: ExternalCheckpointStore,
     git: Git,
     cwd: String,
@@ -227,7 +227,7 @@ impl ExternalTurnWindow {
         record.head = self.head();
         record.quiescent = quiescent;
 
-        let finish = |mut record: ExternalTurnCheckpoint| {
+        let finish = |record: ExternalTurnCheckpoint| {
             let _ = self.store.save(&record);
             record
         };
