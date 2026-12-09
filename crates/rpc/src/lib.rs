@@ -126,6 +126,9 @@ pub mod methods {
     pub const SAVE_ANTIGRAVITY_INSTANCE: &str = "SaveAntigravityInstance";
     pub const SET_ANTIGRAVITY_EXPERIMENTAL_ENABLED: &str = "SetAntigravityExperimentalEnabled";
     pub const SET_AGENT_INSTANCE_ENABLED: &str = "SetAgentInstanceEnabled";
+    // Deliberately no SetDefaultAgentInstance: PRD REQ-01 keeps the
+    // Holt Agent the default for every new chat until the user picks
+    // an external target per chat (task 23 superseded).
     pub const REMOVE_ANTIGRAVITY_INSTANCE: &str = "RemoveAntigravityInstance";
     /// `ListAgentModels` params `{instanceId, refresh?}` → the instance's
     /// dynamic catalog (`AgentModelsReply`); a refresh that fails serves

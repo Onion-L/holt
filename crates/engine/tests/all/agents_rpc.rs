@@ -519,3 +519,29 @@ async fn callback_submission_rejects_garbage_and_unknown_operations() {
     let done = wait_operation_state(&engine, "succeeded").await;
     assert_eq!(done["kind"], "remove-runtime");
 }
+
+/// Task 23 (set-default) is superseded by PRD REQ-01/tech-design: there
+/// is deliberately no default-instance concept — new chats always
+/// start on the Holt Agent until the user picks otherwise per chat.
+/// These assertions pin that boundary so a future
+/// `SetDefaultAgentInstance` cannot sneak in unnoticed.
+#[tokio::test]
+async fn there_is_no_default_instance_holt_is_always_first() {
+    let fixture = Fixture::new();
+    let override_path = write_fake_auth(&fixture, "agy-default", "ok");
+    let provider = ScriptedProvider::new(vec![]);
+    let engine = fixture.engine(&provider);
+    save_instance(&engine, "work", "oauth-personal", &override_path).await;
+    call_value(
+        &engine,
+        methods::SET_ANTIGRAVITY_EXPERIMENTAL_ENABLED,
+        json!({ "enabled": true }),
+    )
+    .await;
+
+    let listed = call_value(&engine, methods::LIST_AGENTS, json!({})).await;
+    let agents = listed["agents"].as_array().unwrap();
+    assert_eq!(agents[0]["id"], "holt", "Holt Agent leads unconditionally");
+    assert_eq!(agents[0]["agent"]["kind"], "holt");
+    assert_eq!(agents[1]["agent"]["kind"], "antigravity");
+}
