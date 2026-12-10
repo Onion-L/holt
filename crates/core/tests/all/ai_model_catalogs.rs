@@ -815,6 +815,10 @@ fn embedded_catalog_drops_retired_models() {
         ("anthropic", "claude-sonnet-4-5"),
         ("google", "gemini-2.5-pro"),
         ("moonshotai", "kimi-k2.6"),
+        ("opencode", "claude-sonnet-4-5"),
+        ("opencode", "kimi-k2.7-code"),
+        ("opencode-go", "hy3"),
+        ("opencode-go", "hy4-preview"),
         (
             "amazon-bedrock",
             "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
