@@ -69,6 +69,18 @@ fn cost(input: f64, output: f64, cache_read: f64, cache_write: f64) -> ModelCost
     }
 }
 
+#[test]
+fn vercel_gateway_catalog_matches_published_pricing_and_output_limit() {
+    assert_eq!(
+        get_model("vercel-ai-gateway", "alibaba/qwen3.8-27b").cost,
+        cost(0.5, 3.0, 0.1, 0.0)
+    );
+    assert_eq!(
+        get_model("vercel-ai-gateway", "bytedance/seed-2.1-turbo").max_tokens,
+        262_144
+    );
+}
+
 /// Builds a `thinkingLevelMap` from explicit entries (absent keys stay
 /// absent, `None` marks a level unsupported with a `null` value).
 fn level_map(entries: &[(ModelThinkingLevel, Option<&str>)]) -> ThinkingLevelMap {

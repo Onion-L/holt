@@ -35960,9 +35960,9 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.06,
-					"output": 1.96,
-					"cacheRead": 0.059,
+					"input": 0.5,
+					"output": 3,
+					"cacheRead": 0.1,
 					"cacheWrite": 0
 				},
 				"contextWindow": 262144,
@@ -41370,7 +41370,7 @@
 					"cacheWrite": 0
 				},
 				"contextWindow": 262144,
-				"maxTokens": 256000
+				"maxTokens": 262144
 			},
 			"inclusionai/ling-3.1-flash": {
 				"id": "inclusionai/ling-3.1-flash",
