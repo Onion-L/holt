@@ -1323,6 +1323,20 @@ async fn omits_x_session_affinity_header_when_cache_retention_is_none() {
 }
 
 #[tokio::test]
+async fn sends_opencode_go_session_header_even_when_cache_retention_is_none() {
+    let model = builtin("opencode-go", "minimax-m3");
+    let request =
+        capture_fireworks_request(&model, Some("chat-opencode-go"), Some(CacheRetention::None))
+            .await;
+
+    assert_eq!(
+        header(&request, "x-opencode-session"),
+        Some("chat-opencode-go")
+    );
+    assert!(header(&request, "x-session-affinity").is_none());
+}
+
+#[tokio::test]
 async fn omits_cache_control_on_tools_for_fireworks_models() {
     let request = capture_fireworks_request(&fireworks_anthropic_model(), None, None).await;
     let body = body_of(&request);

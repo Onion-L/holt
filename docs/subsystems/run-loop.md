@@ -10,6 +10,7 @@ Not here: what the model is told (see prompts-skills), how work is admitted and 
 | --- | --- | --- |
 | The loop | `run_agent_command` drives one Turn: system prompt, the chat's History converted to the LLM view, tool rounds through holt-core's loop, cancellation races throughout. Every call the permission gate lets through is journaled before it runs; a resumed Turn enters through `run_agent_loop_continue`. A Turn ends `Succeeded`, `Failed { reason }`, or `Interrupted` | [`crates/engine/src/agent.rs`](../../crates/engine/src/agent.rs) |
 | Transport guard | Every engine-owned request runs behind exactly one guard: the built-in compat stream wrapped with an idle watchdog. Tests inject a scripted provider through `EngineConfig::stream_fn` and get the same watchdog | [`crates/engine/src/stream.rs`](../../crates/engine/src/stream.rs) (`default_stream_fn`, `guard_stream_fn`) |
+| Chat-scoped routing | OpenCode Go's main and auxiliary requests carry the chat id as `x-opencode-session`; the chat-scoped stream wrapper supplies it and the three provider adapters emit it independently of prompt-cache retention | `stream.rs` (`chat_session_stream_fn`) |
 | Idle watchdog | 300 s bounds the time between events — never total request duration. Five silent minutes means the connection is gone; without it a Turn or child stays `streaming` until an app restart | `stream.rs` (`STREAM_IDLE_TIMEOUT`) |
 | Mid-stream retry | A failure arriving after the provider's `Start` but before any content re-dials in place (a small retry budget, seconds of backoff); a failure after content surfaces as-is. Cancellation gives a provider a 1 s window to emit its own terminal abort before the engine synthesizes one | `stream.rs` |
 | Request-layer retry | Ten retries on a Turn's critical path (the Turn, its compaction, the gate reviewer) under holt-core's SDK-shaped policy — retryable statuses and network errors, retry-after-aware, backoff capped — riding out roughly a minute of provider overload: the user is waiting and can cancel, so waiting beats failing the Turn | `agent.rs` (`PROVIDER_MAX_RETRIES`) |
@@ -34,12 +35,15 @@ Not here: what the model is told (see prompts-skills), how work is admitted and 
 - **Retry now is scoped to one sleep, and names it**: request cancellation remains the only way to interrupt the Turn. Each scheduled backoff gets a fresh token held strongly only by its sleep and a never-reused `retryId` its notice carries; a click carries that id back. Repeated clicks are idempotent, a click for a backoff that ended returns `accepted: false`, and so does a click drawn for an earlier backoff that lands on a later one — it never cuts that wait. A request with no `retryId` is `BadParams`, not a wake.
 - **Terminal means durable**: the event publishes only after settlement; a completion that cannot be persisted keeps the queue's error and emits nothing.
 - **Streams are live-only** — no synthetic initial event, no replay across restart; consumers must tolerate a restart mid-Turn (restart repair is conversation-policy's). A resumed Turn is a fresh run over the same History: it continues from the record rather than from its prompt, and a half-received provider stream is re-requested, never continued.
+- **OpenCode Go's session header is routing, not caching**: every chat-scoped main Turn, Compaction, Auto-review, Title task, Goal verifier, and manual Compaction request carries its chat id in `x-opencode-session`. `CacheRetention::None` suppresses prompt-cache fields but never this header. Other providers keep their existing cache-retention-gated affinity behavior.
 - A Turn that fails mid-flight keeps an honest record: interrupted Turns keep their partial transcript with synthetic error tool results (see persistence).
 - The Context report follows the **latest watched main-loop attempt**, including an attempt the provider later rejects. A later unwatched attempt retires that capture along with any preview. With no captured attempt, the explicitly opened report instead shows a **next-request preview** assembled from current state; neither is a prediction rebuilt by the UI or a raw provider-specific HTTP body.
 
 ## Verification
 
 ```sh
+cargo test -p holt-core --test all sends_opencode_go_session_header_even_when_cache_retention_is_none
+cargo test -p holt-engine --lib chat_session_scopes_only_opencode_go_and_preserves_an_explicit_id
 cargo test -p holt-engine stream
 cargo test -p holt-engine agent
 cargo test -p holt-engine --test all turn

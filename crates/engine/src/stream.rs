@@ -42,6 +42,27 @@ pub(crate) fn default_stream_fn() -> holt_core::agent::types::StreamFn {
     guard_stream_fn(raw, STREAM_IDLE_TIMEOUT)
 }
 
+/// Scope provider routing to one chat. OpenCode Go requires a stable
+/// `x-opencode-session` on main and auxiliary requests alike; the provider
+/// adapters map this option to that header even when prompt caching is off.
+pub(crate) fn chat_session_stream_fn(
+    inner: holt_core::agent::types::StreamFn,
+    chat_id: String,
+) -> holt_core::agent::types::StreamFn {
+    Arc::new(
+        move |model: &PiModel, context: &PiContext, options: Option<&SimpleStreamOptions>| {
+            if model.provider != "opencode-go" {
+                return inner(model, context, options);
+            }
+            let mut scoped = options.cloned().unwrap_or_default();
+            if scoped.base.session_id.is_none() {
+                scoped.base.session_id = Some(chat_id.clone());
+            }
+            inner(model, context, Some(&scoped))
+        },
+    )
+}
+
 /// Wrap a raw transport so a stream that stops producing events cannot
 /// stall a run forever: every `next()` — the first one included — races an
 /// idle deadline that resets on each forwarded event, so the rule is time
@@ -607,6 +628,41 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("closed the stream")
+        );
+    }
+
+    #[test]
+    fn chat_session_scopes_only_opencode_go_and_preserves_an_explicit_id() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let capture = Arc::clone(&seen);
+        let raw: holt_core::agent::types::StreamFn = Arc::new(move |_, _, options| {
+            capture
+                .lock()
+                .unwrap()
+                .push(options.and_then(|options| options.base.session_id.clone()));
+            Ok(create_assistant_message_event_stream())
+        });
+        let stream_fn = chat_session_stream_fn(raw, "chat-123".to_string());
+        let mut model = PiModel {
+            provider: "opencode-go".to_string(),
+            ..Default::default()
+        };
+        let context = PiContext::default();
+
+        stream_fn(&model, &context, None).unwrap();
+        let mut explicit = SimpleStreamOptions::default();
+        explicit.base.session_id = Some("explicit-session".to_string());
+        stream_fn(&model, &context, Some(&explicit)).unwrap();
+        model.provider = "openai".to_string();
+        stream_fn(&model, &context, None).unwrap();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                Some("chat-123".to_string()),
+                Some("explicit-session".to_string()),
+                None,
+            ]
         );
     }
 

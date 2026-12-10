@@ -2236,6 +2236,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
     });
 
     let stream_fn = stream_fn.unwrap_or_else(default_stream_fn);
+    let stream_fn = crate::stream::chat_session_stream_fn(stream_fn, chat_id.clone());
     let stream_cancel = cancel.clone();
     let stream_fn: holt_core::agent::types::StreamFn = Arc::new(move |model, context, options| {
         if stream_cancel.is_cancelled() {

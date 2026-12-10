@@ -910,6 +910,24 @@ async fn omits_session_affinity_headers_when_cache_retention_is_none() {
 }
 
 #[tokio::test]
+async fn sends_opencode_go_session_header_even_when_cache_retention_is_none() {
+    let model = builtin("opencode-go", "deepseek-v4.1-flash");
+    let mut options = direct_options();
+    options.base.cache_retention = Some(CacheRetention::None);
+    options.base.session_id = Some("chat-opencode-go".to_string());
+
+    let request = capture_direct(&model, &prompt_cache_context(), options).await;
+
+    assert_eq!(
+        header(&request, "x-opencode-session"),
+        Some("chat-opencode-go")
+    );
+    assert!(header(&request, "session_id").is_none());
+    assert!(header(&request, "x-client-request-id").is_none());
+    assert!(header(&request, "x-session-affinity").is_none());
+}
+
+#[tokio::test]
 async fn lets_explicit_headers_override_generated_session_affinity_headers() {
     let mut model = prompt_cache_model();
     model.base_url = "https://proxy.example.com/v1".to_string();

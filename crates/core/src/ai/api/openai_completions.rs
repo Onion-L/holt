@@ -272,9 +272,11 @@ pub fn detect_compat(model: &Model) -> ResolvedCompletionsCompat {
             && !is_nvidia,
         supports_openai_grammar_tools: false,
         cache_control_format,
-        send_session_affinity_headers: false,
+        send_session_affinity_headers: provider == "opencode-go",
         deferred_tools_mode: None,
-        session_affinity_format: if is_openrouter {
+        session_affinity_format: if provider == "opencode-go" {
+            crate::ai::types::SessionAffinityFormat::OpenCodeGo
+        } else if is_openrouter {
             crate::ai::types::SessionAffinityFormat::Openrouter
         } else {
             crate::ai::types::SessionAffinityFormat::Openai
@@ -353,13 +355,18 @@ pub fn get_compat(model: &Model) -> ResolvedCompletionsCompat {
         cache_control_format: compat
             .cache_control_format
             .or(detected.cache_control_format),
-        send_session_affinity_headers: compat
-            .send_session_affinity_headers
-            .unwrap_or(detected.send_session_affinity_headers),
+        send_session_affinity_headers: model.provider == "opencode-go"
+            || compat
+                .send_session_affinity_headers
+                .unwrap_or(detected.send_session_affinity_headers),
         deferred_tools_mode: compat.deferred_tools_mode.or(detected.deferred_tools_mode),
-        session_affinity_format: compat
-            .session_affinity_format
-            .unwrap_or(detected.session_affinity_format),
+        session_affinity_format: if model.provider == "opencode-go" {
+            crate::ai::types::SessionAffinityFormat::OpenCodeGo
+        } else {
+            compat
+                .session_affinity_format
+                .unwrap_or(detected.session_affinity_format)
+        },
         supports_long_cache_retention: compat
             .supports_long_cache_retention
             .unwrap_or(detected.supports_long_cache_retention),
@@ -496,6 +503,12 @@ fn build_request_headers(
                 );
                 headers.insert(
                     "x-session-affinity".to_string(),
+                    Some(session_id.to_string()),
+                );
+            }
+            crate::ai::types::SessionAffinityFormat::OpenCodeGo => {
+                headers.insert(
+                    "x-opencode-session".to_string(),
                     Some(session_id.to_string()),
                 );
             }
@@ -1944,12 +1957,17 @@ async fn run_stream(
         params = next_params;
     }
 
+    let request_session_id = if model.provider == "opencode-go" {
+        options.and_then(|options| options.base.session_id.clone())
+    } else {
+        cache_session_id.clone()
+    };
     let response = request_completions(
         model,
         context,
         &api_key,
         options,
-        cache_session_id.as_deref(),
+        request_session_id.as_deref(),
         &compat,
         params,
     )

@@ -1372,6 +1372,7 @@ impl EngineService {
             .stream_fn
             .clone()
             .unwrap_or_else(crate::stream::default_stream_fn);
+        let stream_fn = crate::stream::chat_session_stream_fn(stream_fn, chat.chat_id.clone());
         self.runtime
             .set_session(&chat.chat_id, SessionStatus::Compacting);
         // A manual Compaction runs outside the Turn model: its summary

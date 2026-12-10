@@ -404,6 +404,8 @@ pub enum SessionAffinityFormat {
     #[serde(rename = "openai-nosession")]
     OpenaiNosession,
     Openrouter,
+    #[serde(rename = "opencode-go")]
+    OpenCodeGo,
 }
 
 /// Port of `ProviderResponse`.

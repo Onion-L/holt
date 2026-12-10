@@ -649,6 +649,28 @@ async fn omits_openai_cache_affinity_headers_when_cache_retention_is_none() {
     assert_eq!(captured.client_request_id, None);
 }
 
+#[tokio::test]
+async fn sends_opencode_go_session_header_even_when_cache_retention_is_none() {
+    let model = builtin("opencode-go", "gpt-5.6-luna");
+    let options = OpenAIResponsesOptions {
+        base: StreamOptions {
+            session_id: Some("chat-opencode-go".to_string()),
+            cache_retention: Some(CacheRetention::None),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let (request, _result) = capture_responses_request(&model, &affinity_context(), options).await;
+
+    assert_eq!(
+        header(&request, "x-opencode-session"),
+        Some("chat-opencode-go")
+    );
+    assert!(header(&request, "session_id").is_none());
+    assert!(header(&request, "x-client-request-id").is_none());
+}
+
 async fn assert_service_tier_pricing(model_id: &str, service_tier: &str, multiplier: f64) {
     let model = builtin("openai", model_id);
     let token_count = 100_000_u64;

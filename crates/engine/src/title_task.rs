@@ -149,6 +149,7 @@ async fn complete_title(spec: &TitleTaskSpec, cancel: &CancellationToken) -> Opt
         .stream_fn
         .clone()
         .unwrap_or_else(crate::stream::default_stream_fn);
+    let stream_fn = crate::stream::chat_session_stream_fn(stream_fn, spec.chat_id.clone());
     let stream = stream_fn(&spec.model, &context, Some(&options)).ok()?;
     // Race the consume against the token — the scripted seam's never-ending
     // streams can only be cancelled this way, and a real transport sees the

@@ -980,6 +980,7 @@ async fn run_check(
         .stream_fn
         .clone()
         .unwrap_or_else(crate::stream::default_stream_fn);
+    let stream_fn = crate::stream::chat_session_stream_fn(stream_fn, chat.chat_id.clone());
     let stream = stream_fn(&model, &context, Some(&options))
         .map_err(|error| format!("the verifier could not start: {error}"))?;
     // The newest partial rides in a shared slot so a cancelled or timed-out

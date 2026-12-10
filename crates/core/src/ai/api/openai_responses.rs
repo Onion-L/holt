@@ -74,7 +74,9 @@ fn get_client_api_key(
 }
 
 fn detect_session_affinity_format(model: &Model) -> crate::ai::types::SessionAffinityFormat {
-    if model.provider == "openrouter" || model.base_url.contains("openrouter.ai") {
+    if model.provider == "opencode-go" {
+        crate::ai::types::SessionAffinityFormat::OpenCodeGo
+    } else if model.provider == "openrouter" || model.base_url.contains("openrouter.ai") {
         crate::ai::types::SessionAffinityFormat::Openrouter
     } else {
         crate::ai::types::SessionAffinityFormat::Openai
@@ -112,9 +114,13 @@ pub fn get_compat(model: &Model) -> ResolvedResponsesCompat {
         supports_developer_role: compat
             .and_then(|compat| compat.supports_developer_role)
             .unwrap_or(true),
-        session_affinity_format: compat
-            .and_then(|compat| compat.session_affinity_format)
-            .unwrap_or_else(|| detect_session_affinity_format(model)),
+        session_affinity_format: if model.provider == "opencode-go" {
+            crate::ai::types::SessionAffinityFormat::OpenCodeGo
+        } else {
+            compat
+                .and_then(|compat| compat.session_affinity_format)
+                .unwrap_or_else(|| detect_session_affinity_format(model))
+        },
         supports_long_cache_retention: compat
             .and_then(|compat| compat.supports_long_cache_retention)
             .unwrap_or(true),
@@ -197,6 +203,12 @@ fn build_request_headers(
             crate::ai::types::SessionAffinityFormat::OpenaiNosession => {
                 headers.insert(
                     "x-client-request-id".to_string(),
+                    Some(session_id.to_string()),
+                );
+            }
+            crate::ai::types::SessionAffinityFormat::OpenCodeGo => {
+                headers.insert(
+                    "x-opencode-session".to_string(),
                     Some(session_id.to_string()),
                 );
             }
@@ -514,12 +526,17 @@ async fn run_stream(
         params = next_params;
     }
 
+    let request_session_id = if model.provider == "opencode-go" {
+        options.and_then(|options| options.base.session_id.clone())
+    } else {
+        cache_session_id.clone()
+    };
     let headers = build_request_headers(
         model,
         context,
         &api_key,
         options.and_then(|options| options.base.base.headers.as_ref()),
-        cache_session_id.as_deref(),
+        request_session_id.as_deref(),
         &compat,
     );
     let fetch = options

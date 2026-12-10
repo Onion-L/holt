@@ -279,9 +279,10 @@ fn get_anthropic_compat(model: &Model) -> AnthropicCompatResolved {
         supports_long_cache_retention: flag(
             compat.and_then(|compat| compat.supports_long_cache_retention),
         ),
-        send_session_affinity_headers: compat
-            .and_then(|compat| compat.send_session_affinity_headers)
-            .unwrap_or(false),
+        send_session_affinity_headers: model.provider == "opencode-go"
+            || compat
+                .and_then(|compat| compat.send_session_affinity_headers)
+                .unwrap_or(false),
         supports_cache_control_on_tools: flag(
             compat.and_then(|compat| compat.supports_cache_control_on_tools),
         ),
@@ -511,7 +512,12 @@ fn build_request_plan(
             Some(session_id) if get_anthropic_compat(model).send_session_affinity_headers => {
                 let mut headers = ProviderHeaders::new();
                 headers.insert(
-                    "x-session-affinity".to_string(),
+                    if model.provider == "opencode-go" {
+                        "x-opencode-session"
+                    } else {
+                        "x-session-affinity"
+                    }
+                    .to_string(),
                     Some(session_id.to_string()),
                 );
                 headers
@@ -1243,6 +1249,11 @@ async fn run_stream(
         params = next_params;
     }
 
+    let request_session_id = if model.provider == "opencode-go" {
+        options.and_then(|options| options.base.session_id.clone())
+    } else {
+        cache_session_id.clone()
+    };
     let plan = build_request_plan(
         model,
         api_key.as_deref(),
@@ -1251,7 +1262,7 @@ async fn run_stream(
         should_use_server_side_fallback_beta(model),
         headers.as_ref(),
         copilot_dynamic_headers,
-        cache_session_id.as_deref(),
+        request_session_id.as_deref(),
         params,
     )?;
 
