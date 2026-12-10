@@ -1472,3 +1472,118 @@ async fn two_api_key_instances_authenticate_without_crossing_secrets() {
     .await;
     assert_eq!(models["models"].as_array().unwrap().len(), 1);
 }
+
+const FAKE_CATALOG: &str = r##"
+import json, sys
+if "--version" in sys.argv:
+    print("1.5.27"); sys.exit(0)
+if "--help" in sys.argv:
+    print("acp help ok"); sys.exit(0)
+MODELS = json.loads("""__MODELS__""")
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+while True:
+    line = sys.stdin.readline()
+    if not line: sys.exit(0)
+    msg = json.loads(line); m = msg.get("method"); mid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[],"agentInfo":{"name":"fake","version":"1.5.27"}}})
+    elif m == "session/new":
+        send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"sess-1","configOptions":[
+            {"id":"model","name":"Model","category":"model","type":"select","currentValue":MODELS[0]["value"],"options":MODELS},
+            {"id":"thinkingLevel","name":"Thinking","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}
+        ]}})
+    elif mid is not None:
+        send({"jsonrpc":"2.0","id":mid,"result":{}})
+"##;
+
+fn write_fake_catalog(fixture: &Fixture, name: &str, models: serde_json::Value) -> String {
+    let script_path = fixture.data_dir.path().join(name);
+    std::fs::write(
+        &script_path,
+        format!(
+            "#!/usr/bin/env python3\n{}",
+            FAKE_CATALOG.replace("__MODELS__", &serde_json::to_string(&models).unwrap())
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    script_path.display().to_string()
+}
+
+#[tokio::test]
+async fn two_instances_keep_separate_dynamic_catalogs() {
+    let fixture = Fixture::new();
+    let alpha = write_fake_catalog(
+        &fixture,
+        "agy-alpha",
+        json!([{ "value": "alpha-1", "name": "Alpha One" }]),
+    );
+    let beta = write_fake_catalog(
+        &fixture,
+        "agy-beta",
+        json!([
+            { "value": "beta-1", "name": "Beta One" },
+            { "value": "beta-2", "name": "Beta Two" },
+        ]),
+    );
+    let provider = ScriptedProvider::new(vec![]);
+    let engine = fixture.engine(&provider);
+    for (id, path) in [("alpha-inst", alpha), ("beta-inst", beta)] {
+        let mut record = instance_json(id);
+        record["binaryPathOverride"] = json!(path);
+        call_value(
+            &engine,
+            methods::SAVE_ANTIGRAVITY_INSTANCE,
+            json!({ "instance": record }),
+        )
+        .await;
+    }
+
+    let alpha_models = call_value(
+        &engine,
+        methods::LIST_AGENT_MODELS,
+        json!({ "instanceId": "alpha-inst", "refresh": true }),
+    )
+    .await;
+    let alpha_ids: Vec<&str> = alpha_models["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(alpha_ids, ["alpha-1"]);
+
+    let beta_models = call_value(
+        &engine,
+        methods::LIST_AGENT_MODELS,
+        json!({ "instanceId": "beta-inst", "refresh": true }),
+    )
+    .await;
+    let beta_ids: Vec<&str> = beta_models["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(beta_ids, ["beta-1", "beta-2"]);
+    // Thinking levels ride along from the session's selector.
+    assert_eq!(
+        beta_models["models"][0]["thinkingLevels"],
+        json!(["low", "high"])
+    );
+
+    // Alpha's catalog is untouched by Beta's refresh (cached read).
+    let alpha_cached = call_value(
+        &engine,
+        methods::LIST_AGENT_MODELS,
+        json!({ "instanceId": "alpha-inst" }),
+    )
+    .await;
+    assert_eq!(alpha_cached["models"].as_array().unwrap().len(), 1);
+    assert_eq!(alpha_cached["models"][0]["id"], "alpha-1");
+}
