@@ -1587,3 +1587,154 @@ async fn two_instances_keep_separate_dynamic_catalogs() {
     assert_eq!(alpha_cached["models"].as_array().unwrap().len(), 1);
     assert_eq!(alpha_cached["models"][0]["id"], "alpha-1");
 }
+
+const FAKE_HOSTTOOL: &str = r##"
+import json, sys, urllib.request
+if "--version" in sys.argv:
+    print("1.5.27"); sys.exit(0)
+if "--help" in sys.argv:
+    print("acp help ok"); sys.exit(0)
+MCP = {}
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def read():
+    line = sys.stdin.readline()
+    if not line: sys.exit(0)
+    return json.loads(line)
+def reply(mid, result):
+    send({"jsonrpc":"2.0","id":mid,"result":result})
+def update(u):
+    send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":u}})
+def mcp_call(method, params):
+    req = urllib.request.Request(MCP["url"], data=json.dumps({"jsonrpc":"2.0","id":1,"method":method,"params":params}).encode(), headers={"Content-Type":"application/json","Authorization":MCP["auth"]})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode())
+while True:
+    msg = read()
+    m = msg.get("method"); mid = msg.get("id"); params = msg.get("params") or {}
+    if m == "initialize":
+        reply(mid, {"protocolVersion":1,"agentCapabilities":{"loadSession":True,"mcpCapabilities":{"http":True}},"authMethods":[],"agentInfo":{"name":"fake","version":"1.5.27"}})
+    elif m == "session/new":
+        servers = params.get("mcpServers") or []
+        if servers:
+            srv = servers[0]
+            MCP["url"] = srv["url"]
+            MCP["auth"] = next((h["value"] for h in srv.get("headers", []) if h["name"] == "Authorization"), "")
+        reply(mid, {"sessionId":"sess-1","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-x","options":[{"value":"gemini-x","name":"Gemini X"}]}]})
+    elif m == "session/prompt":
+        result = mcp_call("tools/call", {"name": "current_time", "arguments": {}})
+        text = result["result"]["content"][0]["text"]
+        update({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"HOSTTOOL:" + text[:40]}})
+        reply(mid, {"stopReason":"end_turn"})
+    elif mid is not None:
+        reply(mid, {})
+"##;
+
+#[tokio::test]
+async fn an_external_turn_can_call_holt_host_tools_over_mcp() {
+    let fixture = Fixture::new();
+    let repo_cwd = fixture.cwd();
+    let repo = std::path::Path::new(&repo_cwd);
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@example.com"][..],
+        &["config", "user.name", "T"][..],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    for args in [&["add", "."][..], &["commit", "-qm", "init"][..]] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    seed_work_instance(&fixture, true);
+    let script_path = fixture.data_dir.path().join("agy-hosttool");
+    std::fs::write(
+        &script_path,
+        format!("#!/usr/bin/env python3\n{FAKE_HOSTTOOL}"),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let provider = ScriptedProvider::new(vec![]);
+    let engine = fixture.engine(&provider);
+    let mut record = instance_json("work");
+    record["binaryPathOverride"] = json!(script_path.display().to_string());
+    record["modelCache"] = json!({
+        "models": [{ "id": "gemini-x", "name": "Gemini X", "thinkingLevels": ["high"], "supportsImages": false }],
+        "stale": false,
+    });
+    call_value(
+        &engine,
+        methods::SAVE_ANTIGRAVITY_INSTANCE,
+        json!({ "instance": record }),
+    )
+    .await;
+    create_chat_with_config(&engine, &fixture, holt_config()).await;
+    call_value(
+        &engine,
+        methods::SAVE_PROVIDER_KEY,
+        json!({ "providerId": "openai", "key": "not-a-real-key" }),
+    )
+    .await;
+    call_value(
+        &engine,
+        methods::MUTATE,
+        json!({ "op": "setChatPermissionMode", "chatId": "chat-1", "mode": "full-access" }),
+    )
+    .await;
+    set_config(&engine, external_config("work", "gemini-x"))
+        .await
+        .expect("switch");
+
+    call_value(
+        &engine,
+        methods::QUEUE_COMMAND,
+        json!({
+            "chatId": "chat-1",
+            "command": {
+                "kind": "run",
+                "messageId": "message-hosttool",
+                "request": {
+                    "prompt": "what time is it",
+                    "agent": { "kind": "antigravity", "instanceId": "work" },
+                    "model": "gemini-x",
+                    "reasoning": "high",
+                    "modelOptions": {},
+                    "cwd": fixture.cwd(),
+                    "permissionMode": "full-access",
+                },
+            },
+        }),
+    )
+    .await;
+    wait_settled(&engine).await;
+
+    let text = transcript_text(&engine).await;
+    assert!(
+        text.contains("HOSTTOOL:"),
+        "host tool result reached the agent: {text}"
+    );
+    let after = text.split("HOSTTOOL:").nth(1).unwrap_or("");
+    assert!(
+        after.contains("Device time zone") || after.chars().any(|c| c.is_ascii_digit()),
+        "clock text after HOSTTOOL:: {after}"
+    );
+}
