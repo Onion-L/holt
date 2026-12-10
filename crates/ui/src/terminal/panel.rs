@@ -715,6 +715,7 @@ impl Render for TerminalPanel {
             .child(
                 div()
                     .id("terminal-tabs")
+                    .debug_selector(|| "terminal-tabs".into())
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -889,7 +890,10 @@ impl Render for TerminalPanel {
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, _| this.drag = None),
             )
-            .child(bar)
+            // Embedded (right-pane surface host): the shell's surface tab
+            // strip above is the only bar — the panel's own drawer bar would
+            // paint an empty second row with a stray new-tab `+`.
+            .children((!self.embedded).then_some(bar))
             .child(div().flex_1().min_h_0().min_w_0().child(body))
     }
 }
@@ -1052,6 +1056,48 @@ mod tests {
             pane.update(cx, |pane, cx| pane.close_session(cx));
         }
         drive(cx);
+    }
+
+    struct PanelHarness {
+        panel: Entity<TerminalPanel>,
+        _observe: Subscription,
+    }
+
+    impl Render for PanelHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(gpui::px(640.0))
+                .h(gpui::px(480.0))
+                .child(self.panel.clone())
+        }
+    }
+
+    /// The right-pane surface host draws its own tab strip above the panel;
+    /// the drawer's empty bar (the stray `+` row) must not render there.
+    #[gpui::test]
+    fn embedded_terminal_panel_omits_the_drawer_bar(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let panel = cx.new(|cx| TerminalPanel::new(state, cx));
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let _observe = cx.observe(&panel, |_, _, cx| cx.notify());
+            PanelHarness {
+                panel: panel.clone(),
+                _observe,
+            }
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("terminal-tabs").is_some(),
+            "the drawer bar renders while unembedded"
+        );
+
+        panel.update(cx, |panel, cx| panel.set_embedded(true, cx));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("terminal-tabs").is_none(),
+            "the embedded host's surface strip replaces the drawer bar"
+        );
     }
 
     #[test]
