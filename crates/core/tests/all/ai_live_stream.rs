@@ -1844,15 +1844,15 @@ async fn github_copilot_provider_gpt_5_3_codex() {
         ],
     )
     .await;
-    // "should handle thinking" and the multi-turn case switch to gpt-5-mini.
-    let thinking_model = get_model_or_panic("github-copilot", "gpt-5-mini");
+    // "should handle thinking" and the multi-turn case switch to GPT-5.6 Luna.
+    let thinking_model = get_model_or_panic("github-copilot", "gpt-5.6-luna");
     let thinking_options = LiveOptions {
         reasoning_effort: Some(LiveEffort::High),
         ..options.clone()
     };
     run_cases(
         &thinking_model,
-        "github-copilot/gpt-5-mini",
+        "github-copilot/gpt-5.6-luna",
         vec![
             Case {
                 options: thinking_options.clone(),

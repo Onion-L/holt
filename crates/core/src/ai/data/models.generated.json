@@ -8199,41 +8199,6 @@
 					"supportsEagerToolInputStreaming": false
 				}
 			},
-			"claude-opus-4.7": {
-				"id": "claude-opus-4.7",
-				"name": "Claude Opus 4.7",
-				"api": "anthropic-messages",
-				"provider": "github-copilot",
-				"baseUrl": "https://api.individual.githubcopilot.com",
-				"reasoning": true,
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 5,
-					"output": 25,
-					"cacheRead": 0.5,
-					"cacheWrite": 6.25
-				},
-				"contextWindow": 1000000,
-				"maxTokens": 32000,
-				"headers": {
-					"User-Agent": "GitHubCopilotChat/0.35.0",
-					"Editor-Version": "vscode/1.107.0",
-					"Editor-Plugin-Version": "copilot-chat/0.35.0",
-					"Copilot-Integration-Id": "vscode-chat"
-				},
-				"thinkingLevelMap": {
-					"xhigh": "xhigh",
-					"max": "max",
-					"minimal": "low"
-				},
-				"compat": {
-					"forceAdaptiveThinking": true,
-					"supportsTemperature": false
-				}
-			},
 			"claude-opus-4.8": {
 				"id": "claude-opus-4.8",
 				"name": "Claude Opus 4.8",
@@ -8384,99 +8349,6 @@
 					"forceAdaptiveThinking": true
 				}
 			},
-			"gemini-3.5-flash": {
-				"id": "gemini-3.5-flash",
-				"name": "Gemini 3.5 Flash",
-				"api": "openai-completions",
-				"provider": "github-copilot",
-				"baseUrl": "https://api.individual.githubcopilot.com",
-				"reasoning": true,
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 1.5,
-					"output": 9,
-					"cacheRead": 0.15,
-					"cacheWrite": 0
-				},
-				"contextWindow": 200000,
-				"maxTokens": 64000,
-				"headers": {
-					"User-Agent": "GitHubCopilotChat/0.35.0",
-					"Editor-Version": "vscode/1.107.0",
-					"Editor-Plugin-Version": "copilot-chat/0.35.0",
-					"Copilot-Integration-Id": "vscode-chat"
-				},
-				"compat": {
-					"supportsStore": false,
-					"supportsDeveloperRole": false,
-					"supportsReasoningEffort": false
-				}
-			},
-			"gemini-3.6-flash": {
-				"id": "gemini-3.6-flash",
-				"name": "Gemini 3.6 Flash",
-				"api": "openai-completions",
-				"provider": "github-copilot",
-				"baseUrl": "https://api.individual.githubcopilot.com",
-				"reasoning": true,
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 0.75,
-					"output": 3.75,
-					"cacheRead": 0.075,
-					"cacheWrite": 0
-				},
-				"contextWindow": 1000000,
-				"maxTokens": 64000,
-				"headers": {
-					"User-Agent": "GitHubCopilotChat/0.35.0",
-					"Editor-Version": "vscode/1.107.0",
-					"Editor-Plugin-Version": "copilot-chat/0.35.0",
-					"Copilot-Integration-Id": "vscode-chat"
-				},
-				"compat": {
-					"supportsStore": false,
-					"supportsDeveloperRole": false,
-					"supportsReasoningEffort": false
-				}
-			},
-			"gemini-3.7-flash": {
-				"id": "gemini-3.7-flash",
-				"name": "Gemini 3.7 Flash",
-				"api": "openai-completions",
-				"provider": "github-copilot",
-				"baseUrl": "https://api.individual.githubcopilot.com",
-				"reasoning": true,
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 0.75,
-					"output": 3.75,
-					"cacheRead": 0.075,
-					"cacheWrite": 0
-				},
-				"contextWindow": 1000000,
-				"maxTokens": 64000,
-				"headers": {
-					"User-Agent": "GitHubCopilotChat/0.35.0",
-					"Editor-Version": "vscode/1.107.0",
-					"Editor-Plugin-Version": "copilot-chat/0.35.0",
-					"Copilot-Integration-Id": "vscode-chat"
-				},
-				"compat": {
-					"supportsStore": false,
-					"supportsDeveloperRole": false,
-					"supportsReasoningEffort": false
-				}
-			},
 			"gemini-3.8-flash": {
 				"id": "gemini-3.8-flash",
 				"name": "Gemini 3.8 Flash",
@@ -8566,37 +8438,6 @@
 					"supportsReasoningEffort": false
 				}
 			},
-			"kimi-k2.7-code": {
-				"id": "kimi-k2.7-code",
-				"name": "Kimi K2.7 Code",
-				"api": "openai-completions",
-				"provider": "github-copilot",
-				"baseUrl": "https://api.individual.githubcopilot.com",
-				"reasoning": true,
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 0.95,
-					"output": 4,
-					"cacheRead": 0.19,
-					"cacheWrite": 0
-				},
-				"contextWindow": 256000,
-				"maxTokens": 32000,
-				"headers": {
-					"User-Agent": "GitHubCopilotChat/0.35.0",
-					"Editor-Version": "vscode/1.107.0",
-					"Editor-Plugin-Version": "copilot-chat/0.35.0",
-					"Copilot-Integration-Id": "vscode-chat"
-				},
-				"compat": {
-					"supportsStore": false,
-					"supportsDeveloperRole": false,
-					"supportsReasoningEffort": false
-				}
-			},
 			"kimi-k3": {
 				"id": "kimi-k3",
 				"name": "Kimi K3",
@@ -8637,44 +8478,6 @@
 					"supportsReasoningEffort": false
 				}
 			},
-			"gpt-5-mini": {
-				"id": "gpt-5-mini",
-				"name": "GPT-5 Mini",
-				"api": "openai-responses",
-				"provider": "github-copilot",
-				"baseUrl": "https://api.individual.githubcopilot.com",
-				"reasoning": true,
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 0.25,
-					"output": 2,
-					"cacheRead": 0.025,
-					"cacheWrite": 0
-				},
-				"contextWindow": 264000,
-				"maxTokens": 64000,
-				"headers": {
-					"User-Agent": "GitHubCopilotChat/0.35.0",
-					"Editor-Version": "vscode/1.107.0",
-					"Editor-Plugin-Version": "copilot-chat/0.35.0",
-					"Copilot-Integration-Id": "vscode-chat"
-				},
-				"thinkingLevelMap": {
-					"off": null,
-					"minimal": "low",
-					"low": "low",
-					"medium": "medium",
-					"high": "high",
-					"xhigh": null,
-					"max": null
-				},
-				"compat": {
-					"supportsOpenAIGrammarTools": true
-				}
-			},
 			"gpt-5.3-codex": {
 				"id": "gpt-5.3-codex",
 				"name": "GPT-5.3 Codex",
@@ -8690,91 +8493,6 @@
 					"input": 1.75,
 					"output": 14,
 					"cacheRead": 0.175,
-					"cacheWrite": 0
-				},
-				"contextWindow": 400000,
-				"maxTokens": 128000,
-				"headers": {
-					"User-Agent": "GitHubCopilotChat/0.35.0",
-					"Editor-Version": "vscode/1.107.0",
-					"Editor-Plugin-Version": "copilot-chat/0.35.0",
-					"Copilot-Integration-Id": "vscode-chat"
-				},
-				"thinkingLevelMap": {
-					"off": null,
-					"minimal": "low",
-					"low": "low",
-					"medium": "medium",
-					"high": "high",
-					"xhigh": "xhigh",
-					"max": null
-				},
-				"compat": {
-					"supportsOpenAIGrammarTools": true
-				}
-			},
-			"gpt-5.4": {
-				"id": "gpt-5.4",
-				"name": "GPT-5.4",
-				"api": "openai-responses",
-				"provider": "github-copilot",
-				"baseUrl": "https://api.individual.githubcopilot.com",
-				"reasoning": true,
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 2.5,
-					"output": 15,
-					"cacheRead": 0.25,
-					"cacheWrite": 0,
-					"tiers": [
-						{
-							"inputTokensAbove": 272000,
-							"input": 5,
-							"output": 22.5,
-							"cacheRead": 0.5,
-							"cacheWrite": 0
-						}
-					]
-				},
-				"contextWindow": 1000000,
-				"maxTokens": 128000,
-				"headers": {
-					"User-Agent": "GitHubCopilotChat/0.35.0",
-					"Editor-Version": "vscode/1.107.0",
-					"Editor-Plugin-Version": "copilot-chat/0.35.0",
-					"Copilot-Integration-Id": "vscode-chat"
-				},
-				"thinkingLevelMap": {
-					"off": null,
-					"minimal": "low",
-					"low": "low",
-					"medium": "medium",
-					"high": "high",
-					"xhigh": "xhigh",
-					"max": null
-				},
-				"compat": {
-					"supportsOpenAIGrammarTools": true
-				}
-			},
-			"gpt-5.4-mini": {
-				"id": "gpt-5.4-mini",
-				"name": "GPT-5.4 mini",
-				"api": "openai-responses",
-				"provider": "github-copilot",
-				"baseUrl": "https://api.individual.githubcopilot.com",
-				"reasoning": true,
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 0.75,
-					"output": 4.5,
-					"cacheRead": 0.075,
 					"cacheWrite": 0
 				},
 				"contextWindow": 400000,
@@ -8816,53 +8534,6 @@
 					"cacheWrite": 0
 				},
 				"contextWindow": 400000,
-				"maxTokens": 128000,
-				"headers": {
-					"User-Agent": "GitHubCopilotChat/0.35.0",
-					"Editor-Version": "vscode/1.107.0",
-					"Editor-Plugin-Version": "copilot-chat/0.35.0",
-					"Copilot-Integration-Id": "vscode-chat"
-				},
-				"thinkingLevelMap": {
-					"off": null,
-					"minimal": "low",
-					"low": "low",
-					"medium": "medium",
-					"high": "high",
-					"xhigh": "xhigh",
-					"max": null
-				},
-				"compat": {
-					"supportsOpenAIGrammarTools": true
-				}
-			},
-			"gpt-5.5": {
-				"id": "gpt-5.5",
-				"name": "GPT-5.5",
-				"api": "openai-responses",
-				"provider": "github-copilot",
-				"baseUrl": "https://api.individual.githubcopilot.com",
-				"reasoning": true,
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 5,
-					"output": 30,
-					"cacheRead": 0.5,
-					"cacheWrite": 0,
-					"tiers": [
-						{
-							"inputTokensAbove": 272000,
-							"input": 10,
-							"output": 45,
-							"cacheRead": 1,
-							"cacheWrite": 0
-						}
-					]
-				},
-				"contextWindow": 1000000,
 				"maxTokens": 128000,
 				"headers": {
 					"User-Agent": "GitHubCopilotChat/0.35.0",
@@ -8953,53 +8624,6 @@
 							"output": 30,
 							"cacheRead": 0.8,
 							"cacheWrite": 10
-						}
-					]
-				},
-				"contextWindow": 1050000,
-				"maxTokens": 128000,
-				"headers": {
-					"User-Agent": "GitHubCopilotChat/0.35.0",
-					"Editor-Version": "vscode/1.107.0",
-					"Editor-Plugin-Version": "copilot-chat/0.35.0",
-					"Copilot-Integration-Id": "vscode-chat"
-				},
-				"thinkingLevelMap": {
-					"off": null,
-					"minimal": "low",
-					"low": "low",
-					"medium": "medium",
-					"high": "high",
-					"xhigh": "xhigh",
-					"max": "max"
-				},
-				"compat": {
-					"supportsOpenAIGrammarTools": true
-				}
-			},
-			"gpt-5.6-terra": {
-				"id": "gpt-5.6-terra",
-				"name": "GPT-5.6 Terra",
-				"api": "openai-responses",
-				"provider": "github-copilot",
-				"baseUrl": "https://api.individual.githubcopilot.com",
-				"reasoning": true,
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 2,
-					"output": 12,
-					"cacheRead": 0.2,
-					"cacheWrite": 2.5,
-					"tiers": [
-						{
-							"inputTokensAbove": 272000,
-							"input": 4,
-							"output": 18,
-							"cacheRead": 0.4,
-							"cacheWrite": 5
 						}
 					]
 				},

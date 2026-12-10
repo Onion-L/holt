@@ -176,7 +176,7 @@ async fn responses_tool_result_images_provider_matrix() {
 
     if let Some(token) = resolve_api_key("github-copilot").await {
         verify_tool_result_image(
-            &get_model_or_panic("github-copilot", "gpt-5-mini"),
+            &get_model_or_panic("github-copilot", "gpt-5.6-luna"),
             LiveOptions {
                 api_key: Some(token),
                 reasoning_effort: Some(LiveEffort::Low),

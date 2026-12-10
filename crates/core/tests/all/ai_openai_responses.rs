@@ -326,7 +326,7 @@ async fn partial_stop_reasons_after(
 
 #[tokio::test]
 async fn omits_reasoning_when_no_reasoning_is_requested() {
-    let model = builtin("github-copilot", "gpt-5-mini");
+    let model = builtin("github-copilot", "gpt-5.6-luna");
     let (request, _result) =
         capture_responses_request(&model, &affinity_context(), affinity_options(None)).await;
 

@@ -983,3 +983,26 @@ fn embedded_catalog_matches_exact_generated_allowlists() {
         );
     }
 }
+
+#[test]
+fn embedded_copilot_catalog_drops_confirmed_retirements() {
+    let models = get_models("github-copilot");
+    for id in [
+        "claude-opus-4.7",
+        "gemini-3.5-flash",
+        "gemini-3.6-flash",
+        "gemini-3.7-flash",
+        "gpt-5-mini",
+        "gpt-5.4",
+        "gpt-5.4-mini",
+        "gpt-5.5",
+        "gpt-5.6-terra",
+        "kimi-k2.7-code",
+    ] {
+        assert!(models.iter().all(|model| model.id != id), "{id}");
+    }
+    // Annual subscriptions and existing runtime fallback still use these IDs.
+    for id in ["claude-opus-4.8", "claude-sonnet-4.6", "claude-opus-5"] {
+        assert!(models.iter().any(|model| model.id == id), "{id}");
+    }
+}
