@@ -81,6 +81,51 @@ fn vercel_gateway_catalog_matches_published_pricing_and_output_limit() {
     );
 }
 
+#[test]
+fn openrouter_qwen_tee_records_use_the_encrypted_routes_limits_and_prices() {
+    for (id, sibling, max_tokens, expected_cost) in [
+        (
+            "qwen/qwen3.5-27b:tee",
+            "qwen/qwen3.5-27b",
+            235_929,
+            cost(0.18, 1.5, 0.018, 0.0),
+        ),
+        (
+            "qwen/qwen3.8-27b:tee",
+            "qwen/qwen3.8-27b",
+            65_536,
+            cost(0.034, 1.25, 0.01632, 0.0),
+        ),
+    ] {
+        let model = get_model("openrouter", id);
+        let sibling = get_model("openrouter", sibling);
+        assert_eq!(model.id, id);
+        assert_eq!(model.api, sibling.api);
+        assert_eq!(model.base_url, sibling.base_url);
+        assert_eq!(model.context_window, 262_144);
+        assert_eq!(model.max_tokens, max_tokens);
+        assert_eq!(model.cost, expected_cost);
+    }
+}
+
+#[test]
+fn openrouter_reference_price_refresh_updates_base_and_long_context_rates() {
+    let qwen = get_model("openrouter", "qwen/qwen3.7-plus");
+    assert_eq!(qwen.cost.rates, cost(0.2208, 0.8808, 0.0448, 0.2752).rates);
+    let tiers = qwen
+        .cost
+        .tiers
+        .as_deref()
+        .expect("Qwen3.7 Plus long-context rate");
+    assert_eq!(tiers.len(), 1);
+    assert_eq!(tiers[0].input_tokens_above, 256_000);
+    assert_eq!(tiers[0].rates, cost(0.6608, 2.6408, 0.1328, 0.8256).rates);
+    assert_eq!(
+        get_model("openrouter", "z-ai/glm-5.1").cost,
+        cost(0.9394, 2.9524, 0.17446, 0.0)
+    );
+}
+
 /// Builds a `thinkingLevelMap` from explicit entries (absent keys stay
 /// absent, `None` marks a level unsupported with a `null` value).
 fn level_map(entries: &[(ModelThinkingLevel, Option<&str>)]) -> ThinkingLevelMap {
