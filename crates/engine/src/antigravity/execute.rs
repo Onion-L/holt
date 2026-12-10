@@ -1650,6 +1650,31 @@ async fn run_external_turn_inner(service: &EngineService, run: AgentRun) -> Turn
 
     *handler.segment_id.lock().unwrap_or_else(|e| e.into_inner()) = handle.segment_id.clone();
 
+    // Segment divider (task 29): a fresh segment opens the reply with a
+    // notice naming the agent it switched to. Resumed segments and
+    // same-instance model changes draw no divider.
+    let is_new_segment = binding_before
+        .as_ref()
+        .map(|binding| binding.segment_id != handle.segment_id)
+        .unwrap_or(true);
+    if is_new_segment {
+        let reasoning_suffix = antigravity
+            .reasoning
+            .map(|level| format!(" · {}", format!("{level:?}").to_ascii_lowercase()))
+            .unwrap_or_default();
+        base_parts.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            0,
+            MessagePart::Notice {
+                id: "segment-switch".into(),
+                message: format!(
+                    "Switched to Antigravity · {} · {}{}",
+                    record.name, antigravity.model, reasoning_suffix
+                ),
+                goal: None,
+            },
+        );
+    }
+
     let entry_id = uuid::Uuid::new_v4().to_string();
     let mut sink = EngineSink {
         chat: chat.clone(),

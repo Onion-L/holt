@@ -921,6 +921,16 @@ async fn an_external_turn_runs_through_the_queue_and_seals_its_window() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    // The segment divider leads the assistant entry.
+    {
+        let snapshot = crate::common::transcript_snapshot(&engine, "chat-1").await;
+        let text = serde_json::to_string(&snapshot).unwrap();
+        assert!(
+            text.contains("Switched to Antigravity"),
+            "segment notice present: {text}"
+        );
+    }
+
     // The native fs callback wrote through Holt's handler.
     assert_eq!(
         std::fs::read_to_string(fixture.cwd() + "/native.txt").unwrap(),
