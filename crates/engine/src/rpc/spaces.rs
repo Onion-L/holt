@@ -274,6 +274,33 @@ impl EngineService {
             config.permission_mode = self.mode_default.get();
             config
         });
+        // A project-less chat works in a folder of its own
+        // (ADR-home-space-for-project-less-chats, amended): the Home space's
+        // path is shared by every conversation, so the engine mints
+        // `<data_dir>/workspace/<chatId>` instead and creates it now. The
+        // folder belongs to the chat, not to a client — an explicit `cwd`
+        // still wins, and an id that cannot name a folder (path-hostile, or
+        // the Home space's own `default`) falls back to the space's path.
+        let cwd = match params.cwd {
+            Some(cwd) => Some(cwd),
+            None => match space.as_ref() {
+                Some(space) if space.id == holt_proto::HOME_SPACE_ID => {
+                    let own = crate::home_chat_path(&self.data_dir, &params.chat_id);
+                    if crate::store::id_is_path_safe(&params.chat_id)
+                        && own != crate::home_space_path(&self.data_dir)
+                    {
+                        std::fs::create_dir_all(&own).map_err(|error| {
+                            RpcError::Failed(format!("could not create {}: {error}", own.display()))
+                        })?;
+                        Some(own.to_string_lossy().into_owned())
+                    } else {
+                        Some(space.path.clone())
+                    }
+                }
+                Some(space) => Some(space.path.clone()),
+                None => None,
+            },
+        };
         chats.push(Chat {
             id: params.chat_id.clone(),
             device_id: params
@@ -285,9 +312,7 @@ impl EngineService {
             title_task_started: false,
             archived: false,
             pinned: false,
-            cwd: params
-                .cwd
-                .or_else(|| space.as_ref().map(|space| space.path.clone())),
+            cwd,
             branch: params.branch,
             checkout_id: space.as_ref().and_then(|space| space.checkout_id.clone()),
             source_context: None,

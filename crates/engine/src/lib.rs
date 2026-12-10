@@ -435,6 +435,14 @@ pub(crate) fn home_space_path(data_dir: &Path) -> PathBuf {
     data_dir.join("workspace").join("default")
 }
 
+/// A Home chat's own working directory (ADR-home-space-for-project-less-chats,
+/// amended): `<data_dir>/workspace/<chatId>`, created on demand. The shared
+/// `default` folder above stays the Home SPACE's path — chats minted before
+/// the amendment keep working there, so their files never move.
+pub(crate) fn home_chat_path(data_dir: &Path, chat_id: &str) -> PathBuf {
+    data_dir.join("workspace").join(chat_id)
+}
+
 /// Register (or repair) the Home space row and create its folder. Returns
 /// whether the registry changed and must be persisted. Idempotent: an
 /// existing row only picks up a moved data dir or refreshed git stamps.
@@ -695,10 +703,10 @@ mod tests {
         let chats = engine.service.runtime.chats.read().unwrap();
         let chat = chats.iter().find(|chat| chat.id == "chat-home").unwrap();
         assert_eq!(chat.space_id.as_deref(), Some(HOME_SPACE_ID));
-        assert_eq!(
-            chat.cwd.as_deref(),
-            Some(home_space_path(dir.path()).to_string_lossy().as_ref())
-        );
+        // Its own folder, not the Home space's shared one — and on disk.
+        let own = home_chat_path(dir.path(), "chat-home");
+        assert_eq!(chat.cwd.as_deref(), Some(own.to_string_lossy().as_ref()));
+        assert!(own.is_dir());
     }
 
     #[tokio::test]

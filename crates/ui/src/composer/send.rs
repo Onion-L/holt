@@ -642,11 +642,13 @@ impl Composer {
                 let content = text.clone();
 
                 // Resolve the working directory: existing chats keep theirs;
-                // a new chat always runs in its SPACE's folder (ADR-branch-is-live-working-tree-state —
-                // the reuse-worktree arm is gone) — the Home space when the
-                // canvas has no project picked (ADR-home-space-for-project-less-chats) — unless a fresh
-                // isolated worktree is minted off the picked base ref on
-                // send (a WorktreeSpec riding the Run command).
+                // a new chat runs in its SPACE's folder
+                // (ADR-branch-is-live-working-tree-state — the reuse-worktree arm
+                // is gone), or the Home space when the canvas has no project picked
+                // (ADR-home-space-for-project-less-chats: admission swaps the Home
+                // path for the chat's own `<dataDir>/workspace/<chatId>` folder),
+                // unless a fresh isolated worktree is minted off the picked base ref
+                // on send (a WorktreeSpec riding the Run command).
                 let cwd = if is_new {
                     space_path.clone()
                 } else {

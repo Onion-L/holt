@@ -528,6 +528,17 @@ creation-on-demand is a later slice.
 space absorbs project-less chats, so `~` is never a cwd again (the project
 skill root collided with the personal root there). `/init` is not offered
 in Home — bootstrapping an AGENTS.md is a project act.
+Amendment: each Home chat now owns a folder —
+`<data_dir>/workspace/<chatId>`, minted with the row and re-asserted at
+admission — instead of sharing the Home space's `workspace/default`. One
+shared scratch folder meant every project-less conversation read (and
+could overwrite) the files of the last one; a space-level folder made
+that invisible because each chat still had a `cwd`, just the same one.
+`workspace/default` stays the Home SPACE's path and the working directory
+of chats minted before the amendment, so their files never move.
+Rejected: a separate scratch space per project-less chat (a sidebar
+section each, and the space count explodes), deleting a chat's folder on
+delete (destructive; the shared folder was never reclaimed either).
 
 ## ask-user-is-a-question-card
 

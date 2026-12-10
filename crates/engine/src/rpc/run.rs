@@ -190,6 +190,41 @@ impl EngineService {
             .and_then(|row| row.worktree.clone())
     }
 
+    /// A Home chat's working directory (ADR-home-space-for-project-less-chats,
+    /// amended): `<data_dir>/workspace/<chatId>` instead of the Home space's
+    /// shared folder. Only the request that names the Home path is re-targeted
+    /// — the composer's shape, which knows the space but not the folder — and
+    /// only when the row says the chat owns a folder: a chat minted before the
+    /// amendment keeps the folder its files already live in, and an explicit
+    /// `cwd` from any client still wins.
+    fn resolve_home_cwd(&self, chat_id: &str, requested: &str) -> Result<String, RpcError> {
+        let home = crate::home_space_path(&self.data_dir)
+            .to_string_lossy()
+            .into_owned();
+        let per_chat = crate::home_chat_path(&self.data_dir, chat_id)
+            .to_string_lossy()
+            .into_owned();
+        let names_home = requested == home;
+        let owns_folder = {
+            let chats = self.runtime.chats.read().unwrap_or_else(|e| e.into_inner());
+            match chats.iter().find(|row| row.id == chat_id) {
+                Some(row) => {
+                    row.space_id.as_deref() == Some(holt_proto::HOME_SPACE_ID)
+                        && row.cwd.as_deref() == Some(per_chat.as_str())
+                }
+                // The best-effort `createChat` never landed: a Home-path
+                // request is the only signal that this is a project-less chat.
+                None => true,
+            }
+        };
+        if !names_home || !owns_folder {
+            return Ok(requested.to_string());
+        }
+        std::fs::create_dir_all(&per_chat)
+            .map_err(|error| RpcError::Failed(format!("could not create {per_chat}: {error}")))?;
+        Ok(per_chat)
+    }
+
     /// The chat's dedicated worktree Space (ADR-session-worktrees-are-chat-owned-isolation): an ensure-style lookup
     /// over the same registry `createSpace` serves. The same id at the same
     /// path, or the same (device, path) under any id, reuses the existing row;
@@ -480,6 +515,12 @@ impl EngineService {
             )));
         };
         let model = model.map_err(RpcError::BadParams)?;
+        // A Home chat runs in its own folder (ADR-home-space-for-project-less-chats,
+        // amended) — resolved before the admission checkpoint so a folder that
+        // cannot be created fails the send instead of parking a started Turn.
+        // The worktree arm below still owns the cwd outright when the chat
+        // carries an isolation intent.
+        request.cwd = self.resolve_home_cwd(chat_id, &request.cwd)?;
         let now = Utc::now();
         let timestamp = now.timestamp_millis().max(
             chat.transcript

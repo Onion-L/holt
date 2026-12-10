@@ -19,6 +19,7 @@ mod git_rpc;
 mod git_status_rpc;
 mod goal_mode_rpc;
 mod history_rpc;
+mod home_chat_rpc;
 mod images_rpc;
 mod mcp_ceilings_rpc;
 mod mcp_gate_rpc;

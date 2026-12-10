@@ -302,6 +302,21 @@ impl EngineService {
             self.fail_routine_run(&chat_id, &reason, false);
             return Err(RpcError::Failed(reason));
         }
+        // A Routine firing in the Home space gets the same per-chat folder a
+        // composer send would mint (ADR-home-space-for-project-less-chats,
+        // amended) — admission never re-targets a row that already carries
+        // one.
+        let cwd = if space.id == holt_proto::HOME_SPACE_ID {
+            let path = crate::home_chat_path(&self.data_dir, &chat_id);
+            if let Err(error) = std::fs::create_dir_all(&path) {
+                let reason = format!("could not create {}: {error}", path.display());
+                self.fail_routine_run(&chat_id, &reason, false);
+                return Err(RpcError::Failed(reason));
+            }
+            path.to_string_lossy().into_owned()
+        } else {
+            space.path.clone()
+        };
         self.runtime
             .chats
             .write()
@@ -314,7 +329,7 @@ impl EngineService {
                 title_task_started: false,
                 archived: false,
                 pinned: false,
-                cwd: Some(space.path.clone()),
+                cwd: Some(cwd),
                 branch: None,
                 checkout_id: space.checkout_id.clone(),
                 source_context: None,
