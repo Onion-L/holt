@@ -126,7 +126,7 @@ impl Pickers {
         };
         self.agent_models
             .insert(instance_id.clone(), Loadable::Loading);
-        cx.spawn(async move |this, cx| {
+        self.agents_task = Some(cx.spawn(async move |this, cx| {
             let result = engine
                 .client()
                 .call(
@@ -150,7 +150,7 @@ impl Pickers {
                 cx.notify();
             })
             .ok();
-        });
+        }));
     }
 
     /// Kick a model load for the effective provider AND every offered one, in

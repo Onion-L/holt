@@ -541,7 +541,7 @@ impl EngineService {
             // The old segment's connection ends now; its binding is
             // retired (replacing → closed) lazily by the next Turn's
             // ensure, which opens the new segment with a handoff.
-            self.antigravity_sessions.close_idle(&chat_id).await;
+            self.antigravity_sessions.close_idle(chat_id).await;
         }
         // The picker moves the occupancy denominator: with an empty queue the
         // selection's window is what the next request is measured against.

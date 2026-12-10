@@ -849,7 +849,7 @@ pub(crate) fn verifier_target(
 
 enum VerifierTransport {
     Holt {
-        model: holt_core::ai::types::Model,
+        model: Box<holt_core::ai::types::Model>,
         api_key: String,
         cwd: String,
     },
@@ -904,7 +904,7 @@ async fn check_transport(
             .await
     {
         return Ok(VerifierTransport::Holt {
-            model,
+            model: Box::new(model),
             api_key,
             cwd,
         });
@@ -938,7 +938,7 @@ async fn check_transport(
             let api_key =
                 api_key.ok_or_else(|| format!("provider {provider} is not configured"))?;
             Ok(VerifierTransport::Holt {
-                model,
+                model: Box::new(model),
                 api_key,
                 cwd,
             })

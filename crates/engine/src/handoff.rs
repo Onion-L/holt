@@ -51,9 +51,9 @@ fn user_text(content: &UserContent) -> String {
         UserContent::Text(text) => text.clone(),
         UserContent::Blocks(blocks) => blocks
             .iter()
-            .filter_map(|block| match block {
-                BlockContent::Text(text) => Some(text.text.as_str()),
-                BlockContent::Image(_) => Some("[image]"),
+            .map(|block| match block {
+                BlockContent::Text(text) => text.text.as_str(),
+                BlockContent::Image(_) => "[image]",
             })
             .collect::<Vec<_>>()
             .join("\n"),
@@ -96,9 +96,9 @@ pub fn render_message(message: &AgentMessage) -> Option<String> {
             let text: Vec<String> = result
                 .content
                 .iter()
-                .filter_map(|block| match block {
-                    BlockContent::Text(text) => Some(text.text.clone()),
-                    BlockContent::Image(_) => Some("[image]".to_string()),
+                .map(|block| match block {
+                    BlockContent::Text(text) => text.text.clone(),
+                    BlockContent::Image(_) => "[image]".to_string(),
                 })
                 .collect();
             format!("Tool result ({}): {}", result.tool_name, text.join("\n"))
@@ -373,7 +373,7 @@ mod tests {
         );
         assert!(prompt.contains("Tool result (bash): exit 0"), "{prompt}");
         assert!(
-            prompt.contains("old question") == false,
+            !prompt.contains("old question"),
             "summarized prefix stays out: {prompt}"
         );
         assert!(

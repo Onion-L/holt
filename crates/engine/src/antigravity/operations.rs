@@ -166,18 +166,18 @@ pub(crate) async fn start(service: &EngineService, params: Value) -> Result<RpcR
         .await;
         match result {
             Ok(()) => {
-                service.update_operation(&operation_id, |view| {
+                service.update_operation(operation_id, |view| {
                     view.state = "succeeded".into();
                     view.stage = Some("done".into());
                 });
             }
             Err(reason) => {
                 if cancel.is_cancelled() {
-                    service.update_operation(&operation_id, |view| {
+                    service.update_operation(operation_id, |view| {
                         view.state = "cancelled".into();
                     });
                 } else {
-                    service.update_operation(&operation_id, |view| {
+                    service.update_operation(operation_id, |view| {
                         view.state = "failed".into();
                         view.error = Some(reason);
                     });

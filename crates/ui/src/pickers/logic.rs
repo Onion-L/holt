@@ -840,7 +840,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn resolved_external_config_carries_no_provider() {
         let resolved = ResolvedRunConfig {
             agent: AgentRef::Antigravity {
@@ -871,6 +870,7 @@ mod tests {
         assert!(holt.chat_config().is_none());
     }
 
+    #[test]
     fn resolved_config_requires_provider_and_model() {
         let mut resolved = ResolvedRunConfig::default();
         assert!(resolved.chat_config().is_none());

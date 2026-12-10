@@ -10,7 +10,7 @@ use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, Render,
     SharedString, Task, Window, div, prelude::*, px,
 };
-use holt_proto::{AgentInstanceView, AgentListReply, AgentRef, AntigravityOperationView};
+use holt_proto::{AgentInstanceView, AgentListReply, AntigravityOperationView};
 use holt_rpc::methods;
 
 use crate::{
@@ -295,6 +295,7 @@ impl AgentsPage {
     }
 }
 
+#[allow(refining_impl_trait)]
 impl Render for AgentsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).clone();

@@ -25,8 +25,7 @@ use gpui::{
 };
 
 use holt_proto::{
-    AgentInstanceView, AgentListReply, AgentModelView, AgentRef, ChatUsage, Model, PermissionMode,
-    Provider, ProviderId, ReasoningLevel, RepoRef,
+    AgentRef, ChatUsage, Model, PermissionMode, Provider, ProviderId, ReasoningLevel, RepoRef,
 };
 
 /// Display cap for the ref list (t3code shows pages of 100 with a status

@@ -2923,7 +2923,7 @@ async fn an_incomplete_external_turn_refuses_the_whole_rewind() {
     let snapshot = common::transcript_snapshot(&engine, "chat-1").await;
     assert!(
         !snapshot["reset"].as_array().unwrap().is_empty()
-            || common::transcript_tool_ids(&snapshot).len() > 0,
+            || !common::transcript_tool_ids(&snapshot).is_empty(),
         "conversation not cut: {snapshot}"
     );
 }

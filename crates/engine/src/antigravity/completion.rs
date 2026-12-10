@@ -37,6 +37,7 @@ impl ExternalSink for TextSink {
 /// when the runtime offers the level). `env` is the instance's scrubbed
 /// child env; `profile_dir` doubles as the scratch cwd so a disposable
 /// session never creates files in a project directory.
+#[allow(clippy::too_many_arguments)]
 pub async fn complete_text(
     lease: &RuntimeLease,
     env: &BTreeMap<String, String>,

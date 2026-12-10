@@ -521,9 +521,9 @@ async fn call_tool(
             let texts: Vec<String> = result
                 .content
                 .iter()
-                .filter_map(|block| match block {
-                    BlockContent::Text(text) => Some(text.text.clone()),
-                    other => Some(format!("{other:?}")),
+                .map(|block| match block {
+                    BlockContent::Text(text) => text.text.clone(),
+                    other => format!("{other:?}"),
                 })
                 .collect();
             tool_text(texts.join("\n"))

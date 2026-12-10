@@ -519,11 +519,10 @@ impl SessionManager {
             .await
             .map_err(|e| e.to_string())?;
         let mut events = Vec::new();
-        loop {
-            match tokio::time::timeout(quiet, handle.connection().next_event()).await {
-                Ok(Some(event)) => events.push(event),
-                Ok(None) | Err(_) => break,
-            }
+        while let Ok(Some(event)) =
+            tokio::time::timeout(quiet, handle.connection().next_event()).await
+        {
+            events.push(event);
         }
         Ok(events)
     }

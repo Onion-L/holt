@@ -324,28 +324,6 @@ impl EngineService {
         }
     }
 
-    pub(crate) fn upsert_operation(&self, view: AntigravityOperationView) {
-        let mut ops = self
-            .antigravity_operations
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match ops.get_mut(&view.id) {
-            Some(live) => live.view = view,
-            None => {
-                ops.insert(
-                    view.id.clone(),
-                    LiveOperation {
-                        view,
-                        cancel: CancellationToken::new(),
-                        auth_operation_id: None,
-                    },
-                );
-            }
-        }
-        drop(ops);
-        self.publish_operations();
-    }
-
     pub(crate) fn update_operation(&self, id: &str, f: impl FnOnce(&mut AntigravityOperationView)) {
         {
             let mut ops = self
