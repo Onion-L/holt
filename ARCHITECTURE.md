@@ -21,6 +21,7 @@ One binary, headed only. The UI links `crates/engine` for exactly one thing — 
 | `crates/ui` | The whole gpui viewport. Agent-agnostic — it renders `MessagePart`s from `holt-doc`, never raw agent events. |
 | `crates/engine` | The backend adapter: `LocalEngine` serves the RPC contract. Every subsystem page's "sources" rows live here. |
 | `crates/rpc` | The typed control plane: framing, `RpcClient` (call/subscribe), `RpcService` dispatch, memory transport. Method names live in `rpc::methods` — the full UI↔backend surface. |
+| `crates/acp` | The ACP v1 client wire (`holt-acp`): agent process spawn, stdio JSON-RPC, session lifecycle and client callbacks. Engine-only; no Holt concepts. |
 | `crates/proto` | Shared types: `ProviderId`, provider-qualified models and run configuration, entities (Chat/Space/Device/Session), view derivations, usage frames. |
 | `crates/doc` | Wire types both ends exchange — `MessagePart`, `SessionMessageEntry`, `TranscriptFrame` — plus transcript-frame diffing. Persistence itself is engine-owned (see persistence). The crate's Loro session/workspace schemas and HLC registry port are dormant — nothing outside `crates/doc` links them. |
 | `crates/theme`, `crates/syntax` | Theme library and syntax highlighting. |
@@ -57,6 +58,7 @@ Method names live in `rpc::methods` (code is the contract). Each family's behavi
 | Usage | `WatchChatUsage`, `PreviewChatContext`, `UsageStats` | [persistence](docs/subsystems/persistence.md), [run-loop](docs/subsystems/run-loop.md) |
 | Tools and integrations settings | `GetMcpSettings`, `GetWebSearchSettings` | [toolset-mechanics](docs/subsystems/toolset-mechanics.md) |
 | Title and goal settings | `GetTitleSettings`, `GetGoalSettings` | [conversation-policy](docs/subsystems/conversation-policy.md), [goals-routines](docs/subsystems/goals-routines.md) |
+| External agents (Antigravity, experimental) | `ListAgents`, `WatchAgentInstances`, `SaveAntigravityInstance`, `ListAgentModels`, `StartAntigravityOperation`, `WatchAntigravityOperations`, `CancelAntigravityOperation`, `SubmitAntigravityCallback` | [antigravity](docs/subsystems/antigravity.md) |
 
 Deliberately unserved (the engine answers `UnknownMethod` by design): the collaboration and account surface — sign-in, orgs, repos, clone, uploads, the local→synced profile import, delivery retry (`RetryDelivery`) — the worktree RPCs (`CreateWorktree`, `DeleteWorktree`; a session gets its worktree only through creation-on-demand at admission), and the headless-only `StopEngine`. No UI code calls any of them except `RetryDelivery`; the exact list is pinned by `crates/engine/tests/all/repo_contracts.rs`. See shell-registry for the fence.
 
@@ -72,6 +74,7 @@ Plain JSON/JSONL under the data dir. The records below are engine-owned and writ
 - `transcripts/<chatId>.jsonl` (+ legacy snapshots), `history/<chatId>.jsonl`, `usage/<chatId>.jsonl`, `usage/archive.jsonl` — persistence
 - `queues/<chatId>.json` — conversation-policy, goals-routines
 - `provider-credentials.json`, `provider-store.json`, `provider-settings.json`, `provider-logos/` — provider-transport
+- `agent-instances.json`, `agent-profiles/antigravity/<sha256(instance)>/`, `agent-runtimes/antigravity/<target>/` (+ `versions/<sha512-prefix>/`, `active.json`), `agent-sessions/<chatId>.json`, `checkpoints/<chatId>/external-turns/<messageId>.json` — antigravity
 - `provider-mode/<chatId>.json` — modes
 - `turn-changes/<chatId>/<messageId>.json` — workspace-git
 - `subagents/<parentChatId>/` — subagents; its `workflows/<runId>/` — workflows

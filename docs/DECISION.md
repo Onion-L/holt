@@ -22,6 +22,7 @@ in the same commit.
 | Page | Entries |
 | --- | --- |
 | [run-loop](subsystems/run-loop.md) | [turn-completion-is-an-engine-owned-event](#turn-completion-is-an-engine-owned-event) · [agent-core-is-a-holt-owned-workspace-crate](#agent-core-is-a-holt-owned-workspace-crate) · [foreign-thinking-is-dropped-not-replayed-as-text](#foreign-thinking-is-dropped-not-replayed-as-text) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [context-report-captures-the-main-request](#context-report-captures-the-main-request) · [context-report-falls-back-to-a-next-request-preview](#context-report-falls-back-to-a-next-request-preview) · [context-preview-loads-mcp-independently](#context-preview-loads-mcp-independently) · [context-report-counts-mcp-tools-by-loading-state](#context-report-counts-mcp-tools-by-loading-state) · [context-preview-targets-the-queue-head](#context-preview-targets-the-queue-head) · [mcp-connections-are-per-server-single-flight](#mcp-connections-are-per-server-single-flight) · [retry-now-wakes-only-the-current-backoff](#retry-now-wakes-only-the-current-backoff) · [retry-now-names-the-backoff-it-answers](#retry-now-names-the-backoff-it-answers) · [workflow-tool-requires-explicit-slash-invocation](#workflow-tool-requires-explicit-slash-invocation) |
+| [antigravity](subsystems/antigravity.md) | [external-agent-is-not-a-provider](#external-agent-is-not-a-provider) · [external-turns-seal-by-quiescence-window](#external-turns-seal-by-quiescence-window) |
 | [persistence](subsystems/persistence.md) | [history-is-a-separate-persisted-record](#history-is-a-separate-persisted-record) · [transcript-append-only-log-per-chat-lock](#transcript-append-only-log-per-chat-lock) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) |
 | [toolset-mechanics](subsystems/toolset-mechanics.md) | [in-process-ripgrep-for-content-search](#in-process-ripgrep-for-content-search) · [web-tools-full-text-ungated-pluggable-search](#web-tools-full-text-ungated-pluggable-search) · [agents-read-chats-through-validated-chat-links](#agents-read-chats-through-validated-chat-links) · [mcp-servers-join-as-engine-clients-behind-the-gate](#mcp-servers-join-as-engine-clients-behind-the-gate) · [mcp-tool-schemas-defer-through-a-loader](#mcp-tool-schemas-defer-through-a-loader) · [todo-card-is-the-record](#todo-card-is-the-record) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [model-facing-time-is-pulled-not-embedded](#model-facing-time-is-pulled-not-embedded) · [agent-commands-run-under-git-bash-on-windows](#agent-commands-run-under-git-bash-on-windows) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
 | [provider-transport](subsystems/provider-transport.md) | [three-layer-provider-catalog](#three-layer-provider-catalog) · [custom-providers-accept-plaintext-http](#custom-providers-accept-plaintext-http) · [fetched-models-carry-the-dialogs-reasoning-flag](#fetched-models-carry-the-dialogs-reasoning-flag) · [compiled-model-catalog-refreshes-from-models-dev](#compiled-model-catalog-refreshes-from-models-dev) · [retired-models-leave-the-compiled-catalog](#retired-models-leave-the-compiled-catalog) · [provider-overlay-carries-overrides-not-a-snapshot](#provider-overlay-carries-overrides-not-a-snapshot) · [released-boot-snapshots-are-pinned-by-content](#released-boot-snapshots-are-pinned-by-content) · [fetched-models-adopt-the-catalogs-record](#fetched-models-adopt-the-catalogs-record) · [provider-definition-and-key-land-as-one-operation](#provider-definition-and-key-land-as-one-operation) |
@@ -1960,3 +1961,26 @@ Turn (skills, routines, background reports, or quoted text can place the
 marker line into a prompt without an explicit user `/workflow` command);
 and hiding `Workflow` only in UI or Context reports while keeping it
 mounted (makes reports disagree with real model capability).
+
+
+## external-agent-is-not-a-provider
+
+`17194ad6`. An external Agent is a first-layer execution target
+(`AgentRef` + `ExecutionTarget`), never a Provider row: instances,
+dynamic catalogs, native sessions, and OAuth ownership cannot be
+shaped as an API-key provider without lying about all four. Rejected:
+a synthetic `antigravity` provider in the catalog (forces empty-string
+providers and static model lists, and makes silent fallback to API
+keys one code path away). Old configs decode as Holt, so the default
+never moves under an existing chat.
+
+## external-turns-seal-by-quiescence-window
+
+`17194ad6`. An external Turn is rewindable only when a Turn-level Git
+window (before-sides at open, exact after-sides at seal) proves every
+change **and** the executor proved the agent stopped (no active tools,
+no client callbacks in flight). Anything unprovable seals Incomplete
+and rewind refuses whole. Rejected: trusting ACP diff notifications or
+permission-handler snapshots as the record (they miss unrouted native
+writes), and best-effort partial restore (leaves the tree in a state
+no record describes).
