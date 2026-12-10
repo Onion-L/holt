@@ -55,6 +55,8 @@ struct ActiveChatRow {
     status: ChatIndicator,
     chat: holt_proto::Chat,
     folder: String,
+    /// The glyph beside `folder` — a dashed folder for the Home space.
+    folder_icon: &'static str,
     /// The space's absolute folder path — the hover card shows it under the
     /// space name.
     space_path: Option<String>,
@@ -549,7 +551,7 @@ const SPACES_FILTER_ICON: &str = icons::WIDGET;
 fn spaces_menu_row_icon(row: &SpacesMenuRow) -> &'static str {
     match row {
         SpacesMenuRow::All => SPACES_FILTER_ICON,
-        SpacesMenuRow::Space(_) => icons::FOLDER,
+        SpacesMenuRow::Space(id) => crate::space_labels::space_icon(id),
         SpacesMenuRow::AddSpace => icons::PLUS,
     }
 }
@@ -846,7 +848,7 @@ impl Shell {
         let spaces = state.spaces_sorted();
         let names: Vec<String> = spaces
             .iter()
-            .map(|s| s.display_name().to_string())
+            .map(|s| crate::space_labels::space_label(s).to_string())
             .collect();
         let mut rows: Vec<SpacesMenuRow> = Vec::new();
         if query.trim().is_empty() {
@@ -1087,11 +1089,7 @@ impl Shell {
                 .space_filter
                 .clone()
                 .filter(|id| state.space_row(id).is_some())
-                .and_then(|id| {
-                    state
-                        .space_row(&id)
-                        .map(|s| s.display_name().to_string().into())
-                })
+                .and_then(|id| state.space_row(&id).map(crate::space_labels::space_label))
                 .unwrap_or_else(|| t!("sidebar_spaces.spaces.filter.all_projects").into())
         };
 
@@ -1246,7 +1244,7 @@ impl Shell {
                         t!("sidebar_spaces.spaces.filter.all_projects").into(),
                     ),
                     SpacesMenuRow::Space(id) => match state.space_row(id) {
-                        Some(space) => (row.clone(), space.display_name().to_string().into()),
+                        Some(space) => (row.clone(), crate::space_labels::space_label(space)),
                         None => (row.clone(), SharedString::from("?")),
                     },
                     SpacesMenuRow::AddSpace => (
@@ -1708,16 +1706,13 @@ impl Shell {
                     .into_iter()
                     .take(rendered_row_count)
                     .map(|(status, chat)| {
-                        let (folder, space_path) = match state.space_for_chat(&chat) {
+                        let (folder, folder_icon, space_path) = match state.space_for_chat(&chat) {
                             Some(space) => (
-                                if space.id == holt_proto::HOME_SPACE_ID {
-                                    t!("sidebar_spaces.sidebar.home_group").into_owned()
-                                } else {
-                                    space.display_name().to_string()
-                                },
+                                crate::space_labels::space_label(space).to_string(),
+                                crate::space_labels::space_icon(&space.id),
                                 Some(space.path.clone()),
                             ),
-                            None => ("?".to_string(), None),
+                            None => ("?".to_string(), icons::FOLDER, None),
                         };
                         let branch =
                             crate::change_requests::conversation_branch(&chat, &state.spaces)
@@ -1733,6 +1728,7 @@ impl Shell {
                             status,
                             chat,
                             folder,
+                            folder_icon,
                             space_path,
                             branch,
                             change_request,
@@ -1747,6 +1743,7 @@ impl Shell {
                     status,
                     chat,
                     folder,
+                    folder_icon,
                     space_path,
                     branch,
                     change_request,
@@ -1788,6 +1785,7 @@ impl Shell {
                         .into(),
                         time_label,
                         folder.into(),
+                        folder_icon,
                         space_path,
                         branch.map(SharedString::from),
                         change_request,
@@ -1901,38 +1899,38 @@ impl Shell {
                 .gap(px(SIDEBAR_LIST_GAP))
                 .children(rendered_rows.into_iter().map(|(_, _, row)| row))
                 .children(session_toggle);
-            // Project headers lead with a folder and offer a new-session
-            // button; timeline and attention headers are just a label.
-            let (label, project_id): (SharedString, Option<String>) = match &group {
+            // Project headers lead with a folder — dashed for the Home
+            // space, which is not a project — and offer a new-session button;
+            // timeline and attention headers are just a label.
+            let (label, project_id, header_icon): (
+                SharedString,
+                Option<String>,
+                Option<&'static str>,
+            ) = match &group {
                 SidebarGroup::Project(id) => {
                     let state = self.state.read(cx);
-                    let label = state
-                        .space_row(id)
-                        .map(|space| {
-                            if space.id == holt_proto::HOME_SPACE_ID {
-                                t!("sidebar_spaces.sidebar.home_group").into_owned()
-                            } else {
-                                space.display_name().to_string()
-                            }
-                        })
-                        .unwrap_or_else(|| t!("sidebar_spaces.sidebar.home_group").into_owned());
-                    (label.into(), (id != "unknown").then(|| id.clone()))
+                    let label = match state.space_row(id) {
+                        Some(space) => crate::space_labels::space_label(space),
+                        // A dangling id: the same placeholder its rows wear.
+                        None => SharedString::from("?"),
+                    };
+                    (
+                        label,
+                        (id != "unknown").then(|| id.clone()),
+                        Some(crate::space_labels::space_icon(id)),
+                    )
                 }
-                SidebarGroup::Timeline(bucket) => (bucket.label(), None),
-                SidebarGroup::Attention(bucket) => (bucket.label(), None),
+                SidebarGroup::Timeline(bucket) => (bucket.label(), None, None),
+                SidebarGroup::Attention(bucket) => (bucket.label(), None, None),
             };
-            let leading = matches!(group, SidebarGroup::Project(_)).then(|| {
+            let leading = header_icon.map(|path| {
                 div()
                     .flex_none()
                     .size(px(16.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(
-                        icon(icons::FOLDER)
-                            .size(px(16.0))
-                            .text_color(theme.text_muted),
-                    )
+                    .child(icon(path).size(px(16.0)).text_color(theme.text_muted))
                     .into_any_element()
             });
             let toggle_key = collapse_key.clone();
@@ -4532,6 +4530,11 @@ mod tests {
         assert_eq!(
             spaces_menu_row_icon(&SpacesMenuRow::Space("space-1".into())),
             icons::FOLDER
+        );
+        // The Home space filters like a project but never dresses as one.
+        assert_eq!(
+            spaces_menu_row_icon(&SpacesMenuRow::Space(holt_proto::HOME_SPACE_ID.into())),
+            icons::FOLDER_DASHED
         );
         assert_eq!(spaces_menu_row_icon(&SpacesMenuRow::AddSpace), icons::PLUS);
         assert!(

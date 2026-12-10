@@ -69,8 +69,6 @@ pickers_dialogs:
       en-US: No projects.
     no_projects_match:
       en-US: No projects match.
-    work_outside:
-      en-US: Work outside a project
     new_project:
       en-US: New project…
   new_chat:

@@ -191,6 +191,10 @@ icon_assets![
     (LIST, "list"),
     (FOLDER_WITH_FILES, "folder-with-files"),
     (FOLDER, "folder"),
+    // The same folder drawn dashed (Solar Linear weight, dashed stroke) —
+    // the Home space's glyph: a project-less chat has a folder, but it is
+    // not a project (ADR-home-space-for-project-less-chats).
+    (FOLDER_DASHED, "folder-dashed"),
     // Hand-drawn git-branch glyph in the Solar Linear style (like the
     // terminal/plus/return ports) — the set has no branch icon.
     (GIT_BRANCH, "git-branch"),

@@ -269,6 +269,8 @@ pub(super) const DETAILED_CHAT_ROW_HEIGHT: f32 = CHAT_ROW_CLUSTER_HEIGHT + 14.0 
 struct SessionRowCard {
     title: SharedString,
     space_name: SharedString,
+    /// The glyph beside the space name (dashed for the Home space).
+    space_icon: &'static str,
     path: Option<String>,
     branch: Option<SharedString>,
 }
@@ -305,7 +307,7 @@ impl SessionRowCard {
                     .gap(px(6.0))
                     .max_w_full()
                     .child(
-                        icon(icons::FOLDER)
+                        icon(self.space_icon)
                             .size(px(13.0))
                             .flex_none()
                             .text_color(muted),
@@ -952,6 +954,7 @@ impl Shell {
         title: SharedString,
         time_ago: SharedString,
         space_name: SharedString,
+        space_icon: &'static str,
         space_path: Option<String>,
         branch: Option<SharedString>,
         change_request: Option<holt_proto::ChangeRequestSummary>,
@@ -1335,6 +1338,7 @@ impl Shell {
         let card = SessionRowCard {
             title: title.clone(),
             space_name: space_name.clone(),
+            space_icon,
             path: space_path,
             branch,
         };

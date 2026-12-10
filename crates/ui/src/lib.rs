@@ -55,6 +55,7 @@ mod rewind;
 pub mod scheduled;
 pub mod settings;
 pub mod shell;
+pub mod space_labels;
 pub mod state;
 pub mod syntax_cache;
 pub mod terminal;

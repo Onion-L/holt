@@ -30,7 +30,7 @@ pub struct Device {
 /// chat belongs to. Deterministic id — the `wt-`-style convention (ADR-session-worktrees-are-chat-owned-isolation)
 /// applied to a singleton — so both ends recognize the row without a schema
 /// field. Undeletable and unrenameable; the project picker hides it behind
-/// its "Work outside a project" row instead of listing it.
+/// its "No project" row (a dashed folder) instead of listing it.
 pub const HOME_SPACE_ID: &str = "home";
 
 /// A synced (device, folder) pair — the unit of organization in the sidebar.

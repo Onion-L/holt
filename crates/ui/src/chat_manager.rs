@@ -728,18 +728,18 @@ impl ChatManagerPage {
                 .space
                 .as_deref()
                 .and_then(|id| state.space_row(id))
-                .map(|space| space.display_name().to_string())
+                .map(crate::space_labels::space_label)
                 .unwrap_or_else(|| t!("sidebar_spaces.spaces.filter.all_projects").into());
             let options =
                 std::iter::once((None, t!("sidebar_spaces.spaces.filter.all_projects").into()))
                     .chain(state.spaces_sorted().into_iter().map(|space| {
                         (
                             Some(space.id.clone()),
-                            space.display_name().to_string().into(),
+                            crate::space_labels::space_label(space),
                         )
                     }))
                     .collect();
-            (label.into(), options)
+            (label, options)
         };
         let open = self.space_menu.is_open();
         let trigger = div()
@@ -1018,7 +1018,7 @@ impl ChatManagerPage {
             (
                 state
                     .space_for_chat(chat)
-                    .map(|space| SharedString::from(space.display_name().to_string())),
+                    .map(crate::space_labels::space_label),
                 state.display_status_for(chat, now),
             )
         };

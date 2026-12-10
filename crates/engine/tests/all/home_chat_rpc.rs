@@ -68,7 +68,7 @@ async fn a_project_less_chat_runs_in_its_own_folder() {
     let fixture = Fixture::new();
     let provider = ScriptedProvider::new(write_script("probe.txt"));
     let engine = fixture.engine(&provider);
-    // createChat with no space: a "Work outside a project" chat.
+    // createChat with no space: a "No project" chat.
     common::setup_ungated_chat(&engine, "chat-1").await;
 
     let own = chat_path(&fixture, "chat-1");

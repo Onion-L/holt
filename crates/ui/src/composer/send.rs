@@ -698,7 +698,7 @@ impl Composer {
 
                 // Best-effort Mutate createChat with the picked config: the
                 // engine resolves device + cwd from the space row (the Home
-                // row for a "Work outside a project" canvas; idempotent —
+                // row for a "No project" canvas; idempotent —
                 // the doc host would materialize the chat on first command
                 // anyway, so failures are non-fatal).
                 if is_new {

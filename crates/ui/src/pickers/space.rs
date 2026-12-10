@@ -17,7 +17,7 @@ impl Pickers {
     // ---- the space picker (new-session canvas) ----
 
     /// The picker's project rows: every synced project, sorted — Home
-    /// excluded (ADR-home-space-for-project-less-chats): its seat is the "Work outside a project" row,
+    /// excluded (ADR-home-space-for-project-less-chats): its seat is the "No project" row,
     /// never a listing among real folders.
     fn scoped_space_rows(&self, cx: &App) -> Vec<Space> {
         let state = self.state.read(cx);
@@ -70,8 +70,8 @@ impl Pickers {
         self.close(cx);
     }
 
-    /// Re-home the canvas onto the Home space — the "Work outside a
-    /// project" pick (ADR-home-space-for-project-less-chats). Persisted like any other pick.
+    /// Re-home the canvas onto the Home space — the "No project" pick
+    /// (ADR-home-space-for-project-less-chats). Persisted like any other pick.
     pub(super) fn pick_home(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
             s.select_space(holt_proto::HOME_SPACE_ID.to_string(), cx)
@@ -82,7 +82,7 @@ impl Pickers {
 
     /// Persist the project pick — the "last selected" default the next
     /// boot's canvas restores. `project` may be the Home space id: the
-    /// remembered "Work outside a project" state.
+    /// remembered "No project" state.
     fn remember_target(&mut self, cx: &App) {
         self.defaults.project = self.state.read(cx).selected_space.clone();
         if let Some(dir) = &self.data_dir
@@ -149,14 +149,14 @@ impl Pickers {
             .read(cx)
             .selected_space_row()
             .is_some_and(|space| space.id == holt_proto::HOME_SPACE_ID);
-        let work_outside =
+        let no_project =
             popover::menu_row_nav(&theme, home_selected, false, "project-home".to_string())
                 .id("project-home")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.pick_home(cx);
                 }))
                 .child(
-                    crate::icons::icon(crate::icons::HOME)
+                    crate::icons::icon(crate::space_labels::space_icon(holt_proto::HOME_SPACE_ID))
                         .size(px(12.0))
                         .flex_none()
                         .text_color(theme.text_muted.opacity(0.7)),
@@ -166,7 +166,7 @@ impl Pickers {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .child(SharedString::from(t!("pickers_dialogs.space.work_outside"))),
+                        .child(SharedString::from(t!("pickers_dialogs.space.no_project"))),
                 );
         let new_project = popover::menu_row_nav(&theme, false, false, "project-new".to_string())
             .id("project-new")
@@ -205,7 +205,7 @@ impl Pickers {
                     .flex_none()
                     .bg(theme.border.opacity(0.6)),
             )
-            .child(work_outside)
+            .child(no_project)
             .child(new_project)
             .into_any_element()
     }
@@ -232,7 +232,7 @@ mod tests {
     }
 
     /// Home never lists among the project rows (ADR-home-space-for-project-less-chats): its seat is the
-    /// "Work outside a project" action, which selects it and persists the
+    /// "No project" action, which selects it and persists the
     /// pick like any project.
     #[gpui::test]
     fn home_is_an_action_not_a_row(cx: &mut gpui::TestAppContext) {

@@ -1064,18 +1064,23 @@ impl Pickers {
             }
             _ => None,
         };
-        let project_label: SharedString = {
+        let (project_label, project_icon): (SharedString, &'static str) = {
             let state = self.state.read(cx);
-            state
-                .selected_space_row()
-                .map(|s| s.display_name().to_string())
-                .unwrap_or_else(|| t!("pickers_dialogs.space.no_project").into_owned())
-                .into()
+            match state.selected_space_row() {
+                Some(space) => (
+                    crate::space_labels::space_label(space),
+                    crate::space_labels::space_icon(&space.id),
+                ),
+                None => (
+                    t!("pickers_dialogs.space.no_project").into(),
+                    crate::icons::FOLDER_DASHED,
+                ),
+            }
         };
         let project_chip = self.footer_chip(
             PickerKind::Space,
             "picker-project",
-            crate::icons::FOLDER,
+            project_icon,
             project_label,
             &theme,
             cx,

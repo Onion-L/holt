@@ -69,8 +69,6 @@ pickers_dialogs:
       zh-CN: 暂无项目。
     no_projects_match:
       zh-CN: 没有匹配的项目。
-    work_outside:
-      zh-CN: 在项目外工作
     new_project:
       zh-CN: 新建项目…
   new_chat:

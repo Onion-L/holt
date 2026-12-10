@@ -86,8 +86,6 @@ sidebar_spaces:
   sidebar:
     new_chat:
       en-US: New chat
-    home_group:
-      en-US: Home
     timeline_today:
       en-US: Today
     timeline_yesterday:

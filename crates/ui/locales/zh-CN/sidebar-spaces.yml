@@ -86,8 +86,6 @@ sidebar_spaces:
   sidebar:
     new_chat:
       zh-CN: 新对话
-    home_group:
-      zh-CN: Home
     timeline_today:
       zh-CN: 今天
     timeline_yesterday:
