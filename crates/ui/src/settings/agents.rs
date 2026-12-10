@@ -68,6 +68,7 @@ pub struct AgentsPage {
     add_location: Entity<ComposerInput>,
     add_method: String,
     confirm_remove: Option<String>,
+    confirm_sign_out: Option<String>,
     tasks: Vec<Task<()>>,
 }
 
@@ -100,6 +101,7 @@ impl AgentsPage {
             add_location,
             add_method: "oauth-personal".into(),
             confirm_remove: None,
+            confirm_sign_out: None,
             tasks: Vec::new(),
         };
         page.load(cx);
@@ -575,19 +577,43 @@ impl AgentsPage {
                 },
             ));
             let signout_id = id.clone();
-            actions = actions.child(action_button(
-                theme,
-                t!("settings_providers_usage.agents.sign_out").into_owned(),
-                cx,
-                move |this, _, cx| {
-                    this.start_op(
-                        cx,
-                        "sign-out",
-                        Some(signout_id.clone()),
-                        serde_json::json!({}),
-                    );
-                },
-            ));
+            if self.confirm_sign_out.as_deref() == Some(id.as_str()) {
+                let confirm_id = id.clone();
+                actions = actions.child(action_button(
+                    theme,
+                    t!("settings_providers_usage.agents.sign_out_confirm").into_owned(),
+                    cx,
+                    move |this, _, cx| {
+                        this.start_op(
+                            cx,
+                            "sign-out",
+                            Some(confirm_id.clone()),
+                            serde_json::json!({}),
+                        );
+                        this.confirm_sign_out = None;
+                        cx.notify();
+                    },
+                ));
+                actions = actions.child(action_button(
+                    theme,
+                    t!("settings_providers_usage.agents.cancel").into_owned(),
+                    cx,
+                    move |this, _, cx| {
+                        this.confirm_sign_out = None;
+                        cx.notify();
+                    },
+                ));
+            } else {
+                actions = actions.child(action_button(
+                    theme,
+                    t!("settings_providers_usage.agents.sign_out").into_owned(),
+                    cx,
+                    move |this, _, cx| {
+                        this.confirm_sign_out = Some(signout_id.clone());
+                        cx.notify();
+                    },
+                ));
+            }
             let remove_id = id.clone();
             let confirming = self.confirm_remove.as_deref() == Some(id.as_str());
             if confirming {
@@ -708,16 +734,47 @@ impl AgentsPage {
 
         let start_id = view.id.clone();
         let start_form = form.clone();
+        let start_view = view.clone();
         col = col.child(action_button(
             theme,
             t!("settings_providers_usage.agents.sign_in").into_owned(),
             cx,
             move |this, _, cx| {
+                // Persist the form's method/project/location first so
+                // the login runs against exactly the visible config.
+                let project = start_form.project.read(cx).text().trim().to_string();
+                let location = start_form.location.read(cx).text().trim().to_string();
+                let mut auth = serde_json::json!({ "method": start_form.method.clone() });
+                if !project.is_empty() {
+                    auth["project"] = serde_json::json!(project);
+                }
+                if !location.is_empty() {
+                    auth["location"] = serde_json::json!(location);
+                }
+                let instance = serde_json::json!({
+                    "id": start_id.clone(),
+                    "kind": "antigravity",
+                    "name": start_view.name.clone(),
+                    "enabled": start_view.enabled,
+                    "auth": auth,
+                    "binaryPathOverride": start_view.binary_path_override.clone(),
+                    "modelCache": { "models": [], "stale": false },
+                    "createdAt": 0,
+                    "updatedAt": 0,
+                });
                 let mut extra = serde_json::json!({});
                 if start_form.method == "gemini-api-key" {
                     extra["apiKey"] = serde_json::json!(start_form.api_key.read(cx).text().trim());
                 }
-                this.start_op(cx, "authenticate", Some(start_id.clone()), extra);
+                let start_id2 = start_id.clone();
+                this.call(
+                    cx,
+                    methods::SAVE_ANTIGRAVITY_INSTANCE,
+                    serde_json::json!({ "instance": instance }),
+                    move |page, _value, cx| {
+                        page.start_op(cx, "authenticate", Some(start_id2.clone()), extra.clone());
+                    },
+                );
             },
         ));
 

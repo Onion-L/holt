@@ -67,6 +67,8 @@ settings_providers_usage:
       zh-CN: 刷新模型
     sign_out:
       zh-CN: 退出登录
+    sign_out_confirm:
+      zh-CN: 确认退出
     remove:
       zh-CN: 移除
     remove_confirm:

@@ -67,6 +67,8 @@ settings_providers_usage:
       en-US: Refresh models
     sign_out:
       en-US: Sign out
+    sign_out_confirm:
+      en-US: Confirm sign out
     remove:
       en-US: Remove
     remove_confirm:
