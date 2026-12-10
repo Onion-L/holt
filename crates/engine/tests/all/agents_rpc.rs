@@ -1198,3 +1198,170 @@ async fn holt_to_antigravity_to_holt_keeps_one_continuous_conversation() {
     let text = serde_json::to_string(&snapshot).unwrap();
     assert_eq!(text.matches("Switched to Antigravity").count(), 1, "{text}");
 }
+
+#[tokio::test]
+async fn a_mixed_holt_and_external_rewind_restores_both_turns() {
+    let fixture = Fixture::new();
+    seed_work_instance(&fixture, true);
+    let repo_cwd = fixture.cwd();
+    let repo = std::path::Path::new(&repo_cwd);
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@example.com"][..],
+        &["config", "user.name", "T"][..],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    for args in [&["add", "."][..], &["commit", "-qm", "init"][..]] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    // Fake native agent (FAKE_TURN writes native.txt via fs callback).
+    let target = format!("{}/native.txt", fixture.cwd());
+    let script_path = fixture.data_dir.path().join("agy-rewind");
+    std::fs::write(
+        &script_path,
+        format!(
+            "#!/usr/bin/env python3\n{}",
+            FAKE_TURN.replace("__TARGET__", &target)
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let provider = ScriptedProvider::new(vec![
+        ScriptedReply::tool_call(
+            "w-1",
+            "write",
+            json!({ "path": "a.txt", "content": "holt was here\n" }),
+        ),
+        ScriptedReply::text("done"),
+    ]);
+    let engine = fixture.engine(&provider);
+    let mut record = instance_json("work");
+    record["binaryPathOverride"] = json!(script_path.display().to_string());
+    record["modelCache"] = json!({
+        "models": [{ "id": "gemini-x", "name": "Gemini X", "thinkingLevels": ["high"], "supportsImages": false }],
+        "stale": false,
+    });
+    call_value(
+        &engine,
+        methods::SAVE_ANTIGRAVITY_INSTANCE,
+        json!({ "instance": record }),
+    )
+    .await;
+    create_chat_with_config(&engine, &fixture, holt_config()).await;
+    call_value(
+        &engine,
+        methods::SAVE_PROVIDER_KEY,
+        json!({ "providerId": "openai", "key": "not-a-real-key" }),
+    )
+    .await;
+    call_value(
+        &engine,
+        methods::MUTATE,
+        json!({ "op": "setChatPermissionMode", "chatId": "chat-1", "mode": "full-access" }),
+    )
+    .await;
+
+    // Turn 1 (Holt): writes a.txt.
+    crate::common::run_prompt(&engine, "chat-1", &fixture.cwd(), "holt write").await;
+    wait_settled(&engine).await;
+    assert!(std::path::Path::new(&format!("{}/a.txt", fixture.cwd())).exists());
+
+    // Turn 2 (Antigravity): writes native.txt through the fs callback.
+    set_config(&engine, external_config("work", "gemini-x"))
+        .await
+        .expect("switch");
+    call_value(
+        &engine,
+        methods::QUEUE_COMMAND,
+        json!({
+            "chatId": "chat-1",
+            "command": {
+                "kind": "run",
+                "messageId": "message-ext-rewind",
+                "request": {
+                    "prompt": "write native",
+                    "agent": { "kind": "antigravity", "instanceId": "work" },
+                    "model": "gemini-x",
+                    "reasoning": "high",
+                    "modelOptions": {},
+                    "cwd": fixture.cwd(),
+                    "permissionMode": "full-access",
+                },
+            },
+        }),
+    )
+    .await;
+    wait_settled(&engine).await;
+    assert!(std::path::Path::new(&target).exists(), "native file landed");
+
+    // Rewind to before turn 1: both turns' files go back atomically.
+    let plan = crate::common::transcript_snapshot(&engine, "chat-1").await;
+    let _ = plan;
+    let reply = match engine
+        .handle(
+            methods::REWIND_TO_MESSAGE,
+            json!({ "chatId": "chat-1", "messageId": crate::common::message_id("holt write") }),
+        )
+        .await
+    {
+        Ok(RpcReply::Value(value)) => value,
+        Err(error) => panic!("rewind plan failed: {error}"),
+        Ok(_) => panic!("rewind plan did not reply a value"),
+    };
+    let plan: holt_proto::RewindReply = serde_json::from_value(reply).unwrap();
+    assert!(plan.conflicts.is_empty(), "conflicts: {:?}", plan.conflicts);
+    assert!(
+        plan.files.iter().any(|f| f.path == "native.txt"),
+        "plan: {:?}",
+        plan.files
+    );
+    assert!(
+        plan.files.iter().any(|f| f.path == "a.txt"),
+        "plan: {:?}",
+        plan.files
+    );
+
+    let done: holt_proto::RewindReply = match engine
+        .handle(
+            methods::CONFIRM_REWIND,
+            json!({ "chatId": "chat-1", "planId": plan.plan_id }),
+        )
+        .await
+    {
+        Ok(RpcReply::Value(value)) => serde_json::from_value(value).unwrap(),
+        Err(error) => panic!("confirm failed: {error}"),
+        Ok(_) => panic!("confirm did not reply a value"),
+    };
+    assert!(done.applied);
+    assert!(!std::path::Path::new(&format!("{}/a.txt", fixture.cwd())).exists());
+    assert!(
+        !std::path::Path::new(&target).exists(),
+        "native file rewound"
+    );
+    assert_eq!(
+        std::fs::read_to_string(format!("{}/README.md", fixture.cwd())).unwrap(),
+        "hello\n"
+    );
+}
