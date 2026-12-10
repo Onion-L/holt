@@ -292,6 +292,36 @@ async fn wait_operation_kind(
     panic!("operation {kind} never reached state {want}");
 }
 
+async fn wait_operation_id(
+    engine: &holt_engine::LocalEngine,
+    id: &str,
+    want: &str,
+) -> serde_json::Value {
+    for _ in 0..200 {
+        let RpcReply::Stream(mut watch) = engine
+            .handle(methods::WATCH_ANTIGRAVITY_OPERATIONS, json!({}))
+            .await
+            .unwrap()
+        else {
+            panic!("WatchAntigravityOperations did not stream");
+        };
+        let frame = crate::common::next_frame(&mut watch).await;
+        let ops = frame.as_array().unwrap();
+        // The watch is retained server-side; drop our receiver by going
+        // out of scope each poll (fresh snapshot first frame).
+        if let Some(op) = ops.iter().find(|op| op["id"] == id) {
+            if op["state"] == want {
+                return op.clone();
+            }
+            if op["state"] == "failed" {
+                panic!("operation {id} failed: {op}");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("operation {id} never reached {want}");
+}
+
 #[tokio::test]
 async fn refresh_models_operation_runs_and_cancel_guards() {
     let fixture = Fixture::new();
@@ -1364,4 +1394,81 @@ async fn a_mixed_holt_and_external_rewind_restores_both_turns() {
         std::fs::read_to_string(format!("{}/README.md", fixture.cwd())).unwrap(),
         "hello\n"
     );
+}
+
+#[tokio::test]
+async fn two_api_key_instances_authenticate_without_crossing_secrets() {
+    let fixture = Fixture::new();
+    let override_path = write_fake_auth(&fixture, "agy-dual", "ok");
+    let provider = ScriptedProvider::new(vec![]);
+    let engine = fixture.engine(&provider);
+    for id in ["work", "personal"] {
+        let mut record = instance_json(id);
+        record["auth"] = json!({ "method": "gemini-api-key" });
+        record["binaryPathOverride"] = json!(override_path);
+        call_value(
+            &engine,
+            methods::SAVE_ANTIGRAVITY_INSTANCE,
+            json!({ "instance": record }),
+        )
+        .await;
+    }
+    call_value(
+        &engine,
+        methods::SET_ANTIGRAVITY_EXPERIMENTAL_ENABLED,
+        json!({ "enabled": true }),
+    )
+    .await;
+
+    for (id, key) in [("work", "AIza-WORK"), ("personal", "AIza-PERSONAL")] {
+        let started = call_value(
+            &engine,
+            methods::START_ANTIGRAVITY_OPERATION,
+            json!({ "kind": "authenticate", "instanceId": id, "apiKey": key }),
+        )
+        .await;
+        let op_id = started["operationId"].as_str().unwrap().to_string();
+        wait_operation_id(&engine, &op_id, "succeeded").await;
+    }
+
+    // Secrets live in the credential store under per-instance keys…
+    let credentials: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture.data_dir.path().join("provider-credentials.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(credentials["agent-instance/work"], "AIza-WORK");
+    assert_eq!(credentials["agent-instance/personal"], "AIza-PERSONAL");
+    // …never in the instances file.
+    let instances_text =
+        std::fs::read_to_string(fixture.data_dir.path().join("agent-instances.json")).unwrap();
+    assert!(!instances_text.contains("AIza"), "{instances_text}");
+
+    // Signing out one instance leaves the other authenticated.
+    call_value(
+        &engine,
+        methods::START_ANTIGRAVITY_OPERATION,
+        json!({ "kind": "sign-out", "instanceId": "work" }),
+    )
+    .await;
+    wait_operation_kind(&engine, "sign-out", "succeeded").await;
+    let credentials: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture.data_dir.path().join("provider-credentials.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        credentials.get("agent-instance/work").is_none(),
+        "{credentials}"
+    );
+    assert_eq!(credentials["agent-instance/personal"], "AIza-PERSONAL");
+
+    // The surviving instance still refreshes its catalog.
+    let models = call_value(
+        &engine,
+        methods::LIST_AGENT_MODELS,
+        json!({ "instanceId": "personal", "refresh": true }),
+    )
+    .await;
+    assert_eq!(models["models"].as_array().unwrap().len(), 1);
 }
