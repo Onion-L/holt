@@ -33255,6 +33255,264 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 131072
+			},
+			"thinkingmachines/inkling-2-mini:tee": {
+				"id": "thinkingmachines/inkling-2-mini:tee",
+				"name": "Inkling 2 Mini (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": "minimal",
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.0241,
+					"output": 0.0965,
+					"cacheRead": 0.006989,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 262144,
+				"maxTokens": 65536
+			},
+			"amazon/ergo-1.0:tee": {
+				"id": "amazon/ergo-1.0:tee",
+				"name": "Amazon Ergo (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": "max"
+				},
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0.765,
+					"output": 2.385,
+					"cacheRead": 0.029453,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 131072
+			},
+			"qwen/qwen4-35b-a3b:tee": {
+				"id": "qwen/qwen4-35b-a3b:tee",
+				"name": "Qwen4 35B A3B (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": null
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.039,
+					"output": 0.29,
+					"cacheRead": 0.002925,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 65536
+			},
+			"qwen/qwen3.6-27b:tee": {
+				"id": "qwen/qwen3.6-27b:tee",
+				"name": "Qwen3.6 27B (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.249,
+					"output": 2.43,
+					"cacheRead": 0.09462,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 262144,
+				"maxTokens": 65536
+			},
+			"z-ai/glm-5.1:tee": {
+				"id": "z-ai/glm-5.1:tee",
+				"name": "GLM 5.1 (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0.94,
+					"output": 2.95,
+					"cacheRead": 0.141,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 202752,
+				"maxTokens": 65535
+			},
+			"meta/muse-ember-1.1:free": {
+				"id": "meta/muse-ember-1.1:free",
+				"name": "Muse Ember 1.1 (free)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": "minimal",
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0,
+					"output": 0,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 524288
+			},
+			"baidu/ernie-5.5-flash-preview": {
+				"id": "baidu/ernie-5.5-flash-preview",
+				"name": "ERNIE-5.5-Flash-Preview",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": null,
+					"max": null
+				},
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0.28,
+					"output": 1.13,
+					"cacheRead": 0.028,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter",
+					"requiresReasoningContentOnAssistantMessages": true
+				},
+				"contextWindow": 1024000,
+				"maxTokens": 921600
+			},
+			"google/gemma-4-26b-a4b-it:tee": {
+				"id": "google/gemma-4-26b-a4b-it:tee",
+				"name": "Gemma 4 26B A4B  (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.0433,
+					"output": 0.159,
+					"cacheRead": 0.011691,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 262144,
+				"maxTokens": 65536
+			},
+			"google/gemma-4-31b-it:tee": {
+				"id": "google/gemma-4-31b-it:tee",
+				"name": "Gemma 4 31B (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.096,
+					"output": 0.296,
+					"cacheRead": 0.05664,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 131072,
+				"maxTokens": 65536
 			}
 		},
 		"qwen-token-plan": {
@@ -45293,7 +45551,7 @@
 			}
 		}
 	},
-	"generatedAt": "2026-12-05T18:59:54.496Z",
+	"generatedAt": "2026-12-10T07:49:05.771Z",
 	"modelVendors": {
 		"ant-ling": [],
 		"anthropic": [],
