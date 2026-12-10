@@ -1,8 +1,8 @@
 //! The `session/update` stream, forwarded verbatim from the agent.
 //! Normalizing these into Holt transcript parts is the engine executor's
 //! job (task 12); this crate only guarantees ordering per connection and
-//! that unknown update kinds survive as [`SessionUpdate::Other`] instead
-//! of failing the decode.
+//! that update kinds the executor does not interpret are forwarded for
+//! it to classify, instead of failing the decode here.
 
 use crate::schema::{SessionId, SessionNotification, SessionUpdate};
 
