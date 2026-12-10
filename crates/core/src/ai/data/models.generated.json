@@ -26491,17 +26491,17 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.32,
-					"output": 1.28,
-					"cacheRead": 0.064,
-					"cacheWrite": 0.4,
+					"input": 0.2208,
+					"output": 0.8808,
+					"cacheRead": 0.0448,
+					"cacheWrite": 0.2752,
 					"tiers": [
 						{
 							"inputTokensAbove": 256000,
-							"input": 0.96,
-							"output": 3.84,
-							"cacheRead": 0.192,
-							"cacheWrite": 1.2
+							"input": 0.6608,
+							"output": 2.6408,
+							"cacheRead": 0.1328,
+							"cacheWrite": 0.8256
 						}
 					]
 				},
@@ -27681,9 +27681,9 @@
 					"text"
 				],
 				"cost": {
-					"input": 1.4,
-					"output": 4.4,
-					"cacheRead": 0.26,
+					"input": 0.9394,
+					"output": 2.9524,
+					"cacheRead": 0.17446,
 					"cacheWrite": 0
 				},
 				"contextWindow": 204800,
@@ -33065,6 +33065,63 @@
 					"thinkingFormat": "openrouter"
 				},
 				"contextWindow": 131072,
+				"maxTokens": 65536
+			},
+			"qwen/qwen3.5-27b:tee": {
+				"id": "qwen/qwen3.5-27b:tee",
+				"name": "Qwen3.5-27B (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.18,
+					"output": 1.5,
+					"cacheRead": 0.018,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 262144,
+				"maxTokens": 235929
+			},
+			"qwen/qwen3.8-27b:tee": {
+				"id": "qwen/qwen3.8-27b:tee",
+				"name": "Qwen3.8 27B (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": null,
+					"xhigh": "xhigh",
+					"max": null
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.034,
+					"output": 1.25,
+					"cacheRead": 0.01632,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 262144,
 				"maxTokens": 65536
 			}
 		},
