@@ -817,11 +817,34 @@ impl Queue {
         self.commit(next)
     }
 
+    pub(crate) fn has_accepted(&self, message_id: &str) -> bool {
+        self.record.accepted.contains(message_id)
+    }
+
+    pub(crate) fn has_pending(&self, message_id: &str) -> bool {
+        self.record
+            .pending
+            .iter()
+            .any(|item| item.message_id == message_id)
+    }
+
+    pub(crate) fn started_message_id(&self) -> Option<&str> {
+        self.record
+            .started
+            .as_ref()
+            .map(|started| started.message.message_id.as_str())
+    }
+
     pub fn enqueue_priority(
         &mut self,
         request: RunRequest,
         message_id: String,
     ) -> Result<(), RpcError> {
+        // A redelivered steer already owns this id. Pushing it onto
+        // `priority` again would name an item that is no longer pending.
+        if self.record.accepted.contains(&message_id) {
+            return Ok(());
+        }
         self.enqueue(
             request,
             message_id.clone(),
@@ -2436,6 +2459,21 @@ mod tests {
         let (mut queue, _dir) = queue_with_typed();
         queue.promote("m-skill").expect("promote skill");
         assert_eq!(queue.record.priority, vec!["m-skill".to_string()]);
+    }
+
+    #[test]
+    fn a_repeated_priority_enqueue_does_not_duplicate_the_item() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut queue = Queue::load(dir.path(), "chat-1");
+        let req = request("now", "openai/gpt-5.4");
+        queue
+            .enqueue_priority(req.clone(), "m-now".into())
+            .expect("enqueue");
+        queue
+            .enqueue_priority(req, "m-now".into())
+            .expect("redelivery");
+        assert_eq!(queue.snapshot().pending.len(), 1);
+        assert_eq!(queue.record.priority, vec!["m-now".to_string()]);
     }
 
     fn working_goal() -> (Queue, tempfile::TempDir) {

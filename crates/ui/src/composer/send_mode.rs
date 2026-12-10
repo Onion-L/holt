@@ -9,7 +9,8 @@ use holt_proto::UserInputQuestion;
 pub enum SendButtonMode {
     /// No live run: plain send.
     Send,
-    /// Live run with content: enqueue a separate Turn.
+    /// Live run with content: enqueue a separate Turn. Cmd-Enter steers
+    /// instead of taking this path.
     Queue,
     /// Live run, nothing typed: red stop square.
     Stop,

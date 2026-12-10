@@ -96,6 +96,16 @@ impl Composer {
     }
 
     pub(super) fn on_submit(&mut self, cx: &mut Context<Self>) {
+        self.finish_submit(false, cx);
+    }
+
+    /// Cmd-Enter. While a Turn is live this steers; otherwise it is an
+    /// ordinary send. An empty draft stays inert, same as Enter.
+    pub(super) fn on_submit_now(&mut self, cx: &mut Context<Self>) {
+        self.finish_submit(true, cx);
+    }
+
+    fn finish_submit(&mut self, immediate: bool, cx: &mut Context<Self>) {
         if self.approval_bar.is_some() {
             // Enter inside the approval bar's note row sends the typed
             // note with the kind's negative verdict (blank degrades
@@ -117,13 +127,17 @@ impl Composer {
         // below lands on submit_text's no-content guard. The keyboard stop
         // is Esc alone; Enter only submits or queues actual content.
         let text = self.input.read(cx).text().trim().to_string();
-        self.submit_text(text, cx);
+        self.queue_submission(text, immediate, cx);
     }
 
     /// Submit text that may have come from the slash popup instead of the
     /// input. Keeping this separate lets commands such as `/compact` dispatch
     /// without briefly filling the composer first.
     pub(super) fn submit_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.queue_submission(text, false, cx);
+    }
+
+    fn queue_submission(&mut self, text: String, immediate: bool, cx: &mut Context<Self>) {
         if self.sending {
             return;
         }
@@ -248,7 +262,7 @@ impl Composer {
             SendButtonMode::Stop => {}
             _ if no_content => {}
             _ if self.send_blocked(cx) => {}
-            SendButtonMode::Send | SendButtonMode::Queue => self.send(text, cx),
+            SendButtonMode::Send | SendButtonMode::Queue => self.send(text, immediate, cx),
         }
     }
     /// The control-only `/goal` forms (`off` / `pause` / `resume`,
@@ -362,7 +376,7 @@ impl Composer {
     /// thread the picked config in: worktree creation (when the isolated toggle
     /// is on), `Mutate createChat` with the `ChatConfig` + cwd, and the model /
     /// reasoning / options on the Run request itself.
-    fn send(&mut self, mut text: String, cx: &mut Context<Self>) {
+    fn send(&mut self, mut text: String, immediate: bool, cx: &mut Context<Self>) {
         // A bare `/` is the open-all popup, not a message (issue #86):
         // pressing Enter there used to send a literal slash. Nothing has
         // been mutated at this point — the draft stays as the user left it.
@@ -375,6 +389,9 @@ impl Composer {
             cx.notify();
             return;
         };
+        // Decided at the keypress: a live Turn makes Cmd-Enter a steer.
+        // Enter, the send button, and an idle Cmd-Enter stay ordinary runs.
+        let steer = immediate && self.run_live(cx);
         // Chat id: existing selection, or client-minted for the new-chat canvas
         // (the chat then appears from the doc host once the doc materializes).
         let (chat_id, is_new) = match self.state.read(cx).selected_chat.clone() {
@@ -815,6 +832,13 @@ impl Composer {
                 } else {
                     let command = if compact {
                         SessionCommandPayload::Compact { request, message_id }
+                    } else if steer {
+                        let prompt = request.prompt.clone();
+                        SessionCommandPayload::Steer {
+                            prompt,
+                            message_id: Some(message_id),
+                            request: Some(request),
+                        }
                     } else {
                         SessionCommandPayload::Run { request, message_id }
                     };
@@ -1753,5 +1777,115 @@ mod tests {
             this.on_submit(cx);
             assert!(this.interrupt_arm.is_none());
         });
+    }
+
+    #[gpui::test]
+    fn cmd_enter_steers_a_live_turn_and_enter_queues(cx: &mut gpui::TestAppContext) {
+        use gpui::Focusable as _;
+        use holt_rpc::methods;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Engine {
+            calls: Mutex<Vec<serde_json::Value>>,
+        }
+
+        #[async_trait::async_trait]
+        impl holt_rpc::RpcService for Engine {
+            async fn handle(
+                &self,
+                method: &str,
+                params: serde_json::Value,
+            ) -> Result<holt_rpc::RpcReply, holt_rpc::RpcError> {
+                if method != methods::QUEUE_COMMAND {
+                    return Err(holt_rpc::RpcError::UnknownMethod(method.to_owned()));
+                }
+                self.calls.lock().unwrap().push(params);
+                holt_rpc::RpcReply::value(&serde_json::json!({}))
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Arc::new(Engine::default());
+        let client = {
+            let _guard = runtime.enter();
+            holt_rpc::memory_client(engine.clone())
+        };
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            crate::composer::init(cx);
+        });
+        let state = cx.new(|_| {
+            let mut state = crate::state::AppState::new();
+            state.chats.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "c", "deviceId": "d", "archived": false, "cwd": "/tmp",
+                    "createdAt": "2026-10-10T00:00:00Z",
+                    "config": { "provider": "openai", "model": "openai/gpt-5.4" },
+                }))
+                .unwrap(),
+            );
+            state.selected_chat = Some("c".into());
+            state.begin_pending_send("c", "m-live", chrono::Utc::now());
+            state
+        });
+        state.update(cx, |state, cx| state.attach_test_engine(client, cx));
+        let (composer, cx) = cx.add_window_view(|_, cx| Composer::new(state.clone(), cx));
+        let drive = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..8 {
+                runtime.block_on(tokio::task::yield_now());
+                cx.run_until_parked();
+            }
+        };
+
+        cx.update(|window, cx| {
+            composer.update(cx, |composer, cx| {
+                window.focus(&composer.focus_handle(cx), cx);
+            });
+        });
+        cx.run_until_parked();
+
+        composer.update(cx, |composer, cx| {
+            composer
+                .input
+                .update(cx, |input, cx| input.set_text("queued", cx));
+            composer.on_submit(cx);
+        });
+        drive(cx);
+
+        composer.update(cx, |composer, cx| {
+            composer
+                .input
+                .update(cx, |input, cx| input.set_text("now", cx));
+        });
+        cx.simulate_keystrokes("cmd-enter");
+        drive(cx);
+
+        state.update(cx, |state, _| state.end_pending_send("c", "m-live"));
+        composer.update(cx, |composer, cx| {
+            composer
+                .input
+                .update(cx, |input, cx| input.set_text("idle", cx));
+        });
+        cx.simulate_keystrokes("cmd-enter");
+        drive(cx);
+
+        let calls = engine.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_eq!(calls[0]["command"]["kind"], "run");
+        assert_eq!(calls[0]["command"]["request"]["prompt"], "queued");
+        assert_eq!(calls[1]["command"]["kind"], "steer");
+        assert_eq!(calls[1]["command"]["prompt"], "now");
+        assert_eq!(calls[1]["command"]["request"]["prompt"], "now");
+        assert!(
+            calls[1]["command"]["messageId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
+        assert_eq!(calls[2]["command"]["kind"], "run");
+        assert_eq!(calls[2]["command"]["request"]["prompt"], "idle");
     }
 }

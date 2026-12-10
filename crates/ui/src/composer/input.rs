@@ -64,6 +64,9 @@ actions!(
         Paste,
         Newline,
         Submit,
+        /// Chat composer only: send the draft now. While a Turn is live this
+        /// steers; otherwise it is an ordinary send.
+        SubmitNow,
         Undo,
         Redo,
         MentionTab,
@@ -198,6 +201,8 @@ pub fn init(cx: &mut App) {
     let ctx = Some("Composer");
     let mut bindings = vec![
         KeyBinding::new("enter", Submit, ctx),
+        // Cmd-Enter inserts a newline everywhere except the chat composer,
+        // whose context also carries `ChatComposer` and overrides this below.
         KeyBinding::new("cmd-enter", Newline, ctx),
         KeyBinding::new("tab", MentionTab, ctx),
         KeyBinding::new("escape", MentionEscape, ctx),
@@ -389,11 +394,20 @@ pub fn init(cx: &mut App) {
     }
     cx.bind_keys(palette_bindings);
     cx.bind_keys(bindings);
+    // After the Composer map, so at the shared depth this binding wins on a
+    // context that contains both identifiers (`Composer ChatComposer`).
+    cx.bind_keys([KeyBinding::new(
+        "cmd-enter",
+        SubmitNow,
+        Some("ChatComposer"),
+    )]);
 }
 /// Events the composer wrapper listens for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposerInputEvent {
     Submitted,
+    /// Cmd-Enter in the chat composer.
+    SubmittedNow,
     Edited,
     CursorMoved,
     ViewportChanged,
@@ -1380,6 +1394,14 @@ impl ComposerInput {
         });
     }
 
+    fn submit_now(&mut self, _: &SubmitNow, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(if self.mention_has_selection {
+            ComposerInputEvent::MentionAccept
+        } else {
+            ComposerInputEvent::SubmittedNow
+        });
+    }
+
     fn mention_tab(&mut self, _: &MentionTab, _: &mut Window, cx: &mut Context<Self>) {
         if self.mention_has_selection {
             cx.emit(ComposerInputEvent::MentionAccept);
@@ -2120,6 +2142,7 @@ impl Render for ComposerInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::submit_now))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -2583,6 +2606,91 @@ mod tests {
                     "the overflow scrolls internally"
                 );
             });
+        });
+    }
+
+    struct KeyProbe {
+        input: gpui::Entity<ComposerInput>,
+        submitted_now: std::rc::Rc<std::cell::Cell<bool>>,
+        _events: gpui::Subscription,
+    }
+
+    impl gpui::Render for KeyProbe {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::prelude::*;
+            div().size_full().child(self.input.clone())
+        }
+    }
+
+    fn mount_probe<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        context: &'static str,
+    ) -> (gpui::Entity<KeyProbe>, &'a mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            super::init(cx);
+        });
+        let submitted_now = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = submitted_now.clone();
+        cx.add_window_view(move |_, cx| {
+            let input = cx.new(|cx| ComposerInput::with_context("say", context, cx));
+            let flag = flag.clone();
+            let events = cx.subscribe(&input, move |_, _, event, _| {
+                if matches!(event, ComposerInputEvent::SubmittedNow) {
+                    flag.set(true);
+                }
+            });
+            KeyProbe {
+                input,
+                submitted_now,
+                _events: events,
+            }
+        })
+    }
+
+    #[gpui::test]
+    fn cmd_enter_inserts_a_newline_outside_the_chat_composer(cx: &mut gpui::TestAppContext) {
+        let (probe, cx) = mount_probe(cx, "Composer");
+        cx.update(|window, cx| {
+            probe.update(cx, |probe, cx| {
+                probe.input.update(cx, |input, cx| input.set_text("hi", cx));
+                window.focus(&probe.input.focus_handle(cx), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-enter");
+        probe.update(cx, |probe, cx| {
+            assert_eq!(probe.input.read(cx).text(), "hi\n");
+            assert!(!probe.submitted_now.get());
+        });
+    }
+
+    #[gpui::test]
+    fn cmd_enter_in_the_chat_composer_submits_without_a_newline(cx: &mut gpui::TestAppContext) {
+        let (probe, cx) = mount_probe(cx, "Composer ChatComposer");
+        cx.update(|window, cx| {
+            probe.update(cx, |probe, cx| {
+                probe.input.update(cx, |input, cx| input.set_text("hi", cx));
+                window.focus(&probe.input.focus_handle(cx), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("shift-enter");
+        probe.update(cx, |probe, cx| {
+            assert_eq!(probe.input.read(cx).text(), "hi\n");
+            assert!(!probe.submitted_now.get());
+            probe
+                .input
+                .update(cx, |input, cx| input.set_text("now", cx));
+        });
+        cx.simulate_keystrokes("cmd-enter");
+        probe.update(cx, |probe, cx| {
+            assert_eq!(probe.input.read(cx).text(), "now");
+            assert!(probe.submitted_now.get());
         });
     }
 }

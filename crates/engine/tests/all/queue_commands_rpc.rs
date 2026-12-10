@@ -636,3 +636,57 @@ async fn a_started_compaction_is_never_retried_after_restart() {
         "{next_text}"
     );
 }
+
+#[tokio::test]
+async fn steer_with_a_client_message_id_dedupes_a_redelivery() {
+    let fixture = Fixture::new();
+    let first_observed = Arc::new(tokio::sync::Notify::new());
+    let first_finish = Arc::new(tokio::sync::Notify::new());
+    let steered_observed = Arc::new(tokio::sync::Notify::new());
+    let steered_finish = Arc::new(tokio::sync::Notify::new());
+    let provider = ScriptedProvider::new(vec![
+        ScriptedReply::Cancelling {
+            observed: first_observed.clone(),
+            finish: first_finish.clone(),
+        },
+        ScriptedReply::Cancelling {
+            observed: steered_observed.clone(),
+            finish: steered_finish.clone(),
+        },
+    ]);
+    let engine = fixture.engine(&provider);
+    common::setup_chat(&engine, "chat-1").await;
+    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "A").await;
+    common::wait_for_requests(&provider, 1).await;
+
+    let command = json!({
+        "kind": "steer",
+        "prompt": "now",
+        "messageId": "m-now",
+        "request": request("ignored", &fixture.cwd()),
+    });
+    queue_command(&engine, command.clone()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), first_observed.notified())
+        .await
+        .expect("the running turn is cancelled");
+    first_finish.notify_one();
+    common::wait_for_requests(&provider, 2).await;
+    let state = queue_state(&engine).await;
+    assert_eq!(state["activeMessageId"], "m-now", "{state}");
+    assert_eq!(user_text(&provider.requests()[1]), "now");
+
+    queue_command(&engine, command).await;
+    let cancelled_again = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        steered_observed.notified(),
+    )
+    .await;
+    assert!(
+        cancelled_again.is_err(),
+        "a redelivered steer must not cancel the turn it already started"
+    );
+    let state = queue_state(&engine).await;
+    assert_eq!(state["activeMessageId"], "m-now", "{state}");
+    assert_eq!(state["pending"], json!([]));
+    assert_eq!(provider.requests().len(), 2);
+}

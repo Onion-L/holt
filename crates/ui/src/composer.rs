@@ -312,7 +312,13 @@ impl Composer {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         crate::images::observe(cx);
         let input = cx.new(|cx| {
-            let mut input = ComposerInput::new(t!("composer_input.placeholder.idle"), cx);
+            // `ChatComposer` overrides Cmd-Enter (steer) on top of the shared
+            // Composer map. Queue editors and other fields stay on `Composer`.
+            let mut input = ComposerInput::with_context(
+                t!("composer_input.placeholder.idle"),
+                "Composer ChatComposer",
+                cx,
+            );
             input.enable_mentions();
             input
         });
@@ -324,6 +330,7 @@ impl Composer {
         let observe = cx.observe(&state, |this: &mut Self, _, cx| this.on_state_changed(cx));
         let input_events = cx.subscribe(&input, |this: &mut Self, _, event, cx| match event {
             ComposerInputEvent::Submitted => this.on_submit(cx),
+            ComposerInputEvent::SubmittedNow => this.on_submit_now(cx),
             ComposerInputEvent::Edited | ComposerInputEvent::CursorMoved => {
                 this.on_input_edited(cx)
             }

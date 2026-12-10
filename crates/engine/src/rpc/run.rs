@@ -360,12 +360,11 @@ impl EngineService {
                 message_id,
                 request,
             } => {
-                if let Some(id) = message_id {
-                    let mut queue = chat.queue.lock().unwrap_or_else(|e| e.into_inner());
-                    queue.promote(&id)?;
-                } else {
-                    let mut request = request
-                        .ok_or_else(|| RpcError::BadParams("steer request is required".into()))?;
+                // A request is a new prompt. Its message id, when the client
+                // supplied one, is the queue identity so a delivery retry
+                // dedupes. A message id without a request promotes that
+                // pending item (Run now).
+                let interrupt = if let Some(mut request) = request {
                     if prompt.trim().is_empty() {
                         return Err(RpcError::BadParams("prompt must not be empty".into()));
                     }
@@ -373,22 +372,39 @@ impl EngineService {
                     if let Some(spec) = &request.worktree {
                         self.absorb_worktree_intent(&chat, spec)?;
                     }
+                    let id = message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                     let mut queue = chat.queue.lock().unwrap_or_else(|e| e.into_inner());
-                    queue.enqueue_priority(request, uuid::Uuid::new_v4().to_string())?;
+                    let duplicate = queue.has_accepted(&id);
+                    if !duplicate {
+                        queue.enqueue_priority(request, id.clone())?;
+                    }
+                    let started_is_this = queue.started_message_id() == Some(id.as_str());
+                    // Redelivery of a prompt that is already running (or
+                    // already finished) must not cancel that Turn. One that
+                    // is still pending never got its interrupt, so finish it.
+                    !duplicate || (queue.has_pending(&id) && !started_is_this)
+                } else {
+                    let id = message_id
+                        .ok_or_else(|| RpcError::BadParams("steer request is required".into()))?;
+                    let mut queue = chat.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.promote(&id)?;
+                    true
+                };
+                if interrupt {
+                    let mut queue = chat.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.pause(false)?;
+                    queue.mark_stopped()?;
+                    if let Some(cancel) = chat
+                        .cancel
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                    {
+                        cancel.cancel();
+                    }
+                    drop(queue);
+                    self.kick_queue(chat);
                 }
-                let mut queue = chat.queue.lock().unwrap_or_else(|e| e.into_inner());
-                queue.pause(false)?;
-                queue.mark_stopped()?;
-                if let Some(cancel) = chat
-                    .cancel
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                {
-                    cancel.cancel();
-                }
-                drop(queue);
-                self.kick_queue(chat);
             }
             SessionCommandPayload::RespondInput { .. } => {
                 return Err(RpcError::Failed(
