@@ -131,8 +131,8 @@ struct ReopenState {
 impl gpui::Global for ReopenState {}
 
 /// Run the headed app: tokio bridge up, engine bootstrap kicked off (probe →
-/// connect-or-embed), 1320×880 window (min 900×600) with [`shell::Shell`] as the
-/// root view and engine connection gate.
+/// connect-or-embed), a restored-size main window (min 900×600) with
+/// [`shell::Shell`] as the root view and engine connection gate.
 pub fn run_app(config: UiConfig) {
     let app = gpui::platform::application().with_assets(icons::Assets);
     let (url_tx, mut url_rx) = futures::channel::mpsc::unbounded::<String>();
@@ -289,9 +289,24 @@ fn reopen_window<V: 'static>(
     Some(open(cx))
 }
 
-/// Open the 1320×880 main window (min 900×600) with [`shell::Shell`] as the
-/// root view. Called at boot and again from `on_reopen` if the dock icon is
-/// clicked after ⌘W closed the window.
+/// The main window's opening bounds: the last persisted size, centered on the
+/// primary display (1320×880 by default). Saved by
+/// [`shell::Shell::observe_window_geometry`] on every resize.
+fn restored_window_bounds(cx: &mut App) -> Bounds<gpui::Pixels> {
+    let window_settings = settings::current(cx);
+    Bounds::centered(
+        None,
+        size(
+            px(window_settings.window_width),
+            px(window_settings.window_height),
+        ),
+        cx,
+    )
+}
+
+/// Open the main window at its previous size (1320×880 by default, min 900×600)
+/// with [`shell::Shell`] as the root view. Called at boot and again from
+/// `on_reopen` if the dock icon is clicked after ⌘W closed the window.
 ///
 /// The window opens asynchronously: the returned task resolves once the
 /// window exists, and `Shell::new` — and with it `apply_keymap` — runs while
@@ -303,15 +318,17 @@ fn open_main_window(
     boot: EngineBootConfig,
     cx: &mut App,
 ) -> Task<Result<WindowHandle<shell::Shell>>> {
-    // holt window geometry: 1320×880, min 900×600.
-    let bounds = Bounds::centered(None, size(px(1320.), px(880.)), cx);
+    let bounds = restored_window_bounds(cx);
     open_behind_reopen_gate(
         cx,
         |cx| {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(900.), px(600.))),
+                    window_min_size: Some(size(
+                        px(settings::WINDOW_MIN_WIDTH),
+                        px(settings::WINDOW_MIN_HEIGHT),
+                    )),
                     // `kind` is deliberately left at its default `WindowKind::Normal`
                     // (gpui platform.rs WindowOptions::default), which on macOS maps
                     // to `NSNormalWindowLevel` (gpui_macos window.rs) — same as zed's
@@ -371,7 +388,11 @@ fn open_main_window(
                     // the subscription lives as long as the window does, and the window
                     // owns nothing that would drop it early.
                     appearance::observe_window(window, cx).detach();
-                    cx.new(|cx| shell::Shell::new(state, boot, cx))
+                    cx.new(|cx| {
+                        let mut shell = shell::Shell::new(state, boot, cx);
+                        shell.observe_window_geometry(window, cx);
+                        shell
+                    })
                 },
             )
         },
@@ -451,6 +472,18 @@ mod tests {
     /// with the Shell, minus the tree only production can build.
     fn open_empty_window(cx: &mut App) -> Task<Result<WindowHandle<gpui::Empty>>> {
         cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| gpui::Empty))
+    }
+
+    #[gpui::test]
+    fn main_window_bounds_come_from_the_persisted_size(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            let mut saved = settings::UiSettings::default();
+            saved.window_width = 1101.0;
+            saved.window_height = 733.0;
+            settings::init(saved, dir.path(), cx);
+            assert_eq!(restored_window_bounds(cx).size, size(px(1101.0), px(733.0)));
+        });
     }
 
     /// An empty window reopened the way the Dock and notification sources

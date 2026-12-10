@@ -1606,12 +1606,16 @@ impl Shell {
             let Some(index) = rows.iter().position(|(_, chat)| chat.id == chat_id) else {
                 continue;
             };
-            self.sidebar_collapsed_groups
+            let mut changed = self
+                .sidebar_collapsed_groups
                 .remove(&format!("list:{space_id}"));
             if rows.len() > SIDEBAR_PROJECT_EXPAND_THRESHOLD
                 && index >= SIDEBAR_PROJECT_PREVIEW_ROWS
             {
-                self.sidebar_expanded_projects.insert(space_id);
+                changed |= self.sidebar_expanded_projects.insert(space_id);
+            }
+            if changed {
+                self.schedule_save(cx);
             }
             return;
         }
@@ -1876,6 +1880,7 @@ impl Shell {
                         } else {
                             this.sidebar_expanded_projects.insert(toggle_key.clone());
                         }
+                        this.schedule_save(cx);
                         cx.notify();
                     }))
                     .child(
@@ -2015,6 +2020,7 @@ impl Shell {
                 } else {
                     this.sidebar_collapsed_groups.remove(&toggle_key);
                 }
+                this.schedule_save(cx);
                 cx.notify();
             }));
             let body = self.render_sidebar_disclosure_body(
@@ -4010,6 +4016,79 @@ mod tests {
     }
 
     #[gpui::test]
+    fn sidebar_disclosure_state_restores_from_settings(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            let mut seeded = UiSettings::default();
+            seeded.sidebar_collapsed_groups = vec!["list:space-1".into()];
+            seeded.sidebar_expanded_projects = vec!["space-2".into()];
+            crate::settings::init(seeded, dir.path(), cx);
+        });
+        let state = cx.new(|_| AppState::new());
+        let shell = cx.new(|cx| {
+            Shell::new(
+                state,
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            )
+        });
+
+        shell.read_with(cx, |shell, _| {
+            assert!(shell.sidebar_collapsed_groups.contains("list:space-1"));
+            assert!(shell.sidebar_expanded_projects.contains("space-2"));
+        });
+    }
+
+    #[gpui::test]
+    fn boot_landing_keeps_a_persisted_collapsed_project_collapsed(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            let mut seeded = UiSettings::default();
+            seeded.sidebar_collapsed_groups = vec!["list:space-1".into()];
+            crate::settings::init(seeded, dir.path(), cx);
+        });
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.spaces.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "space-1", "deviceId": "test-device",
+                    "path": "/tmp/space-1", "createdAt": "2026-09-07T00:00:00Z"
+                }))
+                .unwrap(),
+            );
+            let mut project_chat = chat_at("project-chat", 10, 1);
+            project_chat.space_id = Some("space-1".into());
+            state.apply_chats(vec![project_chat]);
+            state
+        });
+        let shell = cx.new(|cx| {
+            Shell::new(
+                state.clone(),
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            )
+        });
+        // The first state notification is the boot landing: the most recent
+        // session is selected for the canvas, but that is not a navigation.
+        state.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+
+        shell.read_with(cx, |shell, cx| {
+            assert_eq!(
+                shell.state.read(cx).selected_chat.as_deref(),
+                Some("project-chat")
+            );
+            assert!(shell.sidebar_collapsed_groups.contains("list:space-1"));
+        });
+    }
+
+    #[gpui::test]
     fn project_group_right_click_opens_rename_and_remove_menu(cx: &mut gpui::TestAppContext) {
         let (state, shell, _dir) = spaces_menu_shell(cx);
         state.update(cx, |state, _| {
@@ -4082,10 +4161,14 @@ mod tests {
             .expect("the collapsing body stays mounted")
             .size
             .height;
-        shell.read_with(cx, |shell, _| {
+        shell.read_with(cx, |shell, cx| {
             assert!(
                 shell.sidebar_collapsed_groups.contains("list:space-1"),
                 "the header click starts a collapse"
+            );
+            assert_eq!(
+                crate::settings::current(cx).sidebar_collapsed_groups,
+                ["list:space-1".to_string()]
             );
         });
         assert!(
@@ -4139,8 +4222,12 @@ mod tests {
         cx.update(|window, cx| window.simulate_next_frame(cx));
         cx.run_until_parked();
 
-        shell.read_with(cx, |shell, _| {
+        shell.read_with(cx, |shell, cx| {
             assert!(shell.sidebar_expanded_projects.contains("space-1"));
+            assert_eq!(
+                crate::settings::current(cx).sidebar_expanded_projects,
+                ["space-1".to_string()]
+            );
         });
         assert_eq!(visible_rows(cx), 12);
 

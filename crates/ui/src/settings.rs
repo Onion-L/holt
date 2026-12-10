@@ -26,6 +26,12 @@ pub mod skills;
 pub mod usage;
 pub mod widgets;
 
+/// Main-window default size and minimum bounds (px).
+pub const WINDOW_DEFAULT_WIDTH: f32 = 1320.0;
+pub const WINDOW_DEFAULT_HEIGHT: f32 = 880.0;
+pub const WINDOW_MIN_WIDTH: f32 = 900.0;
+pub const WINDOW_MIN_HEIGHT: f32 = 600.0;
+
 /// Sidebar drag-resize bounds (px).
 pub const SIDEBAR_MIN: f32 = 208.0;
 pub const SIDEBAR_MAX: f32 = 400.0;
@@ -256,6 +262,9 @@ impl SpaceFileNavigation {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiSettings {
+    /// Last non-fullscreen window size, restored at the next launch.
+    pub window_width: f32,
+    pub window_height: f32,
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
     /// Legacy: the grouped-by-project toggle predates spaces (which group by
@@ -271,6 +280,11 @@ pub struct UiSettings {
     /// out then; ids not listed yet (new sessions) lead the list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sidebar_order: Vec<String>,
+    /// Collapsed group keys and projects whose complete session list is shown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidebar_collapsed_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidebar_expanded_projects: Vec<String>,
     /// Optional repository metadata (the PR badge) shown on each session row.
     pub sidebar_show_pull_request: bool,
     /// The last selected space — restored on boot when the row still exists;
@@ -372,12 +386,16 @@ pub struct UiSettings {
 impl Default for UiSettings {
     fn default() -> Self {
         Self {
+            window_width: WINDOW_DEFAULT_WIDTH,
+            window_height: WINDOW_DEFAULT_HEIGHT,
             sidebar_width: SIDEBAR_DEFAULT,
             sidebar_collapsed: false,
             sidebar_grouped: false,
             sidebar_organization: SidebarOrganization::ByProject,
             sidebar_sort: SidebarSort::LastUpdated,
             sidebar_order: Vec::new(),
+            sidebar_collapsed_groups: Vec::new(),
+            sidebar_expanded_projects: Vec::new(),
             sidebar_show_pull_request: true,
             last_space_id: None,
             home_hint_dismissed: false,
@@ -855,12 +873,18 @@ impl UiSettings {
         ) {
             self.sidebar_organization = SidebarOrganization::ByProject;
         }
+        self.window_width = min_or(self.window_width, WINDOW_MIN_WIDTH, WINDOW_DEFAULT_WIDTH);
+        self.window_height = min_or(self.window_height, WINDOW_MIN_HEIGHT, WINDOW_DEFAULT_HEIGHT);
         self.sidebar_width = clamp_or(
             self.sidebar_width,
             SIDEBAR_MIN,
             SIDEBAR_MAX,
             SIDEBAR_DEFAULT,
         );
+        self.sidebar_collapsed_groups.sort();
+        self.sidebar_collapsed_groups.dedup();
+        self.sidebar_expanded_projects.sort();
+        self.sidebar_expanded_projects.dedup();
         // The right pane has no persisted upper bound: its live drag clamps
         // against the current window, which is unavailable while loading.
         self.right_pane_width = min_or(self.right_pane_width, RIGHT_PANE_MIN, RIGHT_PANE_DEFAULT);
@@ -1079,12 +1103,16 @@ mod tests {
     fn round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let settings = UiSettings {
+            window_width: 1440.0,
+            window_height: 960.0,
             sidebar_width: 300.0,
             sidebar_collapsed: true,
             sidebar_grouped: true,
             sidebar_organization: SidebarOrganization::ByTimeline,
             sidebar_sort: SidebarSort::Manual,
             sidebar_order: vec!["b".to_string(), "a".to_string()],
+            sidebar_collapsed_groups: vec!["list:space-1".into()],
+            sidebar_expanded_projects: vec!["space-2".into()],
             sidebar_show_pull_request: false,
             last_space_id: Some("space-1".into()),
             open_tabs: Some(vec!["b".to_string(), "a".to_string()]),
@@ -1353,12 +1381,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             UiSettings::path(dir.path()),
-            r#"{"sidebarWidth": 10000, "rightPaneWidth": 1}"#,
+            r#"{"sidebarWidth": 10000, "rightPaneWidth": 1, "windowWidth": 100, "windowHeight": 100}"#,
         )
         .unwrap();
         let loaded = UiSettings::load(dir.path());
         assert_eq!(loaded.sidebar_width, SIDEBAR_MAX);
         assert_eq!(loaded.right_pane_width, RIGHT_PANE_MIN);
+        assert_eq!(loaded.window_width, WINDOW_MIN_WIDTH);
+        assert_eq!(loaded.window_height, WINDOW_MIN_HEIGHT);
     }
 
     #[test]
@@ -1375,10 +1405,12 @@ mod tests {
     fn nan_heals_to_default() {
         let healed = UiSettings {
             sidebar_width: f32::NAN,
+            window_width: f32::NAN,
             ..Default::default()
         }
         .clamped();
         assert_eq!(healed.sidebar_width, SIDEBAR_DEFAULT);
+        assert_eq!(healed.window_width, WINDOW_DEFAULT_WIDTH);
     }
 
     #[test]

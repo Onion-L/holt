@@ -67,11 +67,14 @@ impl Shell {
     /// Boot landing: the most recently active visible chat once the first
     /// chats frame has synced (manual selection wins; no chats → the
     /// new-session canvas shows).
-    pub(super) fn boot_select_chat(&mut self, cx: &mut Context<Self>) {
+    /// Returns whether this call landed the boot selection. The caller uses
+    /// it to keep that selection from revealing (and thus re-expanding) a
+    /// project the user left collapsed.
+    pub(super) fn boot_select_chat(&mut self, cx: &mut Context<Self>) -> bool {
         let first = {
             let state = self.state.read(cx);
             if !state.chats_synced || state.selected_chat.is_some() || state.auto_selected {
-                return;
+                return false;
             }
             state
                 .overview_chats(Utc::now())
@@ -81,6 +84,9 @@ impl Shell {
         if let Some(first) = first {
             self.state
                 .update(cx, |s, cx| s.select_chat(Some(first), cx));
+            true
+        } else {
+            false
         }
     }
 

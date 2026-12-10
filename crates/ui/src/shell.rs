@@ -376,7 +376,7 @@ pub struct Shell {
     /// the error detail; the banner composes the translation. A named
     /// state — never a downgrade to clean.
     chat_controls_watch_failed: Option<String>,
-    /// Ephemeral collapsed project sections, keyed by organization + id.
+    /// Collapsed group sections, keyed by organization + id and persisted by key.
     pub(super) sidebar_collapsed_groups: std::collections::HashSet<String>,
     /// Project ids whose complete session list is explicitly shown. Large
     /// projects otherwise rest at a five-row preview.
@@ -661,6 +661,8 @@ pub struct Shell {
     /// Clears the jump hints when the window deactivates: a Cmd+Tab away
     /// swallows the key-up, so without this the chips stay on screen for good.
     activation_sub: Option<Subscription>,
+    /// Persists the window's restore size for the next launch.
+    _window_geometry: Option<Subscription>,
     /// 1s heartbeat re-rendering the working indicator (elapsed + flavour word).
     _ticker: Task<()>,
     _state_observation: Subscription,
@@ -684,6 +686,8 @@ struct ShellSettingsFields {
     sidebar_organization: SidebarOrganization,
     sidebar_sort: SidebarSort,
     sidebar_order: Vec<String>,
+    sidebar_collapsed_groups: Vec<String>,
+    sidebar_expanded_projects: Vec<String>,
     sidebar_show_pull_request: bool,
     keymap: settings::KeymapConfig,
     external_app: String,
@@ -709,6 +713,8 @@ impl ShellSettingsFields {
             sidebar_organization: settings.sidebar_organization,
             sidebar_sort: settings.sidebar_sort,
             sidebar_order: settings.sidebar_order.clone(),
+            sidebar_collapsed_groups: settings.sidebar_collapsed_groups.clone(),
+            sidebar_expanded_projects: settings.sidebar_expanded_projects.clone(),
             sidebar_show_pull_request: settings.sidebar_show_pull_request,
             keymap: settings.keymap.clone(),
             external_app: settings.external_app.clone(),
@@ -733,6 +739,8 @@ impl ShellSettingsFields {
         current.sidebar_organization = self.sidebar_organization;
         current.sidebar_sort = self.sidebar_sort;
         current.sidebar_order = self.sidebar_order;
+        current.sidebar_collapsed_groups = self.sidebar_collapsed_groups;
+        current.sidebar_expanded_projects = self.sidebar_expanded_projects;
         current.sidebar_show_pull_request = self.sidebar_show_pull_request;
         current.keymap = self.keymap;
         current.external_app = self.external_app;
@@ -858,6 +866,11 @@ impl Shell {
             Route::ChatManager => NavEntry::ChatManager,
             Route::Scheduled => NavEntry::Scheduled,
         });
+        // A window rebuilt after ⌘W starts with the session still selected.
+        // Seeding the active chat keeps that from reading as a chat switch —
+        // a switch would reveal the chat and re-expand its persisted-collapsed
+        // project. Only selection changes this Shell actually observes reveal.
+        let initial_chat = state.read(cx).selected_chat.clone().unwrap_or_default();
         Self {
             state,
             transcript,
@@ -874,8 +887,8 @@ impl Shell {
             chat_controls_watch: None,
             chat_controls_snapshot_seen: false,
             chat_controls_watch_failed: None,
-            sidebar_collapsed_groups: std::collections::HashSet::new(),
-            sidebar_expanded_projects: std::collections::HashSet::new(),
+            sidebar_collapsed_groups: settings.sidebar_collapsed_groups.iter().cloned().collect(),
+            sidebar_expanded_projects: settings.sidebar_expanded_projects.iter().cloned().collect(),
             sidebar_disclosure_motion: std::collections::HashMap::new(),
             jump_hints: false,
             window_title: None,
@@ -965,7 +978,7 @@ impl Shell {
             boot,
             settings,
             panels: SessionPanels::default(),
-            active_chat: String::new(),
+            active_chat: initial_chat,
             sidebar_prev_order: Vec::new(),
             sidebar_resort: std::collections::HashMap::new(),
             sidebar_new_keys: std::collections::HashSet::new(),
@@ -995,11 +1008,26 @@ impl Shell {
             motion_active: std::cell::Cell::new(false),
             focus_sub: None,
             activation_sub: None,
+            _window_geometry: None,
             _ticker: ticker,
             _state_observation: observation,
             _composer_events: composer_events,
             _transcript_events: transcript_events,
         }
+    }
+
+    /// Keep the latest restore size in the central settings store. GPUI's
+    /// maximized and fullscreen bounds carry the windowed restore size too.
+    pub(crate) fn observe_window_geometry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._window_geometry = Some(cx.observe_window_bounds(window, |_, window, cx| {
+            let size = window.inner_window_bounds().get_bounds().size;
+            let width = f32::from(size.width);
+            let height = f32::from(size.height);
+            settings::update(SavePolicy::Debounced, cx, |settings| {
+                settings.window_width = width;
+                settings.window_height = height;
+            });
+        }));
     }
 
     // ---- state changes ----
@@ -1098,8 +1126,9 @@ impl Shell {
             }
         }
         // Boot landing: the most recent session once the first chats frame
-        // syncs (manual selection wins).
-        self.boot_select_chat(cx);
+        // syncs (manual selection wins). The boot pick is not a navigation:
+        // it must not reveal — and so re-expand — its project.
+        let boot_selected = self.boot_select_chat(cx);
         // Heal a dangling sidebar filter (space deleted, possibly elsewhere):
         // fall back to "All" rather than filtering everything out.
         if state.read(cx).spaces_synced
@@ -1116,7 +1145,7 @@ impl Shell {
             self.rewind_epoch = self.rewind_epoch.wrapping_add(1);
             self.rewind_confirm = None;
             self.active_chat = selected;
-            if !self.active_chat.is_empty() {
+            if !self.active_chat.is_empty() && !boot_selected {
                 let chat_id = self.active_chat.clone();
                 self.reveal_chat_in_sidebar(&chat_id, cx);
             }
@@ -1199,6 +1228,13 @@ impl Shell {
         self.settings.surface = crate::appearance::surface(cx);
         self.settings.ui_font_family = crate::typography::requested(cx);
         self.settings.ui_font_size = crate::typography::font_size(cx);
+        let sorted = |values: &std::collections::HashSet<String>| {
+            let mut values = values.iter().cloned().collect::<Vec<_>>();
+            values.sort();
+            values
+        };
+        self.settings.sidebar_collapsed_groups = sorted(&self.sidebar_collapsed_groups);
+        self.settings.sidebar_expanded_projects = sorted(&self.sidebar_expanded_projects);
         let owned = ShellSettingsFields::capture(&self.settings);
         settings::update(SavePolicy::Debounced, cx, move |current| {
             owned.apply(current);
@@ -3219,6 +3255,39 @@ mod tests {
         assert_eq!(navigation.tabs.len(), 1);
         assert_eq!(navigation.selected, Some(0));
         assert_eq!(navigation.expanded, ["/tmp/space-a/src".to_string()]);
+    }
+
+    #[gpui::test]
+    fn window_resize_persists_the_size_for_the_next_launch(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            crate::settings::init(UiSettings::default(), dir.path(), cx);
+        });
+        let state = cx.new(|_| AppState::new());
+        let (_shell, cx) = cx.add_window_view(|window, cx| {
+            let mut shell = Shell::new(
+                state,
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            );
+            shell.observe_window_geometry(window, cx);
+            shell
+        });
+
+        cx.simulate_resize(gpui::size(px(1101.0), px(733.0)));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let current = crate::settings::current(cx);
+            assert_eq!(current.window_width, 1101.0);
+            assert_eq!(current.window_height, 733.0);
+            crate::settings::flush(cx);
+        });
+        let reloaded = UiSettings::load(dir.path());
+        assert_eq!(reloaded.window_width, 1101.0);
+        assert_eq!(reloaded.window_height, 733.0);
     }
 
     #[gpui::test]
