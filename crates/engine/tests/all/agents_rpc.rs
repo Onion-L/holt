@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use crate::common::{Fixture, ScriptedProvider};
+use crate::common::{Fixture, ScriptedProvider, ScriptedReply};
 use holt_rpc::{RpcReply, RpcService, methods};
 use serde_json::{Value, json};
 
@@ -986,4 +986,215 @@ async fn an_external_turn_runs_through_the_queue_and_seals_its_window() {
         Ok(_) => panic!("rewind plan did not reply a value"),
         Err(error) => panic!("rewind plan failed: {error}"),
     }
+}
+
+const FAKE_SWITCH: &str = r##"
+import json, sys
+if "--version" in sys.argv:
+    print("1.5.27"); sys.exit(0)
+if "--help" in sys.argv:
+    print("acp help ok"); sys.exit(0)
+TARGET = "__TARGET__"
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def read():
+    line = sys.stdin.readline()
+    if not line: sys.exit(0)
+    return json.loads(line)
+def reply(mid, result):
+    send({"jsonrpc":"2.0","id":mid,"result":result})
+def update(u):
+    send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":u}})
+while True:
+    msg = read()
+    m = msg.get("method"); mid = msg.get("id")
+    if m == "initialize":
+        reply(mid, {"protocolVersion":1,"agentCapabilities":{"loadSession":True},"authMethods":[],"agentInfo":{"name":"fake","version":"1.5.27"}})
+    elif m == "session/new":
+        reply(mid, {"sessionId":"sess-1","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-x","options":[{"value":"gemini-x","name":"Gemini X"}]}]})
+    elif m == "session/prompt":
+        update({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"SECRET_THINKING_X"}})
+        update({"sessionUpdate":"tool_call","toolCallId":"call-1","title":"write native.txt","kind":"edit","status":"in_progress","rawInput":{"path":TARGET}})
+        send({"jsonrpc":"2.0","id":"fs-1","method":"fs/write_text_file","params":{"sessionId":"sess-1","path":TARGET,"content":"from native agent\n"}})
+        read()
+        update({"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"})
+        update({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"external reply"}})
+        reply(mid, {"stopReason":"end_turn"})
+    elif mid is not None:
+        reply(mid, {})
+"##;
+
+async fn wait_settled(engine: &holt_engine::LocalEngine) {
+    let RpcReply::Stream(mut queue) = engine
+        .handle(
+            methods::WATCH_MESSAGE_QUEUE,
+            serde_json::json!({ "chatId": "chat-1" }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("queue watch");
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let state = crate::common::next_frame(&mut queue).await;
+        if state["pending"] == serde_json::json!([]) && state["activeMessageId"].is_null() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "queue never settled: {state}"
+        );
+    }
+}
+
+async fn transcript_text(engine: &holt_engine::LocalEngine) -> String {
+    let snapshot = crate::common::transcript_snapshot(engine, "chat-1").await;
+    serde_json::to_string(&snapshot).unwrap()
+}
+
+#[tokio::test]
+async fn holt_to_antigravity_to_holt_keeps_one_continuous_conversation() {
+    let fixture = Fixture::new();
+    let repo_cwd = fixture.cwd();
+    let repo = std::path::Path::new(&repo_cwd);
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@example.com"][..],
+        &["config", "user.name", "T"][..],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    for args in [&["add", "."][..], &["commit", "-qm", "init"][..]] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    seed_work_instance(&fixture, true);
+
+    let target = format!("{}/native.txt", fixture.cwd());
+    let script_path = fixture.data_dir.path().join("agy-switch");
+    std::fs::write(
+        &script_path,
+        format!(
+            "#!/usr/bin/env python3\n{}",
+            FAKE_SWITCH.replace("__TARGET__", &target)
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let provider = ScriptedProvider::new(vec![
+        ScriptedReply::text("holt reply one"),
+        ScriptedReply::text("holt reply two"),
+    ]);
+    let engine = fixture.engine(&provider);
+    // Configure the seeded instance's binary override.
+    let mut record = instance_json("work");
+    record["binaryPathOverride"] = json!(script_path.display().to_string());
+    record["modelCache"] = json!({
+        "models": [{ "id": "gemini-x", "name": "Gemini X", "thinkingLevels": ["high"], "supportsImages": false }],
+        "stale": false,
+    });
+    call_value(
+        &engine,
+        methods::SAVE_ANTIGRAVITY_INSTANCE,
+        json!({ "instance": record }),
+    )
+    .await;
+
+    create_chat_with_config(&engine, &fixture, holt_config()).await;
+    call_value(
+        &engine,
+        methods::SAVE_PROVIDER_KEY,
+        json!({ "providerId": "openai", "key": "not-a-real-key" }),
+    )
+    .await;
+    call_value(
+        &engine,
+        methods::MUTATE,
+        json!({ "op": "setChatPermissionMode", "chatId": "chat-1", "mode": "full-access" }),
+    )
+    .await;
+
+    // Turn 1 (Holt).
+    crate::common::run_prompt(&engine, "chat-1", &fixture.cwd(), "first holt ask").await;
+    wait_settled(&engine).await;
+    assert!(transcript_text(&engine).await.contains("holt reply one"));
+
+    // Switch to Antigravity; turn 2 runs there.
+    set_config(&engine, external_config("work", "gemini-x"))
+        .await
+        .expect("switch to external");
+    call_value(
+        &engine,
+        methods::QUEUE_COMMAND,
+        json!({
+            "chatId": "chat-1",
+            "command": {
+                "kind": "run",
+                "messageId": "message-ext-switch",
+                "request": {
+                    "prompt": "external ask",
+                    "agent": { "kind": "antigravity", "instanceId": "work" },
+                    "model": "gemini-x",
+                    "reasoning": "high",
+                    "modelOptions": {},
+                    "cwd": fixture.cwd(),
+                    "permissionMode": "full-access",
+                },
+            },
+        }),
+    )
+    .await;
+    wait_settled(&engine).await;
+    assert!(transcript_text(&engine).await.contains("external reply"));
+    assert!(
+        std::path::Path::new(&target).exists(),
+        "native fs write landed"
+    );
+
+    // Switch back to Holt; turn 3 builds on the same History.
+    set_config(&engine, holt_config())
+        .await
+        .expect("switch back to Holt");
+    crate::common::run_prompt(&engine, "chat-1", &fixture.cwd(), "third holt ask").await;
+    wait_settled(&engine).await;
+    assert!(transcript_text(&engine).await.contains("holt reply two"));
+
+    // The Holt request after the switch sees the external reply and
+    // tool activity — but never the native agent's private thinking.
+    let requests = provider.requests();
+    let last = requests.last().expect("a Holt request ran");
+    let summary = crate::common::summarize(&last.messages).join("\n");
+    assert!(
+        summary.contains("external reply"),
+        "external reply in Holt history: {summary}"
+    );
+    assert!(
+        !summary.contains("SECRET_THINKING_X"),
+        "foreign thinking stripped: {summary}"
+    );
+
+    // Exactly one segment divider for the one segment switch.
+    let snapshot = crate::common::transcript_snapshot(&engine, "chat-1").await;
+    let text = serde_json::to_string(&snapshot).unwrap();
+    assert_eq!(text.matches("Switched to Antigravity").count(), 1, "{text}");
 }
