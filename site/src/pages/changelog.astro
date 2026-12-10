@@ -123,11 +123,36 @@ import ChangelogController from '../components/ChangelogController';
 <div class="wrap">
   <ol class="vers">
 
+    <li class="ver" id="v0.10.5">
+      <div class="vhead">
+        <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.10.5">0.10.5</a>
+        <span class="vdate mono">Dec 10, 2026</span>
+        <span class="stamp mono">current</span>
+      </div>
+      <div class="vgrid">
+        <section class="vcol f">
+          <h3 class="cat mono">Features</h3>
+          <ul>
+            <li>Starting a new chat opens a project picker, so the first message lands in the intended Space</li>
+            <li>The bottom terminal dock works on the new-chat canvas: each Space gets its own terminals and restores them when you return</li>
+            <li>Cmd-Enter sends the draft immediately; while a Turn is live it steers and interrupts the current work instead of waiting in the queue</li>
+          </ul>
+        </section>
+        <section class="vcol x">
+          <h3 class="cat mono">Fixes</h3>
+          <ul>
+            <li>OpenCode Go requests carry a stable per-chat <code>x-opencode-session</code> header on main and auxiliary calls, so models configured with an API key answer instead of producing no tokens</li>
+            <li>The embedded right-pane terminal drops its redundant internal drawer bar</li>
+            <li>Project disclosure in the sidebar and the window dimensions persist across launches</li>
+          </ul>
+        </section>
+      </div>
+    </li>
+
     <li class="ver" id="v0.10.4">
       <div class="vhead">
         <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.10.4">0.10.4</a>
         <span class="vdate mono">Dec 10, 2026</span>
-        <span class="stamp mono">current</span>
       </div>
       <div class="vgrid">
         <section class="vcol f">
