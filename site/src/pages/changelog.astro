@@ -123,11 +123,34 @@ import ChangelogController from '../components/ChangelogController';
 <div class="wrap">
   <ol class="vers">
 
+    <li class="ver" id="v0.10.6">
+      <div class="vhead">
+        <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.10.6">0.10.6</a>
+        <span class="vdate mono">Dec 10, 2026</span>
+        <span class="stamp mono">current</span>
+      </div>
+      <div class="vgrid">
+        <section class="vcol f">
+          <h3 class="cat mono">Features</h3>
+          <ul>
+            <li>A chat outside any project gets its own workspace folder. Every chat in the Home space used to share <code>&lt;dataDir&gt;/workspace/default</code>, so one conversation could read and overwrite the files the last one left there; a new chat now gets <code>&lt;dataDir&gt;/workspace/&lt;chatId&gt;</code>, and a chat made before this keeps the folder its files live in</li>
+            <li>The Home space is called <em>No project</em> wherever the interface names a project — the sidebar's group header and rows, the hover card, the project filters and the picker — and wears a dashed folder instead of a house. The picker action that said <em>Work outside a project</em> is the same row</li>
+            <li>The model catalog is refreshed — 1,495 to 1,502 models, 25 added, 18 retired entries removed and 23 given new prices or limits across 13 provider variants. GPT-6.2 Astra and Sol arrive on the Codex sign-in catalog, GitHub Copilot drops ten retired ids (Claude Opus 4.7, the Gemini 3.5 to 3.7 Flashes, GPT-5.4, 5.4 mini, 5.5, 5 mini and 5.6 Terra among them), the OpenCode Zen and Go catalogs lose their retired entries and gain DeepSeek V4.1 Flash Ultra Fast and Muse Ember 1.1 Free, the Qwen and Xiaomi token plans gain Qwen4 Max, GLM-5.4, Kimi K3.1 Pro and MiMo-V2.6-Pro-UltraSpeed, and the Together and Vercel gateway rows take their published prices. A chat set on a retired model asks for a model again</li>
+          </ul>
+        </section>
+        <section class="vcol x">
+          <h3 class="cat mono">Fixes</h3>
+          <ul>
+            <li>Nothing new in this release — it ships features only.</li>
+          </ul>
+        </section>
+      </div>
+    </li>
+
     <li class="ver" id="v0.10.5">
       <div class="vhead">
         <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.10.5">0.10.5</a>
         <span class="vdate mono">Dec 10, 2026</span>
-        <span class="stamp mono">current</span>
       </div>
       <div class="vgrid">
         <section class="vcol f">
