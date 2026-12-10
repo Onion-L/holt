@@ -64,6 +64,7 @@ mod chat_menu;
 mod external_apps;
 mod menu_bar;
 mod navigation;
+mod new_chat_picker;
 mod notices;
 mod panes;
 mod right_pane;
@@ -79,6 +80,7 @@ mod file_lookup;
 mod file_sidebar;
 use external_apps::*;
 pub use navigation::*;
+use new_chat_picker::NewChatPicker;
 use notices::*;
 use panes::*;
 pub use right_pane::*;
@@ -558,6 +560,9 @@ pub struct Shell {
     /// The add-space palette (⌘K-style folder search), `Some`
     /// while open.
     add_space: Option<AddSpaceFlow>,
+    /// The New Chat project picker (the sidebar's New chat row / ⌘N),
+    /// `Some` while open.
+    new_chat_picker: Option<NewChatPicker>,
     /// The sidebar's space-filter dropdown.
     spaces_menu: popover::Popup<spaces::SpacesMenu>,
     /// The sidebar's view-options dropdown (project/timeline/attention grouping
@@ -967,6 +972,7 @@ impl Shell {
             rename_space_dialog: None,
             delete_space_confirm: None,
             add_space: None,
+            new_chat_picker: None,
             spaces_menu: popover::Popup::default(),
             sidebar_view_menu: popover::Popup::default(),
             sidebar_view_trigger_focus: cx.focus_handle().tab_stop(true),
@@ -1712,6 +1718,7 @@ impl Shell {
     pub(super) fn overlay_owns_keyboard(&self, cx: &App) -> bool {
         self.chat_menu.get().is_some()
             || self.add_space.is_some()
+            || self.new_chat_picker.is_some()
             || self.file_lookup.is_some()
             || self.composer.read(cx).pickers().read(cx).is_open()
     }
@@ -1826,6 +1833,9 @@ impl Shell {
 
         overlays.extend(self.render_space_overlays(viewport, window, cx));
         if let Some(overlay) = self.render_add_space_overlay(viewport, window, cx) {
+            overlays.push(overlay);
+        }
+        if let Some(overlay) = self.render_new_chat_picker_overlay(viewport, window, cx) {
             overlays.push(overlay);
         }
         overlays.extend(self.render_file_draft_overlays(viewport, window, cx));
@@ -2807,9 +2817,15 @@ impl Render for Shell {
                     });
                 }
             }))
-            // New session works from anywhere — `open_new_session` routes back
-            // to chat itself, so Settings is not a dead spot.
-            .on_action(cx.listener(|this, _: &NewSession, _, cx| this.open_new_session(cx)))
+            // New session works from anywhere — the project palette takes over
+            // the route. While the palette is open the same chord picks its
+            // "No project" row (the row advertises it).
+            .on_action(cx.listener(|this, _: &NewSession, _, cx| {
+                if this.pick_new_chat_no_project(cx) {
+                    return;
+                }
+                this.open_new_session(cx)
+            }))
             // Native Settings menu item and the platform convention (Cmd+, on
             // macOS, Ctrl+, elsewhere) always land on the default section.
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
@@ -2863,6 +2879,10 @@ impl Render for Shell {
             // this matched binding beats its key handler to the dispatch —
             // forward the slot instead of eating it.
             .on_action(cx.listener(|this, jump: &JumpSession, _, cx| {
+                if this.new_chat_picker.is_some() {
+                    this.pick_new_chat_project_slot(jump.0, cx);
+                    return;
+                }
                 let pickers = this.composer.read(cx).pickers().clone();
                 let handled = pickers.update(cx, |pickers, cx| pickers.jump_model_slot(jump.0, cx));
                 if !handled && !this.overlay_owns_keyboard(cx) {

@@ -100,27 +100,11 @@ impl Shell {
         cx.notify();
     }
 
-    /// `+` in the titlebar: open the new-session canvas. A set sidebar filter
-    /// re-homes the canvas onto that project; under "All" the current pick
-    /// (the last selected project, restored from composer defaults) stands.
+    /// The sidebar's New chat row / the titlebar `+` / ⌘N: ask which project
+    /// the session belongs to before opening the new-session canvas. A set
+    /// sidebar filter preselects that project in the palette.
     pub(super) fn open_new_session(&mut self, cx: &mut Context<Self>) {
-        self.route = Route::Chat;
-        let target = {
-            let state = self.state.read(cx);
-            self.settings
-                .space_filter
-                .clone()
-                .filter(|id| state.space_row(id).is_some())
-        };
-        self.state.update(cx, |s, cx| {
-            if let Some(target) = target {
-                s.select_space(target, cx);
-            }
-            s.select_chat(None, cx);
-        });
-        self.close_nav_menu(cx);
-        self.close_menu_bar(cx);
-        cx.notify();
+        self.open_new_chat_picker(cx);
     }
 
     /// Title/folder/provider/canvas-ness of the current selection — the

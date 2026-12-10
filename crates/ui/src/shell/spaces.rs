@@ -620,7 +620,7 @@ fn palette_key_verb(theme: &Theme, label: std::borrow::Cow<'static, str>) -> gpu
         .child(label)
 }
 
-fn palette_key_hint(
+pub(super) fn palette_key_hint(
     theme: &Theme,
     icon_path: &'static str,
     label: std::borrow::Cow<'static, str>,
@@ -640,7 +640,7 @@ fn palette_key_hint(
         .child(palette_key_verb(theme, label))
 }
 
-fn palette_key_hint_text(
+pub(super) fn palette_key_hint_text(
     theme: &Theme,
     cap: &'static str,
     label: std::borrow::Cow<'static, str>,
@@ -660,7 +660,7 @@ fn palette_key_hint_text(
         .child(palette_key_verb(theme, label))
 }
 
-fn palette_key_hint_pair(
+pub(super) fn palette_key_hint_pair(
     theme: &Theme,
     first: &'static str,
     second: &'static str,

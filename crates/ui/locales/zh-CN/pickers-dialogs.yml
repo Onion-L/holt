@@ -73,6 +73,21 @@ pickers_dialogs:
       zh-CN: 在项目外工作
     new_project:
       zh-CN: 新建项目…
+  new_chat:
+    search_placeholder:
+      zh-CN: 搜索…
+    projects_heading:
+      zh-CN: 项目
+    local:
+      zh-CN: 本地
+    hint_move:
+      zh-CN: 移动
+    hint_select:
+      zh-CN: 选择
+    hint_back:
+      zh-CN: 返回
+    hint_close:
+      zh-CN: 关闭
   provider_model:
     configure_provider:
       zh-CN: 配置提供商

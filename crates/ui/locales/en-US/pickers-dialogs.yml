@@ -73,6 +73,21 @@ pickers_dialogs:
       en-US: Work outside a project
     new_project:
       en-US: New project…
+  new_chat:
+    search_placeholder:
+      en-US: Search…
+    projects_heading:
+      en-US: Projects
+    local:
+      en-US: Local
+    hint_move:
+      en-US: Move
+    hint_select:
+      en-US: Select
+    hint_back:
+      en-US: Back
+    hint_close:
+      en-US: Close
   provider_model:
     configure_provider:
       en-US: Configure provider
