@@ -417,12 +417,28 @@ impl AgentsPage {
                 }
                 _ => stage,
             };
-            row = row.child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(progress)),
-            );
+            let cancel_id = op.id.clone();
+            row = row
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(progress)),
+                )
+                .child(action_button(
+                    theme,
+                    t!("settings_providers_usage.agents.cancel_operation").into_owned(),
+                    cx,
+                    move |this, _, cx| {
+                        let operation_id = cancel_id.clone();
+                        this.call(
+                            cx,
+                            methods::CANCEL_ANTIGRAVITY_OPERATION,
+                            serde_json::json!({ "operationId": operation_id }),
+                            |_, _, _| {},
+                        );
+                    },
+                ));
         } else {
             let label = if managed {
                 t!("settings_providers_usage.agents.update_runtime").into_owned()

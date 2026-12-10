@@ -73,6 +73,8 @@ settings_providers_usage:
       en-US: Confirm remove
     cancel:
       en-US: Cancel
+    cancel_operation:
+      en-US: Cancel install
     auth_oauth_personal:
       en-US: Google account
     auth_oauth_business:

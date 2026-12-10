@@ -73,6 +73,8 @@ settings_providers_usage:
       zh-CN: 确认移除
     cancel:
       zh-CN: 取消
+    cancel_operation:
+      zh-CN: 取消安装
     auth_oauth_personal:
       zh-CN: Google 账号
     auth_oauth_business:
