@@ -326,7 +326,7 @@ async fn partial_stop_reasons_after(
 
 #[tokio::test]
 async fn omits_reasoning_when_no_reasoning_is_requested() {
-    let model = builtin("github-copilot", "gpt-5-mini");
+    let model = builtin("github-copilot", "gpt-5.6-luna");
     let (request, _result) =
         capture_responses_request(&model, &affinity_context(), affinity_options(None)).await;
 
@@ -788,7 +788,7 @@ async fn uses_no_tool_output_placeholder_for_empty_tool_results_without_images()
 async fn hashes_foreign_copilot_tool_item_ids_into_a_bounded_codex_safe_fc_hash_shape() {
     const COPILOT_RAW_TOOL_CALL_ID: &str = "call_4VnzVawQXPB9MgYib7CiQFEY|I9b95oN1wD/cHXKTw3PpRkL6KkCtzTJhUxMouMWYwHeTo2j3htzfSk7YPx2vifiIM4g3A8XXyOj8q4Bt6SLUG7gqY1E3ELkrkVQNHglRfUmWj84lqxJY+Puieb3VKyX0FB+83TUzn91cDMF/4gzt990IzqVrc+nIb9RRscRD070Du16q1glydVjWR0SBJsE6TbY/esOjFpqplogQqrajm1eI++f3eLi73R6q7hVusY0QbeFySVxABCjhN0lXB04caBe1rzHjYzul6MAXj7uq+0r17VLq+yrtyYhN12wkmFqHeqTyEei6EFPbMy24Nc+IbJlkP0OCg02W+gOnyBFcbi2ctvJFSOhSjt1CqBdqCnnhwUqXjbWiT0wh3DmLScRgTHmGkaI+oAcQQjfic65nxj+TnEkReA==";
 
-    let model = builtin("openai-codex", "gpt-5.5");
+    let model = builtin("openai-codex", "gpt-6.2-sol");
     let assistant = assistant_message(
         vec![AssistantContent::ToolCall(ToolCall {
             content_type: Default::default(),
@@ -851,7 +851,7 @@ async fn hashes_foreign_copilot_tool_item_ids_into_a_bounded_codex_safe_fc_hash_
 
 #[tokio::test]
 async fn generates_unique_fallback_message_ids_for_multiple_text_blocks_in_one_assistant_turn() {
-    let model = builtin("openai-codex", "gpt-5.5");
+    let model = builtin("openai-codex", "gpt-6.2-sol");
     let assistant = assistant_message(
         vec![
             AssistantContent::Text(TextContent {
@@ -1118,8 +1118,8 @@ async fn drops_namespaces_when_the_target_cannot_replay_their_load_items() {
         Model {
             api: "openai-codex-responses".to_string(),
             provider: "openai-codex".to_string(),
-            id: "gpt-5.3-codex-spark".to_string(),
-            name: "GPT-5.3 Codex Spark".to_string(),
+            id: "gpt-6.2-sol".to_string(),
+            name: "GPT-6.2 Sol".to_string(),
             ..model.clone()
         },
     ];

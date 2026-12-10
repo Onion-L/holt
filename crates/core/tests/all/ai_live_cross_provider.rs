@@ -96,8 +96,8 @@ const PROVIDER_MODEL_PAIRS: &[ProviderModelPair] = &[
     // OpenAI Codex
     ProviderModelPair {
         provider: "openai-codex",
-        model: "gpt-5.5",
-        label: "openai-codex-gpt-5.5",
+        model: "gpt-6.2-sol",
+        label: "openai-codex-gpt-6.2-sol",
         api_override: None,
         upstream_api_key_env: None,
     },
@@ -259,8 +259,8 @@ const PROVIDER_MODEL_PAIRS: &[ProviderModelPair] = &[
     },
     ProviderModelPair {
         provider: "opencode",
-        model: "claude-sonnet-4-5",
-        label: "zen-claude-sonnet-4-5",
+        model: "claude-sonnet-4-6",
+        label: "zen-claude-sonnet-4-6",
         api_override: None,
         upstream_api_key_env: None,
     },

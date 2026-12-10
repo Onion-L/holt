@@ -676,11 +676,11 @@ async fn tool_call_without_result_oauth_providers() {
             "~/.holt/live-auth.json openai-codex credentials",
         );
     } else {
-        let model = get_model_or_panic("openai-codex", "gpt-5.5");
+        let model = get_model_or_panic("openai-codex", "gpt-6.2-sol");
         let options = LiveOptions::with_api_key(codex_token.as_deref().unwrap_or_default());
         test_tool_call_without_result(
             &model,
-            "OpenAI Codex Provider (gpt-5.5): should filter out tool calls without corresponding tool results",
+            "OpenAI Codex Provider (gpt-6.2-sol): should filter out tool calls without corresponding tool results",
             &options,
         )
         .await;
@@ -929,25 +929,25 @@ async fn image_tool_result_oauth_providers() {
         }
     }
 
-    // OpenAI Codex (gpt-5.5, both cases)
+    // OpenAI Codex (gpt-6.2-sol, both cases)
     let codex_token = live::resolve_api_key("openai-codex").await;
     if codex_token.is_none() {
         skip(
-            "OpenAI Codex Provider (gpt-5.5): tool result images",
+            "OpenAI Codex Provider (gpt-6.2-sol): tool result images",
             "~/.holt/live-auth.json openai-codex credentials",
         );
     } else {
-        let model = get_model_or_panic("openai-codex", "gpt-5.5");
+        let model = get_model_or_panic("openai-codex", "gpt-6.2-sol");
         let options = LiveOptions::with_api_key(codex_token.as_deref().unwrap_or_default());
         handle_tool_with_image_result(
             &model,
-            "OpenAI Codex Provider (gpt-5.5): should handle tool result with only image",
+            "OpenAI Codex Provider (gpt-6.2-sol): should handle tool result with only image",
             &options,
         )
         .await;
         handle_tool_with_text_and_image_result(
             &model,
-            "OpenAI Codex Provider (gpt-5.5): should handle tool result with text and image",
+            "OpenAI Codex Provider (gpt-6.2-sol): should handle tool result with text and image",
             &options,
         )
         .await;

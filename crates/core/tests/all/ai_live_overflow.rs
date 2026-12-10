@@ -319,16 +319,16 @@ async fn overflow_openai_codex_oauth() {
     // TS: describe("OpenAI Codex (OAuth)").
     let Some(token) = live::resolve_api_key("openai-codex").await else {
         skip(
-            "OpenAI Codex (OAuth) gpt-5.5 overflow",
+            "OpenAI Codex (OAuth) gpt-6.2-sol overflow",
             "~/.holt/live-auth.json openai-codex credentials",
         );
         return;
     };
-    let model = get_model_or_panic("openai-codex", "gpt-5.5");
+    let model = get_model_or_panic("openai-codex", "gpt-6.2-sol");
     run_overflow_case(
         &model,
         &token,
-        "OpenAI Codex (OAuth): gpt-5.5 - should detect overflow via isContextOverflow",
+        "OpenAI Codex (OAuth): gpt-6.2-sol - should detect overflow via isContextOverflow",
         &Expect::ErrorOnly,
     )
     .await;
