@@ -1,4 +1,4 @@
-//! Chat-owned terminal groups. A pane retains its viewport while its host moves.
+//! Chat and Space-canvas terminal groups. A pane retains its viewport while its host moves.
 
 use std::borrow::Cow;
 
@@ -189,8 +189,8 @@ struct PaneEntry {
 
 /// The terminal key for a chat-less canvas — the same key the shell's
 /// surface bookkeeping uses (`Shell::panel_key`): `space-canvas:<space>`, or
-/// a bare `space-canvas:` in the no-project empty state. Only the EMBEDDED
-/// (right-pane) panel opens tabs under it; the bottom dock stays chat-only.
+/// a bare `space-canvas:` in the no-project empty state. Both the bottom dock
+/// and the embedded right-pane panel open tabs under it.
 pub(crate) fn canvas_terminal_key(space: Option<&str>) -> String {
     format!("space-canvas:{}", space.unwrap_or_default())
 }
@@ -273,11 +273,10 @@ impl TerminalPanel {
         if let Some(chat) = state.selected_chat.clone() {
             return Some(chat);
         }
-        // Embedded (right-pane) only: with no chat selected, scope tabs to
-        // the canvas the way the shell keys its surfaces, so a terminal can
-        // open on the new-chat canvas and in the no-project empty state.
-        self.embedded
-            .then(|| canvas_terminal_key(state.selected_space.as_deref()))
+        // With no chat selected, both hosts scope tabs to the canvas the way
+        // the shell keys its surfaces, so a terminal can open on the new-chat
+        // canvas and in the no-project empty state.
+        Some(canvas_terminal_key(state.selected_space.as_deref()))
     }
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
@@ -906,6 +905,153 @@ mod tests {
         assert!(is_canvas_terminal_key(&key));
         assert!(is_canvas_terminal_key(&canvas_terminal_key(None)));
         assert!(!is_canvas_terminal_key("chat-1"));
+    }
+
+    struct CanvasEngine {
+        inner: std::sync::Arc<holt_engine::LocalEngine>,
+    }
+
+    #[async_trait::async_trait]
+    impl holt_rpc::RpcService for CanvasEngine {
+        async fn handle(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+        ) -> Result<holt_rpc::RpcReply, holt_rpc::RpcError> {
+            if method.starts_with("Watch") {
+                return Err(holt_rpc::RpcError::UnknownMethod(method.to_string()));
+            }
+            self.inner.handle(method, params).await
+        }
+    }
+
+    #[gpui::test]
+    fn bottom_dock_reuses_space_canvas_terminals_without_a_chat(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let dir = tempfile::tempdir().unwrap();
+        let engine = {
+            let _enter = runtime.enter();
+            std::sync::Arc::new(
+                holt_engine::LocalEngine::assemble(&holt_engine::EngineConfig {
+                    data_dir: dir.path().join("data"),
+                    personal_skills_dir: None,
+                    stream_fn: None,
+                    search_backend_resolver: None,
+                    clock: None,
+                    exec_shell: None,
+                })
+                .expect("local engine"),
+            )
+        };
+        let client = {
+            let _enter = runtime.enter();
+            holt_rpc::memory_client(std::sync::Arc::new(CanvasEngine { inner: engine }))
+        };
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.selected_space = Some("space-a".into());
+            state.spaces = ["space-a", "space-b"]
+                .into_iter()
+                .map(|id| {
+                    serde_json::from_value(serde_json::json!({
+                        "id": id,
+                        "deviceId": "test-device",
+                        "path": dir.path(),
+                        "createdAt": "2026-12-10T00:00:00Z",
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            state
+        });
+        state.update(cx, |state, cx| state.attach_test_engine(client, cx));
+        let panel = cx.new(|cx| TerminalPanel::new(state.clone(), cx));
+        let drive = |cx: &mut gpui::TestAppContext| {
+            for _ in 0..64 {
+                runtime.block_on(async { tokio::task::yield_now().await });
+                cx.run_until_parked();
+            }
+        };
+        let active_terminal = |panel: &Entity<TerminalPanel>, cx: &mut gpui::TestAppContext| {
+            cx.read(|cx| {
+                panel
+                    .read(cx)
+                    .active_pane(cx)
+                    .and_then(|pane| pane.read(cx).terminal_id(cx))
+            })
+        };
+        let wait_for_terminal = |panel: &Entity<TerminalPanel>, cx: &mut gpui::TestAppContext| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(id) = active_terminal(panel, cx) {
+                    return id;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the active canvas terminal did not open"
+                );
+                runtime.block_on(async { tokio::task::yield_now().await });
+                cx.run_until_parked();
+            }
+        };
+
+        cx.read(|cx| assert!(state.read(cx).engine().is_some()));
+        panel.update(cx, |panel, cx| panel.set_open(true, cx));
+        cx.read(|cx| {
+            assert_eq!(
+                panel.read(cx).chat(cx).as_deref(),
+                Some("space-canvas:space-a")
+            );
+            assert_eq!(panel.read(cx).chats.len(), 1);
+            assert!(
+                panel.read(cx).active_key(cx).is_some(),
+                "the bottom dock creates a canvas tab"
+            );
+        });
+        let space_a = wait_for_terminal(&panel, cx);
+
+        state.update(cx, |state, cx| {
+            state.selected_space = Some("space-b".into());
+            cx.notify();
+        });
+        panel.update(cx, |panel, cx| panel.set_open(true, cx));
+        cx.read(|cx| {
+            assert_eq!(
+                panel.read(cx).chat(cx).as_deref(),
+                Some("space-canvas:space-b")
+            );
+            assert_eq!(panel.read(cx).chats.len(), 2);
+            assert!(panel.read(cx).active_key(cx).is_some());
+        });
+        let space_b = wait_for_terminal(&panel, cx);
+        assert_ne!(space_a, space_b);
+
+        state.update(cx, |state, cx| {
+            state.selected_space = Some("space-a".into());
+            cx.notify();
+        });
+        assert_eq!(active_terminal(&panel, cx), Some(space_a));
+        cx.read(|cx| {
+            assert_eq!(panel.read(cx).chats.len(), 2);
+            assert!(panel.read(cx).chats.contains_key("space-canvas:space-a"));
+            assert!(panel.read(cx).chats.contains_key("space-canvas:space-b"));
+        });
+
+        let panes: Vec<_> = cx.read(|cx| {
+            panel
+                .read(cx)
+                .panes
+                .values()
+                .map(|entry| entry.view.clone())
+                .collect()
+        });
+        for pane in panes {
+            pane.update(cx, |pane, cx| pane.close_session(cx));
+        }
+        drive(cx);
     }
 
     #[test]

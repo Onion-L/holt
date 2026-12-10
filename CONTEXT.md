@@ -180,7 +180,7 @@ one word could mean two things. How a term behaves lives on its
 
 ## Terminals
 
-- **Terminal**: an interactive shell session owned by one Chat and operated directly by the user inside Holt; switching chats or hiding its view keeps it running. It is independent of the agent's bash tool calls and does not automatically contribute to History or Transcript.
+- **Terminal**: an interactive shell session operated directly by the user inside Holt, owned by one Chat or, on a new-chat canvas, by that Space's canvas. Switching chats or Spaces, or hiding its view, keeps it running. It is independent of the agent's bash tool calls and does not automatically contribute to History or Transcript.
 
 ## App updates
 
