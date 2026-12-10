@@ -49,7 +49,7 @@ async fn openai_codex_cache_affinity_e2e() {
         return;
     };
     let response = live_complete(
-        &get_model_or_panic("openai-codex", "gpt-5.5"),
+        &get_model_or_panic("openai-codex", "gpt-6.2-sol"),
         &context(
             "You are a helpful assistant. Reply exactly as requested.",
             "Reply with exactly: cache affinity e2e success",

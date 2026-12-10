@@ -190,7 +190,7 @@ async fn tool_call_id_normalization_handoffs() {
         );
     }
     if copilot.is_some() && codex.is_some() {
-        generated_handoff("openai-codex", "gpt-5.5", codex.clone().unwrap()).await;
+        generated_handoff("openai-codex", "gpt-6.2-sol", codex.clone().unwrap()).await;
     } else {
         skip(
             "github-copilot -> openai-codex tool-call ID normalization",
@@ -206,7 +206,7 @@ async fn tool_call_id_normalization_handoffs() {
         );
     }
     if let Some(key) = codex {
-        prefilled_handoff("openai-codex", "gpt-5.5", key).await;
+        prefilled_handoff("openai-codex", "gpt-6.2-sol", key).await;
     } else {
         skip("openai-codex prefilled long tool-call ID", "Codex OAuth");
     }

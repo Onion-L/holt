@@ -471,7 +471,7 @@ async fn openai_codex_provider_abort() {
         );
         return;
     };
-    let model = get_model_or_panic("openai-codex", "gpt-5.5");
+    let model = get_model_or_panic("openai-codex", "gpt-6.2-sol");
     let options = LiveOptions::with_api_key(&token);
     test_abort_signal(
         &model,

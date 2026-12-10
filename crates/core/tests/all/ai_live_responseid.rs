@@ -189,7 +189,7 @@ async fn response_id_oauth_providers() {
             "~/.holt/live-auth.json openai-codex credentials",
         );
     } else {
-        let llm = get_model_or_panic("openai-codex", "gpt-5.5");
+        let llm = get_model_or_panic("openai-codex", "gpt-6.2-sol");
         let options = LiveOptions::with_api_key(codex_token.as_deref().unwrap_or_default());
         expect_response_id(
             &llm,

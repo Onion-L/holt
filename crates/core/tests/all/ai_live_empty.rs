@@ -556,7 +556,7 @@ async fn github_copilot_provider_empty_messages() {
 
 #[tokio::test]
 async fn openai_codex_provider_empty_messages() {
-    // TS: describe("OpenAI Codex Provider Empty Messages") — gpt-5.5.
+    // TS: describe("OpenAI Codex Provider Empty Messages") — GPT-6.2 Sol.
     let Some(token) = live::resolve_api_key("openai-codex").await else {
         skip(
             "OpenAI Codex Provider Empty Messages",
@@ -564,11 +564,11 @@ async fn openai_codex_provider_empty_messages() {
         );
         return;
     };
-    let llm = get_model_or_panic("openai-codex", "gpt-5.5");
+    let llm = get_model_or_panic("openai-codex", "gpt-6.2-sol");
     let options = LiveOptions::with_api_key(&token);
     run_empty_cases(
         &llm,
-        "OpenAI Codex Provider Empty Messages (gpt-5.5)",
+        "OpenAI Codex Provider Empty Messages (gpt-6.2-sol)",
         &options,
     )
     .await;

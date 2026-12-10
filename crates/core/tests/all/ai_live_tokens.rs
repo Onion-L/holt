@@ -410,10 +410,10 @@ async fn tokens_on_abort_oauth_providers() {
             "~/.holt/live-auth.json openai-codex credentials",
         );
     } else {
-        let llm = get_model_or_panic("openai-codex", "gpt-5.5");
+        let llm = get_model_or_panic("openai-codex", "gpt-6.2-sol");
         test_tokens_on_abort(
             &llm,
-            "OpenAI Codex Provider (gpt-5.5): should include token stats when aborted mid-stream",
+            "OpenAI Codex Provider (gpt-6.2-sol): should include token stats when aborted mid-stream",
             &LiveOptions::with_api_key(codex_token.as_deref().unwrap_or_default()),
         )
         .await;
@@ -877,14 +877,13 @@ async fn total_tokens_oauth_providers() {
     let codex_token = live::resolve_api_key("openai-codex").await;
     if codex_token.is_none() {
         skip(
-            "OpenAI Codex (OAuth): gpt-5.5 - should return totalTokens equal to sum of components",
+            "OpenAI Codex (OAuth): gpt-6.2-sol - should return totalTokens equal to sum of components",
             "~/.holt/live-auth.json openai-codex credentials",
         );
     } else {
-        let llm = get_model_or_panic("openai-codex", "gpt-5.5");
+        let llm = get_model_or_panic("openai-codex", "gpt-6.2-sol");
         let options = LiveOptions::with_api_key(codex_token.as_deref().unwrap_or_default());
-        let case =
-            "OpenAI Codex (OAuth): gpt-5.5 - should return totalTokens equal to sum of components";
+        let case = "OpenAI Codex (OAuth): gpt-6.2-sol - should return totalTokens equal to sum of components";
         println!("\nOpenAI Codex / {}:", llm.id);
         let (first, second) = test_total_tokens_with_cache(&llm, case, &options).await;
         log_usage("First request", &first);

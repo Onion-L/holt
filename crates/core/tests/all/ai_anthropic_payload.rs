@@ -1398,20 +1398,20 @@ fn thinking_level_map(model: &Model, level: ModelThinkingLevel) -> Option<Option
 
 #[test]
 fn applies_copilot_specific_adaptive_thinking_effort_overrides() {
-    let opus47 = builtin("github-copilot", "claude-opus-4.7");
+    let opus48 = builtin("github-copilot", "claude-opus-4.8");
     assert_eq!(
-        thinking_level_map(&opus47, ModelThinkingLevel::Minimal),
+        thinking_level_map(&opus48, ModelThinkingLevel::Minimal),
         Some(Some("low".to_string()))
     );
     assert_eq!(
-        thinking_level_map(&opus47, ModelThinkingLevel::Xhigh),
+        thinking_level_map(&opus48, ModelThinkingLevel::Xhigh),
         Some(Some("xhigh".to_string()))
     );
     assert_eq!(
-        thinking_level_map(&opus47, ModelThinkingLevel::Max),
+        thinking_level_map(&opus48, ModelThinkingLevel::Max),
         Some(Some("max".to_string()))
     );
-    let levels = holt_core::ai::models::get_supported_thinking_levels(&opus47);
+    let levels = holt_core::ai::models::get_supported_thinking_levels(&opus48);
     assert!(levels.contains(&ModelThinkingLevel::Xhigh));
     assert!(levels.contains(&ModelThinkingLevel::Max));
 

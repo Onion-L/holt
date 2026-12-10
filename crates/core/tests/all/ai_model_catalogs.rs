@@ -69,6 +69,18 @@ fn cost(input: f64, output: f64, cache_read: f64, cache_write: f64) -> ModelCost
     }
 }
 
+#[test]
+fn vercel_gateway_catalog_matches_published_pricing_and_output_limit() {
+    assert_eq!(
+        get_model("vercel-ai-gateway", "alibaba/qwen3.8-27b").cost,
+        cost(0.5, 3.0, 0.1, 0.0)
+    );
+    assert_eq!(
+        get_model("vercel-ai-gateway", "bytedance/seed-2.1-turbo").max_tokens,
+        262_144
+    );
+}
+
 /// Builds a `thinkingLevelMap` from explicit entries (absent keys stay
 /// absent, `None` marks a level unsupported with a `null` value).
 fn level_map(entries: &[(ModelThinkingLevel, Option<&str>)]) -> ThinkingLevelMap {
@@ -815,6 +827,10 @@ fn embedded_catalog_drops_retired_models() {
         ("anthropic", "claude-sonnet-4-5"),
         ("google", "gemini-2.5-pro"),
         ("moonshotai", "kimi-k2.6"),
+        ("opencode", "claude-sonnet-4-5"),
+        ("opencode", "kimi-k2.7-code"),
+        ("opencode-go", "hy3"),
+        ("opencode-go", "hy4-preview"),
         (
             "amazon-bedrock",
             "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -936,11 +952,13 @@ fn embedded_catalog_matches_exact_generated_allowlists() {
                 "deepseek-v4-pro",
                 "deepseek-v4-pro-0813",
                 "glm-5.2",
+                "glm-5.4",
                 "qwen3.6-flash",
                 "qwen3.7-max",
                 "qwen3.7-plus",
                 "qwen3.8-flash",
                 "qwen3.8-max",
+                "qwen4-max",
             ],
         ),
         (
@@ -982,4 +1000,92 @@ fn embedded_catalog_matches_exact_generated_allowlists() {
             "{provider} model IDs do not match (missing: {missing:?}; extra: {extra:?})"
         );
     }
+}
+
+#[test]
+fn embedded_copilot_catalog_drops_confirmed_retirements() {
+    let models = get_models("github-copilot");
+    for id in [
+        "claude-opus-4.7",
+        "gemini-3.5-flash",
+        "gemini-3.6-flash",
+        "gemini-3.7-flash",
+        "gpt-5-mini",
+        "gpt-5.4",
+        "gpt-5.4-mini",
+        "gpt-5.5",
+        "gpt-5.6-terra",
+        "kimi-k2.7-code",
+    ] {
+        assert!(models.iter().all(|model| model.id != id), "{id}");
+    }
+    // Annual subscriptions and existing runtime fallback still use these IDs.
+    for id in ["claude-opus-4.8", "claude-sonnet-4.6", "claude-opus-5"] {
+        assert!(models.iter().any(|model| model.id == id), "{id}");
+    }
+}
+
+#[test]
+fn token_plan_refresh_keeps_team_only_kimi_out_of_personal_edition() {
+    for provider in [
+        "qwen-token-plan",
+        "qwen-token-plan-cn",
+        "qwen-token-plan-individual",
+    ] {
+        let qwen = get_model(provider, "qwen4-max");
+        assert_eq!(qwen.context_window, 1_000_000);
+        assert_eq!(qwen.max_tokens, 262_144);
+        assert_eq!(qwen.base_url, get_model(provider, "qwen3.8-max").base_url);
+        assert_eq!(get_model(provider, "glm-5.4").max_tokens, 131_072);
+    }
+    for provider in ["qwen-token-plan", "qwen-token-plan-cn"] {
+        assert!(
+            get_models(provider)
+                .iter()
+                .any(|model| model.id == "kimi-k3.1-pro")
+        );
+    }
+    assert!(
+        !get_models("qwen-token-plan-individual")
+            .iter()
+            .any(|model| model.id == "kimi-k3.1-pro")
+    );
+}
+
+#[test]
+fn verified_catalog_refresh_preserves_provider_specific_facts() {
+    assert_eq!(
+        get_model("together", "zai-org/GLM-5.3").cost,
+        cost(1.26, 3.96, 0.234, 0.0)
+    );
+    assert_eq!(
+        get_model("openrouter", "deepseek/deepseek-v4.1-flash").max_tokens,
+        393_216
+    );
+    for provider in [
+        "xiaomi-token-plan-ams",
+        "xiaomi-token-plan-cn",
+        "xiaomi-token-plan-sgp",
+    ] {
+        let ultra = get_model(provider, "mimo-v2.6-pro-ultraspeed");
+        assert_eq!(ultra.max_tokens, 131_072);
+        assert_eq!(
+            ultra.base_url,
+            get_model(provider, "mimo-v2.6-pro").base_url
+        );
+    }
+}
+
+#[test]
+fn codex_catalog_replaces_chatgpt_sign_in_retirements() {
+    let models = get_models("openai-codex");
+    for retired in ["gpt-5.3-codex-spark", "gpt-5.4", "gpt-5.4-mini", "gpt-5.5"] {
+        assert!(!models.iter().any(|model| model.id == retired));
+    }
+    for (id, window) in [("gpt-6.2-astra", 272_000), ("gpt-6.2-sol", 500_000)] {
+        let model = get_model("openai-codex", id);
+        assert_eq!(model.context_window, window);
+        assert_eq!(model.api, "openai-codex-responses");
+    }
+    assert!(get_model("openai", "gpt-5.5").reasoning);
 }

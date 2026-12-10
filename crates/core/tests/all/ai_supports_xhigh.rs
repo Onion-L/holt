@@ -70,10 +70,9 @@ fn does_not_include_xhigh_or_max_for_claude_haiku_4_5() {
 
 #[test]
 fn includes_xhigh_for_openai_codex_models() {
-    // it.each(["gpt-5.4", "gpt-5.5", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"])
     for model_id in [
-        "gpt-5.4",
-        "gpt-5.5",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
         "gpt-5.6-sol",
         "gpt-5.6-terra",
         "gpt-5.6-luna",

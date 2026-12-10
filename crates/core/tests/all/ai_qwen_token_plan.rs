@@ -45,11 +45,13 @@ const INDIVIDUAL_TEXT_MODELS: &[&str] = &[
     "deepseek-v4-pro",
     "deepseek-v4-pro-0813",
     "glm-5.2",
+    "glm-5.4",
     "qwen3.6-flash",
     "qwen3.7-max",
     "qwen3.7-plus",
     "qwen3.8-flash",
     "qwen3.8-max",
+    "qwen4-max",
 ];
 
 const IMAGE_MODELS: &[&str] = &[

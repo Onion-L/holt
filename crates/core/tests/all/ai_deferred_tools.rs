@@ -984,20 +984,22 @@ async fn uses_the_normal_tool_list_when_openai_tool_search_is_explicitly_disable
     assert_normal_openai_tool_list(&model).await;
 }
 
+fn codex_with_deferral(additional_tools: bool, tool_search: bool) -> Model {
+    let mut model = get_model("openai-codex", "gpt-6.2-sol");
+    let compat = model.compat.get_or_insert_with(ModelCompat::default);
+    compat.supports_additional_tools = Some(additional_tools);
+    compat.supports_tool_search = Some(tool_search);
+    model
+}
+
 #[tokio::test]
 async fn selects_additional_tools_tool_search_or_top_level_tools_for_codex_models() {
     let context = make_context(&[make_tool("base_tool"), make_tool("late_tool")]);
     let token = make_codex_token();
     let additional_tools =
         capture_payload(&get_model("openai-codex", "gpt-5.6-sol"), &context, &token).await;
-    let tool_search =
-        capture_payload(&get_model("openai-codex", "gpt-5.4"), &context, &token).await;
-    let top_level = capture_payload(
-        &get_model("openai-codex", "gpt-5.3-codex-spark"),
-        &context,
-        &token,
-    )
-    .await;
+    let tool_search = capture_payload(&codex_with_deferral(false, true), &context, &token).await;
+    let top_level = capture_payload(&codex_with_deferral(false, false), &context, &token).await;
 
     let additional_input = additional_tools["input"].as_array().expect("input");
     let tool_search_input = tool_search["input"].as_array().expect("input");
@@ -1111,11 +1113,8 @@ async fn the_deferral_judgement_matches_what_each_provider_sends() {
         (responses_tool_search, "fake-key"),
         (responses_off, "fake-key"),
         (get_model("openai-codex", "gpt-5.6-sol"), token.as_str()),
-        (get_model("openai-codex", "gpt-5.4"), token.as_str()),
-        (
-            get_model("openai-codex", "gpt-5.3-codex-spark"),
-            token.as_str(),
-        ),
+        (codex_with_deferral(false, true), token.as_str()),
+        (codex_with_deferral(false, false), token.as_str()),
         (get_model("google", "gemini-3-flash-preview"), "fake-key"),
     ];
     let context = make_context_with(
@@ -1177,7 +1176,7 @@ async fn a_catalog_only_marker_defers_without_delivering_the_schema() {
         (get_model("anthropic", "claude-opus-4-6"), "fake-key"),
         (get_model("openai", "gpt-5.4"), "fake-key"),
         (responses_tool_search, "fake-key"),
-        (get_model("openai-codex", "gpt-5.4"), token.as_str()),
+        (codex_with_deferral(false, true), token.as_str()),
         (make_kimi_model(true), "fake-key"),
     ];
     for (model, key) in models {
