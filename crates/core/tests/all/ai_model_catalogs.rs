@@ -88,7 +88,7 @@ fn openrouter_qwen_tee_records_use_the_encrypted_routes_limits_and_prices() {
             "qwen/qwen3.5-27b:tee",
             "qwen/qwen3.5-27b",
             235_929,
-            cost(0.18, 1.5, 0.018, 0.0),
+            cost(0.18, 1.5, 0.045, 0.0),
         ),
         (
             "qwen/qwen3.8-27b:tee",
@@ -139,6 +139,12 @@ fn openrouter_catalog_matches_confirmed_route_limits_and_prices() {
     let qwen = get_model("openrouter", "qwen/qwen3.5-397b-a17b");
     assert_eq!(qwen.max_tokens, 81_920);
     assert_eq!(qwen.cost, cost(0.45, 3.0, 0.22, 0.0));
+
+    let deepseek = get_model("openrouter", "deepseek/deepseek-v4-pro-0813");
+    assert_eq!(deepseek.cost, cost(0.55, 2.0, 0.3, 0.0));
+
+    let qwen_36 = get_model("openrouter", "qwen/qwen3.6-35b-a3b");
+    assert_eq!(qwen_36.cost, cost(0.12, 0.9, 0.108, 0.0));
 
     let ergo = get_model("openrouter", "amazon/ergo-1.0:tee");
     assert_eq!(ergo.cost, cost(0.765, 2.385, 0.025628, 0.0));

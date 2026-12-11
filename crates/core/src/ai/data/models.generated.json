@@ -19993,9 +19993,9 @@
 					"text"
 				],
 				"cost": {
-					"input": 0.1307,
-					"output": 4.4,
-					"cacheRead": 0.13,
+					"input": 0.55,
+					"output": 2.0,
+					"cacheRead": 0.3,
 					"cacheWrite": 0
 				},
 				"contextWindow": 1048576,
@@ -26315,9 +26315,9 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.106,
-					"output": 0.794,
-					"cacheRead": 0.095,
+					"input": 0.12,
+					"output": 0.9,
+					"cacheRead": 0.108,
 					"cacheWrite": 0
 				},
 				"contextWindow": 262144,
@@ -33081,7 +33081,7 @@
 				"cost": {
 					"input": 0.18,
 					"output": 1.5,
-					"cacheRead": 0.018,
+					"cacheRead": 0.045,
 					"cacheWrite": 0
 				},
 				"compat": {
