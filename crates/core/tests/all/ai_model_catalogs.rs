@@ -126,6 +126,24 @@ fn openrouter_reference_price_refresh_updates_base_and_long_context_rates() {
     );
 }
 
+#[test]
+fn openrouter_catalog_matches_confirmed_route_limits_and_prices() {
+    let gemini = get_model("openrouter", "google/gemini-2.5-flash-lite");
+    let sibling = get_model("openrouter", "google/gemini-2.5-flash-lite:batch");
+    assert_eq!(gemini.api, sibling.api);
+    assert_eq!(gemini.base_url, sibling.base_url);
+    assert_eq!(gemini.context_window, 1_048_576);
+    assert_eq!(gemini.max_tokens, 65_535);
+    assert_eq!(gemini.cost, cost(0.1, 0.4, 0.01, 0.083333));
+
+    let qwen = get_model("openrouter", "qwen/qwen3.5-397b-a17b");
+    assert_eq!(qwen.max_tokens, 81_920);
+    assert_eq!(qwen.cost, cost(0.45, 3.0, 0.22, 0.0));
+
+    let ergo = get_model("openrouter", "amazon/ergo-1.0:tee");
+    assert_eq!(ergo.cost, cost(0.765, 2.385, 0.025628, 0.0));
+}
+
 /// Builds a `thinkingLevelMap` from explicit entries (absent keys stay
 /// absent, `None` marks a level unsupported with a `null` value).
 fn level_map(entries: &[(ModelThinkingLevel, Option<&str>)]) -> ThinkingLevelMap {

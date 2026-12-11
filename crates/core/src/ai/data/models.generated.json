@@ -26153,13 +26153,13 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.5,
-					"output": 3.6,
-					"cacheRead": 0.3,
+					"input": 0.45,
+					"output": 3,
+					"cacheRead": 0.22,
 					"cacheWrite": 0
 				},
 				"contextWindow": 262144,
-				"maxTokens": 65536,
+				"maxTokens": 81920,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -32864,7 +32864,7 @@
 				"cost": {
 					"input": 0.765,
 					"output": 2.385,
-					"cacheRead": 0.029453,
+					"cacheRead": 0.025628,
 					"cacheWrite": 0
 				},
 				"compat": {
@@ -33123,6 +33123,30 @@
 				},
 				"contextWindow": 262144,
 				"maxTokens": 65536
+			},
+			"google/gemini-2.5-flash-lite": {
+				"id": "google/gemini-2.5-flash-lite",
+				"name": "Gemini 2.5 Flash-Lite",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.1,
+					"output": 0.4,
+					"cacheRead": 0.01,
+					"cacheWrite": 0.083333
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 65535
 			}
 		},
 		"qwen-token-plan": {
