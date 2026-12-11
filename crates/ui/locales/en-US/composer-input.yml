@@ -106,12 +106,16 @@ composer_input:
       en-US: Save the queued message edit
     cancel_aria:
       en-US: Cancel editing the queued message
+    drag_aria:
+      en-US: Drag to reorder this queued message
     run_failed:
       en-US: "Could not run queued message: %{error}"
     save_failed:
       en-US: "Could not save the edit: %{error}"
     delete_failed:
       en-US: "Could not delete the message: %{error}"
+    reorder_failed:
+      en-US: "Could not reorder the queue: %{error}"
     resume_failed:
       en-US: "Could not resume the queue: %{error}"
   mention_popup:

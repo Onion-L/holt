@@ -1001,6 +1001,61 @@ async fn deleting_a_pending_item_never_creates_a_transcript_or_history_message()
 }
 
 #[tokio::test]
+async fn reordering_pending_messages_changes_which_turn_runs_first() {
+    let fixture = Fixture::new();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let provider = ScriptedProvider::new(vec![
+        ScriptedReply::gated(gate.clone(), "answer A"),
+        ScriptedReply::text("reply C"),
+        ScriptedReply::text("reply B"),
+    ]);
+    let engine = fixture.engine(&provider);
+    common::setup_chat(&engine, "chat-1").await;
+    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "A").await;
+    common::wait_for_requests(&provider, 1).await;
+    queue_run(&engine, &fixture.cwd(), "m-b", "B").await;
+    queue_run(&engine, &fixture.cwd(), "m-c", "C").await;
+    engine
+        .handle(
+            methods::QUEUE_COMMAND,
+            json!({"chatId":"chat-1","command":{"kind":"interrupt"}}),
+        )
+        .await
+        .unwrap();
+    gate.notify_one();
+    wait_for_queue(&engine, |q| q["paused"] == true).await;
+
+    let snapshot = mutate_call(
+        &engine,
+        methods::REORDER_QUEUED_MESSAGE,
+        json!({"chatId":"chat-1","messageId":"m-c","beforeId":"m-b"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        snapshot["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["messageId"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("m-c"), json!("m-b")]
+    );
+
+    engine
+        .handle(methods::CONTINUE_MESSAGE_QUEUE, json!({"chatId":"chat-1"}))
+        .await
+        .unwrap();
+    wait_for_queue(&engine, |q| {
+        q["pending"] == json!([]) && q["activeMessageId"].is_null()
+    })
+    .await;
+    assert_eq!(provider.requests().len(), 3);
+    assert_eq!(user_text(&provider.requests()[1]), "C");
+    assert_eq!(user_text(&provider.requests()[2]), "B");
+}
+
+#[tokio::test]
 async fn deleting_the_last_failed_item_allows_the_next_send_after_restart() {
     let fixture = Fixture::new();
     let provider = ScriptedProvider::new(vec![ScriptedReply::text("hello")]);

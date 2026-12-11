@@ -162,6 +162,13 @@ pub struct Composer {
     /// (1)" for the milliseconds admission takes.
     queue_pending_since: Option<Instant>,
     queue_pending_grace_task: Option<Task<()>>,
+    /// The pending-row drag (queue.rs): which row is being dragged and the
+    /// insertion slot under the pointer. Cleared when the drop lands or the
+    /// drag leaves the window.
+    queue_drag: Option<queue::QueueDragState>,
+    /// `uniform_list` scroll position for the pending rows; the drag's
+    /// pointer-to-slot math subtracts its offset.
+    queue_scroll: gpui::UniformListScrollHandle,
     /// Requests already answered locally (suppresses the panel until the doc
     /// frame marks them resolved).
     answered_requests: HashSet<String>,
@@ -406,6 +413,8 @@ impl Composer {
             queue_busy: false,
             queue_pending_since: None,
             queue_pending_grace_task: None,
+            queue_drag: None,
+            queue_scroll: gpui::UniformListScrollHandle::new(),
             answered_requests: HashSet::new(),
             failure_key: None,
             interrupt_arm: None,
@@ -616,6 +625,7 @@ impl Composer {
             // trace of a failed send.
             self.wizard = None;
             self.queue_edit = None;
+            self.queue_drag = None;
             self.interrupt_arm = None;
             // Attachments stay stashed under their chat key (the map swap IS
             // the navigation); only the transient chrome resets.

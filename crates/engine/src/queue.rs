@@ -1121,6 +1121,71 @@ impl Queue {
         self.commit(next)
     }
 
+    /// Move a pending item to a new place in the queue's admission order.
+    /// `before_id` names the item the moved one should precede (`None`
+    /// appends). Run-now promotions live in `priority`, so the effective
+    /// execution order is materialized into `pending` and `priority` is
+    /// cleared: after a drag, the order the rows show is the order that
+    /// runs. A no-op drop (the item keeps its slot) commits nothing.
+    pub fn reorder(&mut self, message_id: &str, before_id: Option<&str>) -> Result<(), RpcError> {
+        if before_id == Some(message_id) {
+            return Ok(());
+        }
+        let mut next = self.record.clone();
+        // The admission order `head` walks: the attended grant first, then
+        // the priority queue, then the rest of pending.
+        let pending_ids: Vec<String> = next
+            .pending
+            .iter()
+            .map(|item| item.message_id.clone())
+            .collect();
+        let mut order: Vec<String> = Vec::with_capacity(pending_ids.len());
+        let push_if_pending = |id: &str, order: &mut Vec<String>| {
+            if pending_ids.iter().any(|pending| pending == id)
+                && !order.iter().any(|queued| queued.as_str() == id)
+            {
+                order.push(id.to_string());
+            }
+        };
+        if let Some(grant) = next.attended_grant.as_deref() {
+            push_if_pending(grant, &mut order);
+        }
+        for id in &next.priority {
+            push_if_pending(id, &mut order);
+        }
+        for id in &pending_ids {
+            push_if_pending(id, &mut order);
+        }
+        let Some(from) = order.iter().position(|id| id == message_id) else {
+            return Err(self.mutation_refusal(message_id));
+        };
+        let at = match before_id {
+            Some(before) => order
+                .iter()
+                .position(|id| id == before)
+                .ok_or_else(|| self.mutation_refusal(before))?,
+            None => order.len(),
+        };
+        order.remove(from);
+        let at = if at > from { at - 1 } else { at };
+        if at == from {
+            return Ok(());
+        }
+        order.insert(at, message_id.to_string());
+        let reordered: Vec<PendingMessage> = order
+            .iter()
+            .filter_map(|id| {
+                next.pending
+                    .iter()
+                    .find(|item| &item.message_id == id)
+                    .cloned()
+            })
+            .collect();
+        next.pending = reordered;
+        next.priority.clear();
+        self.commit(next)
+    }
+
     /// The admission checkpoint: atomically move the head from pending to
     /// started and persist it before any model or tool work. Returns the
     /// admitted item, so the caller builds its Turn from the body the queue
@@ -2081,6 +2146,94 @@ mod tests {
                 .map(|m| m.message_id.as_str())
                 .collect::<Vec<_>>(),
             ["m-d"]
+        );
+    }
+
+    #[test]
+    fn reorder_moves_only_the_named_item_and_persists() {
+        let (mut queue, dir) = queue_with_pending();
+        enqueue_ordinary(&mut queue, "D", "openai/gpt-5.4", "m-d");
+        queue.reorder("m-d", Some("m-b")).expect("reorder to head");
+        assert_eq!(
+            queue
+                .record
+                .pending
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["m-d", "m-b", "m-c"]
+        );
+        queue.reorder("m-d", None).expect("reorder to tail");
+        assert_eq!(
+            queue
+                .record
+                .pending
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["m-b", "m-c", "m-d"]
+        );
+        // The new order is durable, and a no-op drop commits nothing.
+        assert_eq!(
+            Queue::load(dir.path(), "chat-1")
+                .snapshot()
+                .pending
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["m-b", "m-c", "m-d"]
+        );
+        assert!(queue.reorder("m-b", Some("m-c")).is_ok());
+        assert_eq!(
+            queue
+                .record
+                .pending
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["m-b", "m-c", "m-d"]
+        );
+    }
+
+    #[test]
+    fn reorder_materializes_the_priority_order() {
+        let (mut queue, _dir) = queue_with_pending();
+        enqueue_ordinary(&mut queue, "D", "openai/gpt-5.4", "m-d");
+        queue.promote("m-d").expect("promote");
+        // Execution order is D, B, C; dragging B to the tail must leave both
+        // the visible rows and the head in one order.
+        queue.reorder("m-b", None).expect("reorder");
+        assert_eq!(
+            queue
+                .record
+                .pending
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["m-d", "m-c", "m-b"]
+        );
+        assert!(queue.record.priority.is_empty());
+        assert_eq!(
+            queue.head().map(|item| item.message_id),
+            Some("m-d".to_string())
+        );
+    }
+
+    #[test]
+    fn reorder_refuses_started_and_unknown_items() {
+        let (mut queue, _dir) = queue_with_pending();
+        queue.start("m-b", 1).unwrap();
+        assert!(queue.reorder("m-b", None).is_err());
+        assert!(queue.reorder("m-missing", None).is_err());
+        assert!(queue.reorder("m-c", Some("m-missing")).is_err());
+        assert_eq!(
+            queue
+                .record
+                .pending
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["m-c"]
         );
     }
 

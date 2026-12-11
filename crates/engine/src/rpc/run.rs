@@ -1695,6 +1695,28 @@ impl EngineService {
         }
         RpcReply::value(&snapshot)
     }
+
+    pub(super) fn reorder_queued_message(
+        &self,
+        params: serde_json::Value,
+    ) -> Result<RpcReply, RpcError> {
+        let chat_id = required_string(&params, "chatId")?;
+        let message_id = required_string(&params, "messageId")?;
+        let before_id = params.get("beforeId").and_then(|id| id.as_str());
+        if !crate::store::id_is_path_safe(chat_id) {
+            return Err(RpcError::BadParams("invalid chatId".into()));
+        }
+        let chat = self.runtime.chat(chat_id);
+        let snapshot = {
+            let mut queue = chat.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if chat.is_removed() {
+                return Err(RpcError::Failed("chat was deleted".into()));
+            }
+            queue.reorder(message_id, before_id)?;
+            queue.snapshot()
+        };
+        RpcReply::value(&snapshot)
+    }
 }
 
 /// `UsageStats`'s only parameter; the value itself is validated against

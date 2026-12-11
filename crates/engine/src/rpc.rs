@@ -208,6 +208,7 @@ impl RpcService for EngineService {
             methods::REWIND_TO_MESSAGE => self.rewind_to_message(params).await,
             methods::CONFIRM_REWIND => self.confirm_rewind(params).await,
             methods::DELETE_QUEUED_MESSAGE => self.delete_queued_message(params),
+            methods::REORDER_QUEUED_MESSAGE => self.reorder_queued_message(params),
             methods::UPDATE_STATUS => Ok(Self::watch_value(self.updater.subscribe())),
             methods::CHECK_UPDATE => {
                 let status = self.updater.check_now().await.map_err(RpcError::Failed)?;
