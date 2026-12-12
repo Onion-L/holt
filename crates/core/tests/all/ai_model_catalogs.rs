@@ -29,13 +29,14 @@ use std::sync::{Arc, Mutex};
 
 use holt_core::ai::api::openai_completions::stream_simple;
 use holt_core::ai::env_api_keys::{find_env_keys, get_env_api_key};
-use holt_core::ai::models::get_supported_thinking_levels;
+use holt_core::ai::models::{calculate_cost, get_supported_thinking_levels};
+use holt_core::ai::providers::builtin::builtin_models;
 use holt_core::ai::types::{
     CacheControlFormat, CacheRetention, ChatTemplateKwargValue, ChatTemplateKwargs, Context,
     DeferredToolsMode, MaxTokensField, Message, Model, ModelCompat, ModelCost, ModelCostRates,
     ModelInput, ModelThinkingLevel, ProviderEnv, ProviderRequestOptions, SimpleStreamOptions,
-    StreamOptions, ThinkingFormat, ThinkingLevel, ThinkingLevelMap, ThinkingVariable, UserContent,
-    UserMessage,
+    StreamOptions, ThinkingFormat, ThinkingLevel, ThinkingLevelMap, ThinkingVariable, Usage,
+    UserContent, UserMessage,
 };
 use holt_core::ai::utils::http::{HttpBody, HttpFetch, HttpFetchError, HttpRequest, HttpResponse};
 use serde_json::{Value, json};
@@ -88,7 +89,7 @@ fn openrouter_qwen_tee_records_use_the_encrypted_routes_limits_and_prices() {
             "qwen/qwen3.5-27b:tee",
             "qwen/qwen3.5-27b",
             235_929,
-            cost(0.18, 1.5, 0.018, 0.0),
+            cost(0.18, 1.5, 0.045, 0.0),
         ),
         (
             "qwen/qwen3.8-27b:tee",
@@ -124,6 +125,30 @@ fn openrouter_reference_price_refresh_updates_base_and_long_context_rates() {
         get_model("openrouter", "z-ai/glm-5.1").cost,
         cost(0.9394, 2.9524, 0.17446, 0.0)
     );
+}
+
+#[test]
+fn openrouter_catalog_matches_confirmed_route_limits_and_prices() {
+    let gemini = get_model("openrouter", "google/gemini-2.5-flash-lite");
+    let sibling = get_model("openrouter", "google/gemini-2.5-flash-lite:batch");
+    assert_eq!(gemini.api, sibling.api);
+    assert_eq!(gemini.base_url, sibling.base_url);
+    assert_eq!(gemini.context_window, 1_048_576);
+    assert_eq!(gemini.max_tokens, 65_535);
+    assert_eq!(gemini.cost, cost(0.1, 0.4, 0.01, 0.083333));
+
+    let qwen = get_model("openrouter", "qwen/qwen3.5-397b-a17b");
+    assert_eq!(qwen.max_tokens, 81_920);
+    assert_eq!(qwen.cost, cost(0.45, 3.0, 0.22, 0.0));
+
+    let deepseek = get_model("openrouter", "deepseek/deepseek-v4-pro-0813");
+    assert_eq!(deepseek.cost, cost(0.55, 2.0, 0.3, 0.0));
+
+    let qwen_36 = get_model("openrouter", "qwen/qwen3.6-35b-a3b");
+    assert_eq!(qwen_36.cost, cost(0.11, 0.824, 0.099, 0.0));
+
+    let ergo = get_model("openrouter", "amazon/ergo-1.0:tee");
+    assert_eq!(ergo.cost, cost(0.765, 2.385, 0.025628, 0.0));
 }
 
 /// Builds a `thinkingLevelMap` from explicit entries (absent keys stay
@@ -859,6 +884,118 @@ fn embedded_catalog_excludes_realtime_models() {
                 .any(|model| model.id == model_id),
             "realtime model {provider}/{model_id} must not use a chat transport"
         );
+    }
+}
+
+#[test]
+fn openrouter_catalog_drops_only_the_retired_openai_batch_routes() {
+    let models = get_models("openrouter");
+    for id in [
+        "openai/gpt-5:batch",
+        "openai/gpt-5-pro:batch",
+        "openai/gpt-5-mini:batch",
+        "openai/gpt-5-nano:batch",
+        "openai/o3:batch",
+    ] {
+        assert!(
+            models.iter().all(|model| model.id != id),
+            "retired batch route {id} must have left the catalog"
+        );
+    }
+    // Another vendor's batch route and OpenAI's direct chat route are unaffected.
+    get_model("openrouter", "google/gemini-2.5-flash-lite:batch");
+    get_model("openai", "gpt-6.2-astra");
+}
+
+#[test]
+fn gpt_6_3_astra_catalog_uses_provider_specific_routes_and_reference_rates() {
+    for (provider, prefix) in [("openai", ""), ("opencode", ""), ("openrouter", "openai/")] {
+        let model = get_model(provider, &format!("{prefix}gpt-6.3-astra"));
+        let sibling = get_model(provider, &format!("{prefix}gpt-6.2-astra"));
+        assert_eq!(model.api, sibling.api);
+        assert_eq!(model.base_url, sibling.base_url);
+        assert_eq!(model.context_window, 1_050_000);
+        assert_eq!(model.max_tokens, 128_000);
+        assert_eq!(model.cost.rates, cost(8.0, 40.0, 0.4, 10.0).rates);
+        let tiers = model.cost.tiers.as_deref().unwrap();
+        assert_eq!(tiers.len(), 1);
+        assert_eq!(tiers[0].input_tokens_above, 272_000);
+        assert_eq!(tiers[0].rates, cost(16.0, 60.0, 0.8, 20.0).rates);
+    }
+}
+
+#[test]
+fn vercel_gpt_6_3_astra_prices_long_context_starting_at_272001_tokens() {
+    for (id, base, long) in [
+        (
+            "openai/gpt-6.3-astra",
+            cost(8.0, 40.0, 0.4, 10.0).rates,
+            cost(16.0, 60.0, 0.8, 20.0).rates,
+        ),
+        (
+            "openai/gpt-6.3-astra-fast",
+            cost(16.0, 80.0, 0.8, 20.0).rates,
+            cost(32.0, 120.0, 1.6, 40.0).rates,
+        ),
+    ] {
+        let model = get_model("vercel-ai-gateway", id);
+        assert_eq!(model.context_window, 1_050_000);
+        assert_eq!(model.max_tokens, 128_000);
+        assert_eq!(model.cost.rates, base);
+        let tiers = model.cost.tiers.as_deref().expect("long-context rate");
+        assert_eq!(tiers.len(), 1);
+        assert_eq!(tiers[0].rates, long);
+
+        for (input, rate) in [(272_000, base.input.0), (272_001, long.input.0)] {
+            let mut usage = Usage {
+                input,
+                ..Default::default()
+            };
+            let actual = calculate_cost(&model, &mut usage).input.0;
+            let expected = rate * input as f64 / 1_000_000.0;
+            assert!((actual - expected).abs() < 1e-9, "{id} at {input} tokens");
+        }
+    }
+}
+
+#[tokio::test]
+async fn vercel_gpt_6_3_astra_sends_distinct_high_reasoning_efforts() {
+    let models = builtin_models(Default::default());
+    let provider = models
+        .get_provider("vercel-ai-gateway")
+        .expect("registered Vercel provider");
+    for id in ["openai/gpt-6.3-astra", "openai/gpt-6.3-astra-fast"] {
+        let model = get_model("vercel-ai-gateway", id);
+        for (level, effort) in [
+            (ThinkingLevel::High, "high"),
+            (ThinkingLevel::Xhigh, "xhigh"),
+            (ThinkingLevel::Max, "max"),
+        ] {
+            let fetch = Arc::new(RecordingFetch::new(String::new()));
+            let options = SimpleStreamOptions {
+                reasoning: Some(level),
+                base: StreamOptions {
+                    base: ProviderRequestOptions {
+                        api_key: Some("test-key".to_string()),
+                        fetch: Some(fetch.clone()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            provider
+                .stream_simple(&model, &test_context(), Some(&options))
+                .result()
+                .await;
+            let request = fetch.request();
+            assert_eq!(request.url, "https://ai-gateway.vercel.sh/v1/responses");
+            let HttpBody::Json(payload) = request.body else {
+                panic!("expected JSON body");
+            };
+            assert_eq!(payload["model"], id);
+            assert_eq!(payload["reasoning"]["effort"], effort);
+        }
     }
 }
 

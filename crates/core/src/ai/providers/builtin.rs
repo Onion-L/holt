@@ -415,8 +415,24 @@ pub fn minimax_cn_provider() -> Arc<dyn Provider> {
 
 /// Port of `vercelAIGatewayProvider`.
 pub fn vercel_ai_gateway_provider() -> Arc<dyn Provider> {
-    let (spec, api) = uniform_other_spec("vercel-ai-gateway");
-    uniform_provider(spec, api)
+    create_provider(CreateProviderOptions {
+        id: "vercel-ai-gateway".to_string(),
+        organization_id: organization_for_provider("vercel-ai-gateway").map(str::to_string),
+        name: Some("Vercel AI Gateway".to_string()),
+        base_url: Some("https://ai-gateway.vercel.sh".to_string()),
+        headers: None,
+        auth: ProviderAuth::api_key(env_api_key_auth(
+            "Vercel AI Gateway API key",
+            &["AI_GATEWAY_API_KEY"],
+        )),
+        models: models_for_provider("vercel-ai-gateway"),
+        fetch_models: None,
+        filter_models: None,
+        api: by_api(&[
+            ("anthropic-messages", anthropic_messages_api()),
+            ("openai-responses", openai_responses_api()),
+        ]),
+    })
 }
 
 /// Port of `googleProvider`.
@@ -672,16 +688,6 @@ const UNIFORM_OTHER: &[UniformApiFactory] = &[
     ),
     (
         spec(
-            "vercel-ai-gateway",
-            "Vercel AI Gateway",
-            Some("https://ai-gateway.vercel.sh"),
-            "Vercel AI Gateway API key",
-            "AI_GATEWAY_API_KEY",
-        ),
-        anthropic_messages_api,
-    ),
-    (
-        spec(
             "google",
             "Google",
             Some("https://generativelanguage.googleapis.com/v1beta"),
@@ -724,6 +730,7 @@ pub fn builtin_providers() -> Vec<Arc<dyn Provider>> {
     providers.push(opencode_provider());
     providers.push(opencode_go_provider());
     providers.push(openrouter_provider());
+    providers.push(vercel_ai_gateway_provider());
     providers.push(xai_provider());
     providers.push(kimi_coding_provider());
     providers.push(openai_codex_provider());
