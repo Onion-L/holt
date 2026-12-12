@@ -29,13 +29,14 @@ use std::sync::{Arc, Mutex};
 
 use holt_core::ai::api::openai_completions::stream_simple;
 use holt_core::ai::env_api_keys::{find_env_keys, get_env_api_key};
-use holt_core::ai::models::get_supported_thinking_levels;
+use holt_core::ai::models::{calculate_cost, get_supported_thinking_levels};
+use holt_core::ai::providers::builtin::builtin_models;
 use holt_core::ai::types::{
     CacheControlFormat, CacheRetention, ChatTemplateKwargValue, ChatTemplateKwargs, Context,
     DeferredToolsMode, MaxTokensField, Message, Model, ModelCompat, ModelCost, ModelCostRates,
     ModelInput, ModelThinkingLevel, ProviderEnv, ProviderRequestOptions, SimpleStreamOptions,
-    StreamOptions, ThinkingFormat, ThinkingLevel, ThinkingLevelMap, ThinkingVariable, UserContent,
-    UserMessage,
+    StreamOptions, ThinkingFormat, ThinkingLevel, ThinkingLevelMap, ThinkingVariable, Usage,
+    UserContent, UserMessage,
 };
 use holt_core::ai::utils::http::{HttpBody, HttpFetch, HttpFetchError, HttpRequest, HttpResponse};
 use serde_json::{Value, json};
@@ -144,7 +145,7 @@ fn openrouter_catalog_matches_confirmed_route_limits_and_prices() {
     assert_eq!(deepseek.cost, cost(0.55, 2.0, 0.3, 0.0));
 
     let qwen_36 = get_model("openrouter", "qwen/qwen3.6-35b-a3b");
-    assert_eq!(qwen_36.cost, cost(0.12, 0.9, 0.108, 0.0));
+    assert_eq!(qwen_36.cost, cost(0.11, 0.824, 0.099, 0.0));
 
     let ergo = get_model("openrouter", "amazon/ergo-1.0:tee");
     assert_eq!(ergo.cost, cost(0.765, 2.385, 0.025628, 0.0));
@@ -908,12 +909,7 @@ fn openrouter_catalog_drops_only_the_retired_openai_batch_routes() {
 
 #[test]
 fn gpt_6_3_astra_catalog_uses_provider_specific_routes_and_reference_rates() {
-    for (provider, prefix, threshold) in [
-        ("openai", "", 272_000),
-        ("opencode", "", 272_000),
-        ("openrouter", "openai/", 272_000),
-        ("vercel-ai-gateway", "openai/", 272_001),
-    ] {
+    for (provider, prefix) in [("openai", ""), ("opencode", ""), ("openrouter", "openai/")] {
         let model = get_model(provider, &format!("{prefix}gpt-6.3-astra"));
         let sibling = get_model(provider, &format!("{prefix}gpt-6.2-astra"));
         assert_eq!(model.api, sibling.api);
@@ -923,11 +919,84 @@ fn gpt_6_3_astra_catalog_uses_provider_specific_routes_and_reference_rates() {
         assert_eq!(model.cost.rates, cost(8.0, 40.0, 0.4, 10.0).rates);
         let tiers = model.cost.tiers.as_deref().unwrap();
         assert_eq!(tiers.len(), 1);
-        assert_eq!(tiers[0].input_tokens_above, threshold);
+        assert_eq!(tiers[0].input_tokens_above, 272_000);
         assert_eq!(tiers[0].rates, cost(16.0, 60.0, 0.8, 20.0).rates);
     }
-    let fast = get_model("vercel-ai-gateway", "openai/gpt-6.3-astra-fast");
-    assert_eq!(fast.cost.rates, cost(16.0, 80.0, 0.8, 20.0).rates);
+}
+
+#[test]
+fn vercel_gpt_6_3_astra_prices_long_context_starting_at_272001_tokens() {
+    for (id, base, long) in [
+        (
+            "openai/gpt-6.3-astra",
+            cost(8.0, 40.0, 0.4, 10.0).rates,
+            cost(16.0, 60.0, 0.8, 20.0).rates,
+        ),
+        (
+            "openai/gpt-6.3-astra-fast",
+            cost(16.0, 80.0, 0.8, 20.0).rates,
+            cost(32.0, 120.0, 1.6, 40.0).rates,
+        ),
+    ] {
+        let model = get_model("vercel-ai-gateway", id);
+        assert_eq!(model.context_window, 1_050_000);
+        assert_eq!(model.max_tokens, 128_000);
+        assert_eq!(model.cost.rates, base);
+        let tiers = model.cost.tiers.as_deref().expect("long-context rate");
+        assert_eq!(tiers.len(), 1);
+        assert_eq!(tiers[0].rates, long);
+
+        for (input, rate) in [(272_000, base.input.0), (272_001, long.input.0)] {
+            let mut usage = Usage {
+                input,
+                ..Default::default()
+            };
+            let actual = calculate_cost(&model, &mut usage).input.0;
+            let expected = rate * input as f64 / 1_000_000.0;
+            assert!((actual - expected).abs() < 1e-9, "{id} at {input} tokens");
+        }
+    }
+}
+
+#[tokio::test]
+async fn vercel_gpt_6_3_astra_sends_distinct_high_reasoning_efforts() {
+    let models = builtin_models(Default::default());
+    let provider = models
+        .get_provider("vercel-ai-gateway")
+        .expect("registered Vercel provider");
+    for id in ["openai/gpt-6.3-astra", "openai/gpt-6.3-astra-fast"] {
+        let model = get_model("vercel-ai-gateway", id);
+        for (level, effort) in [
+            (ThinkingLevel::High, "high"),
+            (ThinkingLevel::Xhigh, "xhigh"),
+            (ThinkingLevel::Max, "max"),
+        ] {
+            let fetch = Arc::new(RecordingFetch::new(String::new()));
+            let options = SimpleStreamOptions {
+                reasoning: Some(level),
+                base: StreamOptions {
+                    base: ProviderRequestOptions {
+                        api_key: Some("test-key".to_string()),
+                        fetch: Some(fetch.clone()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            provider
+                .stream_simple(&model, &test_context(), Some(&options))
+                .result()
+                .await;
+            let request = fetch.request();
+            assert_eq!(request.url, "https://ai-gateway.vercel.sh/v1/responses");
+            let HttpBody::Json(payload) = request.body else {
+                panic!("expected JSON body");
+            };
+            assert_eq!(payload["model"], id);
+            assert_eq!(payload["reasoning"]["effort"], effort);
+        }
+    }
 }
 
 #[test]

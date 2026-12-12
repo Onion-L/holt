@@ -26249,9 +26249,9 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.12,
-					"output": 0.9,
-					"cacheRead": 0.108,
+					"input": 0.11,
+					"output": 0.824,
+					"cacheRead": 0.099,
 					"cacheWrite": 0
 				},
 				"contextWindow": 262144,
@@ -42040,9 +42040,9 @@
 			"openai/gpt-6.3-astra-fast": {
 				"id": "openai/gpt-6.3-astra-fast",
 				"name": "GPT-6.3 Astra (Fast)",
-				"api": "anthropic-messages",
+				"api": "openai-responses",
 				"provider": "vercel-ai-gateway",
-				"baseUrl": "https://ai-gateway.vercel.sh",
+				"baseUrl": "https://ai-gateway.vercel.sh/v1",
 				"reasoning": true,
 				"thinkingLevelMap": {
 					"off": null,
@@ -42064,7 +42064,7 @@
 					"cacheWrite": 20,
 					"tiers": [
 						{
-							"inputTokensAbove": 272001,
+							"inputTokensAbove": 272000,
 							"input": 32,
 							"output": 120,
 							"cacheRead": 1.6,
@@ -42116,9 +42116,9 @@
 			"openai/gpt-6.3-astra": {
 				"id": "openai/gpt-6.3-astra",
 				"name": "GPT-6.3 Astra",
-				"api": "anthropic-messages",
+				"api": "openai-responses",
 				"provider": "vercel-ai-gateway",
-				"baseUrl": "https://ai-gateway.vercel.sh",
+				"baseUrl": "https://ai-gateway.vercel.sh/v1",
 				"reasoning": true,
 				"thinkingLevelMap": {
 					"off": null,
@@ -42140,7 +42140,7 @@
 					"cacheWrite": 10,
 					"tiers": [
 						{
-							"inputTokensAbove": 272001,
+							"inputTokensAbove": 272000,
 							"input": 16,
 							"output": 60,
 							"cacheRead": 0.8,
