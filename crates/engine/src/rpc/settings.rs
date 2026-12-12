@@ -142,11 +142,7 @@ impl EngineService {
         params: serde_json::Value,
     ) -> Result<RpcReply, RpcError> {
         let name = required_string(&params, "name")?;
-        if name.is_empty()
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
+        if !crate::mcp::config::valid_server_name(name) {
             return Err(RpcError::BadParams(format!(
                 "invalid mcp server name {name:?}: names use [A-Za-z0-9_-] only"
             )));

@@ -18,6 +18,8 @@
 //! until a real loader result's `added_tool_names` delivers them.
 
 pub(crate) mod config;
+mod preset_store;
+mod presets;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -72,6 +74,11 @@ fn expand(value: &str) -> String {
 /// startup) and are shared by every chat on the device.
 pub(crate) struct McpPool {
     servers: McpStore,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "settings integration follows in task 02")
+    )]
+    presets: preset_store::PresetStore,
     connections: tokio::sync::Mutex<HashMap<String, Arc<LiveServer>>>,
     /// Per-server connection single-flight: the entry's mutex is held
     /// across one server's fresh connect, so concurrent callers (parallel
@@ -84,6 +91,7 @@ impl McpPool {
     pub(crate) fn load(data_dir: &Path) -> Result<Self, EngineError> {
         Ok(Self {
             servers: McpStore::load(data_dir)?,
+            presets: preset_store::PresetStore::load(data_dir),
             connections: tokio::sync::Mutex::new(HashMap::new()),
             connecting: tokio::sync::Mutex::new(HashMap::new()),
         })
@@ -518,11 +526,7 @@ const MAX_LIST_PAGES: usize = 100;
 /// spec's `[a-zA-Z0-9_-]{1,64}`). A server listing anything else is
 /// rejected at connect; names are never truncated or rewritten.
 fn tool_name_is_legal(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    name.len() <= 64 && config::valid_server_name(name)
 }
 
 /// Truncate a tool description at the 2 KB ceiling with an in-band marker.

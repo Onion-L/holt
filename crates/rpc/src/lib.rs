@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 pub mod background;
 mod client;
 pub mod images;
+pub mod mcp;
 pub mod retries;
 mod server;
 pub mod terminals;

@@ -1,0 +1,208 @@
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PresetMethod {
+    Device,
+    Token,
+    Oauth,
+    ApiKey,
+    Direct,
+    Local,
+    Desktop,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PresetStatus {
+    Available,
+    Installed,
+    NeedsAuth,
+    NameConflict,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PresetError {
+    StoreUnreadable,
+    StoreInvalid,
+    StoreTooNew,
+    SaveFailed,
+    InvalidParams,
+    StaleInstallation,
+    NameConflict,
+    Busy,
+    MissingRuntime,
+    DesktopUnavailable,
+    AuthDenied,
+    AuthExpired,
+    PermissionDenied,
+    Timeout,
+    NoTools,
+    ConnectionFailed,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetSettings {
+    pub presets: Vec<PresetView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset_error: Option<PresetError>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetView {
+    pub id: String,
+    pub display_name: String,
+    pub methods: Vec<PresetMethod>,
+    pub status: PresetStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installation: Option<InstallationView>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallationView {
+    pub installation_id: Uuid,
+    pub method: PresetMethod,
+    pub enabled: bool,
+    pub disabled_tools: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_count: Option<usize>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConnectMcpPreset {
+    pub preset_id: String,
+    pub method: PresetMethod,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub expected_installation_id: Option<Uuid>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "secret"
+    )]
+    pub secret: Option<String>,
+}
+
+fn secret<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
+}
+
+impl fmt::Debug for ConnectMcpPreset {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ConnectMcpPreset")
+            .field("preset_id", &self.preset_id)
+            .field("method", &self.method)
+            .field("expected_installation_id", &self.expected_installation_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum McpServerTarget {
+    Manual {
+        name: String,
+    },
+    Preset {
+        preset_id: String,
+        expected_installation_id: Uuid,
+    },
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "stage",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ConnectEvent {
+    Checking,
+    Authorizing {
+        url: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        user_code: Option<String>,
+        expires_at: u64,
+    },
+    Testing,
+    Succeeded {
+        tool_count: usize,
+    },
+    Failed {
+        code: PresetError,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn connect_requires_an_explicit_expectation_and_redacts_debug() {
+        let mut input = json!({
+            "presetId":"context7", "method":"apiKey", "secret":"SECRET_MARKER",
+            "expectedInstallationId":null
+        });
+        let request: ConnectMcpPreset = from_value(input.clone()).unwrap();
+        assert!(!format!("{request:?}").contains("SECRET_MARKER"));
+        assert_eq!(to_value(request).unwrap(), input);
+        input["expectedInstallationId"] = json!(Uuid::new_v4());
+        let request: ConnectMcpPreset = from_value(input.clone()).unwrap();
+        assert_eq!(to_value(request).unwrap(), input);
+        input["url"] = json!("https://example.org");
+        assert!(from_value::<ConnectMcpPreset>(input.clone()).is_err());
+        input.as_object_mut().unwrap().remove("url");
+        input
+            .as_object_mut()
+            .unwrap()
+            .remove("expectedInstallationId");
+        assert!(from_value::<ConnectMcpPreset>(input).is_err());
+    }
+
+    #[test]
+    fn targets_are_exclusive_and_existing_presets_require_an_id() {
+        let identity = Uuid::new_v4();
+        for input in [
+            json!({"name":"manual"}),
+            json!({"presetId":"github", "expectedInstallationId":identity}),
+        ] {
+            let target: McpServerTarget = from_value(input.clone()).unwrap();
+            assert_eq!(to_value(target).unwrap(), input);
+        }
+        for input in [
+            json!({"name":"manual", "presetId":"github", "expectedInstallationId":identity}),
+            json!({"presetId":"github"}),
+            json!({"presetId":"github", "expectedInstallationId":null}),
+            json!({"presetId":"github", "expectedInstallationId":"bad"}),
+        ] {
+            assert!(from_value::<McpServerTarget>(input).is_err());
+        }
+    }
+
+    #[test]
+    fn connect_frames_round_trip_only_public_fields() {
+        for frame in [
+            json!({"stage":"checking"}),
+            json!({"stage":"authorizing", "url":"https://github.com/login/device", "userCode":"SHORT", "expiresAt":123}),
+            json!({"stage":"testing"}),
+            json!({"stage":"succeeded", "toolCount":3}),
+            json!({"stage":"failed", "code":"authDenied"}),
+        ] {
+            let mut extra = frame.clone();
+            extra["deviceCode"] = json!("POLL_MARKER");
+            extra["token"] = json!("TOKEN_MARKER");
+            let event: ConnectEvent = from_value(extra).unwrap();
+            assert_eq!(to_value(event).unwrap(), frame);
+        }
+    }
+}

@@ -7,6 +7,8 @@
 .DS_Store
 .env
 .env.local
+mcp-presets.json
+.mcp-presets.*
 node_modules
 .wrangler
 build/

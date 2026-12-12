@@ -13,7 +13,8 @@ holt-core.workspace = true
 futures.workspace = true
 async-trait.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
@@ -96,7 +97,6 @@ zip = { version = "9.1", default-features = false, features = [
 
 [dev-dependencies]
 png = "0.18"
-tempfile.workspace = true
 git2.workspace = true
 # Process-liveness probes in the MCP lifecycle tests (kill(pid, 0)).
 libc.workspace = true

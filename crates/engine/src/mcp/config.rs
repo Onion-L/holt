@@ -289,6 +289,13 @@ pub(crate) fn server_to_value(server: &McpServer) -> serde_json::Value {
     value
 }
 
+pub(crate) fn valid_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
 /// Parse the whole file: `{ "mcpServers": { ... } }`, unknown top-level
 /// keys rejected, each entry strictly parsed with its name in the error.
 pub(crate) fn parse_file(bytes: &[u8]) -> Result<BTreeMap<String, McpServer>, String> {
@@ -304,11 +311,7 @@ pub(crate) fn parse_file(bytes: &[u8]) -> Result<BTreeMap<String, McpServer>, St
     for (name, value) in file.servers {
         // A name outside `[A-Za-z0-9_-]` would make the two-level tool name
         // ambiguous — rejected here and at save time (ADR-mcp-servers-join-as-engine-clients-behind-the-gate).
-        if name.is_empty()
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
+        if !valid_server_name(&name) {
             return Err(format!(
                 "server name {name:?} is invalid: names use [A-Za-z0-9_-] only"
             ));
