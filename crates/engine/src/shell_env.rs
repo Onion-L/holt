@@ -285,13 +285,12 @@ const PATH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(unix)]
 pub(crate) async fn login_path() -> Option<String> {
     static CACHED: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
-    CACHED
-        .get_or_init(|| async {
-            let shell = login_shell();
-            probe_path(&shell, PATH_PROBE_TIMEOUT).await
-        })
-        .await
-        .clone()
+    CACHED.get_or_init(fresh_login_path).await.clone()
+}
+
+#[cfg(unix)]
+pub(crate) async fn fresh_login_path() -> Option<String> {
+    probe_path(&login_shell(), PATH_PROBE_TIMEOUT).await
 }
 
 /// One shell's assembled PATH: run it as a login shell over `/usr/bin/env`
@@ -357,6 +356,9 @@ pub(crate) async fn login_path() -> Option<String> {
     None
 }
 
+#[cfg(not(unix))]
+pub(crate) use login_path as fresh_login_path;
+
 /// A bare command name resolved against a PATH value on Windows: the first
 /// directory holding the name — as written when it carries an extension,
 /// else through each PATHEXT extension (CreateProcess appends only `.exe`,
@@ -369,17 +371,21 @@ pub(crate) fn resolve_command(name: &str, path: &str) -> Option<PathBuf> {
         return None;
     }
     let pathtext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-    let candidates: Vec<String> = pathtext
-        .split(';')
-        .filter(|extension| !extension.is_empty())
-        .map(|extension| format!("{name}{extension}"))
-        .collect();
-    for dir in path.split(';').filter(|dir| !dir.is_empty()) {
-        for candidate in std::iter::once(name).chain(candidates.iter().map(String::as_str)) {
+    let candidates = if Path::new(name).extension().is_some() {
+        vec![name.to_owned()]
+    } else {
+        pathtext
+            .split(';')
+            .filter(|extension| !extension.is_empty())
+            .map(|extension| format!("{name}{extension}"))
+            .collect()
+    };
+    for dir in std::env::split_paths(path) {
+        for candidate in &candidates {
             // Absolute candidates only: resolution must never depend on the
             // directory Holt happens to run from (relative PATH entries are
             // skipped, as on unix).
-            let candidate = Path::new(dir).join(candidate);
+            let candidate = dir.join(candidate);
             if candidate.is_absolute() && candidate.is_file() {
                 return Some(candidate);
             }

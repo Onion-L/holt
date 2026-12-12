@@ -1,7 +1,8 @@
 use std::fmt;
 
 use holt_rpc::mcp::{
-    ConnectMcpPreset, InstallationView, PresetError, PresetMethod, PresetStatus, PresetView,
+    ConnectMcpPreset, InstallationView, PresetError, PresetMethod, PresetRepairHint, PresetStatus,
+    PresetView,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -123,6 +124,8 @@ impl Preset {
                 disabled_tools: record.disabled_tools.clone(),
                 account_label: record.account_label.clone(),
                 tool_count: None,
+                repair_hint: (self.id == "playwright")
+                    .then_some(PresetRepairHint::InstallPlaywrightBrowser),
             }),
         }
     }

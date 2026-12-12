@@ -790,13 +790,20 @@ fn io_execution_error(error: &std::io::Error) -> ExecutionError {
 }
 
 #[cfg(unix)]
-struct ShellProcessGroup {
+pub(crate) struct ShellProcessGroup {
     id: Option<u32>,
     record: Option<std::path::PathBuf>,
 }
 
 #[cfg(unix)]
 impl ShellProcessGroup {
+    pub(crate) fn untracked(child: &tokio::process::Child) -> Self {
+        Self {
+            id: child.id(),
+            record: None,
+        }
+    }
+
     fn signal(&self, signal: libc::c_int) -> bool {
         let Some(id) = self.id else { return false };
         // SAFETY: the child was spawned with process_group(0), so its PID

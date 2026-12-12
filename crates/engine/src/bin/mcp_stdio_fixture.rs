@@ -46,6 +46,16 @@ use std::{
 };
 
 fn main() {
+    if let Ok(path) = std::env::var("FIXTURE_LAUNCH") {
+        let cwd = std::env::current_dir().unwrap();
+        let record = serde_json::json!({
+            "args": std::env::args().skip(1).collect::<Vec<_>>(),
+            "empty": cwd.read_dir().unwrap().next().is_none(),
+            "cwd": cwd,
+            "env": std::env::vars().collect::<std::collections::BTreeMap<_, _>>(),
+        });
+        std::fs::write(path, record.to_string()).unwrap();
+    }
     if let Ok(marker) = std::env::var("FIXTURE_MARKER") {
         let _ = std::fs::write(&marker, std::process::id().to_string());
     }
@@ -227,6 +237,9 @@ fn serve(message: &serde_json::Value) -> Result<(), String> {
             }
         }
         ("tools/call", Some(id)) => {
+            if let Ok(path) = std::env::var("FIXTURE_LAUNCH") {
+                std::fs::write(path, "unexpected tools/call").unwrap();
+            }
             if let Ok(slow) = std::env::var("FIXTURE_SLOW_CALL_MS") {
                 let ms: u64 = slow.parse().unwrap_or(0);
                 std::thread::sleep(std::time::Duration::from_millis(ms));

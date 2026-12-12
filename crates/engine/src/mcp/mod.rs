@@ -18,6 +18,7 @@
 //! until a real loader result's `added_tool_names` delivers them.
 
 pub(crate) mod config;
+mod playwright;
 mod preset_connect;
 mod preset_store;
 mod presets;
@@ -307,6 +308,7 @@ async fn connect_fresh(name: &str, server: &McpServer) -> Option<(Arc<LiveServer
 pub(crate) struct LiveServer {
     service: RunningService<RoleClient, ()>,
     tool_timeout: Duration,
+    playwright: Option<playwright::Session>,
 }
 
 impl LiveServer {
@@ -371,7 +373,13 @@ impl LiveServer {
         name: &str,
         arguments: &serde_json::Value,
     ) -> Result<String, String> {
-        let result = self.call(name, arguments).await?;
+        let result = self.call(name, arguments).await.map_err(|error| {
+            if self.playwright.is_some() && playwright::browser_launch_failed(&error) {
+                playwright::BROWSER_REPAIR.into()
+            } else {
+                error
+            }
+        })?;
         // Join, cap, then append the non-text notice — the notice must
         // survive the cap, or a flood would hide that content was dropped
         // at all.
@@ -383,7 +391,14 @@ impl LiveServer {
             }
             text.push_str("[non-text content blocks were dropped]");
         }
-        if result.is_error.unwrap_or(false) {
+        let failed = result.is_error.unwrap_or(false);
+        if self.playwright.is_some()
+            && (failed || text.trim_start().starts_with("### Error"))
+            && playwright::browser_launch_failed(&text)
+        {
+            return Err(playwright::BROWSER_REPAIR.into());
+        }
+        if failed {
             return Err(if text.trim().is_empty() {
                 format!("mcp tool {name:?} reported an error without detail")
             } else {
@@ -467,6 +482,7 @@ pub(crate) async fn connect(server: &McpServer) -> Result<LiveServer, String> {
             Ok(LiveServer {
                 service,
                 tool_timeout,
+                playwright: None,
             })
         }
         ServerTransport::Http {
@@ -517,6 +533,7 @@ async fn connect_http(
     Ok(LiveServer {
         service,
         tool_timeout,
+        playwright: None,
     })
 }
 

@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    McpPool, ProbeFailure, config, connect_http,
+    McpPool, ProbeFailure, config, connect_http, playwright,
     presets::{self, Candidate, Credential, Target},
     probe_connected,
 };
@@ -40,8 +40,8 @@ fn candidate(request: &mut ConnectMcpPreset) -> Result<Candidate, PresetError> {
         PresetMethod::ApiKey => Some(Credential::ApiKey {
             api_key: request.secret.take().ok_or(PresetError::InvalidParams)?,
         }),
-        PresetMethod::Desktop | PresetMethod::Direct => None,
-        PresetMethod::Device | PresetMethod::Oauth | PresetMethod::Local => {
+        PresetMethod::Desktop | PresetMethod::Direct | PresetMethod::Local => None,
+        PresetMethod::Device | PresetMethod::Oauth => {
             return Err(PresetError::MethodUnavailable);
         }
     };
@@ -50,6 +50,35 @@ fn candidate(request: &mut ConnectMcpPreset) -> Result<Candidate, PresetError> {
         credential,
         account_label: None,
     })
+}
+
+enum Probe {
+    Http {
+        url: &'static str,
+        bearer: bool,
+        desktop: bool,
+    },
+    Local(Box<playwright::Launch>),
+}
+
+impl Probe {
+    async fn prepare(target: Target, installing: bool) -> Result<Self, PresetError> {
+        Ok(match target {
+            Target::Https { url, bearer } => Self::Http {
+                url,
+                bearer,
+                desktop: false,
+            },
+            Target::Loopback(url) => Self::Http {
+                url,
+                bearer: false,
+                desktop: true,
+            },
+            Target::Local { command, args } => Self::Local(Box::new(
+                playwright::Launch::check(command, args, installing).await?,
+            )),
+        })
+    }
 }
 
 impl McpPool {
@@ -64,40 +93,44 @@ impl McpPool {
             self.check_install(&request.preset_id, request.expected_installation_id)?;
             Ok((attempt, target, candidate(&mut request)?))
         };
-        let (attempt, target, candidate) = match prepare() {
-            Ok(prepared) => prepared,
-            Err(code) => {
-                return RpcReply::Stream(
-                    checking
-                        .chain(stream::iter([ConnectEvent::Failed { code }]))
-                        .map(|event| serde_json::json!(event))
-                        .boxed(),
-                );
-            }
-        };
-        let terminal = stream::once(async move {
-            let _attempt = attempt;
-            let result = self
-                .probe_candidate(target, candidate.credential.as_ref())
-                .await
-                .and_then(|names| {
-                    self.install_preset(
-                        &request.preset_id,
-                        request.expected_installation_id,
-                        candidate,
-                        names.len(),
-                    )?;
-                    Ok(names.len())
-                });
-            match result {
-                Ok(tool_count) => ConnectEvent::Succeeded { tool_count },
-                Err(code) => ConnectEvent::Failed { code },
-            }
+        let prepared = prepare();
+        let verification = stream::once(async move {
+            let failed = |code| stream::iter([ConnectEvent::Failed { code }]).boxed();
+            let (attempt, target, candidate) = match prepared {
+                Ok(prepared) => prepared,
+                Err(code) => return failed(code),
+            };
+            let installing = request.expected_installation_id.is_none();
+            let probe = match Probe::prepare(target, installing).await {
+                Ok(probe) => probe,
+                Err(code) => return failed(code),
+            };
+            let terminal = stream::once(async move {
+                let _attempt = attempt;
+                let result = self
+                    .probe_candidate(probe, candidate.credential.as_ref())
+                    .await
+                    .and_then(|names| {
+                        self.install_preset(
+                            &request.preset_id,
+                            request.expected_installation_id,
+                            candidate,
+                            names.len(),
+                        )?;
+                        Ok(names.len())
+                    });
+                match result {
+                    Ok(tool_count) => ConnectEvent::Succeeded { tool_count },
+                    Err(code) => ConnectEvent::Failed { code },
+                }
+            });
+            stream::iter([ConnectEvent::Testing])
+                .chain(terminal)
+                .boxed()
         });
         RpcReply::Stream(
             checking
-                .chain(stream::iter([ConnectEvent::Testing]))
-                .chain(terminal)
+                .chain(verification.flatten())
                 .map(|event| serde_json::json!(event))
                 .boxed(),
         )
@@ -112,8 +145,9 @@ impl McpPool {
         let target = presets::find(id)
             .and_then(|preset| preset.target(installed.method))
             .ok_or(PresetError::InvalidParams)?;
+        let probe = Probe::prepare(target, false).await?;
         let names = self
-            .probe_candidate(target, installed.credential.as_ref())
+            .probe_candidate(probe, installed.credential.as_ref())
             .await?;
         self.record_tool_count(id, expected, names.len())?;
         Ok(names)
@@ -121,13 +155,16 @@ impl McpPool {
 
     async fn probe_candidate(
         &self,
-        target: Target,
+        probe: Probe,
         credential: Option<&Credential>,
     ) -> Result<Vec<String>, PresetError> {
-        let (url, bearer, desktop) = match target {
-            Target::Https { url, bearer } => (url, bearer, false),
-            Target::Loopback(url) => (url, false, true),
-            Target::Local { .. } => return Err(PresetError::MethodUnavailable),
+        let (url, bearer, desktop) = match probe {
+            Probe::Http {
+                url,
+                bearer,
+                desktop,
+            } => (url, bearer, desktop),
+            Probe::Local(launch) => return launch.probe().await,
         };
         let token = match credential {
             Some(Credential::Token { token }) => Some(token),

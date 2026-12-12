@@ -40,6 +40,11 @@ pub enum PresetError {
     MethodUnavailable,
     InvalidToolName,
     MissingRuntime,
+    NodeTooOld,
+    InvalidNodeVersion,
+    NodeExecutionFailed,
+    MissingNpx,
+    NpxExecutionFailed,
     DesktopUnavailable,
     AuthDenied,
     AuthExpired,
@@ -68,6 +73,12 @@ pub struct PresetView {
     pub installation: Option<InstallationView>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PresetRepairHint {
+    InstallPlaywrightBrowser,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallationView {
@@ -79,6 +90,8 @@ pub struct InstallationView {
     pub account_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair_hint: Option<PresetRepairHint>,
 }
 
 #[derive(Deserialize, Serialize)]

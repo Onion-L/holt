@@ -514,6 +514,34 @@ pub(crate) fn sanitize_child_env(
     env
 }
 
+pub(super) fn playwright_env(path: String) -> std::collections::HashMap<String, String> {
+    let mut env = sanitize_child_env(&BTreeMap::new());
+    env.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "HOME"
+                | "USERPROFILE"
+                | "LOCALAPPDATA"
+                | "APPDATA"
+                | "SYSTEMROOT"
+                | "WINDIR"
+                | "COMSPEC"
+                | "PATHEXT"
+                | "TEMP"
+                | "TMP"
+                | "TMPDIR"
+                | "LANG"
+                | "LC_ALL"
+                | "DISPLAY"
+                | "WAYLAND_DISPLAY"
+                | "XDG_RUNTIME_DIR"
+                | "XDG_CACHE_HOME"
+        )
+    });
+    env.insert("PATH".into(), path);
+    env
+}
+
 /// Windows environment names are case-insensitive — `PATH`, `Path`, and
 /// `path` are one variable — and `env::vars()` yields the stored casing
 /// (typically `Path`). Fold every name to uppercase there so the child's

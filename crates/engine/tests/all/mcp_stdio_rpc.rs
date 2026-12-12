@@ -51,6 +51,159 @@ fn marker_path(data_dir: &Path) -> String {
     data_dir.join("fixture-started").display().to_string()
 }
 
+#[cfg(any(target_os = "macos", windows))]
+#[tokio::test]
+async fn playwright_rechecks_the_environment_before_starting_an_isolated_probe() {
+    use holt_rpc::{memory_client, methods};
+    use serde_json::{Value, json};
+    use std::{fs, process::Command, sync::Arc};
+
+    let Some(root) = std::env::var_os("HOLT_TEST_PLAYWRIGHT_ROOT") else {
+        let root = tempfile::tempdir().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "mcp_stdio_rpc::playwright_rechecks_the_environment_before_starting_an_isolated_probe", "--nocapture"])
+            .env("HOLT_TEST_PLAYWRIGHT_ROOT", root.path())
+            .env("EXAMPLE_TOKEN", "PRIVATE")
+            .env("PLAYWRIGHT_MCP_USER_DATA_DIR", "PRIVATE")
+            .env("NODE_OPTIONS", "PRIVATE")
+            .env("NPM_CONFIG_REGISTRY", "PRIVATE");
+        #[cfg(target_os = "macos")]
+        child
+            .env("ZDOTDIR", root.path())
+            .env("PATH", "/usr/bin:/bin");
+        #[cfg(windows)]
+        child
+            .env("PATH", root.path().join("bin with spaces"))
+            .env("PATHEXT", ".EXE;.CMD");
+        assert!(child.status().unwrap().success());
+        return;
+    };
+    let root = Path::new(&root);
+    let bin = root.join("bin with spaces");
+    fs::create_dir(&bin).unwrap();
+    let fixture = common::Fixture::new();
+    #[cfg(target_os = "macos")]
+    {
+        fs::write(root.join(".zlogin"), r#"export PATH="$ZDOTDIR/missing""#).unwrap();
+        write_mcp_config(
+            fixture.data_dir.path(),
+            json!({
+                "path_check": fixture_server(json!({"env":{"FIXTURE_ENV_DUMP": root.join("env")}}))
+            }),
+        );
+    }
+    let client = memory_client(Arc::new(fixture.engine(&ScriptedProvider::new(vec![]))));
+    #[cfg(target_os = "macos")]
+    {
+        client
+            .call(methods::TEST_MCP_SERVER, json!({"name":"path_check"}))
+            .await
+            .unwrap();
+        let env = fs::read_to_string(root.join("env")).unwrap();
+        if !env
+            .lines()
+            .any(|line| line == format!("PATH={}/missing", root.display()))
+        {
+            eprintln!(
+                "Skipping the Dock PATH fixture because the login shell did not read .zlogin"
+            );
+            return;
+        }
+    }
+    let connect = || async {
+        let mut stream = client
+            .subscribe(
+                methods::CONNECT_MCP_PRESET,
+                json!({
+                    "presetId":"playwright", "method":"local", "expectedInstallationId":null
+                }),
+            )
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = stream.recv_result().await.unwrap() {
+            events.push(event);
+        }
+        events
+    };
+    let failed = |code| {
+        vec![
+            json!({"stage":"checking"}),
+            json!({"stage":"failed","code":code}),
+        ]
+    };
+    assert_eq!(connect().await, failed("missingRuntime"));
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(
+            root.join(".zlogin"),
+            r#"export PATH="$ZDOTDIR/bin with spaces""#,
+        )
+        .unwrap();
+        fs::write(bin.join("node"), "#!/bin/sh\necho v19.0.0\n").unwrap();
+        fs::set_permissions(bin.join("node"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(connect().await, failed("nodeTooOld"));
+        fs::write(bin.join("node"), "#!/bin/sh\necho v20.0.0\n").unwrap();
+        assert_eq!(connect().await, failed("missingNpx"));
+        fs::write(bin.join("npx"), "#!/bin/sh\nexport FIXTURE_LAUNCH=\"$PATH/record\"\nexec \"$PATH/fixture.exe\" \"$@\"\n").unwrap();
+        fs::set_permissions(bin.join("npx"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        fs::write(bin.join("node.cmd"), "@echo v20.0.0\r\n").unwrap();
+        assert_eq!(connect().await, failed("missingNpx"));
+        fs::write(bin.join("npx"), "#!/bin/sh\nexit 1\n").unwrap();
+        fs::write(
+            bin.join("npx.cmd"),
+            "@set \"FIXTURE_LAUNCH=%~dp0record\"\r\n@\"%~dp0fixture.exe\" %*\r\n",
+        )
+        .unwrap();
+    }
+    assert!(!fixture.data_dir.path().join("mcp-presets.json").exists());
+    fs::copy(
+        env!("CARGO_BIN_EXE_mcp_stdio_fixture"),
+        bin.join("fixture.exe"),
+    )
+    .unwrap();
+    assert_eq!(
+        connect().await,
+        [
+            json!({"stage":"checking"}),
+            json!({"stage":"testing"}),
+            json!({"stage":"succeeded","toolCount":2})
+        ]
+    );
+    let launch: Value = serde_json::from_slice(&fs::read(bin.join("record")).unwrap()).unwrap();
+    assert_eq!(
+        launch["args"],
+        json!(["-y", "@playwright/mcp@0.0.87", "--isolated"])
+    );
+    assert_eq!(launch["empty"], true);
+    assert!(!Path::new(launch["cwd"].as_str().unwrap()).exists());
+    assert!(!launch["env"].to_string().contains("PRIVATE"));
+    let settings = client
+        .call(methods::GET_MCP_SETTINGS, json!({}))
+        .await
+        .unwrap();
+    let installation = &settings["presets"][3]["installation"];
+    assert_eq!(installation["enabled"], true);
+    assert_eq!(installation["repairHint"], "installPlaywrightBrowser");
+    let target =
+        json!({"presetId":"playwright","expectedInstallationId":installation["installationId"]});
+    let test = client
+        .call(methods::TEST_MCP_SERVER, target.clone())
+        .await
+        .unwrap();
+    assert_eq!(test["status"], "ok");
+    let second: Value = serde_json::from_slice(&fs::read(bin.join("record")).unwrap()).unwrap();
+    assert_ne!(second["cwd"], launch["cwd"]);
+    fs::remove_file(bin.join(if cfg!(windows) { "node.cmd" } else { "node" })).unwrap();
+    let test = client.call(methods::TEST_MCP_SERVER, target).await.unwrap();
+    assert_eq!(test["errorCode"], "missingRuntime");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn explicit_path_resolves_bare_command_and_reaches_child() {
