@@ -99,7 +99,7 @@ pub(super) fn find(id: &str) -> Option<&'static Preset> {
 }
 
 impl Preset {
-    fn target(&self, method: PresetMethod) -> Option<Target> {
+    pub(super) fn target(&self, method: PresetMethod) -> Option<Target> {
         self.connections
             .iter()
             .find(|(supported, _)| *supported == method)
@@ -132,10 +132,6 @@ fn valid_secret(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Connect dispatch follows in task 03")
-)]
 pub(super) fn resolve(request: &ConnectMcpPreset) -> Result<Target, PresetError> {
     let accepts_secret = matches!(request.method, PresetMethod::Token | PresetMethod::ApiKey);
     if accepts_secret != request.secret.is_some()

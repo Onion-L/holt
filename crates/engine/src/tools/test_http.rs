@@ -42,6 +42,14 @@ pub(crate) async fn serve<F>(respond: F) -> Server
 where
     F: Fn(&str, &[u8]) -> Vec<u8> + Send + Sync + 'static,
 {
+    serve_async(move |target, body| std::future::ready(respond(target, body))).await
+}
+
+pub(crate) async fn serve_async<F, Fut>(respond: F) -> Server
+where
+    F: Fn(&str, &[u8]) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Vec<u8>> + Send + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let respond = Arc::new(respond);
@@ -83,7 +91,11 @@ where
                     .expect("lock poisoned")
                     .push(body.clone());
                 let target = head.split_whitespace().nth(1).unwrap_or("/").to_string();
-                let response = respond(&target, &body);
+                let response = tokio::select! {
+                    biased;
+                    response = respond(&target, &body) => response,
+                    _ = socket.read(&mut chunk) => return,
+                };
                 if response.is_empty() {
                     std::future::pending::<()>().await;
                 }

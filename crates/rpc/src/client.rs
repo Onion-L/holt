@@ -21,6 +21,7 @@ enum Pending {
     /// and for a checked one once its items are under way.
     Stream {
         items: mpsc::Sender<serde_json::Value>,
+        end: oneshot::Sender<Result<(), RpcError>>,
         ready: Option<oneshot::Sender<Result<(), RpcError>>>,
     },
 }
@@ -58,12 +59,23 @@ pub struct RpcClient {
 pub struct RpcSubscription {
     id: u64,
     items: mpsc::Receiver<serde_json::Value>,
+    end: Option<oneshot::Receiver<Result<(), RpcError>>>,
     shared: Arc<Shared>,
 }
 
 impl RpcSubscription {
     pub async fn recv(&mut self) -> Option<serde_json::Value> {
         self.items.recv().await
+    }
+
+    pub async fn recv_result(&mut self) -> Result<Option<serde_json::Value>, RpcError> {
+        if let Some(item) = self.items.recv().await {
+            return Ok(Some(item));
+        }
+        if let Some(end) = self.end.take() {
+            end.await.map_err(|_| RpcError::Closed)??;
+        }
+        Ok(None)
     }
 }
 
@@ -223,10 +235,12 @@ impl RpcClient {
     ) -> Result<RpcSubscription, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (items_tx, items_rx) = mpsc::channel(STREAM_QUEUE_CAP);
+        let (end, result) = oneshot::channel();
         self.shared.lock().insert(
             id,
             Pending::Stream {
                 items: items_tx,
+                end,
                 ready,
             },
         );
@@ -243,6 +257,7 @@ impl RpcClient {
         Ok(RpcSubscription {
             id,
             items: items_rx,
+            end: Some(result),
             shared: self.shared.clone(),
         })
     }
@@ -258,6 +273,7 @@ impl Drop for RpcClient {
     fn drop(&mut self) {
         self.reader.abort();
         self.cancel_pump.abort();
+        self.shared.lock().clear();
     }
 }
 
@@ -274,10 +290,12 @@ async fn route_frame(shared: &Arc<Shared>, out: &mpsc::Sender<String>, frame: Se
             }) => {
                 let _ = ready.send(Err(error));
             }
-            Some(Pending::Stream { ready: None, .. }) | None => {
-                // Stream errored: the sender drop closes the receiver.
-                tracing::debug!(id, %error, "rpc: stream ended with error");
+            Some(Pending::Stream {
+                end, ready: None, ..
+            }) => {
+                let _ = end.send(Err(error));
             }
+            None => {}
         }
         return;
     }
@@ -327,11 +345,12 @@ async fn route_frame(shared: &Arc<Shared>, out: &mpsc::Sender<String>, frame: Se
         return;
     }
     if frame.done
-        && let Some(Pending::Stream {
-            ready: Some(ready), ..
-        }) = shared.lock().remove(&id)
+        && let Some(Pending::Stream { ready, end, .. }) = shared.lock().remove(&id)
     {
-        let _ = ready.send(Ok(()));
+        if let Some(ready) = ready {
+            let _ = ready.send(Ok(()));
+        }
+        let _ = end.send(Ok(()));
     }
 }
 

@@ -18,6 +18,7 @@
 //! until a real loader result's `added_tool_names` delivers them.
 
 pub(crate) mod config;
+mod preset_connect;
 mod preset_store;
 mod presets;
 mod settings;
@@ -46,7 +47,7 @@ use rmcp::{
     service::{RoleClient, RunningService, ServiceError},
     transport::{
         StreamableHttpClientTransport, TokioChildProcess,
-        streamable_http_client::StreamableHttpClientTransportConfig,
+        streamable_http_client::{StreamableHttpClient, StreamableHttpClientTransportConfig},
     },
 };
 use tokio_util::sync::CancellationToken;
@@ -76,6 +77,9 @@ fn expand(value: &str) -> String {
 /// startup) and are shared by every chat on the device.
 pub(crate) struct McpPool {
     state: Mutex<PoolState>,
+    attempts: HashMap<&'static str, Arc<tokio::sync::Mutex<()>>>,
+    #[cfg(test)]
+    probe_endpoint: std::sync::OnceLock<String>,
     /// Per-server connection single-flight: the entry's mutex is held
     /// across one server's fresh connect, so concurrent callers (parallel
     /// Turns on different chats, a preview against a running Turn) share
@@ -87,6 +91,12 @@ impl McpPool {
     pub(crate) fn load(data_dir: &Path) -> Result<Self, EngineError> {
         Ok(Self {
             state: Mutex::new(PoolState::load(data_dir)?),
+            attempts: presets::CATALOG
+                .iter()
+                .map(|preset| (preset.id, Arc::default()))
+                .collect(),
+            #[cfg(test)]
+            probe_endpoint: Default::default(),
             connecting: tokio::sync::Mutex::new(HashMap::new()),
         })
     }
@@ -194,41 +204,15 @@ impl McpPool {
             Ok(connection) => connection,
             Err(reason) => return ProbeReport::Failed { reason },
         };
-        // The listing rides the same budget as the handshake: a server
-        // that answers initialize but hangs on tools/list must fail the
-        // probe, not park the Settings row on "Testing…" forever.
         let startup = Duration::from_millis(server.startup_timeout_ms);
-        let tools = match tokio::time::timeout(startup, connection.list_tools()).await {
-            Ok(Ok(tools)) => tools,
-            Ok(Err(error)) => {
-                connection.shutdown().await;
-                return ProbeReport::Failed { reason: error };
-            }
-            Err(_) => {
-                connection.shutdown().await;
-                return ProbeReport::Failed {
-                    reason: "listing tools exceeded the startup timeout".into(),
-                };
-            }
-        };
-        connection.shutdown().await;
-        // The same refusal a Turn's mount applies: an illegal or overlong
-        // name would make the probe report a server the engine will not
-        // mount.
-        if let Some(bad) = tools.iter().find(|tool| !tool_name_is_legal(&tool.name)) {
-            return ProbeReport::Failed {
-                reason: format!(
-                    "lists an illegal tool name {:?}; the server is refused at connect",
-                    bad.name
-                ),
-            };
-        }
-        ProbeReport::Ok {
-            tool_count: tools.len(),
-            tool_names: tools
-                .into_iter()
-                .map(|tool| tool.name.to_string())
-                .collect(),
+        match probe_connected(connection, startup).await {
+            Ok(tool_names) => ProbeReport::Ok {
+                tool_count: tool_names.len(),
+                tool_names,
+            },
+            Err(error) => ProbeReport::Failed {
+                reason: error.to_string(),
+            },
         }
     }
 
@@ -236,6 +220,37 @@ impl McpPool {
     pub(crate) fn definitions(&self) -> BTreeMap<String, McpServer> {
         self.state().servers.get().clone()
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ProbeFailure {
+    #[error("listing tools exceeded the startup timeout")]
+    Timeout,
+    #[error("{0}")]
+    Service(String),
+    #[error("lists an illegal tool name {0:?}; the server is refused at connect")]
+    InvalidName(String),
+}
+
+async fn probe_connected(
+    connection: LiveServer,
+    timeout: Duration,
+) -> Result<Vec<String>, ProbeFailure> {
+    let result = tokio::time::timeout(timeout, connection.list_tools()).await;
+    connection.shutdown().await;
+    result
+        .map_err(|_| ProbeFailure::Timeout)?
+        .map_err(ProbeFailure::Service)?
+        .into_iter()
+        .map(|tool| {
+            let name = tool.name.into_owned();
+            if tool_name_is_legal(&name) {
+                Ok(name)
+            } else {
+                Err(ProbeFailure::InvalidName(name))
+            }
+        })
+        .collect()
 }
 
 /// Connect one server and list its tools. The caller caches the successful
@@ -476,18 +491,33 @@ pub(crate) async fn connect(server: &McpServer) -> Result<LiveServer, String> {
                     .map_err(|_| format!("bearer token environment variable {var:?} is not set"))?;
                 config.auth_header = Some(token);
             }
-            let transport =
-                StreamableHttpClientTransport::with_client(reqwest_mcp::Client::new(), config);
-            let service = tokio::time::timeout(timeout, ().serve(transport))
+            connect_http(reqwest_mcp::Client::new(), config, timeout, tool_timeout)
                 .await
-                .map_err(|_| format!("{url:?} did not initialize within its startup timeout"))?
-                .map_err(|error| format!("could not initialize {url:?}: {error}"))?;
-            Ok(LiveServer {
-                service,
-                tool_timeout,
-            })
+                .map_err(|error| match error {
+                    ProbeFailure::Timeout => {
+                        format!("{url:?} did not initialize within its startup timeout")
+                    }
+                    other => format!("could not initialize {url:?}: {other}"),
+                })
         }
     }
+}
+
+async fn connect_http(
+    client: impl StreamableHttpClient,
+    config: StreamableHttpClientTransportConfig,
+    startup: Duration,
+    tool_timeout: Duration,
+) -> Result<LiveServer, ProbeFailure> {
+    let transport = StreamableHttpClientTransport::with_client(client, config);
+    let service = tokio::time::timeout(startup, ().serve(transport))
+        .await
+        .map_err(|_| ProbeFailure::Timeout)?
+        .map_err(|error| ProbeFailure::Service(error.to_string()))?;
+    Ok(LiveServer {
+        service,
+        tool_timeout,
+    })
 }
 
 /// Resource ceilings (ADR-mcp-servers-join-as-engine-clients-behind-the-gate): what an MCP server may push into the

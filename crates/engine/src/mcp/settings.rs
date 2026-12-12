@@ -153,10 +153,16 @@ impl McpPool {
         Ok(())
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "connection preflight follows in task 03")
-    )]
+    pub(super) fn probe_installation(
+        &self,
+        id: &str,
+        expected: Uuid,
+    ) -> Result<presets::Installation, PresetError> {
+        let mut state = self.state();
+        state.check_install(id, Some(expected))?;
+        state.presets.installation(id, expected)
+    }
+
     pub(super) fn check_install(
         &self,
         id: &str,
@@ -165,19 +171,23 @@ impl McpPool {
         self.state().check_install(id, expected)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "connection verification follows in task 03")
-    )]
     pub(super) fn install_preset(
         &self,
         id: &str,
         expected: Option<Uuid>,
         candidate: Candidate,
+        tool_count: usize,
     ) -> Result<Uuid, PresetError> {
         let mut state = self.state();
         state.check_install(id, expected)?;
+        if holt_rpc::request_cancelled() {
+            return Err(PresetError::Cancelled);
+        }
+        if tool_count == 0 {
+            return Err(PresetError::NoTools);
+        }
         let identity = state.presets.install(id, expected, candidate)?;
+        state.tool_counts.insert(identity, tool_count);
         if let Some(old) = expected {
             state.tool_counts.remove(&old);
         }
@@ -185,10 +195,6 @@ impl McpPool {
         Ok(identity)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "preset probes follow in task 03")
-    )]
     pub(super) fn record_tool_count(
         &self,
         id: &str,
@@ -233,7 +239,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            pool.install_preset(id, None, direct()),
+            pool.install_preset(id, None, direct(), 1),
             Err(PresetError::NameConflict)
         );
         assert_eq!(pool.check_install(id, None), Err(PresetError::NameConflict));
@@ -243,13 +249,13 @@ mod tests {
             Err(PresetError::ManualConfigInvalid)
         );
         assert_eq!(
-            pool.install_preset(id, None, direct()),
+            pool.install_preset(id, None, direct(), 1),
             Err(PresetError::ManualConfigInvalid)
         );
         assert!(pool.definitions().contains_key(id));
         assert!(!dir.path().join("mcp-presets.json").exists());
         fs::remove_file(manual).unwrap();
-        let first = pool.install_preset(id, None, direct()).unwrap();
+        let first = pool.install_preset(id, None, direct(), 1).unwrap();
         assert_eq!(
             pool.check_install(id, None),
             Err(PresetError::StaleInstallation)
@@ -264,12 +270,12 @@ mod tests {
         };
         assert_eq!(count(&pool), Some(3));
         assert_eq!(count(&McpPool::load(dir.path()).unwrap()), None);
-        let second = pool.install_preset(id, Some(first), direct()).unwrap();
+        let second = pool.install_preset(id, Some(first), direct(), 2).unwrap();
         assert_eq!(
             pool.record_tool_count(id, first, 9),
             Err(PresetError::StaleInstallation)
         );
-        assert_eq!(count(&pool), None);
+        assert_eq!(count(&pool), Some(2));
         pool.remove_preset(id, second).unwrap();
         assert_eq!(
             pool.record_tool_count(id, second, 2),
@@ -288,7 +294,7 @@ mod tests {
         std::thread::scope(|scope| {
             let install = scope.spawn(|| {
                 barrier.wait();
-                pool.install_preset(id, None, direct())
+                pool.install_preset(id, None, direct(), 1)
             });
             barrier.wait();
             let save = pool.edit_manual(id, Some(manual));

@@ -51,6 +51,78 @@ async fn change(client: &RpcClient, method: &str, params: Value) -> Value {
 }
 
 #[tokio::test]
+async fn connect_distinguishes_bad_frames_from_finite_business_failures() {
+    let fixture = common::Fixture::new();
+    let client = client(&fixture);
+    for request in [
+        json!({"presetId":"github","method":"token","secret":"PRIVATE_MARKER"}),
+        json!({"presetId":"deepwiki","method":"direct","expectedInstallationId":null,"url":"PRIVATE_MARKER"}),
+        json!({"presetId":"github","method":"token","expectedInstallationId":"PRIVATE_MARKER"}),
+        json!(["github", "token", null, "PRIVATE_MARKER"]),
+    ] {
+        let mut stream = client
+            .subscribe(methods::CONNECT_MCP_PRESET, request)
+            .await
+            .unwrap();
+        let error = stream.recv_result().await.unwrap_err();
+        assert!(!error.to_string().contains("PRIVATE_MARKER"));
+    }
+    change(
+        &client,
+        methods::SAVE_MCP_SERVER,
+        json!({"name":"deepwiki","server":{"command":"unused"}}),
+    )
+    .await;
+    for (request, code) in [
+        (
+            json!({"presetId":"deepwiki","method":"direct","expectedInstallationId":null}),
+            "nameConflict",
+        ),
+        (
+            json!({"presetId":"github","method":"token","expectedInstallationId":null}),
+            "invalidParams",
+        ),
+        (
+            json!({"presetId":"github","method":"apiKey","expectedInstallationId":null,"secret":"PRIVATE_MARKER"}),
+            "invalidParams",
+        ),
+        (
+            json!({"presetId":"figma","method":"desktop","expectedInstallationId":null,"secret":"PRIVATE_MARKER"}),
+            "invalidParams",
+        ),
+        (
+            json!({"presetId":"figma","method":"desktop","expectedInstallationId":Uuid::new_v4()}),
+            "staleInstallation",
+        ),
+    ] {
+        let mut stream = client
+            .subscribe(methods::CONNECT_MCP_PRESET, request)
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.recv_result().await.unwrap(),
+            Some(json!({"stage":"checking"}))
+        );
+        assert_eq!(
+            stream.recv_result().await.unwrap(),
+            Some(json!({"stage":"failed","code":code}))
+        );
+        assert_eq!(stream.recv_result().await.unwrap(), None);
+    }
+    for invalid in [
+        json!({"name":"deepwiki","presetId":"github","expectedInstallationId":Uuid::new_v4()}),
+        json!({"presetId":"deepwiki","expectedInstallationId":null}),
+        json!({"name":"deepwiki","url":"PRIVATE_MARKER"}),
+    ] {
+        client
+            .call(methods::TEST_MCP_SERVER, invalid)
+            .await
+            .unwrap_err();
+    }
+    assert!(!fixture.data_dir.path().join("mcp-presets.json").exists());
+}
+
+#[tokio::test]
 async fn settings_read_is_offline_and_reports_both_sources_without_credentials() {
     let fixture = common::Fixture::new();
     let dir = fixture.data_dir.path();

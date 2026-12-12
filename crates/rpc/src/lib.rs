@@ -29,7 +29,7 @@ pub mod terminals;
 pub mod turns;
 
 pub use client::{RpcClient, RpcSubscription};
-pub use server::serve_connection;
+pub use server::{request_cancelled, serve_connection};
 
 /// RPC method names — single source of truth for both ends.
 /// Each method's behavior is described in its owning subsystem page
@@ -188,6 +188,7 @@ pub mod methods {
     pub const REVEAL_WEB_SEARCH_KEY: &str = "RevealWebSearchKey";
     pub const REMOVE_WEB_SEARCH_BACKEND: &str = "RemoveWebSearchBackend";
     pub const GET_MCP_SETTINGS: &str = "GetMcpSettings";
+    pub const CONNECT_MCP_PRESET: &str = "ConnectMcpPreset";
     pub const SAVE_MCP_SERVER: &str = "SaveMcpServer";
     pub const UPDATE_MCP_PRESET: &str = "UpdateMcpPreset";
     pub const REMOVE_MCP_SERVER: &str = "RemoveMcpServer";
@@ -887,6 +888,32 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, RpcError::Failed(m) if m == "boom"));
+    }
+
+    #[tokio::test]
+    async fn ordinary_streams_distinguish_error_empty_and_disconnect() {
+        let client = memory_client(Arc::new(TestService));
+        let mut failed = client
+            .subscribe("Boom", serde_json::Value::Null)
+            .await
+            .unwrap();
+        assert!(
+            matches!(failed.recv_result().await, Err(RpcError::Failed(message)) if message == "boom")
+        );
+        let mut empty = client
+            .subscribe("Count", serde_json::json!({"n":0}))
+            .await
+            .unwrap();
+        assert_eq!(empty.recv_result().await.unwrap(), None);
+        let mut disconnected = client
+            .subscribe("Never", serde_json::Value::Null)
+            .await
+            .unwrap();
+        drop(client);
+        assert!(matches!(
+            disconnected.recv_result().await,
+            Err(RpcError::Closed)
+        ));
     }
 
     #[tokio::test]

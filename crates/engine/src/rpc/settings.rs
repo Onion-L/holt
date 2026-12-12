@@ -18,6 +18,19 @@ use crate::EngineService;
 use crate::agent::ChatRuntime;
 use crate::title_settings::MAX_TITLE_INSTRUCTION_CHARS;
 
+fn mcp_target(params: serde_json::Value) -> Result<McpServerTarget, RpcError> {
+    let invalid =
+        || RpcError::BadParams("expected a manual name or a preset and installation ID".into());
+    if !params.is_object() {
+        return Err(invalid());
+    }
+    let target = serde_json::from_value(params).map_err(|_| invalid())?;
+    if matches!(&target, McpServerTarget::Manual { name } if name.trim().is_empty()) {
+        return Err(invalid());
+    }
+    Ok(target)
+}
+
 fn preset_error(error: PresetError) -> RpcError {
     match error {
         PresetError::StaleInstallation => RpcError::Coded {
@@ -171,6 +184,18 @@ impl EngineService {
         RpcReply::value(&self.mcp_settings_state())
     }
 
+    pub(super) fn connect_mcp_preset(
+        &self,
+        params: serde_json::Value,
+    ) -> Result<RpcReply, RpcError> {
+        let invalid = || RpcError::BadParams("invalid MCP preset connection request".into());
+        if !params.is_object() {
+            return Err(invalid());
+        }
+        let request = serde_json::from_value(params).map_err(|_| invalid())?;
+        Ok(self.runtime.mcp.clone().connect_preset(request))
+    }
+
     pub(super) fn update_mcp_preset(
         &self,
         params: serde_json::Value,
@@ -193,10 +218,7 @@ impl EngineService {
         &self,
         params: serde_json::Value,
     ) -> Result<RpcReply, RpcError> {
-        let target = serde_json::from_value(params).map_err(|_| {
-            RpcError::BadParams("expected a manual name or a preset and installation ID".into())
-        })?;
-        match target {
+        match mcp_target(params)? {
             McpServerTarget::Manual { name } => self.runtime.mcp.edit_manual(&name, None)?,
             McpServerTarget::Preset {
                 preset_id,
@@ -214,7 +236,35 @@ impl EngineService {
     /// `TestMcpServer` — the probe reply: status, tool count and names,
     /// or the failure reason. Reads the current definitions without
     /// disturbing the pool's live connections.
-    pub(super) async fn mcp_probe_reply(&self, name: &str) -> serde_json::Value {
+    pub(super) async fn test_mcp_server(
+        &self,
+        params: serde_json::Value,
+    ) -> Result<RpcReply, RpcError> {
+        let reply = match mcp_target(params)? {
+            McpServerTarget::Manual { name } => self.mcp_probe_reply(&name).await,
+            McpServerTarget::Preset {
+                preset_id,
+                expected_installation_id,
+            } => {
+                match self
+                    .runtime
+                    .mcp
+                    .probe_preset(&preset_id, expected_installation_id)
+                    .await
+                {
+                    Ok(names) => {
+                        serde_json::json!({"status":"ok", "toolCount":names.len(), "toolNames":names})
+                    }
+                    Err(code) => {
+                        serde_json::json!({"status":"failed","reason":code,"errorCode":code})
+                    }
+                }
+            }
+        };
+        Ok(RpcReply::Value(reply))
+    }
+
+    async fn mcp_probe_reply(&self, name: &str) -> serde_json::Value {
         match self.runtime.mcp.probe(name).await {
             crate::mcp::ProbeReport::Ok {
                 tool_count,

@@ -1066,7 +1066,7 @@ pub(crate) struct AgentRuntime {
     /// definitions plus the live connections Turns snapshot tools from.
     /// Connections start lazily — nothing spawns until a Turn or an explicit
     /// Context preview needs tools.
-    pub(crate) mcp: crate::mcp::McpPool,
+    pub(crate) mcp: Arc<crate::mcp::McpPool>,
     /// Live provider-retry notices: the run path's `on_retry` callback fans
     /// out here; `WatchTurnRetry` subscribes.
     pub(crate) retry_events: crate::retry_events::RetryEvents,
@@ -1162,7 +1162,7 @@ impl AgentRuntime {
             // `default_stream_fn`, so the two guards cover them all exactly
             // once.
             stream_fn: stream_fn.map(|raw| guard_stream_fn(raw, STREAM_IDLE_TIMEOUT)),
-            mcp,
+            mcp: Arc::new(mcp),
             retry_events: crate::retry_events::RetryEvents::new(),
             routines: std::sync::OnceLock::new(),
             background: std::sync::OnceLock::new(),

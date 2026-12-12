@@ -174,6 +174,20 @@ impl PresetStore {
         Ok(current.get(id).map(|record| record.installation_id))
     }
 
+    pub(super) fn installation(
+        &self,
+        id: &str,
+        expected: Uuid,
+    ) -> Result<Installation, PresetError> {
+        let guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let current = guard.as_ref().map_err(|error| *error)?;
+        current
+            .get(id)
+            .filter(|record| record.installation_id == expected)
+            .cloned()
+            .ok_or(PresetError::StaleInstallation)
+    }
+
     pub(super) fn install(
         &self,
         id: &str,
@@ -308,6 +322,9 @@ impl PresetStore {
         } else {
             destination
         };
+        if holt_rpc::request_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         temp.persist(destination)?;
         Ok(())
     }

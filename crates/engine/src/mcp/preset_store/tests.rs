@@ -67,7 +67,7 @@ fn missing_store_stays_absent_and_manual_config_is_independent() {
         }
     }
     let pool = McpPool::load(dir.path()).unwrap();
-    pool.install_preset("github", None, token("TOKEN_MARKER"))
+    pool.install_preset("github", None, token("TOKEN_MARKER"), 1)
         .unwrap();
     let pool = McpPool::load(dir.path()).unwrap();
     assert_eq!(pool.definitions().len(), 1);
@@ -155,7 +155,7 @@ fn damaged_future_or_unreadable_store_blocks_writes_without_leaking_or_touching_
             );
             assert!(!serde_json::to_string(&settings).unwrap().contains("MARKER"));
             assert_eq!(
-                pool.install_preset("github", None, token("NEW_MARKER")),
+                pool.install_preset("github", None, token("NEW_MARKER"), 1),
                 Err(error)
             );
             assert!(pool.definitions().contains_key("mine"));

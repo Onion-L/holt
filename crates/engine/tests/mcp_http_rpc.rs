@@ -250,6 +250,69 @@ async fn serve_connection(
 }
 
 #[tokio::test]
+async fn conflicting_preset_never_authenticates_the_manual_probe_or_turn() {
+    use holt_rpc::{memory_client, methods};
+    use serde_json::json;
+
+    let fixture = common::Fixture::new();
+    let server = serve_loopback_mcp().await;
+    let dir = fixture.data_dir.path();
+    let identity = uuid::Uuid::new_v4();
+    std::fs::write(
+        dir.join("mcp-presets.json"),
+        json!({
+            "schemaVersion":1,"installations":{"github":{
+                "installationId":identity,"method":"token","enabled":false,
+                "credential":{"type":"token","token":"PRIVATE_MARKER"},"disabledTools":[]
+            }}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("mcp.json"),
+        json!({
+            "mcpServers":{"github":{"url":server.base}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let provider = ScriptedProvider::new(vec![ScriptedReply::text("done")]);
+    let engine = Arc::new(fixture.engine(&provider));
+    let client = memory_client(engine.clone());
+    let reply = client
+        .call(
+            methods::TEST_MCP_SERVER,
+            json!({
+                "presetId":"github","expectedInstallationId":identity
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["errorCode"], "nameConflict");
+    assert!(server.heads.lock().unwrap().is_empty());
+    let probe = client
+        .call(methods::TEST_MCP_SERVER, json!({"name":"github"}))
+        .await
+        .unwrap();
+    assert_eq!(probe["status"], "ok");
+    common::setup_ungated_chat(&engine, "chat-1").await;
+    let (mut transcript, mut sessions) = common::subscribe(&engine, "chat-1").await;
+    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "hello").await;
+    common::wait_for_transcript_text(&mut transcript, "done").await;
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+    assert!(
+        provider.requests()[0]
+            .tool_names
+            .iter()
+            .any(|name| name == "mcp__github__http_echo")
+    );
+    let heads = server.heads.lock().unwrap();
+    assert!(heads.len() >= 6);
+    assert!(heads.iter().all(|head| head.contains("authorization: - |")));
+}
+
+#[tokio::test]
 async fn an_http_server_mounts_and_runs_over_streamable_http() {
     let fixture = common::Fixture::new();
     let server = serve_loopback_mcp().await;
