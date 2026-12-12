@@ -311,6 +311,12 @@ pub mod methods {
     /// snapshot. Remaining items keep their order; a started item fails
     /// instead of touching the active Turn.
     pub const DELETE_QUEUED_MESSAGE: &str = "DeleteQueuedMessage";
+    /// Move a pending message within the queue: params `{chatId,
+    /// messageId, beforeId?}` — the moved item is placed immediately before
+    /// `beforeId`, or appended when it is absent. Replies with the accepted
+    /// `MessageQueue` snapshot. Run-now promotions are folded into the new
+    /// row order; a started item fails instead of touching the active Turn.
+    pub const REORDER_QUEUED_MESSAGE: &str = "ReorderQueuedMessage";
     /// Resolve a pending confirm-changes Approval (ADR-permission-modes-gate-mutations-no-os-sandbox): params
     /// `{approvalId, verdict}` where verdict is
     /// `holt_proto::ApprovalVerdict` (`{"kind":"allow"}`,

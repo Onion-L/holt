@@ -106,12 +106,16 @@ composer_input:
       zh-CN: 保存编辑
     cancel_aria:
       zh-CN: 取消编辑
+    drag_aria:
+      zh-CN: 拖动调整队列顺序
     run_failed:
       zh-CN: "无法运行排队中的消息：%{error}"
     save_failed:
       zh-CN: "无法保存编辑：%{error}"
     delete_failed:
       zh-CN: "无法删除消息：%{error}"
+    reorder_failed:
+      zh-CN: "无法调整队列顺序：%{error}"
     resume_failed:
       zh-CN: "无法恢复队列：%{error}"
   mention_popup:

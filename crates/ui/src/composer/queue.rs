@@ -3,7 +3,10 @@
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Entity, Focusable, KeyDownEvent, Subscription, Window, div, prelude::*, px};
+use gpui::{
+    Context, Entity, Focusable, KeyDownEvent, SharedString, Subscription, Window, div, prelude::*,
+    px,
+};
 use holt_rpc::methods;
 
 use super::layout::INPUT_LINE_HEIGHT;
@@ -28,6 +31,32 @@ pub(super) fn queue_resume_visible(queue: &holt_proto::MessageQueue) -> bool {
 /// Keep long queues from taking over the composer; `uniform_list` scrolls the
 /// rows that do not fit in this viewport.
 const QUEUE_LIST_MAX_HEIGHT: f32 = 240.0;
+
+/// The fixed height of one pending row. The drag's pointer-to-slot math and
+/// the list's content height share it.
+const QUEUE_ROW_HEIGHT: f32 = 30.0;
+
+/// Insertion slot (`0..=count`) for a pointer `y` px into the rows' content:
+/// the first row whose midpoint sits below the pointer.
+fn queue_drop_slot(y: f32, count: usize) -> usize {
+    ((y / QUEUE_ROW_HEIGHT) + 0.5)
+        .floor()
+        .clamp(0.0, count as f32) as usize
+}
+
+/// The neighbour a dropped row should precede (`None` = append), from the
+/// displayed order and the slot under the pointer. `None` means no move
+/// happens: the row is gone, or it was dropped on its own place.
+fn queue_drop_before(pending: &[String], message_id: &str, slot: usize) -> Option<Option<String>> {
+    let from = pending.iter().position(|id| id == message_id)?;
+    if slot == from || slot == from + 1 {
+        return None;
+    }
+    let mut ids = pending.to_vec();
+    ids.remove(from);
+    let insert = if slot > from { slot - 1 } else { slot };
+    Some(ids.get(insert).cloned())
+}
 
 /// How long a pending-only queue stays invisible on an otherwise healthy,
 /// unpaused, idle queue. A just-sent message parks in `pending` for one
@@ -62,6 +91,44 @@ pub(super) struct QueueEdit {
     pub(super) input: Entity<ComposerInput>,
     pub(super) focus_pending: bool,
     _events: Subscription,
+}
+
+/// A live pending-row drag: the row's identity and the insertion slot under
+/// the pointer (`0..=pending.len()`). `slot` stays `None` until the first
+/// move lands inside the list.
+pub(super) struct QueueDragState {
+    pub(super) message_id: String,
+    pub(super) slot: Option<usize>,
+}
+
+/// The payload gpui carries while a pending row is dragged. The title feeds
+/// the ghost; the id names the row on drop.
+struct QueueRowDrag {
+    message_id: String,
+    title: SharedString,
+}
+
+/// The small row that follows the pointer during a queue drag.
+struct QueueDragGhost {
+    title: SharedString,
+}
+
+impl Render for QueueDragGhost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx);
+        div()
+            .max_w(px(320.0))
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(8.0))
+            .bg(theme.surface_raised)
+            .border_1()
+            .border_color(theme.border_strong)
+            .text_size(crate::typography::ui_rems(12.5))
+            .text_color(theme.text)
+            .opacity(0.9)
+            .child(div().truncate().child(self.title.clone()))
+    }
 }
 
 impl Composer {
@@ -326,6 +393,109 @@ impl Composer {
         }));
     }
 
+    /// Record where a dragged row would land (`None` while the pointer is
+    /// outside the list). Rows only re-render when the slot actually changes.
+    pub(super) fn set_queue_drag_slot(
+        &mut self,
+        message_id: &str,
+        slot: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        match &mut self.queue_drag {
+            Some(drag) if drag.message_id == message_id => {
+                if drag.slot != slot {
+                    drag.slot = slot;
+                    cx.notify();
+                }
+            }
+            _ => {
+                self.queue_drag = Some(QueueDragState {
+                    message_id: message_id.to_string(),
+                    slot,
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    /// Commit a dropped row. `slot` is an insertion point in the displayed
+    /// list (`0..=len`); convert it to the item the moved row should precede
+    /// — after removing the row itself. Dropping a row on either side of its
+    /// own place is a no-op.
+    pub(super) fn drop_queue_row(&mut self, message_id: &str, cx: &mut Context<Self>) {
+        let Some(drag) = self.queue_drag.take() else {
+            return;
+        };
+        let Some(slot) = drag.slot else {
+            cx.notify();
+            return;
+        };
+        let pending: Vec<String> = self
+            .state
+            .read(cx)
+            .message_queue
+            .as_ref()
+            .map(|queue| {
+                queue
+                    .pending
+                    .iter()
+                    .map(|item| item.message_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(before) = queue_drop_before(&pending, message_id, slot) else {
+            cx.notify();
+            return;
+        };
+        self.reorder_queued_message(message_id.to_string(), before, cx);
+    }
+
+    /// Send the drop through the engine; a stale row (already started) or an
+    /// unknown neighbour surfaces the engine's refusal like delete does.
+    pub(super) fn reorder_queued_message(
+        &mut self,
+        message_id: String,
+        before_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.queue_busy {
+            return;
+        }
+        let chat_id = self.current_key.clone();
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        self.queue_busy = true;
+        cx.notify();
+        self.queue_task = Some(cx.spawn(async move |this, cx| {
+            let mut params = serde_json::json!({
+                "chatId": chat_id,
+                "messageId": message_id,
+            });
+            if let Some(before_id) = before_id {
+                params["beforeId"] = serde_json::Value::String(before_id);
+            }
+            let result = crate::attachments::call_with_timeout(
+                &engine,
+                cx.background_executor(),
+                methods::REORDER_QUEUED_MESSAGE,
+                params,
+                std::time::Duration::from_secs(30),
+            )
+            .await;
+            this.update(cx, |this, cx| {
+                this.queue_busy = false;
+                if let Err(error) = result {
+                    this.failure =
+                        Some(t!("composer_input.queue.reorder_failed", error = error).into());
+                    this.failure_key = Some(chat_id);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
     /// Resume the queue's automatic execution (ADR-attended-sends-run-through-a-paused-queue): lifts the pause
     /// and the single-run scope of an attended send, so parked work drains.
     pub(super) fn resume_queue(&mut self, cx: &mut Context<Self>) {
@@ -365,9 +535,14 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        // A drag released off the list never reaches `on_drop`.
+        if self.queue_drag.is_some() && !cx.has_active_drag() {
+            self.queue_drag = None;
+        }
         let Some(queue) = self.state.read(cx).message_queue.clone() else {
             self.queue_pending_since = None;
             self.queue_pending_grace_task = None;
+            self.queue_drag = None;
             return div().into_any_element();
         };
         // A stale editor (its message started or was removed elsewhere) is
@@ -429,6 +604,7 @@ impl Composer {
         let pending = queue.pending.clone();
         let count = pending.len();
         let editing_id = self.queue_edit.as_ref().map(|edit| edit.message_id.clone());
+        let dragging_id = self.queue_drag.as_ref().map(|drag| drag.message_id.clone());
         // uniform_list's item closure sees only `&mut App`, so row handlers
         // dispatch through the composer's weak handle instead of a listener.
         let composer = cx.weak_entity();
@@ -458,11 +634,12 @@ impl Composer {
         let body_present = list_visible || error_visible || chips_visible;
         // The list viewport; rows beyond the cap scroll inside `uniform_list`.
         let list_content_height = if list_visible {
-            30.0 * count as f32 + 8.0
+            QUEUE_ROW_HEIGHT * count as f32 + 8.0
         } else {
             0.0
         };
         let list_height = list_content_height.min(QUEUE_LIST_MAX_HEIGHT);
+        let drop_slot = self.queue_drag.as_ref().and_then(|drag| drag.slot);
         let body = if body_present {
             let mut content = div().w_full().min_w_0().flex().flex_col().gap_2();
             if let Some(refs) = edit_refs.as_ref() {
@@ -529,9 +706,14 @@ impl Composer {
                                 let goal_reason = item.goal_reason.clone();
                                 let editing =
                                     editing_id.as_deref() == Some(item.message_id.as_str());
+                                let dragging =
+                                    dragging_id.as_deref() == Some(item.message_id.as_str());
+                                let drop_before = drop_slot == Some(ix);
+                                let drop_after_last = drop_slot == Some(count) && ix + 1 == count;
                                 let row = div()
                                     .id(gpui::SharedString::from(item.message_id.clone()))
-                                    .h(px(30.0))
+                                    .relative()
+                                    .h(px(QUEUE_ROW_HEIGHT))
                                     .w_full()
                                     .min_w_0()
                                     .flex()
@@ -541,6 +723,7 @@ impl Composer {
                                     .pr(px(6.0))
                                     .text_size(crate::typography::ui_rems(12.5))
                                     .when(!editing, |el| el.hover(|el| el.bg(theme.glass_hover())))
+                                    .when(dragging, |el| el.opacity(0.4))
                                     .when(editing, |el| {
                                         el.bg(theme.glass_hover()).on_key_down({
                                             let composer = composer.clone();
@@ -559,6 +742,52 @@ impl Composer {
                                             }
                                         })
                                     })
+                                    .when(drop_before, |el| el.child(queue_drop_line(theme, 0.0)))
+                                    .when(drop_after_last, |el| {
+                                        el.child(queue_drop_line(theme, QUEUE_ROW_HEIGHT - 2.0))
+                                    })
+                                    .when(!editing, |el| {
+                                        // The grip is the drag affordance; the
+                                        // row itself stays a hover surface.
+                                        el.child(
+                                            div()
+                                                .id(gpui::SharedString::from(format!(
+                                                    "queue-drag-{}",
+                                                    item.message_id
+                                                )))
+                                                .debug_selector({
+                                                    let id = item.message_id.clone();
+                                                    move || format!("queue-drag-{id}")
+                                                })
+                                                .aria_label(t!("composer_input.queue.drag_aria"))
+                                                .flex_none()
+                                                .size(px(20.0))
+                                                .ml(px(2.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(Theme::CONTROL_RADIUS))
+                                                .cursor_move()
+                                                .hover(|el| el.bg(theme.glass_hover()))
+                                                .on_drag(
+                                                    QueueRowDrag {
+                                                        message_id: item.message_id.clone(),
+                                                        title: SharedString::from(title.clone()),
+                                                    },
+                                                    |payload, _point, _, cx| {
+                                                        cx.stop_propagation();
+                                                        cx.new(|_| QueueDragGhost {
+                                                            title: payload.title.clone(),
+                                                        })
+                                                    },
+                                                )
+                                                .child(
+                                                    crate::icons::icon(crate::icons::DRAG_HANDLE)
+                                                        .size(px(14.0))
+                                                        .text_color(theme.text_faint),
+                                                ),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .flex_1()
@@ -566,7 +795,7 @@ impl Composer {
                                             .flex()
                                             .items_center()
                                             .gap(px(8.0))
-                                            .pl(px(12.0))
+                                            .pl(px(if editing { 12.0 } else { 2.0 }))
                                             // Editing swaps the row's title
                                             // for a borderless inline input;
                                             // the attachments sit in the chip
@@ -806,6 +1035,26 @@ impl Composer {
                     .max_h(px(QUEUE_LIST_MAX_HEIGHT))
                     .w_full()
                     .min_w_0()
+                    .track_scroll(&self.queue_scroll)
+                    .on_drag_move::<QueueRowDrag>(cx.listener(
+                        move |this, event: &gpui::DragMoveEvent<QueueRowDrag>, _, cx| {
+                            let message_id = event.drag(cx).message_id.clone();
+                            if !event.bounds.contains(&event.event.position) {
+                                this.set_queue_drag_slot(&message_id, None, cx);
+                                return;
+                            }
+                            let scroll_y =
+                                f32::from(this.queue_scroll.0.borrow().base_handle.offset().y);
+                            let y = f32::from(event.event.position.y)
+                                - f32::from(event.bounds.top())
+                                + scroll_y;
+                            let slot = queue_drop_slot(y, count);
+                            this.set_queue_drag_slot(&message_id, Some(slot), cx);
+                        },
+                    ))
+                    .on_drop::<QueueRowDrag>(cx.listener(|this, payload: &QueueRowDrag, _, cx| {
+                        this.drop_queue_row(&payload.message_id, cx);
+                    }))
                     .occlude(),
                 );
             }
@@ -886,6 +1135,19 @@ impl Composer {
             .child(body)
             .into_any_element()
     }
+}
+
+/// The 2px accent insertion line a pending row draws while a queue drag's
+/// slot sits at one of its edges.
+fn queue_drop_line(theme: &Theme, top: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .left(px(12.0))
+        .right(px(6.0))
+        .top(px(top))
+        .h(px(2.0))
+        .rounded(px(1.0))
+        .bg(theme.accent)
 }
 
 /// One 26px icon button in a pending row (edit / delete). `on_click` runs
@@ -1090,6 +1352,10 @@ mod tests {
         // The panel is on screen for its rows alone.
         assert!(height.get() > px(0.0), "the pending row keeps the panel up");
         assert!(
+            visual.debug_bounds("queue-drag-m-1").is_some(),
+            "a pending row carries its drag grip"
+        );
+        assert!(
             visual.debug_bounds("message-queue-header").is_none(),
             "an unpaused queue renders no header"
         );
@@ -1165,6 +1431,37 @@ mod tests {
             // path keeps the editor open.
             assert_ne!(edit.references, edit.original_references);
         });
+    }
+
+    #[test]
+    fn the_drop_slot_flips_at_each_row_midpoint_and_clamps() {
+        assert_eq!(queue_drop_slot(-10.0, 3), 0);
+        assert_eq!(queue_drop_slot(0.0, 3), 0);
+        assert_eq!(queue_drop_slot(14.0, 3), 0);
+        assert_eq!(queue_drop_slot(15.0, 3), 1, "the first row's midpoint");
+        assert_eq!(queue_drop_slot(29.0, 3), 1);
+        assert_eq!(queue_drop_slot(30.0, 3), 1);
+        assert_eq!(queue_drop_slot(45.0, 3), 2);
+        assert_eq!(queue_drop_slot(90.0, 3), 3, "past the tail appends");
+        assert_eq!(queue_drop_slot(500.0, 3), 3);
+    }
+
+    #[test]
+    fn the_drop_before_target_skips_the_rows_own_edges_and_appends_past_the_tail() {
+        let ids = ["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(
+            queue_drop_before(&ids, "b", 0),
+            Some(Some("a".to_string())),
+            "dropping above the first row"
+        );
+        assert_eq!(
+            queue_drop_before(&ids, "b", 3),
+            Some(None),
+            "dropping past the tail appends"
+        );
+        assert_eq!(queue_drop_before(&ids, "b", 1), None);
+        assert_eq!(queue_drop_before(&ids, "b", 2), None);
+        assert_eq!(queue_drop_before(&ids, "missing", 0), None);
     }
 
     #[test]

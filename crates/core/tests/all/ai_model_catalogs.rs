@@ -887,6 +887,50 @@ fn embedded_catalog_excludes_realtime_models() {
 }
 
 #[test]
+fn openrouter_catalog_drops_only_the_retired_openai_batch_routes() {
+    let models = get_models("openrouter");
+    for id in [
+        "openai/gpt-5:batch",
+        "openai/gpt-5-pro:batch",
+        "openai/gpt-5-mini:batch",
+        "openai/gpt-5-nano:batch",
+        "openai/o3:batch",
+    ] {
+        assert!(
+            models.iter().all(|model| model.id != id),
+            "retired batch route {id} must have left the catalog"
+        );
+    }
+    // Another vendor's batch route and OpenAI's direct chat route are unaffected.
+    get_model("openrouter", "google/gemini-2.5-flash-lite:batch");
+    get_model("openai", "gpt-6.2-astra");
+}
+
+#[test]
+fn gpt_6_3_astra_catalog_uses_provider_specific_routes_and_reference_rates() {
+    for (provider, prefix, threshold) in [
+        ("openai", "", 272_000),
+        ("opencode", "", 272_000),
+        ("openrouter", "openai/", 272_000),
+        ("vercel-ai-gateway", "openai/", 272_001),
+    ] {
+        let model = get_model(provider, &format!("{prefix}gpt-6.3-astra"));
+        let sibling = get_model(provider, &format!("{prefix}gpt-6.2-astra"));
+        assert_eq!(model.api, sibling.api);
+        assert_eq!(model.base_url, sibling.base_url);
+        assert_eq!(model.context_window, 1_050_000);
+        assert_eq!(model.max_tokens, 128_000);
+        assert_eq!(model.cost.rates, cost(8.0, 40.0, 0.4, 10.0).rates);
+        let tiers = model.cost.tiers.as_deref().unwrap();
+        assert_eq!(tiers.len(), 1);
+        assert_eq!(tiers[0].input_tokens_above, threshold);
+        assert_eq!(tiers[0].rates, cost(16.0, 60.0, 0.8, 20.0).rates);
+    }
+    let fast = get_model("vercel-ai-gateway", "openai/gpt-6.3-astra-fast");
+    assert_eq!(fast.cost.rates, cost(16.0, 80.0, 0.8, 20.0).rates);
+}
+
+#[test]
 fn embedded_catalog_drops_retired_models() {
     // Deprecated on the source's row, or unlisted where the source's listing
     // is the provider's own catalog.
