@@ -30,6 +30,7 @@ pub enum PresetError {
     StoreUnreadable,
     StoreInvalid,
     StoreTooNew,
+    ManualConfigInvalid,
     SaveFailed,
     InvalidParams,
     StaleInstallation,
@@ -87,13 +88,34 @@ pub struct ConnectMcpPreset {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "secret"
+        deserialize_with = "some"
     )]
     pub secret: Option<String>,
 }
 
-fn secret<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(input).map(Some)
+fn some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateMcpPreset {
+    pub preset_id: String,
+    pub expected_installation_id: Uuid,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some"
+    )]
+    pub enabled: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some"
+    )]
+    pub disabled_tools: Option<Vec<String>>,
 }
 
 impl fmt::Debug for ConnectMcpPreset {
@@ -146,6 +168,23 @@ pub enum ConnectEvent {
 mod tests {
     use super::*;
     use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn partial_updates_omit_unspecified_fields_but_reject_null_and_unknown_fields() {
+        let identity = Uuid::new_v4();
+        for input in [
+            json!({"presetId":"github","expectedInstallationId":identity,"enabled":false}),
+            json!({"presetId":"github","expectedInstallationId":identity,"disabledTools":[]}),
+        ] {
+            let patch: UpdateMcpPreset = from_value(input.clone()).unwrap();
+            assert_eq!(to_value(patch).unwrap(), input);
+        }
+        for key in ["enabled", "disabledTools", "credential", "name"] {
+            let mut input = json!({"presetId":"github","expectedInstallationId":identity});
+            input[key] = serde_json::Value::Null;
+            assert!(from_value::<UpdateMcpPreset>(input).is_err());
+        }
+    }
 
     #[test]
     fn connect_requires_an_explicit_expectation_and_redacts_debug() {

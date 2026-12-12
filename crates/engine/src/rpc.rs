@@ -263,13 +263,10 @@ impl RpcService for EngineService {
             methods::SET_ACTIVE_WEB_SEARCH_BACKEND => self.set_active_web_search_backend(params),
             methods::REVEAL_WEB_SEARCH_KEY => self.reveal_web_search_key(params),
             methods::REMOVE_WEB_SEARCH_BACKEND => self.remove_web_search_backend(params),
-            // MCP servers (ADR-mcp-servers-join-as-engine-clients-behind-the-gate): the Settings quartet — get with
-            // validation feedback, strict upsert, remove, and the
-            // on-demand probe. No standing watch: probing on demand is
-            // what keeps startup lazy.
-            methods::GET_MCP_SETTINGS => RpcReply::value(&self.mcp_settings_state().await),
-            methods::SAVE_MCP_SERVER => self.save_mcp_server(params).await,
-            methods::REMOVE_MCP_SERVER => self.remove_mcp_server(params).await,
+            methods::GET_MCP_SETTINGS => RpcReply::value(&self.mcp_settings_state()),
+            methods::SAVE_MCP_SERVER => self.save_mcp_server(params),
+            methods::UPDATE_MCP_PRESET => self.update_mcp_preset(params),
+            methods::REMOVE_MCP_SERVER => self.remove_mcp_server(params),
             methods::TEST_MCP_SERVER => {
                 let name = required_string(&params, "name")?;
                 RpcReply::value(&self.mcp_probe_reply(name).await)

@@ -111,10 +111,10 @@ impl Preset {
             id: self.id.into(),
             display_name: self.display_name.into(),
             methods: self.connections.iter().map(|(method, _)| *method).collect(),
-            status: if installed.is_some() {
-                PresetStatus::Installed
-            } else {
-                PresetStatus::Available
+            status: match installed {
+                None => PresetStatus::Available,
+                Some(record) if record.needs_auth() => PresetStatus::NeedsAuth,
+                Some(_) => PresetStatus::Installed,
             },
             installation: installed.map(|record| InstallationView {
                 installation_id: record.installation_id,
@@ -207,6 +207,14 @@ pub(super) struct Installation {
 }
 
 impl Installation {
+    fn needs_auth(&self) -> bool {
+        matches!(&self.credential, Some(Credential::Oauth {
+            expires_at: Some(expiry),
+            refresh_token: None,
+            ..
+        }) if *expiry <= chrono::Utc::now().timestamp() as u64)
+    }
+
     pub(super) fn valid_for(&self, preset: &Preset) -> bool {
         if self.installation_id.is_nil()
             || preset.target(self.method).is_none()

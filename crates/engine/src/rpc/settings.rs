@@ -7,13 +7,30 @@ use holt_proto::{
     TitleSettingsState, TitleSource, WebSearchBackendOption, WebSearchEntryView,
     WebSearchSettingsState,
 };
-use holt_rpc::{RpcError, RpcReply};
+use holt_rpc::{
+    RpcError, RpcErrorCode, RpcReply,
+    mcp::{McpServerTarget, PresetError},
+};
 use std::sync::Arc;
 
 use super::{optional_string, required_string};
 use crate::EngineService;
 use crate::agent::ChatRuntime;
 use crate::title_settings::MAX_TITLE_INSTRUCTION_CHARS;
+
+fn preset_error(error: PresetError) -> RpcError {
+    match error {
+        PresetError::StaleInstallation => RpcError::Coded {
+            code: RpcErrorCode::StaleInstallation,
+            message: "MCP installation changed; reload settings".into(),
+        },
+        PresetError::InvalidParams => RpcError::BadParams("invalid MCP preset update".into()),
+        PresetError::StoreInvalid => RpcError::Failed("storeInvalid".into()),
+        PresetError::StoreUnreadable => RpcError::Failed("storeUnreadable".into()),
+        PresetError::StoreTooNew => RpcError::Failed("storeTooNew".into()),
+        _ => RpcError::Failed("saveFailed".into()),
+    }
+}
 
 impl EngineService {
     pub(super) async fn title_settings_state(&self) -> TitleSettingsState {
@@ -92,12 +109,10 @@ impl EngineService {
     /// camelCase, exactly the hand-editable `mcpServers` entry shape —
     /// plus any file-level validation error from a hand edit that landed
     /// since startup (a broken file keeps the last-good set).
-    pub(super) async fn mcp_settings_state(&self) -> serde_json::Value {
-        let validation_error = self.runtime.mcp.refresh_error();
-        let servers: Vec<serde_json::Value> = self
-            .runtime
-            .mcp
-            .definitions()
+    pub(super) fn mcp_settings_state(&self) -> serde_json::Value {
+        let settings = self.runtime.mcp.settings();
+        let servers: Vec<serde_json::Value> = settings
+            .servers
             .into_iter()
             .map(|(name, server)| {
                 let mut value = crate::mcp::config::server_to_value(&server);
@@ -127,7 +142,9 @@ impl EngineService {
             .collect();
         serde_json::json!({
             "servers": servers,
-            "validationError": validation_error,
+            "validationError": settings.validation_error,
+            "presets": settings.catalog.presets,
+            "presetError": settings.catalog.preset_error,
         })
     }
 
@@ -137,10 +154,7 @@ impl EngineService {
     /// hand-edited file would; the write is atomic under the credentials
     /// pattern, and the server's cached connection is dropped so the
     /// next Turn serves the new definition.
-    pub(super) async fn save_mcp_server(
-        &self,
-        params: serde_json::Value,
-    ) -> Result<RpcReply, RpcError> {
+    pub(super) fn save_mcp_server(&self, params: serde_json::Value) -> Result<RpcReply, RpcError> {
         let name = required_string(&params, "name")?;
         if !crate::mcp::config::valid_server_name(name) {
             return Err(RpcError::BadParams(format!(
@@ -153,35 +167,48 @@ impl EngineService {
             .ok_or_else(|| RpcError::BadParams("server is required".into()))?;
         let server =
             crate::mcp::config::parse_server(name, &definition).map_err(RpcError::BadParams)?;
-        let mut servers = self.runtime.mcp.definitions();
-        servers.insert(name.to_string(), server);
+        self.runtime.mcp.edit_manual(name, Some(server))?;
+        RpcReply::value(&self.mcp_settings_state())
+    }
+
+    pub(super) fn update_mcp_preset(
+        &self,
+        params: serde_json::Value,
+    ) -> Result<RpcReply, RpcError> {
+        if !params.is_object() {
+            return Err(RpcError::BadParams("expected an MCP preset update".into()));
+        }
+        let request = serde_json::from_value(params)
+            .map_err(|_| RpcError::BadParams("invalid MCP preset update".into()))?;
         self.runtime
             .mcp
-            .store()
-            .save(servers)
-            .map_err(|error| RpcError::Failed(error.to_string()))?;
-        self.runtime.mcp.invalidate(name).await;
-        RpcReply::value(&self.mcp_settings_state().await)
+            .update_preset(request)
+            .map_err(preset_error)?;
+        RpcReply::value(&self.mcp_settings_state())
     }
 
     /// `RemoveMcpServer` — delete one definition (its cached connection
     /// dies with it).
-    pub(super) async fn remove_mcp_server(
+    pub(super) fn remove_mcp_server(
         &self,
         params: serde_json::Value,
     ) -> Result<RpcReply, RpcError> {
-        let name = required_string(&params, "name")?;
-        let mut servers = self.runtime.mcp.definitions();
-        if servers.remove(name).is_none() {
-            return Err(RpcError::BadParams(format!("unknown mcp server {name:?}")));
+        let target = serde_json::from_value(params).map_err(|_| {
+            RpcError::BadParams("expected a manual name or a preset and installation ID".into())
+        })?;
+        match target {
+            McpServerTarget::Manual { name } => self.runtime.mcp.edit_manual(&name, None)?,
+            McpServerTarget::Preset {
+                preset_id,
+                expected_installation_id,
+            } => {
+                self.runtime
+                    .mcp
+                    .remove_preset(&preset_id, expected_installation_id)
+                    .map_err(preset_error)?;
+            }
         }
-        self.runtime
-            .mcp
-            .store()
-            .save(servers)
-            .map_err(|error| RpcError::Failed(error.to_string()))?;
-        self.runtime.mcp.invalidate(name).await;
-        RpcReply::value(&self.mcp_settings_state().await)
+        RpcReply::value(&self.mcp_settings_state())
     }
 
     /// `TestMcpServer` — the probe reply: status, tool count and names,

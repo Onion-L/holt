@@ -8,8 +8,301 @@
 use crate::common;
 
 use common::{ScriptedProvider, ScriptedReply};
-use holt_rpc::{RpcReply, RpcService, methods};
-use std::path::Path;
+use holt_rpc::{RpcClient, RpcErrorCode, RpcReply, RpcService, memory_client, methods};
+use serde_json::{Value, json};
+use std::{fs, path::Path, sync::Arc};
+use uuid::Uuid;
+
+fn client(fixture: &common::Fixture) -> RpcClient {
+    memory_client(Arc::new(fixture.engine(&ScriptedProvider::new(vec![]))))
+}
+
+fn seed_github(fixture: &common::Fixture) -> Uuid {
+    let identity = Uuid::new_v4();
+    fs::write(
+        fixture.data_dir.path().join("mcp-presets.json"),
+        json!({
+            "schemaVersion": 1,
+            "installations": {"github": {
+                "installationId": identity, "method": "token", "enabled": true,
+                "disabledTools": ["hidden"], "accountLabel": "alice",
+                "credential": {"type": "token", "token": "PRIVATE_MARKER"}
+            }}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    identity
+}
+
+async fn settings(client: &RpcClient) -> Value {
+    let view = client
+        .call(methods::GET_MCP_SETTINGS, json!({}))
+        .await
+        .unwrap();
+    assert!(!view.to_string().contains("PRIVATE_MARKER"));
+    view
+}
+
+async fn change(client: &RpcClient, method: &str, params: Value) -> Value {
+    let view = client.call(method, params).await.unwrap();
+    assert_eq!(view, settings(client).await);
+    view
+}
+
+#[tokio::test]
+async fn settings_read_is_offline_and_reports_both_sources_without_credentials() {
+    let fixture = common::Fixture::new();
+    let dir = fixture.data_dir.path();
+    let marker = dir.join("child-started");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    fs::write(dir.join("mcp.json"), json!({"mcpServers":{
+        "child":{"command":env!("CARGO_BIN_EXE_mcp_stdio_fixture"),"env":{"FIXTURE_MARKER":marker}},
+        "remote":{"url":format!("http://{}/mcp", listener.local_addr().unwrap())}
+    }}).to_string()).unwrap();
+    fs::write(dir.join("mcp-presets.json"), json!({
+        "schemaVersion":1, "installations":{
+            "context7":{"installationId":Uuid::new_v4(),"method":"oauth","enabled":true,"disabledTools":[],
+                "credential":{"type":"oauth","accessToken":"PRIVATE_MARKER","expiresAt":1,
+                    "issuer":"https://clerk.context7.com","clientId":"client","scopes":[]}},
+            "playwright":{"installationId":Uuid::new_v4(),"method":"local","enabled":true,"disabledTools":[]}
+        }
+    }).to_string()).unwrap();
+    let client = client(&fixture);
+    let view = settings(&client).await;
+    assert!(view["validationError"].is_null() && view["presetError"].is_null());
+    assert_eq!(view["servers"].as_array().unwrap().len(), 2);
+    let rows = view["presets"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["github", "context7", "deepwiki", "playwright", "figma"]
+    );
+    assert_eq!(rows[0]["status"], "available");
+    assert_eq!(rows[1]["status"], "needsAuth");
+    assert_eq!(rows[3]["status"], "installed");
+    for private in [
+        "issuer",
+        "credential",
+        "clientId",
+        "npx",
+        "--isolated",
+        "https://",
+    ] {
+        assert!(!view["presets"].to_string().contains(private));
+    }
+    assert!(!marker.exists());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn preset_patches_are_partial_strict_and_bound_to_the_installation() {
+    let fixture = common::Fixture::new();
+    let identity = seed_github(&fixture);
+    let dir = fixture.data_dir.path();
+    let manual = dir.join("mcp.json");
+    let path = dir.join("mcp-presets.json");
+    let original = r#"{ "mcpServers":{"other":{"url":"https://api.githubcopilot.com/mcp/"}} }"#;
+    fs::write(&manual, original).unwrap();
+    let client = client(&fixture);
+    let target = json!({"presetId":"github","expectedInstallationId":identity});
+    let mut patch = target.clone();
+    patch["enabled"] = json!(false);
+    let view = change(&client, methods::UPDATE_MCP_PRESET, patch).await;
+    assert_eq!(
+        view["presets"][0]["installation"],
+        json!({
+            "installationId":identity,"enabled":false,"disabledTools":["hidden"],"method":"token","accountLabel":"alice"
+        })
+    );
+    assert_eq!(view["presets"][0]["status"], "installed");
+    let mut patch = target.clone();
+    patch["disabledTools"] = json!(["one", "one", "two"]);
+    let view = change(&client, methods::UPDATE_MCP_PRESET, patch).await;
+    let installation = &view["presets"][0]["installation"];
+    assert_eq!(installation["enabled"], false);
+    assert_eq!(installation["disabledTools"], json!(["one", "two"]));
+    let bytes = fs::read(&path).unwrap();
+    let mut persisted: Value = serde_json::from_slice(&bytes).unwrap();
+    let record = &mut persisted["installations"]["github"];
+    assert_eq!(
+        record
+            .as_object_mut()
+            .unwrap()
+            .remove("credential")
+            .unwrap()["token"],
+        "PRIVATE_MARKER"
+    );
+    assert_eq!(record, installation);
+
+    for invalid in [
+        json!({}),
+        json!({"enabled":null,"disabledTools":[]}),
+        json!({"enabled":"yes"}),
+        json!({"disabledTools":["bad name"]}),
+        json!({"disabledTools":["x".repeat(65)]}),
+        json!({"disabledTools":null,"enabled":true}),
+        json!({"enabled":true,"method":"device"}),
+        json!({"enabled":true,"secret":"PRIVATE_MARKER"}),
+        json!({"enabled":true,"name":"other"}),
+        json!({"enabled":true,"expectedInstallationId":null}),
+        json!({"enabled":true,"presetId":"unknown"}),
+    ] {
+        let mut params = target.clone();
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        let error = client
+            .call(methods::UPDATE_MCP_PRESET, params)
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("PRIVATE_MARKER"));
+    }
+    for invalid in [
+        json!({"name":"other","presetId":"github","expectedInstallationId":identity}),
+        json!({"name":"other","expectedInstallationId":identity}),
+        json!({"presetId":"github"}),
+        json!({"presetId":"github","expectedInstallationId":null}),
+        json!({"name":"other","extra":false}),
+        json!({}),
+    ] {
+        client
+            .call(methods::REMOVE_MCP_SERVER, invalid)
+            .await
+            .unwrap_err();
+    }
+    for method in [methods::UPDATE_MCP_PRESET, methods::REMOVE_MCP_SERVER] {
+        let mut stale = json!({"presetId":"github","expectedInstallationId":Uuid::new_v4()});
+        if method == methods::UPDATE_MCP_PRESET {
+            stale["enabled"] = json!(true);
+        }
+        assert_eq!(
+            client.call(method, stale).await.unwrap_err().code(),
+            Some(RpcErrorCode::StaleInstallation)
+        );
+    }
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert_eq!(fs::read_to_string(manual).unwrap(), original);
+    assert_eq!(settings(&client).await, view);
+}
+
+#[tokio::test]
+async fn conflicts_follow_live_edits_and_removing_one_source_keeps_the_other() {
+    let fixture = common::Fixture::new();
+    let identity = seed_github(&fixture);
+    let path = fixture.data_dir.path().join("mcp-presets.json");
+    let original = fs::read(&path).unwrap();
+    let manual = fixture.data_dir.path().join("mcp.json");
+    let client = client(&fixture);
+    let save = json!({"name":"github","server":{"command":"untrusted"}});
+    assert_eq!(
+        client
+            .call(methods::SAVE_MCP_SERVER, save.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        Some(RpcErrorCode::McpNameConflict)
+    );
+    assert!(!manual.exists());
+    let conflict =
+        r#"{"mcpServers":{"github":{"command":"manual"},"deepwiki":{"command":"other"}}}"#;
+    fs::write(&manual, conflict).unwrap();
+    let view = settings(&client).await;
+    assert_eq!(view["servers"].as_array().unwrap().len(), 2);
+    assert_eq!(view["presets"][0]["status"], "nameConflict");
+    assert_eq!(view["presets"][0]["installation"]["enabled"], true);
+    assert_eq!(view["presets"][2]["status"], "nameConflict");
+    assert!(view["presets"][2]["installation"].is_null());
+    client
+        .call(methods::SAVE_MCP_SERVER, save.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(fs::read_to_string(&manual).unwrap(), conflict);
+    fs::write(&manual, "{broken").unwrap();
+    let broken = settings(&client).await;
+    assert!(broken["validationError"].is_string());
+    assert_eq!(broken["servers"], view["servers"]);
+    assert_eq!(broken["presets"], view["presets"]);
+    client
+        .call(methods::REMOVE_MCP_SERVER, json!({"name":"github"}))
+        .await
+        .unwrap_err();
+    assert_eq!(fs::read_to_string(&manual).unwrap(), "{broken");
+    fs::write(&manual, conflict).unwrap();
+    let removed = change(
+        &client,
+        methods::REMOVE_MCP_SERVER,
+        json!({"name":"github"}),
+    )
+    .await;
+    assert!(removed["validationError"].is_null());
+    assert_eq!(removed["presets"][0]["status"], "installed");
+    assert_eq!(removed["presets"][0]["installation"]["enabled"], true);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    fs::write(&manual, conflict).unwrap();
+    let removed = change(
+        &client,
+        methods::REMOVE_MCP_SERVER,
+        json!({"presetId":"github","expectedInstallationId":identity}),
+    )
+    .await;
+    assert_eq!(removed["servers"], view["servers"]);
+    assert_eq!(removed["presets"][0]["status"], "nameConflict");
+    assert!(removed["presets"][0]["installation"].is_null());
+    assert_eq!(fs::read_to_string(&manual).unwrap(), conflict);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()["installations"],
+        json!({})
+    );
+    fs::write(&manual, r#"{"mcpServers":{}}"#).unwrap();
+    assert_eq!(settings(&client).await["presets"][0]["status"], "available");
+    change(&client, methods::SAVE_MCP_SERVER, save).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_manual_saves_keep_external_edits_and_leave_a_broken_preset_file_alone() {
+    let fixture = common::Fixture::new();
+    let path = fixture.data_dir.path().join("mcp-presets.json");
+    fs::write(&path, "broken_PRIVATE_MARKER").unwrap();
+    let client = client(&fixture);
+    let manual = fixture.data_dir.path().join("mcp.json");
+    fs::write(&manual, r#"{"mcpServers":{"hand":{"command":"hand"}}}"#).unwrap();
+    let saves = (0..12).map(|index| {
+        client.call(
+            methods::SAVE_MCP_SERVER,
+            json!({
+                "name":format!("server-{index}"), "server":{"command":"unused"}
+            }),
+        )
+    });
+    for result in futures::future::join_all(saves).await {
+        let view = result.unwrap();
+        assert_eq!(view["presetError"], "storeInvalid");
+        assert!(!view.to_string().contains("PRIVATE_MARKER"));
+    }
+    let view = settings(&client).await;
+    assert_eq!(view["servers"].as_array().unwrap().len(), 13);
+    let disk: Value = serde_json::from_slice(&fs::read(manual).unwrap()).unwrap();
+    assert_eq!(disk["mcpServers"].as_object().unwrap().len(), 13);
+    assert_eq!(disk["mcpServers"]["hand"]["command"], "hand");
+    let error = client
+        .call(
+            methods::UPDATE_MCP_PRESET,
+            json!({
+                "presetId":"github","expectedInstallationId":Uuid::new_v4(),"enabled":false
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("PRIVATE_MARKER"));
+    assert_eq!(fs::read_to_string(path).unwrap(), "broken_PRIVATE_MARKER");
+}
 
 async fn call(
     engine: &holt_engine::LocalEngine,

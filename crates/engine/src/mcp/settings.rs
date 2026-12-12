@@ -1,0 +1,314 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::Arc,
+};
+
+use holt_rpc::{
+    RpcError, RpcErrorCode,
+    mcp::{PresetError, PresetSettings, PresetStatus, UpdateMcpPreset},
+};
+use uuid::Uuid;
+
+use super::{
+    EngineError, LiveServer, McpPool, McpServer, McpStore,
+    preset_store::PresetStore,
+    presets::{self, Candidate},
+};
+
+pub(super) struct PoolState {
+    pub(super) servers: McpStore,
+    presets: PresetStore,
+    tool_counts: HashMap<Uuid, usize>,
+    pub(super) connections: HashMap<String, Arc<LiveServer>>,
+}
+
+pub(crate) struct Settings {
+    pub servers: BTreeMap<String, McpServer>,
+    pub validation_error: Option<String>,
+    pub catalog: PresetSettings,
+}
+
+impl PoolState {
+    pub(super) fn load(data_dir: &Path) -> Result<Self, EngineError> {
+        Ok(Self {
+            servers: McpStore::load(data_dir)?,
+            presets: PresetStore::load(data_dir),
+            tool_counts: HashMap::new(),
+            connections: HashMap::new(),
+        })
+    }
+
+    pub(super) fn refresh(&mut self) -> Result<(), String> {
+        let previous = self.servers.refresh()?;
+        let current = self.servers.get();
+        self.connections.retain(|name, _| {
+            current
+                .get(name)
+                .is_some_and(|server| server.enabled && previous.get(name) == Some(server))
+        });
+        Ok(())
+    }
+
+    pub(super) fn cached(&self, name: &str, server: &McpServer) -> Option<Arc<LiveServer>> {
+        if self.servers.get().get(name) != Some(server) {
+            return None;
+        }
+        self.connections.get(name).cloned()
+    }
+
+    pub(super) fn cache(&mut self, name: &str, server: &McpServer, connection: Arc<LiveServer>) {
+        if self.servers.get().get(name) == Some(server) {
+            self.connections.insert(name.into(), connection);
+        }
+    }
+
+    fn check_install(&mut self, id: &str, expected: Option<Uuid>) -> Result<(), PresetError> {
+        presets::find(id).ok_or(PresetError::InvalidParams)?;
+        self.refresh()
+            .map_err(|_| PresetError::ManualConfigInvalid)?;
+        if self.servers.get().contains_key(id) {
+            return Err(PresetError::NameConflict);
+        }
+        if self.presets.identity(id)? != expected {
+            return Err(PresetError::StaleInstallation);
+        }
+        Ok(())
+    }
+}
+
+impl McpPool {
+    pub(crate) fn settings(&self) -> Settings {
+        let mut state = self.state();
+        let validation_error = state.refresh().err();
+        let servers = state.servers.get().clone();
+        let mut catalog = state.presets.settings();
+        for preset in &mut catalog.presets {
+            if servers.contains_key(&preset.id) {
+                preset.status = PresetStatus::NameConflict;
+            }
+            if let Some(record) = &mut preset.installation {
+                record.tool_count = state.tool_counts.get(&record.installation_id).copied();
+            }
+        }
+        Settings {
+            servers,
+            validation_error,
+            catalog,
+        }
+    }
+
+    pub(crate) fn edit_manual(
+        &self,
+        name: &str,
+        server: Option<McpServer>,
+    ) -> Result<(), RpcError> {
+        let mut state = self.state();
+        state.refresh().map_err(RpcError::Failed)?;
+        let mut servers = state.servers.get().clone();
+        if let Some(server) = server {
+            if state
+                .presets
+                .identity(name)
+                .is_ok_and(|identity| identity.is_some())
+            {
+                return Err(RpcError::Coded {
+                    code: RpcErrorCode::McpNameConflict,
+                    message: format!("MCP name {name:?} is reserved by an installed preset"),
+                });
+            }
+            servers.insert(name.into(), server);
+        } else if servers.remove(name).is_none() {
+            return Err(RpcError::BadParams(format!("unknown mcp server {name:?}")));
+        }
+        state
+            .servers
+            .save(servers)
+            .map_err(|error| RpcError::Failed(error.to_string()))?;
+        state.connections.remove(name);
+        Ok(())
+    }
+
+    pub(crate) fn update_preset(&self, request: UpdateMcpPreset) -> Result<(), PresetError> {
+        let mut state = self.state();
+        state.presets.update(
+            &request.preset_id,
+            request.expected_installation_id,
+            request.enabled,
+            request.disabled_tools,
+        )?;
+        if request.enabled == Some(false) && !state.servers.get().contains_key(&request.preset_id) {
+            state.connections.remove(&request.preset_id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_preset(&self, id: &str, expected: Uuid) -> Result<(), PresetError> {
+        let mut state = self.state();
+        state.presets.remove(id, expected)?;
+        state.tool_counts.remove(&expected);
+        if !state.servers.get().contains_key(id) {
+            state.connections.remove(id);
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "connection preflight follows in task 03")
+    )]
+    pub(super) fn check_install(
+        &self,
+        id: &str,
+        expected: Option<Uuid>,
+    ) -> Result<(), PresetError> {
+        self.state().check_install(id, expected)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "connection verification follows in task 03")
+    )]
+    pub(super) fn install_preset(
+        &self,
+        id: &str,
+        expected: Option<Uuid>,
+        candidate: Candidate,
+    ) -> Result<Uuid, PresetError> {
+        let mut state = self.state();
+        state.check_install(id, expected)?;
+        let identity = state.presets.install(id, expected, candidate)?;
+        if let Some(old) = expected {
+            state.tool_counts.remove(&old);
+        }
+        state.connections.remove(id);
+        Ok(identity)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "preset probes follow in task 03")
+    )]
+    pub(super) fn record_tool_count(
+        &self,
+        id: &str,
+        expected: Uuid,
+        count: usize,
+    ) -> Result<(), PresetError> {
+        let mut state = self.state();
+        if state.presets.identity(id)? != Some(expected) {
+            return Err(PresetError::StaleInstallation);
+        }
+        state.tool_counts.insert(expected, count);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::config;
+    use holt_rpc::mcp::PresetMethod;
+    use std::{fs, sync::Barrier};
+    use tempfile::tempdir;
+
+    fn direct() -> Candidate {
+        Candidate {
+            method: PresetMethod::Direct,
+            credential: None,
+            account_label: None,
+        }
+    }
+
+    #[test]
+    fn install_rechecks_hand_edits_and_rejects_late_probe_results() {
+        let dir = tempdir().unwrap();
+        let manual = dir.path().join(config::FILE_NAME);
+        let pool = McpPool::load(dir.path()).unwrap();
+        let id = "deepwiki";
+        pool.check_install(id, None).unwrap();
+        fs::write(
+            &manual,
+            r#"{"mcpServers":{"deepwiki":{"command":"manual"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.install_preset(id, None, direct()),
+            Err(PresetError::NameConflict)
+        );
+        assert_eq!(pool.check_install(id, None), Err(PresetError::NameConflict));
+        fs::write(&manual, "{broken").unwrap();
+        assert_eq!(
+            pool.check_install(id, None),
+            Err(PresetError::ManualConfigInvalid)
+        );
+        assert_eq!(
+            pool.install_preset(id, None, direct()),
+            Err(PresetError::ManualConfigInvalid)
+        );
+        assert!(pool.definitions().contains_key(id));
+        assert!(!dir.path().join("mcp-presets.json").exists());
+        fs::remove_file(manual).unwrap();
+        let first = pool.install_preset(id, None, direct()).unwrap();
+        assert_eq!(
+            pool.check_install(id, None),
+            Err(PresetError::StaleInstallation)
+        );
+        pool.record_tool_count(id, first, 3).unwrap();
+        let count = |pool: &McpPool| {
+            pool.settings().catalog.presets[2]
+                .installation
+                .as_ref()
+                .unwrap()
+                .tool_count
+        };
+        assert_eq!(count(&pool), Some(3));
+        assert_eq!(count(&McpPool::load(dir.path()).unwrap()), None);
+        let second = pool.install_preset(id, Some(first), direct()).unwrap();
+        assert_eq!(
+            pool.record_tool_count(id, first, 9),
+            Err(PresetError::StaleInstallation)
+        );
+        assert_eq!(count(&pool), None);
+        pool.remove_preset(id, second).unwrap();
+        assert_eq!(
+            pool.record_tool_count(id, second, 2),
+            Err(PresetError::StaleInstallation)
+        );
+    }
+
+    #[test]
+    fn racing_install_and_manual_save_have_one_owner_on_disk() {
+        let dir = tempdir().unwrap();
+        let pool = McpPool::load(dir.path()).unwrap();
+        let id = "deepwiki";
+        let manual = config::parse_server(id, &serde_json::json!({"command":"manual"})).unwrap();
+        pool.check_install(id, None).unwrap();
+        let barrier = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let install = scope.spawn(|| {
+                barrier.wait();
+                pool.install_preset(id, None, direct())
+            });
+            barrier.wait();
+            let save = pool.edit_manual(id, Some(manual));
+            let installed = install.join().unwrap();
+            let restarted = McpPool::load(dir.path()).unwrap().settings();
+            assert_eq!(restarted.servers.contains_key(id), save.is_ok());
+            assert_eq!(
+                restarted.catalog.presets[2].installation.is_some(),
+                installed.is_ok()
+            );
+            match installed {
+                Ok(_) => assert_eq!(
+                    save.unwrap_err().code(),
+                    Some(RpcErrorCode::McpNameConflict)
+                ),
+                Err(error) => {
+                    assert_eq!(error, PresetError::NameConflict);
+                    save.unwrap();
+                }
+            }
+        });
+    }
+}

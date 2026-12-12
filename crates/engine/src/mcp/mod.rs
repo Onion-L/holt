@@ -20,11 +20,12 @@
 pub(crate) mod config;
 mod preset_store;
 mod presets;
+mod settings;
 
 use std::{
     collections::{BTreeMap, HashMap},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -52,6 +53,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::EngineError;
 use config::{McpServer, McpStore, ServerTransport};
+use settings::PoolState;
 
 /// Expand one config value at run time, logging any variable that stayed
 /// literal (ADR-mcp-servers-join-as-engine-clients-behind-the-gate: a missing variable is visible, never silently
@@ -73,13 +75,7 @@ fn expand(value: &str) -> String {
 /// the whole engine; connections start lazily (nothing spawns at app
 /// startup) and are shared by every chat on the device.
 pub(crate) struct McpPool {
-    servers: McpStore,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "settings integration follows in task 02")
-    )]
-    presets: preset_store::PresetStore,
-    connections: tokio::sync::Mutex<HashMap<String, Arc<LiveServer>>>,
+    state: Mutex<PoolState>,
     /// Per-server connection single-flight: the entry's mutex is held
     /// across one server's fresh connect, so concurrent callers (parallel
     /// Turns on different chats, a preview against a running Turn) share
@@ -90,11 +86,13 @@ pub(crate) struct McpPool {
 impl McpPool {
     pub(crate) fn load(data_dir: &Path) -> Result<Self, EngineError> {
         Ok(Self {
-            servers: McpStore::load(data_dir)?,
-            presets: preset_store::PresetStore::load(data_dir),
-            connections: tokio::sync::Mutex::new(HashMap::new()),
+            state: Mutex::new(PoolState::load(data_dir)?),
             connecting: tokio::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    fn state(&self) -> MutexGuard<'_, PoolState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     /// The mounted snapshot (ADR-mcp-servers-join-as-engine-clients-behind-the-gate): every enabled server's listed
@@ -103,21 +101,20 @@ impl McpPool {
     /// edit while holt runs lands from the next Turn; a broken one keeps
     /// the last-good set (logged).
     pub(crate) async fn agent_tools(&self) -> Vec<AgentTool> {
-        if let Err(error) = self.servers.refresh() {
-            tracing::warn!(
-                target: "holt::mcp",
-                %error,
-                "mcp config failed to reload; keeping the last-good servers"
-            );
-        }
-        let definitions = self.servers.get();
+        let definitions = {
+            let mut state = self.state();
+            if let Err(error) = state.refresh() {
+                tracing::warn!(
+                    target: "holt::mcp",
+                    %error,
+                    "mcp config failed to reload; keeping the last-good servers"
+                );
+            }
+            state.servers.get().clone()
+        };
         // Config removals close their cached connections up front. Each live
         // server then initializes independently: one slow or hung endpoint
         // cannot serialize every other server's snapshot behind it.
-        self.connections
-            .lock()
-            .await
-            .retain(|name, _| definitions.get(name).is_some_and(|server| server.enabled));
         self.connecting
             .lock()
             .await
@@ -137,7 +134,7 @@ impl McpPool {
     /// single-flight gate keeps one server to one subprocess when several
     /// callers reach for it at once.
     async fn agent_tools_for(&self, name: String, server: McpServer) -> Vec<AgentTool> {
-        let cached = self.connections.lock().await.get(&name).cloned();
+        let cached = self.state().cached(&name, &server);
         if let Some(connection) = cached {
             match connection.list_tools().await {
                 Ok(list) => return allowed_tools(list, &name, &server, &connection),
@@ -151,8 +148,7 @@ impl McpPool {
                     // Evict by Arc identity: a concurrent caller may have
                     // already reconnected under this name while our list
                     // was failing, and its fresh entry must survive ours.
-                    let mut connections = self.connections.lock().await;
-                    remove_stale_entry(&mut connections, &name, &connection);
+                    remove_stale_entry(&mut self.state().connections, &name, &connection);
                 }
             }
         }
@@ -163,7 +159,7 @@ impl McpPool {
         let _connect = gate.lock().await;
         // A concurrent caller may have finished connecting while this one
         // waited on the gate; its fresh entry beats another spawn.
-        let cached = self.connections.lock().await.get(&name).cloned();
+        let cached = self.state().cached(&name, &server);
         if let Some(connection) = cached
             && let Ok(list) = connection.list_tools().await
         {
@@ -172,10 +168,7 @@ impl McpPool {
         let Some((connection, list)) = connect_fresh(&name, &server).await else {
             return Vec::new();
         };
-        self.connections
-            .lock()
-            .await
-            .insert(name.clone(), connection.clone());
+        self.state().cache(&name, &server, connection.clone());
         allowed_tools(list, &name, &server, &connection)
     }
 
@@ -185,10 +178,13 @@ impl McpPool {
     pub(crate) async fn probe(&self, name: &str) -> ProbeReport {
         // Fresh definitions: a hand edit since the last Turn is testable
         // immediately, and a broken file reports its own error.
-        if let Err(reason) = self.servers.refresh() {
-            return ProbeReport::Failed { reason };
-        }
-        let server = self.servers.get().get(name).cloned();
+        let server = {
+            let mut state = self.state();
+            if let Err(reason) = state.refresh() {
+                return ProbeReport::Failed { reason };
+            }
+            state.servers.get().get(name).cloned()
+        };
         let Some(server) = server else {
             return ProbeReport::Failed {
                 reason: format!("unknown mcp server {name:?}"),
@@ -236,28 +232,9 @@ impl McpPool {
         }
     }
 
-    /// Drop one server's cached connection (the upsert/remove paths): the
-    /// next Turn reconnects — or not — under the new definition.
-    pub(crate) async fn invalidate(&self, name: &str) {
-        self.connections.lock().await.remove(name);
-    }
-
     /// The last-good definitions (the Settings view's source).
     pub(crate) fn definitions(&self) -> BTreeMap<String, McpServer> {
-        self.servers.get()
-    }
-
-    /// The store behind the pool — the Settings quartet persists through
-    /// it.
-    pub(crate) fn store(&self) -> &McpStore {
-        &self.servers
-    }
-
-    /// Re-read the file, returning any validation error (the Settings
-    /// page's file-level feedback) while the pool keeps the last-good
-    /// set.
-    pub(crate) fn refresh_error(&self) -> Option<String> {
-        self.servers.refresh().err()
+        self.state().servers.get().clone()
     }
 }
 

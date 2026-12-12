@@ -189,6 +189,7 @@ pub mod methods {
     pub const REMOVE_WEB_SEARCH_BACKEND: &str = "RemoveWebSearchBackend";
     pub const GET_MCP_SETTINGS: &str = "GetMcpSettings";
     pub const SAVE_MCP_SERVER: &str = "SaveMcpServer";
+    pub const UPDATE_MCP_PRESET: &str = "UpdateMcpPreset";
     pub const REMOVE_MCP_SERVER: &str = "RemoveMcpServer";
     /// Probe one MCP server definition: params `{name}` → its status, tool
     /// count and names, or the failure reason — read without disturbing the
@@ -686,6 +687,8 @@ pub enum RpcErrorCode {
     ProposalStale,
     /// Starting or resuming a goal requires an explicitly continued queue.
     QueuePaused,
+    McpNameConflict,
+    StaleInstallation,
 }
 
 impl RpcErrorCode {
@@ -695,6 +698,8 @@ impl RpcErrorCode {
             RpcErrorCode::NoTurnRecorded => "noTurnRecorded",
             RpcErrorCode::ProposalStale => "proposalStale",
             RpcErrorCode::QueuePaused => "queuePaused",
+            RpcErrorCode::McpNameConflict => "nameConflict",
+            RpcErrorCode::StaleInstallation => "staleInstallation",
         }
     }
 
@@ -705,6 +710,8 @@ impl RpcErrorCode {
             "noTurnRecorded" => Some(RpcErrorCode::NoTurnRecorded),
             "proposalStale" => Some(RpcErrorCode::ProposalStale),
             "queuePaused" => Some(RpcErrorCode::QueuePaused),
+            "nameConflict" => Some(RpcErrorCode::McpNameConflict),
+            "staleInstallation" => Some(RpcErrorCode::StaleInstallation),
             _ => None,
         }
     }

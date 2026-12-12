@@ -145,13 +145,6 @@ enum Fault {
     Replace,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "settings, connection and refresh use these operations in tasks 02–07"
-    )
-)]
 impl PresetStore {
     pub(super) fn load(data_dir: &Path) -> Self {
         let path = data_dir.join(FILE_NAME);
@@ -173,6 +166,12 @@ impl PresetStore {
                 .collect(),
             preset_error: state.err().copied(),
         }
+    }
+
+    pub(super) fn identity(&self, id: &str) -> Result<Option<Uuid>, PresetError> {
+        let guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let current = guard.as_ref().map_err(|error| *error)?;
+        Ok(current.get(id).map(|record| record.installation_id))
     }
 
     pub(super) fn install(
@@ -221,6 +220,10 @@ impl PresetStore {
         })
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "credential refresh follows in task 07")
+    )]
     pub(super) fn refresh(
         &self,
         id: &str,

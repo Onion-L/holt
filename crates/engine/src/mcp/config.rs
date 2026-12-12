@@ -8,7 +8,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
 };
 
 use crate::EngineError;
@@ -321,12 +320,10 @@ pub(crate) fn parse_file(bytes: &[u8]) -> Result<BTreeMap<String, McpServer>, St
     Ok(servers)
 }
 
-/// The loaded device-level definition set. Hand-edited in this slice; the
-/// Settings RPC quartet (ticket 07) writes through the same store.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct McpStore {
     path: PathBuf,
-    servers: Arc<RwLock<BTreeMap<String, McpServer>>>,
+    servers: BTreeMap<String, McpServer>,
 }
 
 impl McpStore {
@@ -350,51 +347,30 @@ impl McpStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(error) => return Err(error.into()),
         };
-        Ok(Self {
-            path,
-            servers: Arc::new(RwLock::new(servers)),
-        })
+        Ok(Self { path, servers })
     }
 
     /// The current (last-good) definitions.
-    pub(crate) fn get(&self) -> BTreeMap<String, McpServer> {
-        self.servers
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+    pub(super) fn get(&self) -> &BTreeMap<String, McpServer> {
+        &self.servers
     }
 
     /// Re-read the file: a hand edit while holt runs lands here, so a
     /// Turn started later serves it. A file that went bad keeps the
     /// last-good set and returns the validation error — the Settings
     /// page surfaces it without the engine losing its working set.
-    pub(crate) fn refresh(&self) -> Result<(), String> {
+    pub(super) fn refresh(&mut self) -> Result<BTreeMap<String, McpServer>, String> {
         let servers = match std::fs::read(&self.path) {
             Ok(bytes) => parse_file(&bytes)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(error) => return Err(error.to_string()),
         };
-        *self
-            .servers
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = servers;
-        Ok(())
+        Ok(std::mem::replace(&mut self.servers, servers))
     }
 
-    /// Replace the definitions and persist atomically (credentials
-    /// pattern: tmp + rename, 0600). Rolls the in-memory state back if
-    /// the write fails.
-    pub(crate) fn save(&self, servers: BTreeMap<String, McpServer>) -> Result<(), EngineError> {
-        let mut guard = self
-            .servers
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        let previous = guard.clone();
-        *guard = servers;
-        if let Err(error) = persist(&self.path, &guard) {
-            *guard = previous;
-            return Err(error);
-        }
+    pub(super) fn save(&mut self, servers: BTreeMap<String, McpServer>) -> Result<(), EngineError> {
+        persist(&self.path, &servers)?;
+        self.servers = servers;
         Ok(())
     }
 }
@@ -747,7 +723,7 @@ mod tests {
     #[test]
     fn save_round_trips_through_a_reload() {
         let dir = tempfile::tempdir().unwrap();
-        let store = McpStore::load(dir.path()).unwrap();
+        let mut store = McpStore::load(dir.path()).unwrap();
         let mut servers = BTreeMap::new();
         servers.insert(
             "example".into(),
@@ -766,8 +742,8 @@ mod tests {
         store.save(servers).unwrap();
         // The reload parses the written file — round-trip proof at the
         // file seam, defaults omitted on the wire.
-        let reloaded = McpStore::load(dir.path()).unwrap().get();
-        let server = reloaded.get("example").unwrap();
+        let reloaded = McpStore::load(dir.path()).unwrap();
+        let server = reloaded.get().get("example").unwrap();
         assert_eq!(server.tool_timeout_ms, 5000);
         assert_eq!(server.disabled_tools, vec!["noisy".to_string()]);
         assert_eq!(
@@ -789,7 +765,7 @@ mod tests {
     #[test]
     fn refresh_picks_up_hand_edits_and_keeps_last_good_on_breakage() {
         let dir = tempfile::tempdir().unwrap();
-        let store = McpStore::load(dir.path()).unwrap();
+        let mut store = McpStore::load(dir.path()).unwrap();
         let mut servers = BTreeMap::new();
         servers.insert(
             "one".into(),

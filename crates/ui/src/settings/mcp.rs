@@ -324,6 +324,35 @@ fn parse_pair_lines(text: &str, separator: char) -> BTreeMap<String, String> {
     map
 }
 
+async fn import_entries(
+    client: &holt_rpc::RpcClient,
+    entries: Vec<(String, McpServerView)>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (name, server) in entries {
+        if let Err(error) = client
+            .call(
+                methods::SAVE_MCP_SERVER,
+                serde_json::json!({ "name": name, "server": server.to_payload() }),
+            )
+            .await
+        {
+            errors.push(
+                t!(
+                    "settings_providers_usage.mcp.import_entry_failed",
+                    name = name.as_str(),
+                    error = error
+                )
+                .into_owned(),
+            );
+            if error.code() != Some(holt_rpc::RpcErrorCode::McpNameConflict) {
+                break;
+            }
+        }
+    }
+    errors
+}
+
 pub struct McpPage {
     state: Entity<AppState>,
     servers: Loadable<Vec<McpServerView>>,
@@ -438,42 +467,18 @@ impl McpPage {
         );
     }
 
-    /// Import every parsed entry, one strict upsert each; the first
-    /// failure keeps the dialog open with the reason (entries before it
-    /// stay imported).
     fn import(&mut self, cx: &mut Context<Self>, entries: Vec<(String, McpServerView)>) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
         };
         self.tasks.push(cx.spawn(async move |this, cx| {
-            let client = engine.client();
-            for (name, server) in entries {
-                let result = client
-                    .call(
-                        methods::SAVE_MCP_SERVER,
-                        serde_json::json!({ "name": name, "server": server.to_payload() }),
-                    )
-                    .await;
-                if let Err(error) = result {
-                    this.update(cx, |page, cx| {
-                        if let Some(editor) = page.editor.as_mut() {
-                            editor.error = Some(
-                                t!(
-                                    "settings_providers_usage.mcp.import_entry_failed",
-                                    name = name.as_str(),
-                                    error = error
-                                )
-                                .into_owned(),
-                            );
-                        }
-                        page.load(cx);
-                    })
-                    .ok();
-                    return;
-                }
-            }
+            let errors = import_entries(engine.client(), entries).await;
             this.update(cx, |page, cx| {
-                page.editor = None;
+                if errors.is_empty() {
+                    page.editor = None;
+                } else if let Some(editor) = page.editor.as_mut() {
+                    editor.error = Some(errors.join("\n"));
+                }
                 page.load(cx);
             })
             .ok();
@@ -1653,6 +1658,38 @@ mod tests {
                 .unwrap_err()
                 .contains("command")
         );
+    }
+
+    #[tokio::test]
+    async fn import_skips_reserved_names_and_saves_the_following_entries() {
+        use crate::engine_fixture::{Fixture, ScriptedProvider};
+        let fixture = Fixture::new();
+        let path = fixture.data_dir.path().join("mcp-presets.json");
+        let original = serde_json::json!({
+            "schemaVersion": 1,
+            "installations": {"deepwiki": {
+                "installationId": "156d89ca-8a33-423d-90b6-10b94e92bb17",
+                "method": "direct", "enabled": false, "disabledTools": []
+            }}
+        })
+        .to_string();
+        std::fs::write(&path, &original).unwrap();
+        let engine = fixture.engine(&ScriptedProvider::new(vec![]));
+        let client = holt_rpc::memory_client(std::sync::Arc::new(engine));
+        let entries = parse_import(
+            r#"{"mcpServers":{"deepwiki":{"command":"first"},"other":{"command":"second"}}}"#,
+        )
+        .unwrap();
+        let errors = import_entries(&client, entries).await;
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("deepwiki"));
+        let settings = client
+            .call(methods::GET_MCP_SETTINGS, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(settings["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(settings["servers"][0]["name"], "other");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
 
     struct FakeMcpEngine {
