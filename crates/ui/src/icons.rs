@@ -42,6 +42,19 @@ const FONT_ASSET_PATHS: &[(&str, &[u8])] = &[
 const MCP_MARKS: &[(&str, &[u8])] = &[
     ("mcp/github.svg", include_bytes!("../assets/mcp/github.svg")),
     (
+        "mcp/playwright.svg",
+        include_bytes!("../assets/mcp/playwright.svg"),
+    ),
+    ("mcp/grep.png", include_bytes!("../assets/mcp/grep.png")),
+    (
+        "mcp/chrome-devtools.png",
+        include_bytes!("../assets/mcp/chrome-devtools.png"),
+    ),
+    (
+        "mcp/postman.png",
+        include_bytes!("../assets/mcp/postman.png"),
+    ),
+    (
         "mcp/context7.png",
         include_bytes!("../assets/mcp/context7.png"),
     ),
@@ -50,10 +63,38 @@ const MCP_MARKS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/mcp/deepwiki.png"),
     ),
     (
-        "mcp/playwright.svg",
-        include_bytes!("../assets/mcp/playwright.svg"),
+        "mcp/openai-docs.svg",
+        include_bytes!("../assets/mcp/openai-docs.svg"),
+    ),
+    (
+        "mcp/microsoft-learn.svg",
+        include_bytes!("../assets/mcp/microsoft-learn.svg"),
+    ),
+    (
+        "mcp/aws-knowledge.svg",
+        include_bytes!("../assets/mcp/aws-knowledge.svg"),
+    ),
+    (
+        "mcp/hugging-face.svg",
+        include_bytes!("../assets/mcp/hugging-face.svg"),
+    ),
+    (
+        "mcp/firecrawl.svg",
+        include_bytes!("../assets/mcp/firecrawl.svg"),
+    ),
+    (
+        "mcp/supabase.png",
+        include_bytes!("../assets/mcp/supabase.png"),
+    ),
+    ("mcp/neon.png", include_bytes!("../assets/mcp/neon.png")),
+    ("mcp/sentry.png", include_bytes!("../assets/mcp/sentry.png")),
+    (
+        "mcp/cloudflare.svg",
+        include_bytes!("../assets/mcp/cloudflare.svg"),
     ),
     ("mcp/figma.svg", include_bytes!("../assets/mcp/figma.svg")),
+    ("mcp/linear.png", include_bytes!("../assets/mcp/linear.png")),
+    ("mcp/notion.svg", include_bytes!("../assets/mcp/notion.svg")),
 ];
 
 fn load_embedded_asset(path: &str) -> Option<Cow<'static, [u8]>> {

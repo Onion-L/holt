@@ -134,7 +134,7 @@ pub(super) fn controls(
             }
         }
         Stage::Retry(method) => {
-            let label = if id == "playwright" {
+            let label = if method == PresetMethod::Local {
                 t!("settings_providers_usage.mcp.recheck")
             } else {
                 t!("settings_providers_usage.mcp.retry")
@@ -215,22 +215,24 @@ pub(super) fn controls(
     cluster
 }
 
-fn key_link(theme: &Theme, id: &str) -> gpui::Stateful<gpui::Div> {
-    let (url, text) = if id == "github" {
-        (
-            "https://github.com/settings/personal-access-tokens/new",
-            t!("settings_providers_usage.mcp.get_token"),
-        )
+fn key_link(
+    theme: &Theme,
+    id: &str,
+    method: PresetMethod,
+    key_url: Option<&str>,
+) -> Option<gpui::Stateful<gpui::Div>> {
+    let url = key_url?.to_owned();
+    let text = if method == PresetMethod::Token {
+        t!("settings_providers_usage.mcp.get_token")
     } else {
-        (
-            "https://context7.com/dashboard",
-            t!("settings_providers_usage.mcp.get_key"),
-        )
+        t!("settings_providers_usage.mcp.get_key")
     };
-    button(theme, format!("mcp-preset-get-key-{id}"), text)
-        .role(gpui::Role::Link)
-        .text_color(theme.accent)
-        .on_click(|_, _, cx| cx.open_url(url))
+    Some(
+        button(theme, format!("mcp-preset-get-key-{id}"), text)
+            .role(gpui::Role::Link)
+            .text_color(theme.accent)
+            .on_click(move |_, _, cx| cx.open_url(&url)),
+    )
 }
 
 pub(super) fn is_secret(method: PresetMethod) -> bool {
@@ -241,7 +243,27 @@ pub(super) fn browser(method: PresetMethod) -> bool {
     matches!(method, PresetMethod::Device | PresetMethod::Oauth)
 }
 
-fn trusted(id: &str, method: PresetMethod, url: &str, code: Option<&str>) -> bool {
+fn oauth_host(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let (before_query, query) = rest.split_once('?')?;
+    if query.is_empty()
+        || !query.bytes().all(|b| b.is_ascii_graphic() && b != b'#')
+        || before_query.contains('#')
+        || !before_query.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return None;
+    }
+    let host = before_query.split('/').next()?;
+    (!host.is_empty()).then_some(host)
+}
+
+pub(in crate::settings::mcp) fn trusted(
+    id: &str,
+    method: PresetMethod,
+    url: &str,
+    code: Option<&str>,
+    auth_hosts: &[String],
+) -> bool {
     match (id, method, code) {
         ("github", PresetMethod::Device, Some(code)) => {
             url == "https://github.com/login/device"
@@ -254,11 +276,9 @@ fn trusted(id: &str, method: PresetMethod, url: &str, code: Option<&str>) -> boo
                     }
                 })
         }
-        ("context7", PresetMethod::Oauth, None) => url
-            .strip_prefix("https://clerk.context7.com/oauth/authorize?")
-            .is_some_and(|query| {
-                !query.is_empty() && query.bytes().all(|b| b.is_ascii_graphic() && b != b'#')
-            }),
+        (_, PresetMethod::Oauth, None) => {
+            oauth_host(url).is_some_and(|host| auth_hosts.iter().any(|allowed| allowed == host))
+        }
         _ => false,
     }
 }
@@ -487,6 +507,13 @@ impl McpPage {
         deadline: &mut Option<Task<()>>,
         cx: &mut Context<Self>,
     ) -> bool {
+        let preset = self
+            .presets
+            .catalog
+            .as_ref()
+            .and_then(|c| c.presets.iter().find(|p| p.id == id));
+        let auth_hosts = preset.map(|p| p.auth_hosts.clone()).unwrap_or_default();
+        let node_min = preset.and_then(|p| p.node_min.clone());
         let Some(row) = self.presets.rows.get_mut(id) else {
             return false;
         };
@@ -506,7 +533,7 @@ impl McpPage {
                 user_code,
                 expires_at,
             }) if matches!(row.connection, Connection::Checking)
-                && trusted(id, method, &url, user_code.as_deref()) =>
+                && trusted(id, method, &url, user_code.as_deref(), &auth_hosts) =>
             {
                 let time = remaining(expires_at);
                 if !time.is_zero() && time <= Duration::from_secs(900) {
@@ -545,7 +572,7 @@ impl McpPage {
         row.error = Some(error);
         // Failures surface through the shell's toast stack; the row keeps
         // only the Retry affordance.
-        self.fail(error_text(error), cx);
+        self.fail(super::preset_error_text(error, node_min.as_deref()), cx);
         if matches!(
             error,
             PresetError::ConnectionFailed
@@ -595,13 +622,13 @@ impl McpPage {
             )
             .then(|| key.clone())
         })?;
-        let (name, methods) = self
+        let (name, methods, key_url) = self
             .presets
             .catalog
             .as_ref()
             .and_then(|c| c.presets.iter().find(|p| p.id == id))
-            .map(|p| (display_name(p), p.methods.clone()))
-            .unwrap_or_else(|| (id.clone(), Vec::new()));
+            .map(|p| (display_name(p), p.methods.clone(), p.key_url.clone()))
+            .unwrap_or_else(|| (id.clone(), Vec::new(), None));
         let stage = {
             let row = self.presets.rows.get(&id).expect("row from the scan above");
             match &row.connection {
@@ -675,7 +702,9 @@ impl McpPage {
                         t!("settings_providers_usage.mcp.invalid_key"),
                     ));
                 }
-                card = card.child(div().mt(px(8.0)).child(key_link(theme, &id)));
+                if let Some(link) = key_link(theme, &id, method, key_url.as_deref()) {
+                    card = card.child(div().mt(px(8.0)).child(link));
+                }
                 // The browser flow stays one click away from the input.
                 if methods.iter().any(|&m| browser(m)) {
                     let key = id.clone();
@@ -804,7 +833,10 @@ impl McpPage {
                                     }),
                                 ),
                             )
-                            .child(key_link(theme, &id));
+                            .when_some(
+                                key_link(theme, &id, method, key_url.as_deref()),
+                                |row, link| row.child(link),
+                            );
                     }
                 }
                 let note_id = id.clone();

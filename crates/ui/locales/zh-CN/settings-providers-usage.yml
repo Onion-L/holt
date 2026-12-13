@@ -41,6 +41,20 @@ settings_providers_usage:
       zh-CN: "已安装"
     discover:
       zh-CN: "发现"
+    search_placeholder:
+      zh-CN: "搜索服务…"
+    no_matches:
+      zh-CN: "没有匹配的服务。"
+    category_development:
+      zh-CN: "开发与调试"
+    category_docs:
+      zh-CN: "文档与研究"
+    category_database:
+      zh-CN: "数据库"
+    category_deployment:
+      zh-CN: "部署与监控"
+    category_collaboration:
+      zh-CN: "设计与协作"
     none_installed:
       zh-CN: "还没有安装服务。可从下方选择，也可以手动添加。"
     configured:
@@ -105,6 +119,62 @@ settings_providers_usage:
       zh-CN: "读取桌面应用中的设计稿和选中图层。"
     figma_note:
       zh-CN: "需要 Dev 或 Full 席位。请在 Figma 桌面端打开设计文件，并在开发模式下启用本地 MCP 服务。"
+    grep_summary:
+      zh-CN: "跨 GitHub 公开仓库搜索代码。"
+    grep_note:
+      zh-CN: "仅限公开仓库，无需登录。"
+    chrome-devtools_summary:
+      zh-CN: "调试页面、性能与网络请求。"
+    chrome-devtools_note:
+      zh-CN: "需要本机安装 Google Chrome、Node.js 20.19 以上及 npx。首次运行会下载官方组件；默认关闭用量统计。"
+    postman_summary:
+      zh-CN: "访问 API 集合与执行请求。"
+    postman_note:
+      zh-CN: "需要 Postman 账号。浏览器登录仅支持美国区实例；部分集合需要团队开启 Context Graph。"
+    openai-docs_summary:
+      zh-CN: "查询 OpenAI 开发文档。"
+    openai-docs_note:
+      zh-CN: "仅限公开文档，无需登录。"
+    microsoft-learn_summary:
+      zh-CN: "查询微软官方技术文档。"
+    microsoft-learn_note:
+      zh-CN: "仅限公开文档，无需登录。"
+    aws-knowledge_summary:
+      zh-CN: "查询 AWS 文档与架构指南。"
+    aws-knowledge_note:
+      zh-CN: "仅限公开文档，无需登录。"
+    hugging-face_summary:
+      zh-CN: "浏览模型、数据集与论文。"
+    hugging-face_note:
+      zh-CN: "需要 Hugging Face 账号。浏览器登录会申请访问个人资料和仓库权限；使用 Token 时，Token 权限决定可用工具。"
+    firecrawl_summary:
+      zh-CN: "抓取网页并提取内容。"
+    firecrawl_note:
+      zh-CN: "需要 Firecrawl 账号（浏览器登录申请 firecrawl:global 权限）。免费额度用完后按团队计划计费。"
+    supabase_summary:
+      zh-CN: "查看表结构、数据与项目。"
+    supabase_note:
+      zh-CN: "需要 Supabase 账号并申请项目与数据库权限。默认只读，可在「更多」菜单切换允许写入；分支相关工具需要付费计划。"
+    neon_summary:
+      zh-CN: "查看云数据库与分支。"
+    neon_note:
+      zh-CN: "需要 Neon 账号并申请数据库与项目权限。默认只读，可在「更多」菜单切换允许写入；用量查询工具需要付费计划。"
+    sentry_summary:
+      zh-CN: "查看线上异常与事件。"
+    sentry_note:
+      zh-CN: "需要 Sentry 账号并申请异常与事件权限。Seer 相关工具需要 Team 及以上付费计划；组织策略可能限制第三方应用。"
+    cloudflare_summary:
+      zh-CN: "管理 Cloudflare 账号与 Workers。"
+    cloudflare_note:
+      zh-CN: "需要 Cloudflare 账号并申请账号与 Workers 权限。部分功能需要 Workers 付费计划。"
+    linear_summary:
+      zh-CN: "查看与管理需求和任务。"
+    linear_note:
+      zh-CN: "需要 Linear 账号并申请工作区任务权限。登录页可选择只读。"
+    notion_summary:
+      zh-CN: "查看与更新工作区知识库和文档。"
+    notion_note:
+      zh-CN: "需要 Notion 账号并申请工作区内容权限。仅工作区成员可连接，访客不行。"
     local:
       zh-CN: "本机"
     remote:
@@ -125,6 +195,8 @@ settings_providers_usage:
       zh-CN: "管理工具"
     manage_title:
       zh-CN: "管理工具 — %{name}"
+    allow_writes:
+      zh-CN: "允许写入"
     test_connection:
       zh-CN: "测试连接"
     count:
@@ -146,6 +218,8 @@ settings_providers_usage:
       zh-CN: "正在移除…"
     browser_repair:
       zh-CN: "浏览器无法启动时，请检查 Chrome，或批准 Playwright 的 browser_install 工具安装浏览器后重试。"
+    browser_repair_chrome:
+      zh-CN: "浏览器无法启动时，请检查本机已安装 Google Chrome 且可正常启动，然后重试。"
     denied:
       zh-CN: "授权失效，请重新登录或更新密钥。"
     network:
@@ -203,15 +277,15 @@ settings_providers_usage:
     missing_node:
       zh-CN: "未找到 Node.js。请安装 Node.js 20 或更高版本，再重新检测。"
     old_node:
-      zh-CN: "Node.js 版本过低。请升级到 20 或更高版本，再重新检测。"
+      zh-CN: "Node.js 版本过低。请升级到 %{version} 或更高版本，再重新检测。"
     missing_npx:
       zh-CN: "未找到 npx。请确认已安装随 Node.js 提供的 npm，并检查 PATH。"
     download_node:
       zh-CN: "下载 Node.js ↗"
     github_unavailable:
       zh-CN: "当前版本无法使用 GitHub 浏览器登录，请改用个人访问令牌。"
-    context_unavailable:
-      zh-CN: "Context7 登录暂不可用，请重试或改用 API Key。"
+    auth_unavailable:
+      zh-CN: "该服务暂时无法完成浏览器登录。"
     invalid_key:
       zh-CN: "请输入有效的 Token 或 API Key，内容不能包含空格。"
     busy:

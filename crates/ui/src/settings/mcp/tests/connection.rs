@@ -7,15 +7,61 @@ const GITHUB: &str = "https://github.com/login/device";
 const CONTEXT7: &str = "https://clerk.context7.com/oauth/authorize?state=test&client_id=holt";
 
 fn available(id: &str) -> Value {
-    let methods: &[&str] = match id {
-        "github" => &["device", "token"],
-        "context7" => &["oauth", "apiKey"],
-        "deepwiki" => &["direct"],
-        "playwright" => &["local"],
-        "figma" => &["desktop"],
+    let (category, methods, endpoint, key_url, auth_hosts): (
+        &str,
+        &[&str],
+        &str,
+        Option<&str>,
+        &[&str],
+    ) = match id {
+        "github" => (
+            "development",
+            &["device", "token"],
+            "https://api.githubcopilot.com/mcp/",
+            Some("https://github.com/settings/personal-access-tokens/new"),
+            &[],
+        ),
+        "context7" => (
+            "docs",
+            &["oauth", "apiKey"],
+            "https://mcp.context7.com/mcp/oauth",
+            Some("https://context7.com/dashboard"),
+            &["clerk.context7.com"],
+        ),
+        "deepwiki" => (
+            "docs",
+            &["direct"],
+            "https://mcp.deepwiki.com/mcp",
+            None,
+            &[],
+        ),
+        "playwright" => (
+            "development",
+            &["local"],
+            "npx @playwright/mcp@0.0.87",
+            None,
+            &[],
+        ),
+        "figma" => (
+            "collaboration",
+            &["desktop"],
+            "http://127.0.0.1:3845/mcp",
+            None,
+            &[],
+        ),
         _ => unreachable!(),
     };
-    json!({"id":id,"displayName":id,"methods":methods,"status":"available"})
+    json!({
+        "id": id,
+        "displayName": id,
+        "category": category,
+        "methods": methods,
+        "endpoint": endpoint,
+        "keyUrl": key_url,
+        "authHosts": auth_hosts,
+        "nodeMin": (id == "playwright").then_some("20.0"),
+        "status": "available"
+    })
 }
 
 struct Harness<'a> {
@@ -113,7 +159,7 @@ impl<'a> Harness<'a> {
             .unwrap();
         let enabled = p["installation"]["enabled"].as_bool().unwrap_or(true);
         p["installation"] = json!({"installationId":uuid::Uuid::new_v4(),"method":method,
-            "enabled":enabled,"disabledTools":[],"toolCount":3});
+            "enabled":enabled,"disabledTools":[],"readOnly":null,"toolCount":3});
         p["status"] = json!("installed");
     }
     fn succeed(&mut self, id: &str, method: &str) {
@@ -154,7 +200,7 @@ fn connecting_keeps_the_service_in_catalog_order(cx: &mut gpui::TestAppContext) 
         ],
     );
     let position = |visual: &mut VisualTestContext| {
-        let card = visual.debug_bounds("mcp-card-discover").unwrap();
+        let card = visual.debug_bounds("mcp-card-discover-docs").unwrap();
         let summary = visual.debug_bounds("mcp-preset-summary-deepwiki").unwrap();
         assert!(summary.top() > visual.debug_bounds("mcp-preset-context7").unwrap().bottom());
         assert!(summary.bottom() < visual.debug_bounds("mcp-preset-figma").unwrap().top());
@@ -360,7 +406,7 @@ fn failed_replacement_preserves_the_disabled_account_until_get_confirms_a_change
     let mut preset = available("github");
     let old = uuid::Uuid::new_v4();
     preset["status"] = json!("needsAuth");
-    preset["installation"] = json!({"installationId":old,"method":"device","enabled":false,"accountLabel":"old","disabledTools":["read"]});
+    preset["installation"] = json!({"installationId":old,"method":"device","enabled":false,"accountLabel":"old","disabledTools":["read"],"readOnly":null});
     let mut h = Harness::new(cx, vec![preset]);
     assert!(h.opened().is_empty());
     assert!(h.shown("mcp-needs-auth-github"));
@@ -503,8 +549,7 @@ fn update_key_uses_existing_identity_and_cancelled_draft_never_reaches_rpc(
     let old = uuid::Uuid::new_v4();
     let mut item = available("context7");
     item["status"] = json!("needsAuth");
-    item["installation"] =
-        json!({"installationId":old,"method":"apiKey","enabled":false,"disabledTools":[]});
+    item["installation"] = json!({"installationId":old,"method":"apiKey","enabled":false,"disabledTools":[],"readOnly":null});
     let mut h = Harness::new(cx, vec![item]);
     // Reconnect opens the dialog's input straight away; Escape discards.
     h.click("mcp-preset-reconnect-context7");
@@ -547,4 +592,81 @@ fn update_key_uses_existing_identity_and_cancelled_draft_never_reaches_rpc(
         json!({"presetId":"context7","expectedInstallationId":old,"method":"oauth"})
     );
     assert!(h.opened().is_empty());
+}
+
+#[test]
+fn trusted_accepts_only_reviewed_oauth_hosts_and_valid_https_queries() {
+    use holt_rpc::mcp::PresetMethod;
+    let hosts = vec!["mcp.linear.app".to_owned(), "api.supabase.com".to_owned()];
+    assert!(presets::trusted(
+        "linear",
+        PresetMethod::Oauth,
+        "https://mcp.linear.app/authorize?client_id=1&state=abc",
+        None,
+        &hosts
+    ));
+    assert!(presets::trusted(
+        "supabase",
+        PresetMethod::Oauth,
+        "https://api.supabase.com/v1/oauth/authorize?code_challenge=x",
+        None,
+        &hosts
+    ));
+    for untrusted in [
+        "https://evil.example/authorize?state=abc",
+        "https://mcp.linear.app.evil.example/authorize?state=abc",
+        "http://mcp.linear.app/authorize?state=abc",
+        "https://mcp.linear.app/authorize",
+        "https://mcp.linear.app/authorize?",
+        "https://mcp.linear.app/authorize?state=abc#frag",
+        "https://user@mcp.linear.app/authorize?state=abc",
+        "https://mcp.linear.app:8443/authorize?state=abc",
+    ] {
+        assert!(
+            !presets::trusted("linear", PresetMethod::Oauth, untrusted, None, &hosts),
+            "expected rejection for {untrusted}"
+        );
+    }
+    assert!(!presets::trusted(
+        "linear",
+        PresetMethod::Oauth,
+        "https://mcp.linear.app/authorize?state=abc",
+        Some("ABCD-1234"),
+        &hosts
+    ));
+}
+
+#[gpui::test]
+fn node_too_old_reports_preset_minimum_version(cx: &mut gpui::TestAppContext) {
+    let mut chrome = available("playwright");
+    chrome["id"] = json!("chrome-devtools");
+    chrome["displayName"] = json!("Chrome DevTools");
+    chrome["endpoint"] = json!("npx chrome-devtools-mcp@1.16.0");
+    chrome["nodeMin"] = json!("20.19");
+    let mut h = Harness::new(cx, vec![available("playwright"), chrome]);
+
+    h.click("mcp-preset-connect-playwright");
+    h.send("playwright", json!({"stage":"failed","code":"nodeTooOld"}));
+    assert!(
+        h.toasts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(ok, msg)| !*ok && msg.contains("20.0")),
+        "Playwright NodeTooOld names 20.0"
+    );
+
+    h.click("mcp-preset-connect-chrome-devtools");
+    h.send(
+        "chrome-devtools",
+        json!({"stage":"failed","code":"nodeTooOld"}),
+    );
+    assert!(
+        h.toasts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(ok, msg)| !*ok && msg.contains("20.19")),
+        "Chrome DevTools NodeTooOld names 20.19"
+    );
 }

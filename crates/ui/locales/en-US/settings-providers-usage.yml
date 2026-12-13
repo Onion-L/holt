@@ -41,6 +41,20 @@ settings_providers_usage:
       en-US: "Installed"
     discover:
       en-US: "Discover"
+    search_placeholder:
+      en-US: "Search services…"
+    no_matches:
+      en-US: "No matching services."
+    category_development:
+      en-US: "Development & Debugging"
+    category_docs:
+      en-US: "Documentation & Research"
+    category_database:
+      en-US: "Databases"
+    category_deployment:
+      en-US: "Deployment & Monitoring"
+    category_collaboration:
+      en-US: "Design & Collaboration"
     none_installed:
       en-US: "No servers installed. Choose a service below or add one manually."
     configured:
@@ -105,6 +119,62 @@ settings_providers_usage:
       en-US: "Read designs and selected layers from the desktop app."
     figma_note:
       en-US: "Requires a Dev or Full seat. Open a design file in Figma Desktop and enable the local MCP server in Dev Mode."
+    grep_summary:
+      en-US: "Search code across public GitHub repositories."
+    grep_note:
+      en-US: "Public repositories only. No sign-in required."
+    chrome-devtools_summary:
+      en-US: "Inspect pages, performance, and network requests in Chrome."
+    chrome-devtools_note:
+      en-US: "Requires local Google Chrome, Node.js 20.19+, and npx. The first run downloads official components locally; usage statistics are disabled by default."
+    postman_summary:
+      en-US: "Work with API collections and requests."
+    postman_note:
+      en-US: "Requires a Postman account. Browser sign-in supports US instances only; some collections require Context Graph to be enabled by your team."
+    openai-docs_summary:
+      en-US: "Search official OpenAI developer documentation."
+    openai-docs_note:
+      en-US: "Public documentation only. No sign-in required."
+    microsoft-learn_summary:
+      en-US: "Search official Microsoft technical documentation."
+    microsoft-learn_note:
+      en-US: "Public documentation only. No sign-in required."
+    aws-knowledge_summary:
+      en-US: "Look up AWS documentation and architecture guides."
+    aws-knowledge_note:
+      en-US: "Public documentation only. No sign-in required."
+    hugging-face_summary:
+      en-US: "Explore models, datasets, and research papers."
+    hugging-face_note:
+      en-US: "Requires a Hugging Face account. Browser sign-in requests access to your account and profile; token permissions determine which tools are available."
+    firecrawl_summary:
+      en-US: "Scrape web pages and extract structured content."
+    firecrawl_note:
+      en-US: "Requires a Firecrawl account (requests the firecrawl:global scope). Usage beyond the free tier is billed to your team plan."
+    supabase_summary:
+      en-US: "Inspect table schemas, data, and Supabase projects."
+    supabase_note:
+      en-US: "Requires a Supabase account and requests project and database access. Connects in read-only mode by default (change in the More menu); branching tools require a paid plan."
+    neon_summary:
+      en-US: "Inspect cloud Postgres databases and branches."
+    neon_note:
+      en-US: "Requires a Neon account and requests database and project access. Connects in read-only mode by default (change in the More menu); consumption query tools require a paid plan."
+    sentry_summary:
+      en-US: "Inspect production issues, errors, and events."
+    sentry_note:
+      en-US: "Requires a Sentry account and requests issue and event access. Seer tools require a Team plan or higher; your organization policy may restrict third-party apps."
+    cloudflare_summary:
+      en-US: "Manage Cloudflare accounts and Workers."
+    cloudflare_note:
+      en-US: "Requires a Cloudflare account and requests account and Workers permissions. Some capabilities require a Workers paid plan."
+    linear_summary:
+      en-US: "Read and manage issues, projects, and tasks."
+    linear_note:
+      en-US: "Requires a Linear account and requests workspace issue access. You can choose read-only access on the sign-in page."
+    notion_summary:
+      en-US: "Search and update workspace pages and databases."
+    notion_note:
+      en-US: "Requires a Notion account and requests workspace content access. Workspace members only (guests cannot connect)."
     local:
       en-US: "Local"
     remote:
@@ -125,6 +195,8 @@ settings_providers_usage:
       en-US: "Manage tools"
     manage_title:
       en-US: "Manage tools — %{name}"
+    allow_writes:
+      en-US: "Allow writes"
     test_connection:
       en-US: "Test connection"
     count:
@@ -146,6 +218,8 @@ settings_providers_usage:
       en-US: "Removing…"
     browser_repair:
       en-US: "If the browser fails to start, check Chrome or approve Playwright’s browser_install tool, then retry."
+    browser_repair_chrome:
+      en-US: "If Chrome fails to start, check that Google Chrome is installed and can launch, then retry."
     denied:
       en-US: "Authorization failed. Sign in again or update your key."
     network:
@@ -203,15 +277,15 @@ settings_providers_usage:
     missing_node:
       en-US: "Node.js was not found. Install Node.js 20 or later, then check again."
     old_node:
-      en-US: "Your Node.js version is too old. Update to version 20 or later, then check again."
+      en-US: "Your Node.js version is too old. Update to version %{version} or later, then check again."
     missing_npx:
       en-US: "npx was not found. Install npm with Node.js and check your PATH."
     download_node:
       en-US: "Download Node.js ↗"
     github_unavailable:
       en-US: "GitHub browser sign-in is unavailable in this build. Use a personal access token."
-    context_unavailable:
-      en-US: "Context7 sign-in is unavailable. Retry or use an API key."
+    auth_unavailable:
+      en-US: "This service cannot complete browser sign-in right now."
     invalid_key:
       en-US: "Enter a valid token or key without spaces."
     busy:

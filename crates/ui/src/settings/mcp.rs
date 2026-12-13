@@ -460,7 +460,7 @@ impl McpPage {
         let mut page = Self {
             state,
             servers: Loadable::Idle,
-            presets: Default::default(),
+            presets: presets::Presets::new(cx),
             scroll: Default::default(),
             focus: cx.focus_handle().tab_stop(false),
             focus_pending: true,
@@ -1669,7 +1669,10 @@ impl Render for McpPage {
             Loadable::Error(error) => {
                 widgets::error_strip(&theme, error.clone()).into_any_element()
             }
-            Loadable::Ready(servers) => self.render_catalog(&theme, servers.clone(), cx),
+            Loadable::Ready(servers) => {
+                let query = self.presets.search.read(cx).text().to_owned();
+                self.render_catalog(&theme, servers.clone(), &query, cx)
+            }
         };
         let mut page = widgets::wide_page_column()
             .child(self.render_header(&theme, cx))
@@ -1694,8 +1697,18 @@ impl Render for McpPage {
             .track_focus(&self.focus)
             .tab_group()
             .on_key_down(tab_navigation)
-            .on_key_down(cx.listener(|page, ev: &gpui::KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && page.presets.menu.is_open() {
+            .on_key_down(cx.listener(|page, ev: &gpui::KeyDownEvent, window, cx| {
+                if ev.keystroke.key != "escape" {
+                    return;
+                }
+                if page.presets.search.focus_handle(cx).is_focused(window)
+                    && !page.presets.search.read(cx).is_empty()
+                {
+                    page.presets.search.update(cx, |input, cx| {
+                        input.set_text(String::new(), cx);
+                    });
+                    cx.stop_propagation();
+                } else if page.presets.menu.is_open() {
                     page.close_row_menu(cx);
                     cx.stop_propagation();
                 }
@@ -2034,10 +2047,15 @@ mod tests {
                             row["installation"] = Value::Null;
                             row["status"] = json!("available");
                         } else {
-                            for key in ["enabled", "disabledTools"] {
+                            for key in ["enabled", "disabledTools", "readOnly"] {
                                 if let Some(value) = params.get(key) {
                                     row["installation"][key] = value.clone();
                                 }
+                            }
+                            if let Some(read_only) = params.get("readOnly").and_then(Value::as_bool)
+                            {
+                                row["installation"]["toolCount"] =
+                                    json!(if read_only { 12 } else { 20 });
                             }
                         }
                     }

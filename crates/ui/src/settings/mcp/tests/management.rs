@@ -3,8 +3,10 @@ use super::*;
 const ID: &str = "156d89ca-8a33-423d-90b6-10b94e92bb17";
 
 fn installed(id: &str) -> Value {
-    json!({"id":id,"displayName":id,"methods":["direct"],"status":"installed",
-        "installation":{"installationId":ID,"enabled":false,"method":"direct","disabledTools":["absent"]}})
+    json!({"id":id,"displayName":id,"category":"docs","methods":["direct"],
+        "endpoint":format!("https://mcp.{id}.example/mcp"),"keyUrl":null,"authHosts":[],"nodeMin":null,
+        "status":"installed",
+        "installation":{"installationId":ID,"enabled":false,"method":"direct","disabledTools":["absent"],"readOnly":null}})
 }
 
 fn fixture() -> Arc<FakeMcpEngine> {
@@ -54,8 +56,10 @@ fn menu_open(page: &Entity<McpPage>, visual: &mut gpui::VisualTestContext) -> bo
 fn catalog_is_read_only_on_open_and_manual_state_is_independent(cx: &mut gpui::TestAppContext) {
     let engine = fixture();
     let ids = ["github", "context7", "deepwiki", "playwright", "figma"];
-    let discovery =
-        ids.map(|id| json!({"id":id,"displayName":id,"methods":[],"status":"available"}));
+    let discovery = ids.map(|id| {
+        json!({"id":id,"displayName":id,"category":"development","methods":[],
+            "endpoint":"https://example.invalid/mcp","keyUrl":null,"authHosts":[],"nodeMin":null,"status":"available"})
+    });
     *engine.catalog.lock().unwrap() = Some(discovery.to_vec());
     let (page, visual, _toasts, pump) = mount(cx, &engine);
     assert!(visual.debug_bounds("mcp-preset-github").is_none());
@@ -96,8 +100,8 @@ fn catalog_is_read_only_on_open_and_manual_state_is_independent(cx: &mut gpui::T
     let mut conflict = installed("deepwiki");
     conflict["status"] = json!("nameConflict");
     let manual = json!({"name":"deepwiki","command":"manual","enabled":true});
-    let unknown =
-        json!({"id":"future","displayName":"Next service","methods":[],"status":"available"});
+    let unknown = json!({"id":"future","displayName":"Next service","category":"docs","methods":[],
+        "endpoint":"https://future.example/mcp","keyUrl":null,"authHosts":[],"nodeMin":null,"status":"available"});
     apply(
         visual,
         json!({"servers":[manual],"presets":[conflict,unknown]}),
@@ -125,7 +129,19 @@ fn catalog_is_read_only_on_open_and_manual_state_is_independent(cx: &mut gpui::T
     apply(visual, json!({"servers":[manual]}));
     assert!(visual.debug_bounds("mcp-reload").is_none());
     assert!(visual.debug_bounds("mcp-more-manual-deepwiki").is_some());
-    assert!(visual.debug_bounds("mcp-card-discover").is_none());
+    for slug in [
+        "development",
+        "docs",
+        "database",
+        "deployment",
+        "collaboration",
+    ] {
+        assert!(
+            visual
+                .debug_bounds(leak(format!("mcp-card-discover-{slug}")))
+                .is_none()
+        );
+    }
     assert_eq!(
         *engine.calls.lock().unwrap(),
         [(methods::GET_MCP_SETTINGS.into(), json!({}))]
@@ -347,17 +363,20 @@ fn a_slow_probe_leaves_the_other_row_interactive(cx: &mut gpui::TestAppContext) 
 /// still to discover and one manual server with a long address.
 fn card_fixture() -> Arc<FakeMcpEngine> {
     let mut github = installed("github");
+    github["category"] = json!("development");
     github["installation"]["installationId"] = json!(uuid::Uuid::new_v4());
     github["installation"]["method"] = json!("token");
-    let discover =
-        |id: &str| json!({"id":id,"displayName":id,"methods":["direct"],"status":"available"});
+    let discover = |id: &str, category: &str| {
+        json!({"id":id,"displayName":id,"category":category,"methods":["direct"],
+            "endpoint":format!("https://mcp.{id}.example/mcp"),"keyUrl":null,"authHosts":[],"nodeMin":null,"status":"available"})
+    };
     Arc::new(FakeMcpEngine {
         catalog: Mutex::new(Some(vec![
             installed("deepwiki"),
             github,
-            discover("context7"),
-            discover("playwright"),
-            discover("figma"),
+            discover("context7", "docs"),
+            discover("playwright", "development"),
+            discover("figma", "collaboration"),
         ])),
         servers: Mutex::new(vec![json!({
             "name":"docs","url":"https://docs.example.com/alpha/beta/gamma/mcp","enabled":true
@@ -397,17 +416,32 @@ fn installed_servers_and_discovery_each_share_one_card(cx: &mut gpui::TestAppCon
     let installed = inside(visual, "mcp-preset-deepwiki", "mcp-card-installed");
     inside(visual, "mcp-preset-github", "mcp-card-installed");
     inside(visual, "mcp-more-manual-docs", "mcp-card-installed");
-    inside(visual, "mcp-disabled-deepwiki", "mcp-card-discover");
-    inside(visual, "mcp-disabled-github", "mcp-card-discover");
-    let discover = inside(visual, "mcp-preset-context7", "mcp-card-discover");
-    inside(visual, "mcp-preset-playwright", "mcp-card-discover");
-    inside(visual, "mcp-preset-figma", "mcp-card-discover");
-    // One card per group, and the two are flush left and right.
-    assert_eq!(
-        (installed.left(), installed.right()),
-        (discover.left(), discover.right())
+    let dev = inside(
+        visual,
+        "mcp-disabled-github",
+        "mcp-card-discover-development",
     );
-    assert!(discover.top() >= installed.bottom());
+    inside(
+        visual,
+        "mcp-preset-playwright",
+        "mcp-card-discover-development",
+    );
+    let docs = inside(visual, "mcp-disabled-deepwiki", "mcp-card-discover-docs");
+    inside(visual, "mcp-preset-context7", "mcp-card-discover-docs");
+    let collab = inside(
+        visual,
+        "mcp-preset-figma",
+        "mcp-card-discover-collaboration",
+    );
+    for card in [dev, docs, collab] {
+        assert_eq!(
+            (installed.left(), installed.right()),
+            (card.left(), card.right())
+        );
+    }
+    assert!(dev.top() >= installed.bottom());
+    assert!(docs.top() >= dev.bottom());
+    assert!(collab.top() >= docs.bottom());
 }
 
 #[gpui::test]
@@ -430,28 +464,16 @@ fn rows_in_each_card_are_separated_by_hairlines(cx: &mut gpui::TestAppContext) {
             "mcp-more-manual-docs",
         ),
         (
-            "mcp-card-discover",
-            "mcp-card-discover-divider-0",
+            "mcp-card-discover-development",
+            "mcp-card-discover-development-divider-0",
+            "mcp-discover-github",
+            "mcp-preset-playwright",
+        ),
+        (
+            "mcp-card-discover-docs",
+            "mcp-card-discover-docs-divider-0",
             "mcp-discover-deepwiki",
-            "mcp-discover-github",
-        ),
-        (
-            "mcp-card-discover",
-            "mcp-card-discover-divider-1",
-            "mcp-discover-github",
             "mcp-preset-context7",
-        ),
-        (
-            "mcp-card-discover",
-            "mcp-card-discover-divider-2",
-            "mcp-preset-context7",
-            "mcp-preset-playwright",
-        ),
-        (
-            "mcp-card-discover",
-            "mcp-card-discover-divider-3",
-            "mcp-preset-playwright",
-            "mcp-preset-figma",
         ),
     ] {
         let card = visual.debug_bounds(card).unwrap();
@@ -473,7 +495,21 @@ fn rows_in_each_card_are_separated_by_hairlines(cx: &mut gpui::TestAppContext) {
             .debug_bounds("mcp-card-installed-divider-2")
             .is_none()
     );
-    assert!(visual.debug_bounds("mcp-card-discover-divider-4").is_none());
+    assert!(
+        visual
+            .debug_bounds("mcp-card-discover-development-divider-1")
+            .is_none()
+    );
+    assert!(
+        visual
+            .debug_bounds("mcp-card-discover-docs-divider-1")
+            .is_none()
+    );
+    assert!(
+        visual
+            .debug_bounds("mcp-card-discover-collaboration-divider-0")
+            .is_none()
+    );
 }
 
 /// The `···` menu floats over the card: opening it never moves a row, and
@@ -549,7 +585,10 @@ fn a_discovery_row_shows_its_note_only_in_its_dialog(cx: &mut gpui::TestAppConte
     cx.update(crate::composer::init);
     let engine = Arc::new(FakeMcpEngine {
         catalog: Mutex::new(Some(vec![json!({
-            "id":"github","displayName":"github","methods":["device","token"],"status":"available"
+            "id":"github","displayName":"github","category":"development","methods":["device","token"],
+            "endpoint":"https://api.githubcopilot.com/mcp/",
+            "keyUrl":"https://github.com/settings/personal-access-tokens/new",
+            "authHosts":[],"nodeMin":null,"status":"available"
         })])),
         ..Default::default()
     });
@@ -610,7 +649,15 @@ fn a_narrow_window_never_scrolls_the_cards_sideways(cx: &mut gpui::TestAppContex
     // Text truncates or wraps inside its row; nothing widens its card.
     let manual = inside(visual, "mcp-more-manual-docs", "mcp-card-installed");
     let preset = inside(visual, "mcp-more-preset-github", "mcp-card-installed");
-    let discover = inside(visual, "mcp-preset-connect-figma", "mcp-card-discover");
+    let discover = inside(
+        visual,
+        "mcp-preset-connect-figma",
+        "mcp-card-discover-collaboration",
+    );
+    let heading = visual.debug_bounds("mcp-discover-heading").unwrap();
+    let search = visual.debug_bounds("mcp-discover-search").unwrap();
+    assert!(search.left() > heading.right());
+    assert!(search.right() <= discover.right());
     assert_eq!(
         (manual.left(), manual.right()),
         (discover.left(), discover.right())
@@ -621,4 +668,342 @@ fn a_narrow_window_never_scrolls_the_cards_sideways(cx: &mut gpui::TestAppContex
     );
     // The column keeps its 24px margins at the window's narrowest width.
     assert_eq!((discover.left(), discover.right()), (px(24.0), px(616.0)));
+}
+
+fn full_catalog_fixture() -> Arc<FakeMcpEngine> {
+    let entries = [
+        ("github", "GitHub", "development"),
+        ("playwright", "Playwright", "development"),
+        ("grep", "Grep", "development"),
+        ("chrome-devtools", "Chrome DevTools", "development"),
+        ("postman", "Postman", "development"),
+        ("context7", "Context7", "docs"),
+        ("deepwiki", "DeepWiki", "docs"),
+        ("openai-docs", "OpenAI Docs", "docs"),
+        ("microsoft-learn", "Microsoft Learn", "docs"),
+        ("aws-knowledge", "AWS Knowledge", "docs"),
+        ("hugging-face", "Hugging Face", "docs"),
+        ("firecrawl", "Firecrawl", "docs"),
+        ("supabase", "Supabase", "database"),
+        ("neon", "Neon", "database"),
+        ("sentry", "Sentry", "deployment"),
+        ("cloudflare", "Cloudflare", "deployment"),
+        ("figma", "Figma Desktop", "collaboration"),
+        ("linear", "Linear", "collaboration"),
+        ("notion", "Notion", "collaboration"),
+    ];
+    let presets = entries
+        .into_iter()
+        .map(|(id, name, category)| {
+            if id == "deepwiki" {
+                installed(id)
+            } else {
+                json!({
+                    "id": id,
+                    "displayName": name,
+                    "category": category,
+                    "methods": ["direct"],
+                    "endpoint": format!("https://mcp.{id}.example/mcp"),
+                    "keyUrl": null,
+                    "authHosts": [],
+                    "nodeMin": null,
+                    "status": "available"
+                })
+            }
+        })
+        .collect();
+    Arc::new(FakeMcpEngine {
+        catalog: Mutex::new(Some(presets)),
+        ..Default::default()
+    })
+}
+
+#[gpui::test]
+fn discovery_groups_nineteen_services_into_five_ordered_categories(cx: &mut gpui::TestAppContext) {
+    let engine = full_catalog_fixture();
+    let (_page, visual, _toasts, pump) = mount(cx, &engine);
+    visual.simulate_resize(gpui::size(px(1100.), px(2800.)));
+    pump(visual);
+
+    let groups = [
+        ("development", 5usize, "mcp-preset-postman"),
+        ("docs", 7usize, "mcp-preset-firecrawl"),
+        ("database", 2usize, "mcp-preset-neon"),
+        ("deployment", 2usize, "mcp-preset-cloudflare"),
+        ("collaboration", 3usize, "mcp-preset-notion"),
+    ];
+    let mut top = px(0.0);
+    for (slug, count, last_row) in groups {
+        let card = inside(visual, last_row, leak(format!("mcp-card-discover-{slug}")));
+        assert!(card.top() > top, "{slug} follows previous card");
+        top = card.bottom();
+        assert!(
+            visual
+                .debug_bounds(leak(format!(
+                    "mcp-card-discover-{slug}-divider-{}",
+                    count - 2
+                )))
+                .is_some(),
+            "{slug} has {count} rows"
+        );
+        assert!(
+            visual
+                .debug_bounds(leak(format!(
+                    "mcp-card-discover-{slug}-divider-{}",
+                    count - 1
+                )))
+                .is_none(),
+            "{slug} has no extra divider past {count} rows"
+        );
+    }
+    inside(visual, "mcp-discover-deepwiki", "mcp-card-discover-docs");
+}
+
+#[gpui::test]
+fn search_filters_discovery_only_handles_escape_and_accepts_tab(cx: &mut gpui::TestAppContext) {
+    cx.update(crate::composer::init);
+    let engine = full_catalog_fixture();
+    let (page, visual, _toasts, pump) = mount(cx, &engine);
+    visual.simulate_resize(gpui::size(px(1100.), px(2800.)));
+    pump(visual);
+
+    let installed_card = visual.debug_bounds("mcp-card-installed").unwrap();
+    let installed_row = visual.debug_bounds("mcp-preset-deepwiki").unwrap();
+
+    // Typing "sen" filters Discovery down to Sentry inside Deployment only.
+    click(visual, "mcp-discover-search");
+    visual.simulate_input("sen");
+    pump(visual);
+    assert!(
+        visual
+            .debug_bounds("mcp-card-discover-deployment")
+            .is_some()
+    );
+    assert!(
+        visual
+            .debug_bounds("mcp-card-discover-deployment-divider-0")
+            .is_none()
+    );
+    inside(visual, "mcp-preset-sentry", "mcp-card-discover-deployment");
+    for hidden in ["development", "docs", "database", "collaboration"] {
+        assert!(
+            visual
+                .debug_bounds(leak(format!("mcp-card-discover-{hidden}")))
+                .is_none(),
+            "{hidden} hidden for 'sen'"
+        );
+    }
+    assert!(visual.debug_bounds("mcp-no-matches").is_none());
+    assert_eq!(
+        visual.debug_bounds("mcp-card-installed").unwrap(),
+        installed_card
+    );
+    assert_eq!(
+        visual.debug_bounds("mcp-preset-deepwiki").unwrap(),
+        installed_row
+    );
+
+    // Search also matches service summaries case-insensitively.
+    let search = visual.read(|cx| page.read(cx).presets.search.clone());
+    search.update(visual, |input, cx| input.set_text("pull REQ", cx));
+    pump(visual);
+    inside(visual, "mcp-preset-github", "mcp-card-discover-development");
+    assert!(
+        visual
+            .debug_bounds("mcp-card-discover-development-divider-0")
+            .is_none()
+    );
+    assert!(
+        visual
+            .debug_bounds("mcp-card-discover-deployment")
+            .is_none()
+    );
+
+    // Unknown queries render the empty-search message while Installed stays put.
+    search.update(visual, |input, cx| input.set_text("zzzz-none", cx));
+    pump(visual);
+    assert!(visual.debug_bounds("mcp-no-matches").is_some());
+    for hidden in [
+        "development",
+        "docs",
+        "database",
+        "deployment",
+        "collaboration",
+    ] {
+        assert!(
+            visual
+                .debug_bounds(leak(format!("mcp-card-discover-{hidden}")))
+                .is_none()
+        );
+    }
+    assert_eq!(
+        visual.debug_bounds("mcp-card-installed").unwrap(),
+        installed_card
+    );
+
+    // Escape clears a focused search input and restores all five cards.
+    visual.update(|window, cx| window.focus(&search.focus_handle(cx), cx));
+    pump(visual);
+    visual.simulate_keystrokes("escape");
+    pump(visual);
+    assert_eq!(
+        search.read_with(visual, |input, _| input.text().to_owned()),
+        ""
+    );
+    for slug in [
+        "development",
+        "docs",
+        "database",
+        "deployment",
+        "collaboration",
+    ] {
+        assert!(
+            visual
+                .debug_bounds(leak(format!("mcp-card-discover-{slug}")))
+                .is_some()
+        );
+    }
+    assert!(visual.debug_bounds("mcp-no-matches").is_none());
+
+    // Tab navigation reaches the search input.
+    let page_focus = visual.read(|cx| page.read(cx).focus.clone());
+    visual.update(|window, cx| window.focus(&page_focus, cx));
+    pump(visual);
+    let mut reached = false;
+    for _ in 0..12 {
+        visual.simulate_keystrokes("tab");
+        pump(visual);
+        if visual.update(|window, cx| search.focus_handle(cx).is_focused(window)) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab reaches mcp-discover-search");
+}
+
+#[gpui::test]
+fn read_only_menu_toggle_updates_tool_count_handles_failures_and_hides_on_non_db(
+    cx: &mut gpui::TestAppContext,
+) {
+    let mut supabase = installed("supabase");
+    supabase["category"] = json!("database");
+    supabase["methods"] = json!(["oauth", "token"]);
+    supabase["installation"]["method"] = json!("oauth");
+    supabase["installation"]["enabled"] = json!(true);
+    supabase["installation"]["disabledTools"] = json!([]);
+    supabase["installation"]["readOnly"] = json!(true);
+    supabase["installation"]["toolCount"] = json!(12);
+
+    let mut github = installed("github");
+    github["category"] = json!("development");
+    github["methods"] = json!(["device", "token"]);
+    github["installation"]["installationId"] = json!(uuid::Uuid::new_v4());
+    github["installation"]["method"] = json!("token");
+    github["installation"]["enabled"] = json!(true);
+    github["installation"]["disabledTools"] = json!([]);
+    github["installation"]["readOnly"] = Value::Null;
+
+    let engine = Arc::new(FakeMcpEngine {
+        catalog: Mutex::new(Some(vec![github, supabase])),
+        ..Default::default()
+    });
+    let (page, visual, toasts, pump) = mount(cx, &engine);
+    visual.simulate_resize(gpui::size(px(1100.), px(1400.)));
+    pump(visual);
+
+    assert!(visual.debug_bounds("mcp-total-supabase-12").is_some());
+
+    // Non-database services with readOnly == null omit Allow writes.
+    settle(visual);
+    click(visual, "mcp-more-preset-github");
+    assert!(visual.debug_bounds("mcp-menu-preset-github-test").is_some());
+    assert!(
+        visual
+            .debug_bounds("mcp-menu-preset-github-readonly")
+            .is_none()
+    );
+    click(visual, "mcp-more-preset-github");
+
+    // Supabase starts read-only: Allow writes is present and unchecked.
+    settle(visual);
+    click(visual, "mcp-more-preset-supabase");
+    assert!(
+        visual
+            .debug_bounds("mcp-menu-preset-supabase-readonly")
+            .is_some()
+    );
+    assert!(
+        visual
+            .debug_bounds("mcp-menu-preset-supabase-readonly-check")
+            .is_none()
+    );
+
+    // Toggling shows the in-place testing spinner without changing row height.
+    let before_row = visual.debug_bounds("mcp-preset-supabase").unwrap();
+    let release = Arc::new(tokio::sync::Notify::new());
+    *engine.pause.lock().unwrap() = Some(release.clone());
+    click(visual, "mcp-menu-preset-supabase-readonly");
+    assert!(visual.debug_bounds("mcp-testing-supabase").is_some());
+    assert!(visual.debug_bounds("mcp-more-preset-supabase").is_none());
+    assert_eq!(
+        visual
+            .debug_bounds("mcp-preset-supabase")
+            .unwrap()
+            .size
+            .height,
+        before_row.size.height
+    );
+
+    // Completing updates readOnly, tool_count, and adds the checkmark.
+    release.notify_one();
+    pump(visual);
+    assert!(visual.debug_bounds("mcp-testing-supabase").is_none());
+    assert!(visual.debug_bounds("mcp-more-preset-supabase").is_some());
+    assert!(visual.debug_bounds("mcp-total-supabase-20").is_some());
+    page.read_with(visual, |page, _| {
+        assert_eq!(
+            page.presets.installation("supabase").unwrap().read_only,
+            Some(false)
+        );
+    });
+    assert_eq!(
+        engine.calls.lock().unwrap().last().unwrap(),
+        &(
+            methods::UPDATE_MCP_PRESET.into(),
+            json!({
+                "presetId": "supabase",
+                "expectedInstallationId": ID,
+                "readOnly": false,
+            })
+        )
+    );
+
+    settle(visual);
+    click(visual, "mcp-more-preset-supabase");
+    assert!(
+        visual
+            .debug_bounds("mcp-menu-preset-supabase-readonly-check")
+            .is_some()
+    );
+
+    // Failure keeps the previous state, surfaces a toast, and returns the row to idle.
+    *engine.fail_next.lock().unwrap() = true;
+    click(visual, "mcp-menu-preset-supabase-readonly");
+    pump(visual);
+    assert!(!toasts.lock().unwrap().is_empty());
+    assert!(visual.debug_bounds("mcp-testing-supabase").is_none());
+    assert!(visual.debug_bounds("mcp-more-preset-supabase").is_some());
+    page.read_with(visual, |page, _| {
+        assert_eq!(
+            page.presets.installation("supabase").unwrap().read_only,
+            Some(false)
+        );
+    });
+    settle(visual);
+    click(visual, "mcp-more-preset-supabase");
+    assert!(
+        visual
+            .debug_bounds("mcp-menu-preset-supabase-readonly-check")
+            .is_some()
+    );
 }

@@ -1,15 +1,18 @@
 mod connect;
 
 use connect::Connection;
+#[cfg(test)]
+pub(super) use connect::trusted;
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{
-    AnyElement, Context, IntoElement, SharedString, Task, Window, div, img, prelude::*, px,
+    AnyElement, Context, Entity, Focusable as _, IntoElement, SharedString, Subscription, Task,
+    Window, div, img, prelude::*, px,
 };
 use holt_rpc::{
     RpcErrorCode,
     mcp::{
-        InstallationView, McpServerTarget, PresetError, PresetMethod, PresetRepairHint,
+        Category, InstallationView, McpServerTarget, PresetError, PresetMethod, PresetRepairHint,
         PresetSettings, PresetStatus, PresetView, UpdateMcpPreset,
     },
     methods,
@@ -19,7 +22,12 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{McpPage, RemoveConfirm, action, tab_navigation, widgets};
-use crate::{i18n::t, icons, loaders, popover, theme::Theme};
+use crate::{
+    composer::{ComposerInput, ComposerInputEvent},
+    i18n::t,
+    icons, loaders, popover,
+    theme::Theme,
+};
 
 /// Which row owns the one open `···` menu. A preset id and a manual name
 /// can collide (a manual server squatting a preset's name reports
@@ -52,7 +60,6 @@ pub(super) struct ManageDialog {
     focus_pending: bool,
 }
 
-#[derive(Default)]
 pub(super) struct Presets {
     pub(super) catalog: Option<PresetSettings>,
     rows: BTreeMap<String, Row>,
@@ -61,8 +68,37 @@ pub(super) struct Presets {
     /// The one open `···` menu: its owner key plus the popup state (open,
     /// or playing the exit animation).
     pub(super) menu: RowMenu,
+    pub(super) search: Entity<ComposerInput>,
+    _search_events: Subscription,
     #[cfg(test)]
     pub(super) opened: Vec<String>,
+}
+
+impl Presets {
+    pub(super) fn new(cx: &mut Context<McpPage>) -> Self {
+        let search = cx.new(|cx| {
+            let input =
+                ComposerInput::new(t!("settings_providers_usage.mcp.search_placeholder"), cx);
+            let _ = input.focus_handle(cx).tab_stop(true);
+            input
+        });
+        let search_events = cx.subscribe(&search, |_, _, event: &ComposerInputEvent, cx| {
+            if matches!(event, ComposerInputEvent::Edited) {
+                cx.notify();
+            }
+        });
+        Self {
+            catalog: None,
+            rows: BTreeMap::new(),
+            serial: 0,
+            read_failed: false,
+            menu: RowMenu::default(),
+            search,
+            _search_events: search_events,
+            #[cfg(test)]
+            opened: Vec::new(),
+        }
+    }
 }
 
 struct Row {
@@ -81,6 +117,7 @@ pub(super) enum Operation {
     Test,
     Manage,
     Save,
+    ReadOnly,
     Remove,
 }
 
@@ -106,6 +143,26 @@ fn display_name(preset: &PresetView) -> String {
     }
 }
 
+fn menu_row_button(
+    theme: &Theme,
+    owner: &MenuOwner,
+    slug: &str,
+    active: bool,
+    leading: AnyElement,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    let key = owner.key();
+    let fade = format!("mcp-menu-{key}-{slug}");
+    let selector = format!("mcp-menu-{key}-{slug}");
+    let destructive = slug == "remove";
+    popover::menu_row(theme, active, fade)
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .when(destructive, |row| row.text_color(theme.danger))
+        .child(leading)
+        .child(label.into())
+}
+
 /// One action row of the row menus, in the routines card menu's shape.
 /// The Remove slug carries the destructive tone, matching it.
 fn menu_item(
@@ -115,22 +172,22 @@ fn menu_item(
     icon_path: &'static str,
     label: impl Into<SharedString>,
 ) -> gpui::Stateful<gpui::Div> {
-    let key = owner.key();
-    let fade = format!("mcp-menu-{key}-{slug}");
-    let selector = format!("mcp-menu-{key}-{slug}");
-    let label = label.into();
-    let destructive = slug == "remove";
-    let (text_tone, icon_tone) = if destructive {
-        (theme.danger, theme.danger.opacity(0.8))
+    let icon_tone = if slug == "remove" {
+        theme.danger.opacity(0.8)
     } else {
-        (theme.text, theme.text_muted)
+        theme.text_muted
     };
-    popover::menu_row(theme, false, fade)
-        .id(SharedString::from(selector.clone()))
-        .debug_selector(move || selector.clone())
-        .when(destructive, |row| row.text_color(text_tone))
-        .child(icons::icon(icon_path).size(px(14.0)).text_color(icon_tone))
-        .child(label)
+    menu_row_button(
+        theme,
+        owner,
+        slug,
+        false,
+        icons::icon(icon_path)
+            .size(px(14.0))
+            .text_color(icon_tone)
+            .into_any_element(),
+        label,
+    )
 }
 
 impl Presets {
@@ -233,7 +290,7 @@ impl McpPage {
                 (methods::TEST_MCP_SERVER, serde_json::json!(target))
             }
             Operation::Remove => (methods::REMOVE_MCP_SERVER, serde_json::json!(target)),
-            Operation::Toggle | Operation::Save => {
+            Operation::Toggle | Operation::Save | Operation::ReadOnly => {
                 let disabled_tools = if op == Operation::Save {
                     let Some(draft) = &row.draft else { return };
                     Some(draft.iter().cloned().collect())
@@ -247,6 +304,8 @@ impl McpPage {
                         expected_installation_id: expected,
                         enabled: (op == Operation::Toggle).then_some(!record.enabled),
                         disabled_tools,
+                        read_only: (op == Operation::ReadOnly)
+                            .then(|| !record.read_only.unwrap_or(true)),
                     }),
                 )
             }
@@ -337,7 +396,13 @@ impl McpPage {
                     page.manage = None;
                 }
                 if page.presets.refreshing()
-                    && matches!(op, Operation::Toggle | Operation::Save | Operation::Remove)
+                    && matches!(
+                        op,
+                        Operation::Toggle
+                            | Operation::Save
+                            | Operation::Remove
+                            | Operation::ReadOnly
+                    )
                 {
                     page.load(cx);
                 }
@@ -399,6 +464,9 @@ impl McpPage {
             self.revision += 1;
             *preset = next;
             row.draft = None;
+            if op == Operation::ReadOnly {
+                row.names = None;
+            }
             if op == Operation::Remove {
                 self.presets.rows.remove(id);
             }
@@ -410,17 +478,38 @@ impl McpPage {
 fn mark(id: &str) -> &'static str {
     match id {
         "github" => "mcp/github.svg",
+        "playwright" => "mcp/playwright.svg",
+        "grep" => "mcp/grep.png",
+        "chrome-devtools" => "mcp/chrome-devtools.png",
+        "postman" => "mcp/postman.png",
         "context7" => "mcp/context7.png",
         "deepwiki" => "mcp/deepwiki.png",
-        "playwright" => "mcp/playwright.svg",
+        "openai-docs" => "mcp/openai-docs.svg",
+        "microsoft-learn" => "mcp/microsoft-learn.svg",
+        "aws-knowledge" => "mcp/aws-knowledge.svg",
+        "hugging-face" => "mcp/hugging-face.svg",
+        "firecrawl" => "mcp/firecrawl.svg",
+        "supabase" => "mcp/supabase.png",
+        "neon" => "mcp/neon.png",
+        "sentry" => "mcp/sentry.png",
+        "cloudflare" => "mcp/cloudflare.svg",
         "figma" => "mcp/figma.svg",
+        "linear" => "mcp/linear.png",
+        "notion" => "mcp/notion.svg",
         _ => icons::CUBE,
     }
 }
 
 fn logo(id: &str, theme: &Theme) -> AnyElement {
     let path = mark(id);
-    let art = if matches!(path, icons::CUBE | "mcp/github.svg") {
+    let art = if matches!(
+        path,
+        icons::CUBE
+            | "mcp/github.svg"
+            | "mcp/openai-docs.svg"
+            | "mcp/aws-knowledge.svg"
+            | "mcp/notion.svg"
+    ) {
         icons::icon(path)
             .size(px(22.))
             .text_color(theme.text)
@@ -431,16 +520,57 @@ fn logo(id: &str, theme: &Theme) -> AnyElement {
     widgets::card_tile(theme, art).into_any_element()
 }
 
+const CATEGORIES: [Category; 5] = [
+    Category::Development,
+    Category::Docs,
+    Category::Database,
+    Category::Deployment,
+    Category::Collaboration,
+];
+
+fn category_slug(category: Category) -> &'static str {
+    match category {
+        Category::Development => "development",
+        Category::Docs => "docs",
+        Category::Database => "database",
+        Category::Deployment => "deployment",
+        Category::Collaboration => "collaboration",
+    }
+}
+
+fn category_label(category: Category) -> SharedString {
+    match category {
+        Category::Development => t!("settings_providers_usage.mcp.category_development"),
+        Category::Docs => t!("settings_providers_usage.mcp.category_docs"),
+        Category::Database => t!("settings_providers_usage.mcp.category_database"),
+        Category::Deployment => t!("settings_providers_usage.mcp.category_deployment"),
+        Category::Collaboration => t!("settings_providers_usage.mcp.category_collaboration"),
+    }
+    .into()
+}
+
+fn matches(preset: &PresetView, query: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() {
+        return true;
+    }
+    let needle = query.to_lowercase();
+    display_name(preset).to_lowercase().contains(&needle)
+        || summary(&preset.id).to_lowercase().contains(&needle)
+}
+
 /// A group of rows separated by hairlines.
 fn grouped_card(
     theme: &Theme,
-    name: &'static str,
+    name: impl Into<String>,
     top: gpui::Pixels,
     rows: Vec<AnyElement>,
 ) -> gpui::Div {
+    let name = name.into();
+    let selector_name = name.clone();
     let mut card = widgets::settings_card(theme)
         .mt(top)
-        .debug_selector(move || name.to_owned());
+        .debug_selector(move || selector_name.clone());
     for (index, row) in rows.into_iter().enumerate() {
         if index > 0 {
             let selector = format!("{name}-divider-{}", index - 1);
@@ -453,6 +583,10 @@ fn grouped_card(
 }
 
 fn error_text(code: PresetError) -> SharedString {
+    preset_error_text(code, None)
+}
+
+fn preset_error_text(code: PresetError, node_min: Option<&str>) -> SharedString {
     use PresetError::*;
     match code {
         StoreTooNew => t!("settings_providers_usage.mcp.store_new"),
@@ -467,13 +601,16 @@ fn error_text(code: PresetError) -> SharedString {
         Timeout => t!("settings_providers_usage.mcp.timeout"),
         StaleInstallation | NameConflict => t!("settings_providers_usage.mcp.changed"),
         MissingRuntime => t!("settings_providers_usage.mcp.missing_node"),
-        NodeTooOld => t!("settings_providers_usage.mcp.old_node"),
+        NodeTooOld => t!(
+            "settings_providers_usage.mcp.old_node",
+            version = node_min.unwrap_or("20.0")
+        ),
         MissingNpx => t!("settings_providers_usage.mcp.missing_npx"),
         InvalidNodeVersion | NodeExecutionFailed | NpxExecutionFailed => {
             t!("settings_providers_usage.mcp.runtime")
         }
         GithubAppUnavailable => t!("settings_providers_usage.mcp.github_unavailable"),
-        Context7OauthUnavailable => t!("settings_providers_usage.mcp.context_unavailable"),
+        AuthUnavailable => t!("settings_providers_usage.mcp.auth_unavailable"),
         InvalidParams => t!("settings_providers_usage.mcp.invalid_key"),
         Busy => t!("settings_providers_usage.mcp.busy"),
         Cancelled => t!("settings_providers_usage.mcp.cancelled"),
@@ -486,15 +623,13 @@ fn error_text(code: PresetError) -> SharedString {
 }
 
 fn summary(id: &str) -> SharedString {
-    match id {
-        "github" => t!("settings_providers_usage.mcp.github_summary"),
-        "context7" => t!("settings_providers_usage.mcp.context7_summary"),
-        "deepwiki" => t!("settings_providers_usage.mcp.deepwiki_summary"),
-        "playwright" => t!("settings_providers_usage.mcp.playwright_summary"),
-        "figma" => t!("settings_providers_usage.mcp.figma_summary"),
-        _ => t!("settings_providers_usage.mcp.unknown"),
+    let key = format!("settings_providers_usage.mcp.{id}_summary");
+    let text = crate::i18n::ts(&key);
+    if text == key {
+        t!("settings_providers_usage.mcp.unknown").into()
+    } else {
+        text.into_owned().into()
     }
-    .into()
 }
 
 /// What a service needs, or what its sign-in asks for. It shows under the
@@ -502,31 +637,9 @@ fn summary(id: &str) -> SharedString {
 /// `connect::panel`) — the moment it matters — so a catalog row carries one
 /// description line only.
 fn note(id: &str) -> Option<SharedString> {
-    let note = match id {
-        "github" => t!("settings_providers_usage.mcp.github_note"),
-        "context7" => t!("settings_providers_usage.mcp.context7_note"),
-        "deepwiki" => t!("settings_providers_usage.mcp.deepwiki_note"),
-        "playwright" => t!("settings_providers_usage.mcp.playwright_note"),
-        "figma" => t!("settings_providers_usage.mcp.figma_note"),
-        _ => return None,
-    };
-    Some(note.into())
-}
-
-fn endpoint(id: &str, method: PresetMethod) -> SharedString {
-    match id {
-        "github" => "https://api.githubcopilot.com/mcp/".into(),
-        "context7" if method == PresetMethod::Oauth => "https://mcp.context7.com/mcp/oauth".into(),
-        "context7" => "https://mcp.context7.com/mcp".into(),
-        "deepwiki" => "https://mcp.deepwiki.com/mcp".into(),
-        "figma" => "http://127.0.0.1:3845/mcp".into(),
-        "playwright" => format!(
-            "{} · npx @playwright/mcp",
-            t!("settings_providers_usage.mcp.local")
-        )
-        .into(),
-        _ => t!("settings_providers_usage.mcp.unknown").into(),
-    }
+    let key = format!("settings_providers_usage.mcp.{id}_note");
+    let text = crate::i18n::ts(&key);
+    (text != key).then(|| text.into_owned().into())
 }
 
 fn account(record: &InstallationView) -> Option<SharedString> {
@@ -559,8 +672,13 @@ fn info_column() -> gpui::Div {
     div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
 }
 
-fn discovery_info(theme: &Theme, id: &str, heading: gpui::Div) -> gpui::Div {
-    let kind = if matches!(id, "figma" | "playwright") {
+fn discovery_info(theme: &Theme, preset: &PresetView, heading: gpui::Div) -> gpui::Div {
+    let id = preset.id.as_str();
+    let kind = if preset
+        .methods
+        .iter()
+        .any(|method| matches!(method, PresetMethod::Local | PresetMethod::Desktop))
+    {
         t!("settings_providers_usage.mcp.local")
     } else {
         t!("settings_providers_usage.mcp.remote")
@@ -614,7 +732,7 @@ fn configured_row(theme: &Theme, preset: &PresetView, record: &InstallationView)
         .child(logo(id, theme))
         .child(discovery_info(
             theme,
-            id,
+            preset,
             preset_heading(theme, &display_name(preset)),
         ))
         .child(
@@ -648,6 +766,7 @@ impl McpPage {
         &mut self,
         theme: &Theme,
         servers: Vec<super::McpServerView>,
+        query: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut list = div().flex().flex_col().w_full();
@@ -707,20 +826,76 @@ impl McpPage {
             list = list.child(grouped_card(theme, "mcp-card-installed", px(8.0), rows));
         }
         if !catalog.presets.is_empty() {
-            let discover = catalog
-                .presets
-                .iter()
-                .map(|preset| match &preset.installation {
-                    Some(record) => configured_row(theme, preset, record),
-                    None => self.render_preset(theme, preset, cx),
-                })
-                .collect();
-            list = list
+            let search_box = div()
+                .debug_selector(|| "mcp-discover-search".into())
+                .flex_1()
+                .min_w(px(0.0))
+                .max_w(px(260.0))
+                .h(px(36.0))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .rounded(px(9.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.input_glass_bg())
                 .child(
-                    widgets::section_label(theme, t!("settings_providers_usage.mcp.discover"))
-                        .mt_6(),
+                    icons::icon(icons::MAGNIFER)
+                        .size(px(14.0))
+                        .flex_none()
+                        .text_color(theme.text_muted.opacity(0.7)),
                 )
-                .child(grouped_card(theme, "mcp-card-discover", px(8.0), discover));
+                .child(div().flex_1().min_w_0().child(self.presets.search.clone()));
+            list = list.child(
+                div()
+                    .mt_6()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        widgets::section_label(theme, t!("settings_providers_usage.mcp.discover"))
+                            .flex_none()
+                            .debug_selector(|| "mcp-discover-heading".into()),
+                    )
+                    .child(search_box),
+            );
+            let mut any_match = false;
+            for category in CATEGORIES {
+                let rows: Vec<_> = catalog
+                    .presets
+                    .iter()
+                    .filter(|preset| preset.category == category && matches(preset, query))
+                    .map(|preset| match &preset.installation {
+                        Some(record) => configured_row(theme, preset, record),
+                        None => self.render_preset(theme, preset, cx),
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    continue;
+                }
+                let first = !any_match;
+                any_match = true;
+                let slug = category_slug(category);
+                let top = if first { px(12.0) } else { px(20.0) };
+                list = list
+                    .child(widgets::section_label(theme, category_label(category)).mt(top))
+                    .child(grouped_card(
+                        theme,
+                        format!("mcp-card-discover-{slug}"),
+                        px(8.0),
+                        rows,
+                    ));
+            }
+            if !any_match {
+                list = list.child(
+                    widgets::row_description(theme, t!("settings_providers_usage.mcp.no_matches"))
+                        .debug_selector(|| "mcp-no-matches".into())
+                        .mt(px(8.0))
+                        .py_2(),
+                );
+            }
         }
         list.into_any_element()
     }
@@ -903,6 +1078,44 @@ impl McpPage {
                                 } else {
                                     page.preset_request(&key, expected, op, window, cx);
                                 }
+                            },
+                        )),
+                    );
+                }
+                if let Some(read_only) = record.read_only {
+                    let active = !read_only;
+                    let check_selector = format!("mcp-menu-preset-{id}-readonly-check");
+                    let leading = if active {
+                        icons::icon(icons::CHECK)
+                            .size(px(14.0))
+                            .text_color(theme.accent)
+                            .debug_selector(move || check_selector.clone())
+                            .into_any_element()
+                    } else {
+                        div().size(px(14.0)).flex_none().into_any_element()
+                    };
+                    let key = id.clone();
+                    card = card.child(
+                        menu_row_button(
+                            theme,
+                            &MenuOwner::Preset(id.clone()),
+                            "readonly",
+                            active,
+                            leading,
+                            t!("settings_providers_usage.mcp.allow_writes"),
+                        )
+                        .role(gpui::Role::CheckBox)
+                        .aria_toggled(active.into())
+                        .on_click(cx.listener(
+                            move |page, _, window, cx| {
+                                page.close_row_menu(cx);
+                                page.preset_request(
+                                    &key,
+                                    expected,
+                                    Operation::ReadOnly,
+                                    window,
+                                    cx,
+                                );
                             },
                         )),
                     );
@@ -1243,9 +1456,12 @@ impl McpPage {
                 } else {
                     t!("settings_providers_usage.mcp.total.other", count = count)
                 };
-                heading = heading.child(widgets::card_caption(theme, label));
+                let selector = format!("mcp-total-{id}-{count}");
+                heading = heading.child(
+                    widgets::card_caption(theme, label).debug_selector(move || selector.clone()),
+                );
             }
-            let address = endpoint(id, record.method);
+            let address: SharedString = preset.endpoint.clone().into();
             let detail = match account(record) {
                 Some(label) => format!("{label} · {address}").into(),
                 None => address,
@@ -1264,9 +1480,12 @@ impl McpPage {
                 if let Some(error) = preset.auth_error.filter(|_| !connecting) {
                     let selector = format!("mcp-preset-auth-error-{id}");
                     info = info.child(
-                        widgets::row_description(theme, error_text(error))
-                            .text_color(theme.danger_muted)
-                            .debug_selector(move || selector.clone()),
+                        widgets::row_description(
+                            theme,
+                            preset_error_text(error, preset.node_min.as_deref()),
+                        )
+                        .text_color(theme.danger_muted)
+                        .debug_selector(move || selector.clone()),
                     );
                 }
                 let label = if matches!(record.method, PresetMethod::Token | PresetMethod::ApiKey) {
@@ -1285,13 +1504,15 @@ impl McpPage {
                     ));
                 }
             }
-            // Playwright's standing repair hint — a row line, never an
-            // expansion.
-            if record.repair_hint == Some(PresetRepairHint::InstallPlaywrightBrowser) {
-                info = info.child(widgets::row_description(
-                    theme,
-                    t!("settings_providers_usage.mcp.browser_repair"),
-                ));
+            // Local browser servers carry a standing repair hint — a row
+            // line, never an expansion.
+            if record.repair_hint == Some(PresetRepairHint::InstallBrowser) {
+                let hint = if id == "chrome-devtools" {
+                    t!("settings_providers_usage.mcp.browser_repair_chrome")
+                } else {
+                    t!("settings_providers_usage.mcp.browser_repair")
+                };
+                info = info.child(widgets::row_description(theme, hint));
             }
             if !conflict {
                 let key = id.to_owned();
@@ -1329,8 +1550,8 @@ impl McpPage {
                     controls.child(connect::controls(theme, preset, stage, failed_runtime, cx));
             }
             // The menu trigger doubles as the probe's progress carrier: a
-            // menu-started Test shows its state here, in place.
-            if matches!(op, Some(Operation::Test)) {
+            // menu-started Test or ReadOnly switch shows its state here, in place.
+            if matches!(op, Some(Operation::Test | Operation::ReadOnly)) {
                 trigger = Some(Self::testing_chip(theme, id, cx));
             } else if !busy && !editing {
                 let owner = MenuOwner::Preset(id.to_owned());
@@ -1349,7 +1570,7 @@ impl McpPage {
                 );
             }
         } else {
-            info = discovery_info(theme, id, heading);
+            info = discovery_info(theme, preset, heading);
             if available {
                 controls =
                     controls.child(connect::controls(theme, preset, stage, failed_runtime, cx));
@@ -1664,18 +1885,260 @@ mod tests {
 
     #[test]
     fn mcp_marks_and_service_copy_cover_both_locales() {
-        assert_eq!(icons::Assets.list("mcp/").unwrap().len(), 5);
-        for id in ["github", "context7", "deepwiki", "playwright", "figma"] {
-            assert_ne!(mark(id), icons::CUBE);
-            assert!(icons::Assets.load(mark(id)).unwrap().is_some());
-            for field in ["summary", "note"] {
-                let key = format!("settings_providers_usage.mcp.{id}_{field}");
-                for locale in ["en-US", "zh-CN"] {
-                    let text = t!(key.as_str(), locale = locale);
-                    assert!(!text.is_empty() && text != key, "{key} in {locale}");
-                }
-            }
+        const KNOWN: &[&str] = &[
+            "github",
+            "playwright",
+            "grep",
+            "chrome-devtools",
+            "postman",
+            "context7",
+            "deepwiki",
+            "openai-docs",
+            "microsoft-learn",
+            "aws-knowledge",
+            "hugging-face",
+            "firecrawl",
+            "supabase",
+            "neon",
+            "sentry",
+            "cloudflare",
+            "figma",
+            "linear",
+            "notion",
+        ];
+        assert_eq!(icons::Assets.list("mcp/").unwrap().len(), KNOWN.len());
+        for &id in KNOWN {
+            assert_ne!(mark(id), icons::CUBE, "{id}");
+            assert!(icons::Assets.load(mark(id)).unwrap().is_some(), "{id}");
         }
+        // Literal `t!` calls so `every_literal_t_key_exists_in_the_catalog`
+        // verifies every preset's summary and note in both languages.
+        for locale in ["en-US", "zh-CN"] {
+            let pairs = [
+                (
+                    "github",
+                    t!(
+                        "settings_providers_usage.mcp.github_summary",
+                        locale = locale
+                    ),
+                    t!("settings_providers_usage.mcp.github_note", locale = locale),
+                ),
+                (
+                    "playwright",
+                    t!(
+                        "settings_providers_usage.mcp.playwright_summary",
+                        locale = locale
+                    ),
+                    t!(
+                        "settings_providers_usage.mcp.playwright_note",
+                        locale = locale
+                    ),
+                ),
+                (
+                    "grep",
+                    t!("settings_providers_usage.mcp.grep_summary", locale = locale),
+                    t!("settings_providers_usage.mcp.grep_note", locale = locale),
+                ),
+                (
+                    "chrome-devtools",
+                    t!(
+                        "settings_providers_usage.mcp.chrome-devtools_summary",
+                        locale = locale
+                    ),
+                    t!(
+                        "settings_providers_usage.mcp.chrome-devtools_note",
+                        locale = locale
+                    ),
+                ),
+                (
+                    "postman",
+                    t!(
+                        "settings_providers_usage.mcp.postman_summary",
+                        locale = locale
+                    ),
+                    t!("settings_providers_usage.mcp.postman_note", locale = locale),
+                ),
+                (
+                    "context7",
+                    t!(
+                        "settings_providers_usage.mcp.context7_summary",
+                        locale = locale
+                    ),
+                    t!(
+                        "settings_providers_usage.mcp.context7_note",
+                        locale = locale
+                    ),
+                ),
+                (
+                    "deepwiki",
+                    t!(
+                        "settings_providers_usage.mcp.deepwiki_summary",
+                        locale = locale
+                    ),
+                    t!(
+                        "settings_providers_usage.mcp.deepwiki_note",
+                        locale = locale
+                    ),
+                ),
+                (
+                    "openai-docs",
+                    t!(
+                        "settings_providers_usage.mcp.openai-docs_summary",
+                        locale = locale
+                    ),
+                    t!(
+                        "settings_providers_usage.mcp.openai-docs_note",
+                        locale = locale
+                    ),
+                ),
+                (
+                    "microsoft-learn",
+                    t!(
+                        "settings_providers_usage.mcp.microsoft-learn_summary",
+                        locale = locale
+                    ),
+                    t!(
+                        "settings_providers_usage.mcp.microsoft-learn_note",
+                        locale = locale
+                    ),
+                ),
+                (
+                    "aws-knowledge",
+                    t!(
+                        "settings_providers_usage.mcp.aws-knowledge_summary",
+                        locale = locale
+                    ),
+                    t!(
+                        "settings_providers_usage.mcp.aws-knowledge_note",
+                        locale = locale
+                    ),
+                ),
+                (
+                    "hugging-face",
+                    t!(
+                        "settings_providers_usage.mcp.hugging-face_summary",
+                        locale = locale
+                    ),
+                    t!(
+                        "settings_providers_usage.mcp.hugging-face_note",
+                        locale = locale
+                    ),
+                ),
+                (
+                    "firecrawl",
+                    t!(
+                        "settings_providers_usage.mcp.firecrawl_summary",
+                        locale = locale
+                    ),
+                    t!(
+                        "settings_providers_usage.mcp.firecrawl_note",
+                        locale = locale
+                    ),
+                ),
+                (
+                    "supabase",
+                    t!(
+                        "settings_providers_usage.mcp.supabase_summary",
+                        locale = locale
+                    ),
+                    t!(
+                        "settings_providers_usage.mcp.supabase_note",
+                        locale = locale
+                    ),
+                ),
+                (
+                    "neon",
+                    t!("settings_providers_usage.mcp.neon_summary", locale = locale),
+                    t!("settings_providers_usage.mcp.neon_note", locale = locale),
+                ),
+                (
+                    "sentry",
+                    t!(
+                        "settings_providers_usage.mcp.sentry_summary",
+                        locale = locale
+                    ),
+                    t!("settings_providers_usage.mcp.sentry_note", locale = locale),
+                ),
+                (
+                    "cloudflare",
+                    t!(
+                        "settings_providers_usage.mcp.cloudflare_summary",
+                        locale = locale
+                    ),
+                    t!(
+                        "settings_providers_usage.mcp.cloudflare_note",
+                        locale = locale
+                    ),
+                ),
+                (
+                    "figma",
+                    t!(
+                        "settings_providers_usage.mcp.figma_summary",
+                        locale = locale
+                    ),
+                    t!("settings_providers_usage.mcp.figma_note", locale = locale),
+                ),
+                (
+                    "linear",
+                    t!(
+                        "settings_providers_usage.mcp.linear_summary",
+                        locale = locale
+                    ),
+                    t!("settings_providers_usage.mcp.linear_note", locale = locale),
+                ),
+                (
+                    "notion",
+                    t!(
+                        "settings_providers_usage.mcp.notion_summary",
+                        locale = locale
+                    ),
+                    t!("settings_providers_usage.mcp.notion_note", locale = locale),
+                ),
+            ];
+            assert_eq!(pairs.len(), KNOWN.len());
+            for (id, summary_text, note_text) in pairs {
+                assert!(!summary_text.is_empty(), "{id} summary in {locale}");
+                assert!(!note_text.is_empty(), "{id} note in {locale}");
+            }
+            // Note mentions key conditions from PRD REQ-03; old_node fills version.
+            assert!(
+                t!(
+                    "settings_providers_usage.mcp.supabase_note",
+                    locale = locale
+                )
+                .to_lowercase()
+                .contains("read-only")
+                    || locale == "zh-CN"
+                        && t!(
+                            "settings_providers_usage.mcp.supabase_note",
+                            locale = locale
+                        )
+                        .contains("只读")
+            );
+            assert!(
+                t!(
+                    "settings_providers_usage.mcp.old_node",
+                    locale = locale,
+                    version = "20.19"
+                )
+                .contains("20.19")
+            );
+        }
+        assert!(
+            preset_error_text(PresetError::NodeTooOld, Some("20.0"))
+                .as_ref()
+                .contains("20.0")
+        );
+        assert!(
+            preset_error_text(PresetError::NodeTooOld, Some("20.19"))
+                .as_ref()
+                .contains("20.19")
+        );
         assert_eq!(mark("new-service"), icons::CUBE);
+        assert_eq!(
+            summary("future").as_ref(),
+            t!("settings_providers_usage.mcp.unknown").as_ref()
+        );
+        assert!(note("future").is_none());
     }
 }
