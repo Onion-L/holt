@@ -131,7 +131,7 @@ impl Preset {
     }
 }
 
-fn valid_secret(value: &str) -> bool {
+pub(super) fn valid_secret(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 

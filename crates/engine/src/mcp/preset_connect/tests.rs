@@ -45,6 +45,289 @@ fn request(id: &str) -> Value {
     params
 }
 
+fn device_request(identity: &Value) -> Value {
+    json!({"presetId":"github","method":"device","expectedInstallationId":identity})
+}
+
+fn github_challenge() -> Vec<u8> {
+    response(
+        "200 OK",
+        "application/json",
+        br#"{
+        "verification_uri":"https://github.com/login/device","user_code":"ABCD-1234",
+        "device_code":"PRIVATE_MARKER_DEVICE","interval":3,"expires_in":900
+    }"#,
+    )
+}
+
+fn github_token() -> Value {
+    json!({"access_token":"PRIVATE_MARKER_TOKEN","token_type":"bearer","scope":"repo"})
+}
+
+async fn authorize(client: &RpcClient, identity: &Value) -> RpcSubscription {
+    let mut subscription = subscribe(client, device_request(identity)).await;
+    assert_eq!(
+        subscription.recv().await.unwrap(),
+        json!({"stage":"checking"})
+    );
+    let event = subscription.recv().await.unwrap();
+    assert!(event["expiresAt"].is_u64());
+    assert_eq!(
+        event,
+        json!({
+            "stage":"authorizing","url":"https://github.com/login/device",
+            "userCode":"ABCD-1234","expiresAt":event["expiresAt"]
+        })
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(4)).await;
+    tokio::time::resume();
+    subscription
+}
+
+#[tokio::test]
+async fn github_without_a_configured_app_supports_pat_then_device_probes_only_the_mcp_target() {
+    use std::io::{Read, Seek};
+    let mut log = tempfile::tempfile().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(log.try_clone().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::info!("capture-start");
+    let mcp = test_http::serve(|_, body| answer(body, page("lookup"))).await;
+    let auth = test_http::serve(|path, _| match path {
+        "/login/device/code" => github_challenge(),
+        "/login/oauth/access_token" => response(
+            "200 OK",
+            "application/json",
+            github_token().to_string().as_bytes(),
+        ),
+        _ => panic!("unexpected path"),
+    })
+    .await;
+    let dir = tempdir().unwrap();
+    let engine = engine(dir.path(), &mcp);
+    let client = memory_client(engine.clone());
+    let settings = client
+        .call(methods::GET_MCP_SETTINGS, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        settings["presets"][0]["methods"],
+        json!(["device", "token"])
+    );
+    assert_eq!(
+        events(subscribe(&client, device_request(&Value::Null)).await).await,
+        [
+            json!({"stage":"checking"}),
+            json!({"stage":"failed","code":"githubAppUnavailable"})
+        ]
+    );
+    assert!(mcp.requests().is_empty());
+    assert_eq!(
+        events(subscribe(&client, request("github")).await).await,
+        expected(json!({"stage":"succeeded","toolCount":1}))
+    );
+    let old = installed(&client, "github").await;
+    let before = mcp.requests().len();
+    engine
+        .service
+        .runtime
+        .mcp
+        .github_endpoint
+        .set(auth.base.clone())
+        .unwrap();
+    let stream = authorize(&client, &old["installationId"]).await;
+    assert_eq!(
+        events(stream).await,
+        [
+            json!({"stage":"testing"}),
+            json!({"stage":"succeeded","toolCount":1})
+        ]
+    );
+    let current = installed(&client, "github").await;
+    assert_ne!(current["installationId"], old["installationId"]);
+    assert_eq!(current["method"], "device");
+    assert!(current.get("accountLabel").is_none());
+    let heads = mcp.requests();
+    assert!(heads.len() > before);
+    for head in &heads[before..] {
+        assert!(head.contains(" /mcp/ HTTP/1.1"));
+        assert!(head.contains("Bearer PRIVATE_MARKER_TOKEN"));
+        assert!(!head.contains("PRIVATE_MARKER_DEVICE"));
+    }
+    assert_eq!(auth.requests().len(), 2);
+    assert!(
+        auth.requests()
+            .iter()
+            .all(|head| !head.to_ascii_lowercase().contains("authorization:"))
+    );
+    let file = fs::read_to_string(dir.path().join("mcp-presets.json")).unwrap();
+    assert!(!file.contains("PRIVATE_MARKER_DEVICE") && !file.contains("ABCD-1234"));
+    assert!(file.contains("PRIVATE_MARKER_TOKEN"));
+    log.rewind().unwrap();
+    let mut logs = String::new();
+    log.read_to_string(&mut logs).unwrap();
+    assert!(logs.contains("capture-start"));
+    assert!(!logs.contains("PRIVATE_MARKER"));
+}
+
+#[tokio::test]
+async fn device_replacement_preserves_the_old_account_on_authorization_or_probe_failure() {
+    for (exchange, denial, expected_code) in [
+        (json!({"error":"access_denied"}), None, "authDenied"),
+        (json!({"error":"expired_token"}), None, "authExpired"),
+        (
+            json!({"error":"organization_restricted"}),
+            None,
+            "organizationRestricted",
+        ),
+        (
+            json!({"error":"insufficient_scope"}),
+            None,
+            "permissionDenied",
+        ),
+        (github_token(), Some("disallowed"), "permissionDenied"),
+        (
+            github_token(),
+            Some("OAuth App access restrictions"),
+            "organizationRestricted",
+        ),
+    ] {
+        let auth = test_http::serve(move |path, _| {
+            if path == "/login/device/code" {
+                return github_challenge();
+            }
+            response(
+                "200 OK",
+                "application/json",
+                exchange.to_string().as_bytes(),
+            )
+        })
+        .await;
+        let mcp = test_http::serve(move |_, _| {
+            response(
+                "403 Forbidden",
+                "application/json",
+                json!({"message":denial,"detail":"PRIVATE_MARKER"})
+                    .to_string()
+                    .as_bytes(),
+            )
+        })
+        .await;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mcp-presets.json");
+        let identity = json!(uuid::Uuid::new_v4());
+        let original = json!({"schemaVersion":1,"installations":{"github":{
+            "method":"token","installationId":identity,"enabled":true,"disabledTools":[],
+            "accountLabel":"old","credential":{"type":"token","token":"OLD_PAT"}
+        }}})
+        .to_string();
+        fs::write(&path, &original).unwrap();
+        let engine = engine(dir.path(), &mcp);
+        engine
+            .service
+            .runtime
+            .mcp
+            .github_endpoint
+            .set(auth.base.clone())
+            .unwrap();
+        let client = memory_client(engine);
+        let before = installed(&client, "github").await;
+        let frames = events(authorize(&client, &identity).await).await;
+        assert_eq!(
+            frames.last().unwrap(),
+            &json!({"stage":"failed","code":expected_code})
+        );
+        assert_eq!(mcp.requests().is_empty(), denial.is_none());
+        assert_eq!(frames.len(), if denial.is_none() { 1 } else { 2 });
+        assert_eq!(installed(&client, "github").await, before);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_device_exchange_allows_pat_and_discards_a_late_token() {
+    let gate = Arc::new(Gate::default());
+    let watch = gate.clone();
+    let auth = test_http::serve_async(move |path, _| {
+        let polling = path == "/login/oauth/access_token";
+        let gate = watch.clone();
+        async move {
+            if !polling {
+                return github_challenge();
+            }
+            gate.wait().await;
+            response(
+                "200 OK",
+                "application/json",
+                github_token().to_string().as_bytes(),
+            )
+        }
+    })
+    .await;
+    let mcp = test_http::serve(|_, body| answer(body, page("lookup"))).await;
+    let dir = tempdir().unwrap();
+    let engine = engine(dir.path(), &mcp);
+    let pool = &engine.service.runtime.mcp;
+    pool.github_endpoint.set(auth.base.clone()).unwrap();
+    let client = memory_client(engine.clone());
+    assert_eq!(
+        events(subscribe(&client, request("github")).await).await,
+        expected(json!({"stage":"succeeded","toolCount":1}))
+    );
+    let old = installed(&client, "github").await;
+    let pending = authorize(&client, &old["installationId"]).await;
+    tokio::time::timeout(Duration::from_secs(5), gate.arrived.notified())
+        .await
+        .unwrap();
+    drop(pending);
+    tokio::time::timeout(Duration::from_secs(3), gate.closed.notified())
+        .await
+        .unwrap();
+    assert_eq!(installed(&client, "github").await, old);
+    let mut pat = request("github");
+    pat["expectedInstallationId"] = old["installationId"].clone();
+    pat["secret"] = json!("NEW_PAT");
+    assert_eq!(
+        events(subscribe(&client, pat).await).await,
+        expected(json!({"stage":"succeeded","toolCount":1}))
+    );
+    gate.release.notify_one();
+    let late = crate::mcp::presets::Candidate {
+        method: holt_rpc::mcp::PresetMethod::Device,
+        credential: Some(crate::mcp::presets::Credential::Device {
+            access_token: "PRIVATE_MARKER_TOKEN".into(),
+            scopes: vec!["repo".into()],
+        }),
+        account_label: None,
+    };
+    assert_eq!(
+        pool.install_preset(
+            "github",
+            serde_json::from_value(old["installationId"].clone()).unwrap(),
+            late,
+            1
+        ),
+        Err(holt_rpc::mcp::PresetError::StaleInstallation)
+    );
+    let current = installed(&client, "github").await;
+    assert_eq!(current["method"], "token");
+    assert_ne!(current["installationId"], old["installationId"]);
+    assert!(
+        fs::read_to_string(dir.path().join("mcp-presets.json"))
+            .unwrap()
+            .contains("NEW_PAT")
+    );
+    assert!(
+        mcp.requests()
+            .iter()
+            .all(|head| !head.contains("PRIVATE_MARKER_TOKEN"))
+    );
+    assert_eq!(auth.requests().len(), 2);
+}
+
 fn answer(body: &[u8], listing: Value) -> Vec<u8> {
     let message: Value = serde_json::from_slice(body).unwrap();
     let result = match message["method"].as_str().unwrap() {
@@ -273,18 +556,29 @@ async fn rejects_empty_illegal_and_endlessly_paginated_results() {
     }
 }
 
+#[derive(Default)]
 struct Gate {
     arrived: Notify,
     release: Notify,
     closed: Notify,
 }
 
+impl Gate {
+    async fn wait(&self) {
+        struct Closed<'gate>(&'gate Notify);
+        impl Drop for Closed<'_> {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let _closed = Closed(&self.closed);
+        self.arrived.notify_one();
+        self.release.notified().await;
+    }
+}
+
 async fn paused(method: &'static str) -> (Server, Arc<Gate>) {
-    let gate = Arc::new(Gate {
-        arrived: Notify::new(),
-        release: Notify::new(),
-        closed: Notify::new(),
-    });
+    let gate = Arc::new(Gate::default());
     let watch = gate.clone();
     let server = test_http::serve_async(move |_, body| {
         let gate = watch.clone();
@@ -292,15 +586,7 @@ async fn paused(method: &'static str) -> (Server, Arc<Gate>) {
         let reply = answer(body, page("lookup"));
         async move {
             if message["method"] == method {
-                struct Closed<'gate>(&'gate Notify);
-                impl Drop for Closed<'_> {
-                    fn drop(&mut self) {
-                        self.0.notify_one();
-                    }
-                }
-                let _closed = Closed(&gate.closed);
-                gate.arrived.notify_one();
-                gate.release.notified().await;
+                gate.wait().await;
             }
             reply
         }

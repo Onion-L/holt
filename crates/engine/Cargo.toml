@@ -96,6 +96,7 @@ zip = { version = "9.1", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 png = "0.18"
 git2.workspace = true
 # Process-liveness probes in the MCP lifecycle tests (kill(pid, 0)).

@@ -18,6 +18,7 @@
 //! until a real loader result's `added_tool_names` delivers them.
 
 pub(crate) mod config;
+mod github;
 mod playwright;
 mod preset_connect;
 mod preset_store;
@@ -81,6 +82,8 @@ pub(crate) struct McpPool {
     attempts: HashMap<&'static str, Arc<tokio::sync::Mutex<()>>>,
     #[cfg(test)]
     probe_endpoint: std::sync::OnceLock<String>,
+    #[cfg(test)]
+    github_endpoint: std::sync::OnceLock<String>,
     /// Per-server connection single-flight: the entry's mutex is held
     /// across one server's fresh connect, so concurrent callers (parallel
     /// Turns on different chats, a preview against a running Turn) share
@@ -98,6 +101,8 @@ impl McpPool {
                 .collect(),
             #[cfg(test)]
             probe_endpoint: Default::default(),
+            #[cfg(test)]
+            github_endpoint: Default::default(),
             connecting: tokio::sync::Mutex::new(HashMap::new()),
         })
     }

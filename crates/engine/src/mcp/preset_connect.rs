@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -14,7 +14,7 @@ use reqwest_mcp::{
     header::{HeaderName, HeaderValue},
 };
 use rmcp::{
-    model::ClientJsonRpcMessage,
+    model::{ClientJsonRpcMessage, ServerJsonRpcMessage},
     transport::{
         common::client_side_sse::BoxedSseResponse,
         streamable_http_client::{
@@ -27,12 +27,15 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    McpPool, ProbeFailure, config, connect_http, playwright,
+    McpPool, ProbeFailure, config, connect_http, github, playwright,
     presets::{self, Candidate, Credential, Target},
     probe_connected,
 };
 
-fn candidate(request: &mut ConnectMcpPreset) -> Result<Candidate, PresetError> {
+async fn candidate(
+    request: &mut ConnectMcpPreset,
+    device: Option<github::Device>,
+) -> Result<Candidate, PresetError> {
     let credential = match request.method {
         PresetMethod::Token => Some(Credential::Token {
             token: request.secret.take().ok_or(PresetError::InvalidParams)?,
@@ -41,9 +44,13 @@ fn candidate(request: &mut ConnectMcpPreset) -> Result<Candidate, PresetError> {
             api_key: request.secret.take().ok_or(PresetError::InvalidParams)?,
         }),
         PresetMethod::Desktop | PresetMethod::Direct | PresetMethod::Local => None,
-        PresetMethod::Device | PresetMethod::Oauth => {
-            return Err(PresetError::MethodUnavailable);
-        }
+        PresetMethod::Device => Some(
+            device
+                .ok_or(PresetError::GithubAppUnavailable)?
+                .exchange()
+                .await?,
+        ),
+        PresetMethod::Oauth => return Err(PresetError::MethodUnavailable),
     };
     Ok(Candidate {
         method: request.method,
@@ -82,21 +89,21 @@ impl Probe {
 }
 
 impl McpPool {
-    pub(crate) fn connect_preset(self: Arc<Self>, mut request: ConnectMcpPreset) -> RpcReply {
+    pub(crate) fn connect_preset(self: Arc<Self>, request: ConnectMcpPreset) -> RpcReply {
         let checking = stream::iter([ConnectEvent::Checking]);
-        let mut prepare = || {
+        let prepare = || {
             let target = presets::resolve(&request)?;
             let attempt = self.attempts[request.preset_id.as_str()]
                 .clone()
                 .try_lock_owned()
                 .map_err(|_| PresetError::Busy)?;
             self.check_install(&request.preset_id, request.expected_installation_id)?;
-            Ok((attempt, target, candidate(&mut request)?))
+            Ok((attempt, target))
         };
         let prepared = prepare();
-        let verification = stream::once(async move {
+        let authorization = stream::once(async move {
             let failed = |code| stream::iter([ConnectEvent::Failed { code }]).boxed();
-            let (attempt, target, candidate) = match prepared {
+            let (attempt, target) = match prepared {
                 Ok(prepared) => prepared,
                 Err(code) => return failed(code),
             };
@@ -105,35 +112,60 @@ impl McpPool {
                 Ok(probe) => probe,
                 Err(code) => return failed(code),
             };
-            let terminal = stream::once(async move {
-                let _attempt = attempt;
-                let result = self
-                    .probe_candidate(probe, candidate.credential.as_ref())
-                    .await
-                    .and_then(|names| {
-                        self.install_preset(
-                            &request.preset_id,
-                            request.expected_installation_id,
-                            candidate,
-                            names.len(),
-                        )?;
-                        Ok(names.len())
-                    });
-                match result {
-                    Ok(tool_count) => ConnectEvent::Succeeded { tool_count },
-                    Err(code) => ConnectEvent::Failed { code },
+            let (event, device) = if request.method == PresetMethod::Device {
+                match self.github_device().await {
+                    Ok((event, device)) => (Some(event), Some(device)),
+                    Err(code) => return failed(code),
                 }
-            });
-            stream::iter([ConnectEvent::Testing])
-                .chain(terminal)
+            } else {
+                (None, None)
+            };
+            let verification = self.verify_preset(request, attempt, probe, device);
+            stream::iter(event)
+                .chain(stream::once(verification).flatten())
                 .boxed()
         });
         RpcReply::Stream(
             checking
-                .chain(verification.flatten())
+                .chain(authorization.flatten())
                 .map(|event| serde_json::json!(event))
                 .boxed(),
         )
+    }
+
+    async fn verify_preset(
+        self: Arc<Self>,
+        mut request: ConnectMcpPreset,
+        attempt: tokio::sync::OwnedMutexGuard<()>,
+        probe: Probe,
+        device: Option<github::Device>,
+    ) -> futures::stream::BoxStream<'static, ConnectEvent> {
+        let candidate = match candidate(&mut request, device).await {
+            Ok(candidate) => candidate,
+            Err(code) => return stream::iter([ConnectEvent::Failed { code }]).boxed(),
+        };
+        let terminal = stream::once(async move {
+            let _attempt = attempt;
+            let result = self
+                .probe_candidate(probe, candidate.credential.as_ref())
+                .await
+                .and_then(|names| {
+                    self.install_preset(
+                        &request.preset_id,
+                        request.expected_installation_id,
+                        candidate,
+                        names.len(),
+                    )?;
+                    Ok(names.len())
+                });
+            match result {
+                Ok(tool_count) => ConnectEvent::Succeeded { tool_count },
+                Err(code) => ConnectEvent::Failed { code },
+            }
+        });
+        stream::iter([ConnectEvent::Testing])
+            .chain(terminal)
+            .boxed()
     }
 
     pub(crate) async fn probe_preset(
@@ -195,21 +227,24 @@ impl McpPool {
         } else {
             PresetError::ConnectionFailed
         };
-        let failure = Arc::new(OnceLock::new());
+        let failure = Arc::new(Mutex::new(None));
         let status = failure.clone();
         let retry = reqwest_mcp::retry::never().classify_fn(move |response| {
             if response.method() == Method::POST
                 && let Some(code) = response.status()
                 && !code.is_success()
             {
-                let _ = status.set(match code {
-                    StatusCode::UNAUTHORIZED => PresetError::AuthDenied,
-                    StatusCode::FORBIDDEN => PresetError::PermissionDenied,
-                    StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => {
-                        PresetError::Timeout
-                    }
-                    _ => fallback,
-                });
+                status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert(match code {
+                        StatusCode::UNAUTHORIZED => PresetError::AuthDenied,
+                        StatusCode::FORBIDDEN => PresetError::PermissionDenied,
+                        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => {
+                            PresetError::Timeout
+                        }
+                        _ => fallback,
+                    });
             }
             response.success()
         });
@@ -229,6 +264,10 @@ impl McpPool {
         let client = ProbeClient {
             http: builder.build().map_err(|_| fallback)?,
             cancel,
+            github: matches!(
+                credential,
+                Some(Credential::Device { .. } | Credential::Token { .. })
+            ),
             failure: failure.clone(),
         };
         let mut transport = StreamableHttpClientTransportConfig::with_uri(url.to_owned());
@@ -244,8 +283,8 @@ impl McpPool {
             probe_connected(live, startup).await
         }
         .await;
-        if let Some(code) = failure.get() {
-            return Err(*code);
+        if let Some(code) = *failure.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Err(code);
         }
         result.map_err(|error| match error {
             ProbeFailure::Timeout => PresetError::Timeout,
@@ -262,7 +301,8 @@ mod tests;
 struct ProbeClient {
     http: Client,
     cancel: CancellationToken,
-    failure: Arc<OnceLock<PresetError>>,
+    github: bool,
+    failure: Arc<Mutex<Option<PresetError>>>,
 }
 
 type HttpError = StreamableHttpError<reqwest_mcp::Error>;
@@ -284,11 +324,30 @@ impl StreamableHttpClient for ProbeClient {
             .run_until_cancelled(self.http.post_message(uri, message, session, auth, headers))
             .await
             .ok_or(HttpError::TransportChannelClosed)?;
-        if matches!(&result, Err(HttpError::Client(error)) if error.is_timeout()) {
-            let _ = self.failure.set(PresetError::Timeout);
-        }
-        if self.failure.get().is_some() {
-            return Err(HttpError::TransportChannelClosed);
+        {
+            let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(&result, Err(HttpError::Client(error)) if error.is_timeout()) {
+                failure.get_or_insert(PresetError::Timeout);
+            }
+            if self.github && *failure == Some(PresetError::PermissionDenied) {
+                let detail = match &result {
+                    Err(HttpError::InsufficientScope(error)) => {
+                        error.www_authenticate_header.as_str()
+                    }
+                    Err(HttpError::UnexpectedServerResponse(body)) => body.as_ref(),
+                    Ok(StreamableHttpPostResponse::Json(
+                        ServerJsonRpcMessage::Error(message),
+                        _,
+                    )) => &message.error.message,
+                    _ => "",
+                };
+                if github::organization_restricted(detail) {
+                    *failure = Some(PresetError::OrganizationRestricted);
+                }
+            }
+            if failure.is_some() {
+                return Err(HttpError::TransportChannelClosed);
+            }
         }
         match result.map_err(|_| HttpError::TransportChannelClosed)? {
             StreamableHttpPostResponse::Sse(events, session) => {
