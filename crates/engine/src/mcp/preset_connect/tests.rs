@@ -10,7 +10,7 @@ use crate::{
     tools::test_http::{self, Server, response},
 };
 
-fn engine(dir: &Path, server: &Server) -> Arc<LocalEngine> {
+pub(crate) fn engine(dir: &Path, server: &Server) -> Arc<LocalEngine> {
     let engine = LocalEngine::assemble(&EngineConfig {
         data_dir: dir.to_owned(),
         personal_skills_dir: Some(dir.join("skills")),
@@ -328,7 +328,7 @@ async fn cancelling_a_device_exchange_allows_pat_and_discards_a_late_token() {
     assert_eq!(auth.requests().len(), 2);
 }
 
-fn answer(body: &[u8], listing: Value) -> Vec<u8> {
+pub(crate) fn answer(body: &[u8], listing: Value) -> Vec<u8> {
     let message: Value = serde_json::from_slice(body).unwrap();
     let result = match message["method"].as_str().unwrap() {
         "initialize" => json!({
@@ -343,18 +343,18 @@ fn answer(body: &[u8], listing: Value) -> Vec<u8> {
     response("200 OK", "application/json", reply.to_string().as_bytes())
 }
 
-fn page(name: &str) -> Value {
+pub(crate) fn page(name: &str) -> Value {
     json!({"tools":[{"name":name,"inputSchema":{"type":"object"}}]})
 }
 
-async fn subscribe(client: &RpcClient, params: Value) -> RpcSubscription {
+pub(crate) async fn subscribe(client: &RpcClient, params: Value) -> RpcSubscription {
     client
         .subscribe(methods::CONNECT_MCP_PRESET, params)
         .await
         .unwrap()
 }
 
-async fn events(mut stream: RpcSubscription) -> Vec<Value> {
+pub(crate) async fn events(mut stream: RpcSubscription) -> Vec<Value> {
     let mut frames = Vec::new();
     while let Some(frame) = stream.recv_result().await.unwrap() {
         assert!(!frame.to_string().contains("PRIVATE_MARKER"));
@@ -371,7 +371,7 @@ fn expected(terminal: Value) -> Vec<Value> {
     ]
 }
 
-async fn installed(client: &RpcClient, id: &str) -> Value {
+pub(crate) async fn installed(client: &RpcClient, id: &str) -> Value {
     let settings = client
         .call(methods::GET_MCP_SETTINGS, json!({}))
         .await

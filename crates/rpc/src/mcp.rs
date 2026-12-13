@@ -39,6 +39,7 @@ pub enum PresetError {
     Cancelled,
     MethodUnavailable,
     GithubAppUnavailable,
+    Context7OauthUnavailable,
     InvalidToolName,
     MissingRuntime,
     NodeTooOld,

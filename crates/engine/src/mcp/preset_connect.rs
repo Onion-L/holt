@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use futures::{StreamExt, stream};
+use futures::{FutureExt, StreamExt, future::BoxFuture, stream};
 use holt_rpc::{
     RpcReply,
     mcp::{ConnectEvent, ConnectMcpPreset, PresetError, PresetMethod},
@@ -32,32 +32,7 @@ use super::{
     probe_connected,
 };
 
-async fn candidate(
-    request: &mut ConnectMcpPreset,
-    device: Option<github::Device>,
-) -> Result<Candidate, PresetError> {
-    let credential = match request.method {
-        PresetMethod::Token => Some(Credential::Token {
-            token: request.secret.take().ok_or(PresetError::InvalidParams)?,
-        }),
-        PresetMethod::ApiKey => Some(Credential::ApiKey {
-            api_key: request.secret.take().ok_or(PresetError::InvalidParams)?,
-        }),
-        PresetMethod::Desktop | PresetMethod::Direct | PresetMethod::Local => None,
-        PresetMethod::Device => Some(
-            device
-                .ok_or(PresetError::GithubAppUnavailable)?
-                .exchange()
-                .await?,
-        ),
-        PresetMethod::Oauth => return Err(PresetError::MethodUnavailable),
-    };
-    Ok(Candidate {
-        method: request.method,
-        credential,
-        account_label: None,
-    })
-}
+type Exchange = BoxFuture<'static, Result<Credential, PresetError>>;
 
 enum Probe {
     Http {
@@ -89,6 +64,23 @@ impl Probe {
 }
 
 impl McpPool {
+    async fn authorize(
+        &self,
+        method: PresetMethod,
+    ) -> Result<Option<(ConnectEvent, Exchange)>, PresetError> {
+        match method {
+            PresetMethod::Device => {
+                let (event, device) = self.github_device().await?;
+                Ok(Some((event, device.exchange().boxed())))
+            }
+            PresetMethod::Oauth => {
+                let (event, login) = self.context7_login().await?;
+                Ok(Some((event, login.exchange().boxed())))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn connect_preset(self: Arc<Self>, request: ConnectMcpPreset) -> RpcReply {
         let checking = stream::iter([ConnectEvent::Checking]);
         let prepare = || {
@@ -112,15 +104,11 @@ impl McpPool {
                 Ok(probe) => probe,
                 Err(code) => return failed(code),
             };
-            let (event, device) = if request.method == PresetMethod::Device {
-                match self.github_device().await {
-                    Ok((event, device)) => (Some(event), Some(device)),
-                    Err(code) => return failed(code),
-                }
-            } else {
-                (None, None)
+            let (event, exchange) = match self.authorize(request.method).await {
+                Ok(pair) => pair.unzip(),
+                Err(code) => return failed(code),
             };
-            let verification = self.verify_preset(request, attempt, probe, device);
+            let verification = self.verify_preset(request, attempt, probe, exchange);
             stream::iter(event)
                 .chain(stream::once(verification).flatten())
                 .boxed()
@@ -135,14 +123,26 @@ impl McpPool {
 
     async fn verify_preset(
         self: Arc<Self>,
-        mut request: ConnectMcpPreset,
+        request: ConnectMcpPreset,
         attempt: tokio::sync::OwnedMutexGuard<()>,
         probe: Probe,
-        device: Option<github::Device>,
+        exchange: Option<Exchange>,
     ) -> futures::stream::BoxStream<'static, ConnectEvent> {
-        let candidate = match candidate(&mut request, device).await {
-            Ok(candidate) => candidate,
-            Err(code) => return stream::iter([ConnectEvent::Failed { code }]).boxed(),
+        let credential = match exchange {
+            Some(exchange) => match exchange.await {
+                Ok(credential) => Some(credential),
+                Err(code) => return stream::iter([ConnectEvent::Failed { code }]).boxed(),
+            },
+            None => request.secret.map(|secret| match request.method {
+                PresetMethod::Token => Credential::Token { token: secret },
+                PresetMethod::ApiKey => Credential::ApiKey { api_key: secret },
+                _ => unreachable!("preset request validated before authorization"),
+            }),
+        };
+        let candidate = Candidate {
+            method: request.method,
+            credential,
+            account_label: None,
         };
         let terminal = stream::once(async move {
             let _attempt = attempt;
@@ -295,7 +295,7 @@ impl McpPool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[derive(Clone)]
 struct ProbeClient {

@@ -8,6 +8,7 @@ Not here: the run loop and queue (run-loop, conversation-policy), each capabilit
 
 | Part | Responsibility | Source |
 | --- | --- | --- |
+| Application logs | A shared tracing filter excludes rmcp authorization events from stdout and the per-launch log file, including when `RUST_LOG` enables trace output. | [`apps/holt/src/main.rs`](../../apps/holt/src/main.rs) |
 | Assembly | `LocalEngine::assemble(&EngineConfig)` builds the backend the UI speaks to over the in-memory transport; `EngineInfo` answers the assembled identity (device id, workspace scope); another backend can replace it behind the same `RpcService` trait. Every stream the UI holds arrives as a cancel-on-drop receiver: dropping it queues `{id, cancel}` on a queue a task on the client's own runtime drains, so neither a full outbound queue nor a drop off the runtime loses it, and an idle stream never keeps its server-side task — or what that task holds, a filesystem watcher or a per-chat watch — alive past its last reader (ADR-stream-receiver-drop-cancels-server-side-at-once) | [`crates/engine/src/lib.rs`](../../crates/engine/src/lib.rs) |
 | Single instance | An exclusive advisory file lock on `{data_dir}/engine.lock` (`flock` on unix, std's whole-file lock — `LockFileEx` — on Windows), taken before any store opens; a second engine fails fast with the holder's pid when readable; a crash releases the lock (kernel-owned) | [`crates/engine/src/instance_lock.rs`](../../crates/engine/src/instance_lock.rs) |
 | Registry persistence | `spaces.json` / `chats.json`, whole-file atomic replace (tmp + rename); a missing file loads empty, a malformed one fails assembly | [`crates/engine/src/store.rs`](../../crates/engine/src/store.rs) |
@@ -41,6 +42,7 @@ Not here: the run loop and queue (run-loop, conversation-policy), each capabilit
 ```sh
 cargo test -p holt-engine store
 cargo test -p holt-engine instance
+cargo test -p holt mcp_auth_log
 cargo test -p holt-rpc
 cargo test -p holt-engine update
 cargo test -p holt-engine space

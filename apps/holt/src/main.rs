@@ -23,24 +23,8 @@ fn main() -> anyhow::Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         "info,loro_internal=warn,loro=warn,usvg::text=off,html5ever=error".into()
     });
-    let log_file = open_log_file("headed");
-    {
-        use tracing_subscriber::layer::SubscriberExt;
-        use tracing_subscriber::util::SubscriberInitExt;
-        let registry = tracing_subscriber::registry()
-            .with(filter)
-            .with(tracing_subscriber::fmt::layer());
-        match log_file {
-            Some(file) => registry
-                .with(
-                    tracing_subscriber::fmt::layer()
-                        .with_ansi(false)
-                        .with_writer(std::sync::Arc::new(file)),
-                )
-                .init(),
-            None => registry.init(),
-        }
-    }
+    use tracing_subscriber::util::SubscriberInitExt;
+    log_subscriber(filter, std::io::stdout, open_log_file("headed")).init();
 
     // Optional positional argument: a holt:// conversation URL from the OS.
     let initial_url = std::env::args().nth(1);
@@ -49,6 +33,51 @@ fn main() -> anyhow::Result<()> {
         initial_url,
     });
     Ok(())
+}
+
+fn log_subscriber(
+    filter: tracing_subscriber::EnvFilter,
+    console: impl for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+    file: Option<std::fs::File>,
+) -> impl tracing::Subscriber + Send + Sync {
+    use tracing_subscriber::layer::SubscriberExt;
+    let file = file.map(|file| {
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(std::sync::Arc::new(file))
+    });
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_writer(console))
+        .with(file)
+        .with(tracing_subscriber::filter::filter_fn(|metadata| {
+            !metadata.target().starts_with("rmcp::transport::auth")
+        }))
+}
+
+#[test]
+fn mcp_auth_log_is_filtered_for_both_sinks_even_with_explicit_trace() {
+    use std::io::{Read, Seek};
+    let console = tempfile::tempfile().unwrap();
+    let file = tempfile::tempfile().unwrap();
+    let subscriber = log_subscriber(
+        "trace,rmcp::transport::auth=trace".into(),
+        console.try_clone().unwrap(),
+        Some(file.try_clone().unwrap()),
+    );
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::debug!(target: "rmcp::transport::auth", "start exchange code for token: PRIVATE_CODE");
+        tracing::warn!(target: "rmcp::transport::auth", "exchange token result: PRIVATE_TOKEN");
+        tracing::trace!(target: "rmcp::transport::auth::enterprise", "PRIVATE_BODY");
+        tracing::trace!(target: "holt::mcp", "normal event");
+    });
+    for mut sink in [console, file] {
+        sink.rewind().unwrap();
+        let mut text = String::new();
+        sink.read_to_string(&mut text).unwrap();
+        assert!(text.contains("normal event"));
+        assert!(!text.contains("PRIVATE"));
+    }
 }
 
 /// `HOLT_DATA_DIR` override, else an environment-specific default.

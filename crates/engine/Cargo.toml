@@ -48,11 +48,13 @@ rquickjs = { version = "0.14", features = ["futures"] }
 reqwest.workspace = true
 htmd = "0.5"
 # The MCP client (ADR-mcp-servers-join-as-engine-clients-behind-the-gate): official SDK, client role only — stdio
-# child transport plus Streamable HTTP. No server role, no macros, no
-# OAuth. rmcp 3.x speaks reqwest 0.13 while holt's own HTTP surface is
+# child transport, Streamable HTTP and OAuth. The oauth2 trait reads
+# rmcp's token response. rmcp uses reqwest 0.13 while holt's HTTP surface is
 # 0.12, so the renamed dep supplies rmcp's client (feature-unified with
 # rustls through rmcp's `reqwest` feature).
+oauth2 = { version = "5", default-features = false }
 rmcp = { version = "3.4", default-features = false, features = [
+    "auth",
     "client",
     "transport-child-process",
     "transport-streamable-http-client-reqwest",

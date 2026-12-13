@@ -32,7 +32,8 @@ const GITHUB: Target = Target::Https {
     url: "https://api.githubcopilot.com/mcp/",
     bearer: true,
 };
-const CONTEXT7_ISSUER: &str = "https://clerk.context7.com";
+pub(super) const CONTEXT7_ISSUER: &str = "https://clerk.context7.com";
+pub(super) const CONTEXT7_RESOURCE: &str = "https://mcp.context7.com/mcp/oauth";
 
 pub(super) const CATALOG: &[Preset] = &[
     Preset {
@@ -50,7 +51,7 @@ pub(super) const CATALOG: &[Preset] = &[
             (
                 PresetMethod::Oauth,
                 Target::Https {
-                    url: "https://mcp.context7.com/mcp/oauth",
+                    url: CONTEXT7_RESOURCE,
                     bearer: true,
                 },
             ),
