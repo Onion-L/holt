@@ -1,0 +1,3 @@
+[env]
+# Public client ID for Holt's GitHub MCP device flow. Builds can override it.
+HOLT_GITHUB_OAUTH_CLIENT_ID = "Ov23lixaUA5phLLo3VjO"

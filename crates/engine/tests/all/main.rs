@@ -24,6 +24,7 @@ mod images_rpc;
 mod mcp_ceilings_rpc;
 mod mcp_gate_rpc;
 mod mcp_lifecycle_rpc;
+mod mcp_live_rpc;
 mod mcp_settings_rpc;
 mod mcp_stdio_rpc;
 mod message_queue_rpc;

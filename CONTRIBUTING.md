@@ -73,6 +73,14 @@ matching the repository.
 Add or update focused tests when you change behavior; do not weaken validation
 or error handling just to make a test pass.
 
+To verify the [GitHub Device Flow configuration](docs/subsystems/toolset-mechanics.md#constraints-state-and-failure-behavior),
+run the opt-in check below. It requests a device code from GitHub and
+cancels before authorization.
+
+```bash
+cargo test -p holt-engine --test all mcp_live_rpc::github_starts_device_sign_in -- --ignored
+```
+
 ## Project Conventions
 
 - **The RPC boundary is real.** The UI never links backend logic; it talks the
