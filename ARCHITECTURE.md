@@ -55,7 +55,8 @@ Method names live in `rpc::methods` (code is the contract). Each family's behavi
 | Transcript and subagent blobs | `WatchDocMessages`, `FetchToolBlob` | [persistence](docs/subsystems/persistence.md), [subagents](docs/subsystems/subagents.md) |
 | Workflow runs | `StopWorkflow` | [workflows](docs/subsystems/workflows.md) |
 | Usage | `WatchChatUsage`, `PreviewChatContext`, `UsageStats` | [persistence](docs/subsystems/persistence.md), [run-loop](docs/subsystems/run-loop.md) |
-| Tools and integrations settings | `GetMcpSettings`, `GetWebSearchSettings` | [toolset-mechanics](docs/subsystems/toolset-mechanics.md) |
+| MCP settings and connections | `GetMcpSettings`, `SaveMcpServer`, `ConnectMcpPreset`, `UpdateMcpPreset`, `TestMcpServer`, `RemoveMcpServer` | [toolset-mechanics](docs/subsystems/toolset-mechanics.md) |
+| Web search settings | `GetWebSearchSettings` | [toolset-mechanics](docs/subsystems/toolset-mechanics.md) |
 | Title and goal settings | `GetTitleSettings`, `GetGoalSettings` | [conversation-policy](docs/subsystems/conversation-policy.md), [goals-routines](docs/subsystems/goals-routines.md) |
 
 Deliberately unserved (the engine answers `UnknownMethod` by design): the collaboration and account surface — sign-in, orgs, repos, clone, uploads, the local→synced profile import, delivery retry (`RetryDelivery`) — the worktree RPCs (`CreateWorktree`, `DeleteWorktree`; a session gets its worktree only through creation-on-demand at admission), and the headless-only `StopEngine`. No UI code calls any of them except `RetryDelivery`; the exact list is pinned by `crates/engine/tests/all/repo_contracts.rs`. See shell-registry for the fence.

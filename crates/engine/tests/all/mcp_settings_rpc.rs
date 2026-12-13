@@ -141,7 +141,18 @@ async fn settings_read_is_offline_and_reports_both_sources_without_credentials()
             "playwright":{"installationId":Uuid::new_v4(),"method":"local","enabled":true,"disabledTools":[]}
         }
     }).to_string()).unwrap();
-    let client = client(&fixture);
+    let engine = Arc::new(fixture.engine(&ScriptedProvider::new(vec![])));
+    common::setup_chat(&engine, "offline").await;
+    let RpcReply::Stream(mut usage) = engine
+        .handle(methods::WATCH_CHAT_USAGE, json!({"chatId":"offline"}))
+        .await
+        .unwrap()
+    else {
+        panic!("expected usage watch")
+    };
+    let frame = common::next_frame(&mut usage).await;
+    assert!(!frame.to_string().contains("PRIVATE_MARKER"));
+    let client = memory_client(engine);
     let view = settings(&client).await;
     assert!(view["validationError"].is_null() && view["presetError"].is_null());
     assert_eq!(view["servers"].as_array().unwrap().len(), 2);

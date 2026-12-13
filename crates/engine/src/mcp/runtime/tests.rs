@@ -53,15 +53,21 @@ fn attach(engine: LocalEngine, server: &Server) -> Arc<LocalEngine> {
     Arc::new(engine)
 }
 
-async fn login(client: &RpcClient, previous: Option<Uuid>, secret: &str) -> Uuid {
+async fn login(
+    client: &RpcClient,
+    id: &str,
+    method: &str,
+    previous: Option<Uuid>,
+    secret: &str,
+) -> Uuid {
     let stream = subscribe(
         client,
-        json!({"presetId":"context7","expectedInstallationId":previous,
-        "method":"apiKey","secret":secret}),
+        json!({"presetId":id,"expectedInstallationId":previous,
+        "method":method,"secret":secret}),
     )
     .await;
     assert_eq!(events(stream).await.last().unwrap()["stage"], "succeeded");
-    serde_json::from_value(installed(client, "context7").await["installationId"].clone()).unwrap()
+    serde_json::from_value(installed(client, id).await["installationId"].clone()).unwrap()
 }
 
 fn script(ids: &[&str]) -> ScriptedProvider {
@@ -108,11 +114,11 @@ async fn mcp_gate_rpc_pending_approval_stays_on_a_and_grants_never_cross_account
     let client = memory_client(engine.clone());
     rpc::setup_chat(&engine, CHAT).await;
     rpc::setup_chat(&engine, "other").await;
-    let a = login(&client, None, "PRIVATE_A").await;
+    let a = login(&client, "context7", "apiKey", None, "PRIVATE_A").await;
     let (_, mut sessions) = rpc::subscribe(&engine, CHAT).await;
     rpc::run_prompt(&engine, CHAT, &fixture.cwd(), "old").await;
     let pending = rpc::wait_for_gate(&engine, CHAT, "old", "pending").await;
-    let b = login(&client, Some(a), "PRIVATE_B").await;
+    let b = login(&client, "context7", "apiKey", Some(a), "PRIVATE_B").await;
     assert_ne!(a, b);
     assert!(requests(&server, "tools/call").is_empty());
     rpc::resolve_approval(&engine, &pending, json!({"kind":"alwaysAllow"})).await;
@@ -126,7 +132,7 @@ async fn mcp_gate_rpc_pending_approval_stays_on_a_and_grants_never_cross_account
         "settled:exempted"
     );
     run(&engine, &fixture, "other", "other", true).await;
-    let replacement = login(&client, Some(b), "PRIVATE_C").await;
+    let replacement = login(&client, "context7", "apiKey", Some(b), "PRIVATE_C").await;
     assert_ne!(b, replacement);
     run(&engine, &fixture, CHAT, "replaced", true).await;
     client
@@ -136,7 +142,7 @@ async fn mcp_gate_rpc_pending_approval_stays_on_a_and_grants_never_cross_account
         )
         .await
         .unwrap();
-    let c = login(&client, None, "PRIVATE_C").await;
+    let c = login(&client, "context7", "apiKey", None, "PRIVATE_C").await;
     assert_ne!(replacement, c);
     run(&engine, &fixture, CHAT, "reinstalled", true).await;
 
@@ -247,7 +253,14 @@ async fn mcp_gate_rpc_read_only_hint_cannot_skip_review_but_full_access_needs_no
         ScriptedReply::text("done"),
     ]);
     let engine = attach(fixture.engine(&provider), &server);
-    login(&memory_client(engine.clone()), None, "PRIVATE_A").await;
+    login(
+        &memory_client(engine.clone()),
+        "context7",
+        "apiKey",
+        None,
+        "PRIVATE_A",
+    )
+    .await;
     rpc::setup_chat(&engine, CHAT).await;
     for (mode, call, verdict) in [
         ("auto-review", "review", "settled:reviewRejected"),
@@ -264,6 +277,159 @@ async fn mcp_gate_rpc_read_only_hint_cannot_skip_review_but_full_access_needs_no
         assert_eq!(rpc::gate_state(&engine, CHAT, call).await, verdict);
     }
     assert_eq!(requests(&server, "tools/call").len(), 1);
+}
+
+#[tokio::test]
+async fn mcp_gate_rpc_expired_authorization_skips_turns_until_an_explicit_login() {
+    for renewable in [false, true] {
+        let now = 1_800_000_000u64;
+        let clock = crate::Clock::manual(chrono::DateTime::from_timestamp(now as i64, 0).unwrap());
+        let (id, method, tool, credential) = if renewable {
+            (
+                "context7",
+                "oauth",
+                TOOL,
+                json!({"type":"oauth","accessToken":"PRIVATE_A","refreshToken":"PRIVATE_REFRESH",
+                    "expiresAt":now + 60,"issuer":"https://clerk.context7.com",
+                    "clientId":"public-client","scopes":[]}),
+            )
+        } else {
+            (
+                "github",
+                "device",
+                "mcp__github__lookup",
+                json!({"type":"device","accessToken":"PRIVATE_A","expiresAt":now + 60,"scopes":["repo"]}),
+            )
+        };
+        let auth = test_http::serve(|_, _| {
+            response(
+                "400 Bad Request",
+                "application/json",
+                br#"{"error":"invalid_grant","error_description":"PRIVATE_BODY"}"#,
+            )
+        })
+        .await;
+        let server = test_http::serve(|_, body| {
+            reply(
+                body,
+                json!({"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}),
+            )
+        })
+        .await;
+        let fixture = Fixture::new();
+        let expired = Uuid::new_v4();
+        let mut installations = serde_json::Map::new();
+        installations.insert(
+            id.into(),
+            json!({"installationId":expired,"enabled":true,"disabledTools":[],
+                "method":method,"credential":credential}),
+        );
+        fs::write(
+            fixture.data_dir.path().join("mcp-presets.json"),
+            json!({"schemaVersion":1,"installations":installations}).to_string(),
+        )
+        .unwrap();
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::tool_call("first", tool, json!({})),
+            ScriptedReply::text("done"),
+        ]);
+        let engine = attach(fixture.engine_with_clock(&provider, clock.clone()), &server);
+        let pool = &engine.service.runtime.mcp;
+        if renewable {
+            pool.context7_endpoint.set(auth.base.clone()).unwrap();
+        } else {
+            pool.github_endpoint.set(auth.base.clone()).unwrap();
+        }
+        let client = memory_client(engine.clone());
+        rpc::setup_chat(&engine, CHAT).await;
+        run(&engine, &fixture, CHAT, "first", true).await;
+        assert!(requests(&server, "tools/call")[0].contains("Bearer PRIVATE_A"));
+
+        // Expiry costs the next Turns their tool and starts no login.
+        clock.advance(chrono::Duration::seconds(60));
+        for attempt in 0..2 {
+            provider.push(ScriptedReply::text("skipped"));
+            run(
+                &engine,
+                &fixture,
+                CHAT,
+                &format!("skipped-{attempt}"),
+                false,
+            )
+            .await;
+            assert!(
+                provider
+                    .requests()
+                    .last()
+                    .unwrap()
+                    .tool_names
+                    .iter()
+                    .all(|name| !name.starts_with("mcp__"))
+            );
+        }
+        assert_eq!(requests(&server, "tools/call").len(), 1);
+        assert_eq!(requests(&server, "initialize").len(), 1);
+        assert_eq!(auth.requests().len(), usize::from(renewable));
+        let view = client
+            .call(methods::GET_MCP_SETTINGS, json!({}))
+            .await
+            .unwrap();
+        let row = &view["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        assert_eq!(row["status"], "needsAuth");
+        assert_eq!(
+            row["authError"],
+            if renewable {
+                "authDenied"
+            } else {
+                "authExpired"
+            }
+        );
+        assert_eq!(row["installation"]["installationId"], json!(expired));
+        assert!(!view.to_string().contains("PRIVATE_"));
+
+        // Only an explicit login restores the tool, and it asks again.
+        let recovered = login(
+            &client,
+            id,
+            if renewable { "apiKey" } else { "token" },
+            Some(expired),
+            "PRIVATE_B",
+        )
+        .await;
+        assert_ne!(recovered, expired);
+        provider.push(ScriptedReply::tool_call("again", tool, json!({})));
+        provider.push(ScriptedReply::text("done"));
+        run(&engine, &fixture, CHAT, "again", true).await;
+        let calls = requests(&server, "tools/call");
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].contains("Bearer PRIVATE_B"));
+        assert_eq!(auth.requests().len(), usize::from(renewable));
+        let visible = format!(
+            "{} {} {:?}",
+            fs::read_to_string(
+                crate::history::history_path(fixture.data_dir.path(), CHAT).unwrap()
+            )
+            .unwrap(),
+            rpc::transcript_snapshot(&engine, CHAT).await,
+            provider
+                .requests()
+                .iter()
+                .map(|req| (
+                    req.system_prompt.clone(),
+                    req.messages.clone(),
+                    req.tool_names.clone()
+                ))
+                .collect::<Vec<_>>()
+        );
+        for marker in ["PRIVATE_", &expired.to_string(), &recovered.to_string()] {
+            assert!(!visible.contains(marker), "{marker}");
+        }
+    }
 }
 
 fn seed(fixture: &Fixture) -> Uuid {
@@ -450,7 +616,7 @@ async fn mcp_lifecycle_rpc_late_handshake_cannot_fill_a_replaced_or_reenabled_sl
         });
         gate.wait().await;
         let current = if replace {
-            login(&client, Some(id), "PRIVATE_B").await
+            login(&client, "context7", "apiKey", Some(id), "PRIVATE_B").await
         } else {
             for enabled in [false, true] {
                 let patch =
@@ -482,6 +648,66 @@ async fn mcp_lifecycle_rpc_late_handshake_cannot_fill_a_replaced_or_reenabled_sl
             "Bearer PRIVATE_A"
         }));
     }
+}
+
+#[tokio::test]
+async fn mcp_lifecycle_rpc_switch_during_a_pending_call_keeps_the_turn_and_applies_next() {
+    let server = server().await;
+    let fixture = Fixture::new();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedReply::tool_call("held", TOOL, json!({})),
+        ScriptedReply::text("done"),
+        ScriptedReply::text("off"),
+        ScriptedReply::tool_call("back", TOOL, json!({})),
+        ScriptedReply::text("done"),
+    ]);
+    let engine = attach(fixture.engine(&provider), &server);
+    let client = memory_client(engine.clone());
+    rpc::setup_chat(&engine, CHAT).await;
+    let id = login(&client, "context7", "apiKey", None, "PRIVATE_A").await;
+    let switch =
+        |enabled| json!({"presetId":"context7","expectedInstallationId":id,"enabled":enabled});
+    let calls = || requests(&server, "tools/call");
+
+    let (_, mut sessions) = rpc::subscribe(&engine, CHAT).await;
+    rpc::run_prompt(&engine, CHAT, &fixture.cwd(), "held").await;
+    let pending = rpc::wait_for_gate(&engine, CHAT, "held", "pending").await;
+    client
+        .call(methods::UPDATE_MCP_PRESET, switch(false))
+        .await
+        .unwrap();
+    rpc::resolve_approval(&engine, &pending, json!({"kind":"alwaysAllow"})).await;
+    rpc::wait_for_session_status(&mut sessions, CHAT, "idle").await;
+    assert!(calls()[0].contains("Bearer PRIVATE_A"));
+
+    // The switch lands on the next Turn, which keeps the grant's installation.
+    run(&engine, &fixture, CHAT, "off", false).await;
+    assert!(
+        provider
+            .requests()
+            .last()
+            .unwrap()
+            .tool_names
+            .iter()
+            .all(|name| !name.starts_with("mcp__"))
+    );
+    assert!(engine.service.runtime.mcp.selection().names().is_empty());
+    assert_eq!(calls().len(), 1);
+    // The login probe, then the one Turn that mounted the tool.
+    assert_eq!(requests(&server, "initialize").len(), 2);
+
+    client
+        .call(methods::UPDATE_MCP_PRESET, switch(true))
+        .await
+        .unwrap();
+    run(&engine, &fixture, CHAT, "back", false).await;
+    assert_eq!(
+        rpc::gate_state(&engine, CHAT, "back").await,
+        "settled:exempted"
+    );
+    assert_eq!(calls().len(), 2);
+    assert!(calls()[1].contains("Bearer PRIVATE_A"));
+    assert_eq!(requests(&server, "initialize").len(), 3);
 }
 
 #[tokio::test]
@@ -594,25 +820,98 @@ async fn ambiguous_tool_names_never_inherit_another_sources_grant() {
     assert!(mounted.installations.is_empty());
 }
 
+// Include nested histories, binary files and any leftover temporary siblings.
+fn check_credentials(dir: &std::path::Path, allowed: Option<&std::path::Path>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            check_credentials(&path, allowed);
+        } else if path.is_file() {
+            let bytes = fs::read(&path).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("PRIVATE_MARKER_A"), "{path:?}");
+            assert_eq!(
+                text.contains("PRIVATE_MARKER_B"),
+                Some(path.as_path()) == allowed,
+                "{path:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn mcp_settings_filters_survive_restart_but_not_removal() {
+    use std::io::{Read, Seek};
+    // The thread-local default catches the single-threaded engine and its
+    // HTTP client from the first connection through removal.
+    let mut log = tempfile::tempfile().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(log.try_clone().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::info!("capture-start");
     let fixture = Fixture::new();
-    let id = seed(&fixture);
-    let provider = ScriptedProvider::new(vec![]);
-    let target = json!({"presetId":"context7","expectedInstallationId":id});
+    let dir = fixture.data_dir.path();
+    let manual = r#"{"mcpServers":{"legacy":{"command":"unused","enabled":false}}}"#;
+    fs::write(dir.join("mcp.json"), manual).unwrap();
+    let path = dir.join("mcp-presets.json");
+    let provider = script(&["first"]);
+    let id;
+    let old;
     {
         let first = server().await;
         let engine = attach(fixture.engine(&provider), &first);
-        let mut update = target.clone();
-        update["disabledTools"] = json!(["hidden", "lookup"]);
-        engine
-            .handle(methods::UPDATE_MCP_PRESET, update)
+        old = Arc::downgrade(&engine);
+        let client = memory_client(engine.clone());
+        rpc::setup_chat(&engine, CHAT).await;
+        let view = client
+            .call(methods::GET_MCP_SETTINGS, json!({}))
             .await
             .unwrap();
-        let pool = &engine.service.runtime.mcp;
-        assert!(pool.agent_tools(pool.selection()).await.tools.is_empty());
-        assert_eq!(requests(&first, "tools/list").len(), 1);
+        assert!(view["validationError"].is_null());
+        assert_eq!(view["servers"][0]["name"], "legacy");
+        assert!(installed(&client, "context7").await.is_null());
+        assert!(!path.exists());
+        assert!(first.requests().is_empty());
+
+        let a = login(&client, "context7", "apiKey", None, "PRIVATE_MARKER_A").await;
+        run(&engine, &fixture, CHAT, "first", true).await;
+        assert!(requests(&first, "tools/call")[0].contains("Bearer PRIVATE_MARKER_A"));
+        let updated = client.call(methods::UPDATE_MCP_PRESET, json!({
+            "presetId":"context7","expectedInstallationId":a,"disabledTools":["hidden","lookup"]
+        })).await.unwrap();
+        assert!(!updated.to_string().contains("PRIVATE_MARKER"));
+        id = login(&client, "context7", "apiKey", Some(a), "PRIVATE_MARKER_B").await;
+        assert_ne!(a, id);
+        provider.push(ScriptedReply::text("filtered"));
+        run(&engine, &fixture, CHAT, "filtered", false).await;
+        assert!(
+            !provider
+                .requests()
+                .last()
+                .unwrap()
+                .tool_names
+                .iter()
+                .any(|name| name == TOOL)
+        );
+        assert!(
+            requests(&first, "tools/list")
+                .last()
+                .unwrap()
+                .contains("Bearer PRIVATE_MARKER_B")
+        );
+        check_credentials(dir, Some(&path));
     }
+    // The memory transport owns the service until it observes the client closing.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while old.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let target = json!({"presetId":"context7","expectedInstallationId":id});
 
     // The hidden tool has returned and another tool is new since the last listing.
     let upstream = test_http::serve(|_, body| {
@@ -651,13 +950,21 @@ async fn mcp_settings_filters_survive_restart_but_not_removal() {
         .await
         .unwrap();
     assert!(names().await.is_empty());
-    let path = fixture.data_dir.path().join("mcp-presets.json");
-    assert!(!fs::read_to_string(&path).unwrap().contains("PRIVATE_A"));
-    assert_ne!(login(&client, None, "PRIVATE_B").await, id);
+    check_credentials(dir, None);
+    assert_eq!(fs::read_to_string(dir.join("mcp.json")).unwrap(), manual);
+    assert_ne!(
+        login(&client, "context7", "apiKey", None, "PRIVATE_B").await,
+        id
+    );
     assert_eq!(
         installed(&client, "context7").await["disabledTools"],
         json!([])
     );
     assert_eq!(names().await.len(), 3);
-    assert!(!fs::read_to_string(path).unwrap().contains("PRIVATE_A"));
+    assert!(!fs::read_to_string(path).unwrap().contains("PRIVATE_MARKER"));
+    log.rewind().unwrap();
+    let mut logs = String::new();
+    log.read_to_string(&mut logs).unwrap();
+    assert!(logs.contains("capture-start"));
+    assert!(!logs.contains("PRIVATE_MARKER"));
 }

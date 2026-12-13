@@ -23,7 +23,7 @@ in the same commit.
 | --- | --- |
 | [run-loop](subsystems/run-loop.md) | [turn-completion-is-an-engine-owned-event](#turn-completion-is-an-engine-owned-event) · [agent-core-is-a-holt-owned-workspace-crate](#agent-core-is-a-holt-owned-workspace-crate) · [foreign-thinking-is-dropped-not-replayed-as-text](#foreign-thinking-is-dropped-not-replayed-as-text) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [context-report-captures-the-main-request](#context-report-captures-the-main-request) · [context-report-falls-back-to-a-next-request-preview](#context-report-falls-back-to-a-next-request-preview) · [context-preview-loads-mcp-independently](#context-preview-loads-mcp-independently) · [context-report-counts-mcp-tools-by-loading-state](#context-report-counts-mcp-tools-by-loading-state) · [context-preview-targets-the-queue-head](#context-preview-targets-the-queue-head) · [mcp-connections-are-per-server-single-flight](#mcp-connections-are-per-server-single-flight) · [retry-now-wakes-only-the-current-backoff](#retry-now-wakes-only-the-current-backoff) · [retry-now-names-the-backoff-it-answers](#retry-now-names-the-backoff-it-answers) · [workflow-tool-requires-explicit-slash-invocation](#workflow-tool-requires-explicit-slash-invocation) |
 | [persistence](subsystems/persistence.md) | [history-is-a-separate-persisted-record](#history-is-a-separate-persisted-record) · [transcript-append-only-log-per-chat-lock](#transcript-append-only-log-per-chat-lock) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) |
-| [toolset-mechanics](subsystems/toolset-mechanics.md) | [in-process-ripgrep-for-content-search](#in-process-ripgrep-for-content-search) · [web-tools-full-text-ungated-pluggable-search](#web-tools-full-text-ungated-pluggable-search) · [agents-read-chats-through-validated-chat-links](#agents-read-chats-through-validated-chat-links) · [mcp-servers-join-as-engine-clients-behind-the-gate](#mcp-servers-join-as-engine-clients-behind-the-gate) · [mcp-tool-schemas-defer-through-a-loader](#mcp-tool-schemas-defer-through-a-loader) · [todo-card-is-the-record](#todo-card-is-the-record) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [model-facing-time-is-pulled-not-embedded](#model-facing-time-is-pulled-not-embedded) · [agent-commands-run-under-git-bash-on-windows](#agent-commands-run-under-git-bash-on-windows) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [mcp-grants-follow-the-mounted-installation](#mcp-grants-follow-the-mounted-installation) |
+| [toolset-mechanics](subsystems/toolset-mechanics.md) | [in-process-ripgrep-for-content-search](#in-process-ripgrep-for-content-search) · [web-tools-full-text-ungated-pluggable-search](#web-tools-full-text-ungated-pluggable-search) · [agents-read-chats-through-validated-chat-links](#agents-read-chats-through-validated-chat-links) · [mcp-servers-join-as-engine-clients-behind-the-gate](#mcp-servers-join-as-engine-clients-behind-the-gate) · [mcp-tool-schemas-defer-through-a-loader](#mcp-tool-schemas-defer-through-a-loader) · [todo-card-is-the-record](#todo-card-is-the-record) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [model-facing-time-is-pulled-not-embedded](#model-facing-time-is-pulled-not-embedded) · [agent-commands-run-under-git-bash-on-windows](#agent-commands-run-under-git-bash-on-windows) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [mcp-presets-are-a-compiled-catalog](#mcp-presets-are-a-compiled-catalog) · [mcp-presets-use-a-separate-private-store](#mcp-presets-use-a-separate-private-store) · [preset-installations-commit-only-after-a-successful-probe](#preset-installations-commit-only-after-a-successful-probe) · [mcp-presets-authorize-through-public-client-flows](#mcp-presets-authorize-through-public-client-flows) · [playwright-preset-pins-its-package-and-installs-nothing](#playwright-preset-pins-its-package-and-installs-nothing) · [mcp-grants-follow-the-mounted-installation](#mcp-grants-follow-the-mounted-installation) |
 | [provider-transport](subsystems/provider-transport.md) | [three-layer-provider-catalog](#three-layer-provider-catalog) · [custom-providers-accept-plaintext-http](#custom-providers-accept-plaintext-http) · [fetched-models-carry-the-dialogs-reasoning-flag](#fetched-models-carry-the-dialogs-reasoning-flag) · [compiled-model-catalog-refreshes-from-models-dev](#compiled-model-catalog-refreshes-from-models-dev) · [retired-models-leave-the-compiled-catalog](#retired-models-leave-the-compiled-catalog) · [provider-overlay-carries-overrides-not-a-snapshot](#provider-overlay-carries-overrides-not-a-snapshot) · [released-boot-snapshots-are-pinned-by-content](#released-boot-snapshots-are-pinned-by-content) · [fetched-models-adopt-the-catalogs-record](#fetched-models-adopt-the-catalogs-record) · [provider-definition-and-key-land-as-one-operation](#provider-definition-and-key-land-as-one-operation) |
 | [subagents](subsystems/subagents.md) | [subagents-use-independent-history-and-foreground-results](#subagents-use-independent-history-and-foreground-results) · [agent-fan-out-is-one-call-with-display-only-item-parts](#agent-fan-out-is-one-call-with-display-only-item-parts) · [subagent-spend-is-visible-not-bounded](#subagent-spend-is-visible-not-bounded) · [workflows-run-scripts-in-the-background-and-report-by-continuation](#workflows-run-scripts-in-the-background-and-report-by-continuation) · [workflow-runs-declare-their-plan-up-front](#workflow-runs-declare-their-plan-up-front) |
 | [workflows](subsystems/workflows.md) | [workflow-tool-requires-explicit-slash-invocation](#workflow-tool-requires-explicit-slash-invocation) |
@@ -1984,10 +1984,78 @@ marker line into a prompt without an explicit user `/workflow` command);
 and hiding `Workflow` only in UI or Context reports while keeping it
 mounted (makes reports disagree with real model capability).
 
+## mcp-presets-are-a-compiled-catalog
+
+`2bac43f6`. The five services, their order and every fixed target — HTTPS
+URLs, the Figma loopback address, the pinned `npx` arguments — are
+compiled into the engine. The UI carries only the icon and copy keyed by
+id. Rejected: a remote catalog, which would let a changed entry redirect
+a credential or run a new local command without a release's review, and
+a client-supplied target, which would turn the settings RPC into an open
+proxy. A new service is one catalog record, copy, an icon and a
+verification sample; only a new authentication protocol extends the
+connection code.
+
+## mcp-presets-use-a-separate-private-store
+
+`2bac43f6`, `e6ea6810`. Manual definitions are user-editable and exposed
+by the settings RPC. Putting preset credentials in `mcp.json` would
+expose them through those same paths, and its strict parse leaves no
+field an older build would not reject. Matching by URL to migrate
+existing entries would guess which account and custom headers the user
+meant to keep. The engine leaves manual definitions intact, blocks
+conflicting installations and keeps credentials and tool preferences
+together in `mcp-presets.json`, under the provider credentials'
+private-file policy. Rejected: an OS keychain, which would split a
+configuration from its credential across two stores that cannot commit
+together and would need its own migration and recovery. The cost stands:
+the plaintext file is readable by other processes running as the same OS
+user.
+
+## preset-installations-commit-only-after-a-successful-probe
+
+`add537a4`. A connection attempt holds its candidate credential in
+memory until a temporary connection has listed at least one legal tool.
+The commit lock then rechecks name ownership, installation identity and
+cancellation, and one atomic replace saves configuration and credential
+together. Rejected: saving first and rolling back on failure — the
+rollback could undo a concurrent edit, and a failed replacement would
+leave the user without the old account. A client that missed the final
+frame rereads settings; treating a dropped reply as a request to undo a
+completed write would race that read. Dropping the subscription cancels
+the attempt.
+
+## mcp-presets-authorize-through-public-client-flows
+
+`d08a22fb`, `e9cf4fd5`, `2e3281d4`. GitHub signs in through the Device
+Flow and Context7 through a dynamically registered public client with a
+loopback redirect and PKCE. A build carries at most a public client ID
+and Holt runs no login relay. Rejected: embedding a client secret,
+which is extractable from every installed binary, and borrowing another
+application's client ID. The authorization endpoints are pinned to the
+reviewed issuers and discovery may not redirect elsewhere; each service
+keeps its key path for when its flow is unavailable. Recovery is
+explicit: an expired grant marks the row `needsAuth`, a Turn never opens
+a browser, and a failed call is never replayed because a write may have
+landed. rmcp's auth module logs exchange details at debug, so both
+application log sinks drop its events even under `RUST_LOG=trace`.
+
+## playwright-preset-pins-its-package-and-installs-nothing
+
+`0af1a6c6`. The preset runs one reviewed `@playwright/mcp` version
+through `npx --isolated`, in a fresh empty directory with a restricted
+environment. Holt checks for Node.js 20 or newer and for npx, reports
+what is missing, and installs or upgrades nothing. Rejected: bundling or
+auto-installing a runtime, a system change the user did not ask for; an
+unpinned `latest`, which would let an upstream release change what runs
+without review; and the user's everyday browser profile, whose signed-in
+sessions the agent's actions would inherit.
+
 ## mcp-grants-follow-the-mounted-installation
 
-An MCP session grant matches the full tool name and the installation that
-supplied it to that Turn. Manual tools have no installation identity. The
+`5ef00497`. An MCP session grant matches the full tool name and the
+installation that supplied it to that Turn. Manual tools have no
+installation identity. The
 same name can point at a different account after reauthorization. Looking
 up the current installation when an approval settles could grant that new
 account permission for a call still bound to the previous connection.

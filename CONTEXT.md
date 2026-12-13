@@ -211,6 +211,12 @@ one word could mean two things. How a term behaves lives on its
   _Avoid_: unloaded tool, pending tool
 - **Loaded MCP tool**: an MCP tool whose request carries its full definition — handed over by an `mcp_tools` call, or present in the static tool list because the provider does not defer schemas.
   _Avoid_: active tool, enabled tool
+- **Manual definition**: a user-written entry of `mcp.json`, kept apart from presets with its own filters and switch. Its tools carry no installation identity, so a session grant matches their full tool name alone.
+  _Avoid_: custom server, legacy server, user MCP
+- **MCP preset**: one of the services in the engine's compiled catalog, offered ready-made under Settings → MCP; its id is the name of the MCP server it becomes. A preset without an installation is listed under Discover. One with an installation stays under Installed whether it is disabled, expired or in name conflict, and connecting it again replaces its account instead of adding a second.
+  _Avoid_: integration, connector, built-in server
+- **Installation**: the saved record of a connected preset — its installation UUID, connection method, switch, disabled tool names and credential, together in `mcp-presets.json`. The UUID is the identity behind session grants and connection reuse: it survives a token refresh and a switch toggle, and changes when credentials are replaced or the preset is reinstalled. Installed means saved, not reachable; the tool count is the last successful test.
+  _Avoid_: account, connection (that is the live link), configured preset
 
 ## `crates/doc` schemas
 

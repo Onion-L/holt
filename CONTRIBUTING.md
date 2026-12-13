@@ -73,13 +73,21 @@ matching the repository.
 Add or update focused tests when you change behavior; do not weaken validation
 or error handling just to make a test pass.
 
-To verify the [GitHub Device Flow configuration](docs/subsystems/toolset-mechanics.md#constraints-state-and-failure-behavior),
-run the opt-in check below. It requests a device code from GitHub and
-cancels before authorization.
+The live MCP checks are opt-in. They use temporary engine data and a
+scripted model. The GitHub check requests a device code and cancels before
+authorization. DeepWiki queries the public React wiki. The Playwright
+check runs the pinned package via npx (which may download it) and
+opens a loopback page in an isolated browser. Run them only on a machine
+prepared for those actions.
 
 ```bash
-cargo test -p holt-engine --test all mcp_live_rpc::github_starts_device_sign_in -- --ignored
+cargo test -p holt-engine --test all mcp_live_rpc -- --ignored --nocapture
 ```
+
+For manual MCP checks, set `HOLT_DATA_DIR` to a fresh directory before
+`cargo run -p holt` and reuse that directory across restarts. Use test
+accounts and resources. To verify the [GitHub Device Flow configuration](docs/subsystems/toolset-mechanics.md#constraints-state-and-failure-behavior)
+alone, run `cargo test -p holt-engine --test all mcp_live_rpc::github_starts_device_sign_in -- --ignored`.
 
 ## Project Conventions
 

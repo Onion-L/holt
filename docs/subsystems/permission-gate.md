@@ -31,7 +31,7 @@ Not here: Plan Mode and Provider Mode (see modes) reshape the toolset before the
 - **Fail closed, everywhere.** A garbled review reply rejects ("did not give a clear verdict"); a grant fails closed whenever the command line is anything but one plain command (control operators, redirections, substitution, unterminated quotes — no prefix match); a corrupt mode-default file loads the default.
 - **Denials are content, not crashes.** The model reads the denial (with the user's note) and can change course in the same Turn.
 - **Grants are the narrowest thing that works.** No server-wide MCP grants (a sibling tool of the same server still asks); bash grants extend by plain arguments only; restart forgets everything.
-- **MCP grants** use the Turn's installation UUID both when checking and when recording an approval. Manual tools have no UUID. Replacing credentials or reinstalling issues a new UUID, so approving a pending call for the old account cannot exempt the new account. Token refresh preserves the UUID. Holt cannot detect account switches inside Figma Desktop. UUIDs stay out of prompts, history and model requests.
+- **[MCP grants](../DECISION.md#mcp-grants-follow-the-mounted-installation)** use the Turn's installation UUID both when checking and when recording an approval. Manual tools have no UUID. Replacing credentials or reinstalling issues a new UUID, so approving a pending call for the old account cannot exempt the new account. Token refresh preserves the UUID. Holt cannot detect account switches inside Figma Desktop. UUIDs stay out of prompts, history and model requests.
 - **The mode is snapshotted at Turn start** — a switch lands from the next Turn, never retroactively on a running one.
 - Reads, content search, web tools, and delegation are never gated; a subagent inherits the parent Turn's mode and its Approvals project into the parent transcript with a typed origin.
 
@@ -43,5 +43,7 @@ cargo test -p holt-engine --lib mcp::runtime
 cargo test -p holt-engine --test all mcp_gate_rpc
 cargo test -p holt-proto permission
 ```
+
+[MCP runtime tests](../../crates/engine/src/mcp/runtime/tests.rs) hold a call pending across account replacement and check which connection receives the call. They also verify that a refresh retains the grant and that a same-name manual tool asks again.
 
 The suites cover the predicate and forced tools, grant matching (prefix, path, exact MCP name and installation; the fail-closed shell-word splitting), the strict review parser (hedged/garbled shapes), verdict settling (allow / always-allow / deny-with-note / abort), load-time settling of orphaned gates, and the tier remap.
