@@ -1,3 +1,6 @@
+mod connect;
+
+use connect::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{
@@ -24,9 +27,13 @@ pub(super) struct Presets {
     pub(super) catalog: Option<PresetSettings>,
     rows: BTreeMap<String, Row>,
     serial: u64,
+    pub(super) read_failed: bool,
+    #[cfg(test)]
+    pub(super) opened: Vec<String>,
 }
 
 struct Row {
+    connection: Connection,
     focus: gpui::FocusHandle,
     expanded: bool,
     names: Option<Vec<String>>,
@@ -38,6 +45,7 @@ struct Row {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Operation {
+    Connect(PresetMethod),
     Toggle,
     Test,
     Manage,
@@ -64,6 +72,7 @@ impl Presets {
     }
 
     pub(super) fn apply(&mut self, value: &Value) {
+        self.read_failed = false;
         let catalog = value.get("presets").map(|_| {
             PresetSettings::deserialize(value).unwrap_or(PresetSettings {
                 presets: Vec::new(),
@@ -72,14 +81,33 @@ impl Presets {
         });
         let previous = std::mem::replace(&mut self.catalog, catalog);
         self.rows.retain(|id, row| {
-            let (Some(old), Some(new)) =
-                (installation(&previous, id), installation(&self.catalog, id))
+            let Some(preset) = self
+                .catalog
+                .as_mut()
+                .and_then(|c| c.presets.iter_mut().find(|p| p.id == *id))
             else {
                 return false;
             };
-            if old.installation_id != new.installation_id {
+            let old = installation(&previous, id);
+            let new = preset.installation.as_mut();
+            let changed =
+                old.map(|r| r.installation_id) != new.as_deref().map(|r| r.installation_id);
+            if let Connection::Refreshing(count) = row.connection {
+                if let Some(count) = count {
+                    if changed && let Some(record) = new {
+                        record.tool_count.get_or_insert(count);
+                        return false;
+                    }
+                    row.error = Some(PresetError::StaleInstallation);
+                }
+                row.connection = Connection::Idle;
+            }
+            if changed || preset.status == PresetStatus::NameConflict {
                 return false;
             }
+            let (Some(old), Some(new)) = (old, new) else {
+                return true;
+            };
             // Keep only the user's changes over a refresh of the same installation.
             if let Some(draft) = &mut row.draft {
                 for name in &new.disabled_tools {
@@ -127,7 +155,7 @@ impl McpPage {
         let Some(row) = self.presets.rows.get_mut(id) else {
             return;
         };
-        if row.request.is_some() {
+        if row.request.is_some() || row.connecting() {
             return;
         }
         let Some(engine) = self.state.read(cx).engine().cloned() else {
@@ -140,6 +168,7 @@ impl McpPage {
             expected_installation_id: expected,
         };
         let (method, params) = match op {
+            Operation::Connect(_) => return,
             Operation::Test | Operation::Manage => {
                 row.names = None;
                 row.draft = None;
@@ -177,6 +206,7 @@ impl McpPage {
         self.presets.serial += 1;
         let serial = self.presets.serial;
         row.error = None;
+        row.connection = Connection::Idle;
         let id = id.to_owned();
         let task = cx.spawn(async move |this, cx| {
             let result = engine.client().call(method, params).await;
@@ -224,6 +254,11 @@ impl McpPage {
                     ) {
                         page.load(cx);
                     }
+                }
+                if page.presets.refreshing()
+                    && matches!(op, Operation::Toggle | Operation::Save | Operation::Remove)
+                {
+                    page.load(cx);
                 }
                 cx.notify();
             })
@@ -339,10 +374,21 @@ fn error_text(code: PresetError) -> SharedString {
         NoTools => t!("settings_providers_usage.mcp.empty_tools"),
         Timeout => t!("settings_providers_usage.mcp.timeout"),
         StaleInstallation | NameConflict => t!("settings_providers_usage.mcp.changed"),
-        MissingRuntime | NodeTooOld | InvalidNodeVersion | NodeExecutionFailed | MissingNpx
-        | NpxExecutionFailed => t!("settings_providers_usage.mcp.runtime"),
+        MissingRuntime => t!("settings_providers_usage.mcp.missing_node"),
+        NodeTooOld => t!("settings_providers_usage.mcp.old_node"),
+        MissingNpx => t!("settings_providers_usage.mcp.missing_npx"),
+        InvalidNodeVersion | NodeExecutionFailed | NpxExecutionFailed => {
+            t!("settings_providers_usage.mcp.runtime")
+        }
+        GithubAppUnavailable => t!("settings_providers_usage.mcp.github_unavailable"),
+        Context7OauthUnavailable => t!("settings_providers_usage.mcp.context_unavailable"),
+        InvalidParams => t!("settings_providers_usage.mcp.invalid_key"),
+        Busy => t!("settings_providers_usage.mcp.busy"),
+        Cancelled => t!("settings_providers_usage.mcp.cancelled"),
+        ManualConfigInvalid => t!("settings_providers_usage.mcp.fix_manual"),
+        MethodUnavailable => t!("settings_providers_usage.mcp.method_unavailable"),
         DesktopUnavailable => t!("settings_providers_usage.mcp.desktop"),
-        _ => t!("settings_providers_usage.mcp.network"),
+        ConnectionFailed => t!("settings_providers_usage.mcp.network"),
     }
     .into()
 }
@@ -416,13 +462,6 @@ fn button(theme: &Theme, id: String, label: impl Into<SharedString>) -> gpui::St
         .child(label)
 }
 
-fn pending_button(theme: &Theme, label: impl Into<SharedString>) -> gpui::Div {
-    widgets::outlined_action(theme)
-        .cursor_default()
-        .opacity(0.6)
-        .child(label.into())
-}
-
 impl McpPage {
     pub(super) fn render_catalog(
         &mut self,
@@ -443,17 +482,20 @@ impl McpPage {
             }
             return list.into_any_element();
         };
-        if let Some(error) = catalog.preset_error {
-            list = list
-                .child(widgets::error_strip(theme, error_text(error)))
-                .child(
-                    button(
-                        theme,
-                        "mcp-reload".into(),
-                        t!("settings_providers_usage.mcp.reload"),
-                    )
-                    .on_click(cx.listener(|page, _, _, cx| page.load(cx))),
-                );
+        let read_error = if self.presets.read_failed {
+            Some(t!("settings_providers_usage.mcp.reload_failed").into())
+        } else {
+            catalog.preset_error.map(error_text)
+        };
+        if let Some(error) = read_error {
+            list = list.child(widgets::error_strip(theme, error)).child(
+                button(
+                    theme,
+                    "mcp-reload".into(),
+                    t!("settings_providers_usage.mcp.reload"),
+                )
+                .on_click(cx.listener(|page, _, _, cx| page.load(cx))),
+            );
         }
         let (installed, discover): (Vec<_>, Vec<_>) = catalog
             .presets
@@ -504,6 +546,12 @@ impl McpPage {
             preset.display_name.clone()
         };
         let conflict = preset.status == PresetStatus::NameConflict;
+        let available = !conflict
+            && self
+                .presets
+                .catalog
+                .as_ref()
+                .is_some_and(|c| c.preset_error.is_none());
         let row = self
             .presets
             .rows
@@ -511,6 +559,7 @@ impl McpPage {
             .or_insert_with(|| Row {
                 focus: cx.focus_handle().tab_stop(false),
                 anchor: ScrollAnchor::for_handle(self.scroll.clone()),
+                connection: Connection::Idle,
                 expanded: false,
                 names: None,
                 draft: None,
@@ -518,7 +567,11 @@ impl McpPage {
                 request: None,
             });
         let op = row.request.as_ref().map(|(_, op, _)| *op);
-        let busy = op.is_some();
+        let busy = op.is_some() || row.connecting();
+        let ready = available
+            && !busy
+            && row.draft.is_none()
+            && !matches!(row.connection, Connection::Retry(_));
         let editing = row.draft.is_some();
         let mut heading = div()
             .flex()
@@ -552,7 +605,16 @@ impl McpPage {
                 } else {
                     t!("settings_providers_usage.mcp.reconnect")
                 };
-                controls = controls.child(pending_button(theme, label));
+                if ready {
+                    controls = controls.child(connect::method_button(
+                        theme,
+                        id,
+                        "reconnect",
+                        record.method,
+                        label,
+                        cx,
+                    ));
+                }
             }
             if let Some(names) = &row.names {
                 let available = names
@@ -652,10 +714,14 @@ impl McpPage {
             if let Some(note) = note {
                 info = info.child(widgets::row_description(theme, note));
             }
-            if !conflict {
-                controls = controls.child(pending_button(
+            if ready && let Some(&method) = preset.methods.first() {
+                controls = controls.child(connect::method_button(
                     theme,
+                    id,
+                    "connect",
+                    method,
                     t!("settings_providers_usage.mcp.connect"),
+                    cx,
                 ));
             }
         }
@@ -705,14 +771,70 @@ impl McpPage {
                     .child(info)
                     .child(controls),
             );
-        if let Some(error) = row.error.or(preset.auth_error) {
+        if let Some(error) = row
+            .error
+            .or(preset.auth_error.filter(|_| !row.connecting()))
+        {
             let selector = format!("mcp-preset-error-{id}");
             column = column.child(
                 widgets::error_strip(theme, error_text(error))
                     .debug_selector(move || selector.clone()),
             );
         }
-        if let Some(op) = op {
+        if id == "playwright"
+            && matches!(
+                row.error,
+                Some(
+                    PresetError::MissingRuntime
+                        | PresetError::NodeTooOld
+                        | PresetError::InvalidNodeVersion
+                        | PresetError::NodeExecutionFailed
+                        | PresetError::MissingNpx
+                        | PresetError::NpxExecutionFailed
+                )
+            )
+        {
+            column = column.child(
+                div().flex().px_3().child(
+                    button(
+                        theme,
+                        "mcp-preset-node-download".into(),
+                        t!("settings_providers_usage.mcp.download_node"),
+                    )
+                    .role(gpui::Role::Link)
+                    .text_color(theme.accent)
+                    .on_click(|_, _, cx| cx.open_url("https://nodejs.org/en/download")),
+                ),
+            );
+        }
+        if row.connecting() {
+            let key = id.to_owned();
+            column = column.on_key_down(cx.listener(
+                move |page, ev: &gpui::KeyDownEvent, window, cx| {
+                    if ev.keystroke.key == "escape" {
+                        page.cancel_connect(&key, window, cx);
+                        cx.stop_propagation();
+                    }
+                },
+            ));
+        }
+        if self.presets.read_failed && matches!(row.connection, Connection::Refreshing(_)) {
+            column = column.child(
+                div().flex().px_3().pb_2().child(
+                    button(
+                        theme,
+                        format!("mcp-preset-reload-{id}"),
+                        t!("settings_providers_usage.mcp.reload"),
+                    )
+                    .on_click(cx.listener(|page, _, _, cx| page.load(cx))),
+                ),
+            );
+        } else if let Some(panel) = connect::panel(theme, preset, row, cx) {
+            column = column.child(panel);
+        }
+        if let Some(op) = op
+            && !matches!(op, Operation::Connect(_))
+        {
             let label = match op {
                 Operation::Test | Operation::Manage => t!("settings_providers_usage.mcp.testing"),
                 Operation::Remove => t!("settings_providers_usage.mcp.removing"),
@@ -758,6 +880,9 @@ impl McpPage {
                     .gap_1();
                 let expected = record.installation_id;
                 if !conflict {
+                    if available {
+                        commands = connect::account_actions(commands, theme, preset, cx);
+                    }
                     for (slug, label, op) in [
                         (
                             "test",

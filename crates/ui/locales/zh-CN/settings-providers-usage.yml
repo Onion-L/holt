@@ -155,8 +155,64 @@ settings_providers_usage:
       zh-CN: "安装信息已变化，请重新加载设置后重试。"
     runtime:
       zh-CN: "请检查 Node.js 20 或更高版本和 npx 是否已安装并能正常运行。"
+    reload_failed:
+      zh-CN: "无法确认最新配置，请重新加载。"
+    switch_account:
+      zh-CN: "切换账号"
+    use_browser:
+      zh-CN: "改用浏览器登录"
+    use_token:
+      zh-CN: "改用 Token"
+    use_key:
+      zh-CN: "改用 API Key"
+    get_token:
+      zh-CN: "获取 Token ↗"
+    get_key:
+      zh-CN: "获取 API Key ↗"
+    verify:
+      zh-CN: "验证并保存"
+    device_wait:
+      zh-CN: "请在 %{time} 前到 GitHub 输入下方验证码。"
+    oauth_wait:
+      zh-CN: "请在 %{time} 前到浏览器登录并选择团队空间。"
+    copy_code:
+      zh-CN: "复制验证码"
+    reopen:
+      zh-CN: "重新打开授权页"
+    check_environment:
+      zh-CN: "正在检查 Node.js 和 npx…"
+    checking:
+      zh-CN: "正在检查连接配置…"
+    refreshing:
+      zh-CN: "正在读取已保存的配置…"
+    retry:
+      zh-CN: "重试"
+    recheck:
+      zh-CN: "重新检测"
+    missing_node:
+      zh-CN: "未找到 Node.js。请安装 Node.js 20 或更高版本，再重新检测。"
+    old_node:
+      zh-CN: "Node.js 版本过低。请升级到 20 或更高版本，再重新检测。"
+    missing_npx:
+      zh-CN: "未找到 npx。请确认已安装随 Node.js 提供的 npm，并检查 PATH。"
+    download_node:
+      zh-CN: "下载 Node.js ↗"
+    github_unavailable:
+      zh-CN: "当前版本无法使用 GitHub 浏览器登录，请改用个人访问令牌。"
+    context_unavailable:
+      zh-CN: "Context7 登录暂不可用，请重试或改用 API Key。"
+    invalid_key:
+      zh-CN: "请输入有效的 Token 或 API Key，内容不能包含空格。"
+    busy:
+      zh-CN: "上一次连接尚未结束，请稍后重试。"
+    cancelled:
+      zh-CN: "已取消授权，可重新连接。"
+    fix_manual:
+      zh-CN: "请修复 mcp.json 中的错误后重试。"
+    method_unavailable:
+      zh-CN: "此连接方式不可用，请选择其他方式或更新 Holt。"
     desktop:
-      zh-CN: "请在 Figma 桌面端打开设计文件，在开发模式中启用本地 MCP 服务后重试。"
+      zh-CN: "请在 Figma 桌面端打开设计文件，在开发模式的检查面板中启用桌面 MCP 服务，然后重试。"
     page_title:
       zh-CN: MCP 服务器
     page_subtitle:

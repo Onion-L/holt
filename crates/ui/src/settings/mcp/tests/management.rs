@@ -14,7 +14,7 @@ fn fixture() -> Arc<FakeMcpEngine> {
     })
 }
 
-fn click(visual: &mut gpui::VisualTestContext, selector: &'static str) {
+pub(super) fn click(visual: &mut gpui::VisualTestContext, selector: &'static str) {
     let bounds = visual
         .debug_bounds(selector)
         .unwrap_or_else(|| panic!("missing {selector}"));

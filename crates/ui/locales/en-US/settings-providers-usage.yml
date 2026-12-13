@@ -155,8 +155,64 @@ settings_providers_usage:
       en-US: "The installation changed. Reload settings and try again."
     runtime:
       en-US: "Check that Node.js 20 or later and npx are installed and can run."
+    reload_failed:
+      en-US: "Could not confirm the latest settings. Reload to check what was saved."
+    switch_account:
+      en-US: "Switch account"
+    use_browser:
+      en-US: "Sign in with browser"
+    use_token:
+      en-US: "Use a token"
+    use_key:
+      en-US: "Use an API key"
+    get_token:
+      en-US: "Get a token ↗"
+    get_key:
+      en-US: "Get an API key ↗"
+    verify:
+      en-US: "Verify and save"
+    device_wait:
+      en-US: "Enter this code on GitHub before %{time}."
+    oauth_wait:
+      en-US: "Sign in and select a workspace in your browser before %{time}."
+    copy_code:
+      en-US: "Copy code"
+    reopen:
+      en-US: "Reopen sign-in page"
+    check_environment:
+      en-US: "Checking Node.js and npx…"
+    checking:
+      en-US: "Checking connection settings…"
+    refreshing:
+      en-US: "Checking saved settings…"
+    retry:
+      en-US: "Retry"
+    recheck:
+      en-US: "Check again"
+    missing_node:
+      en-US: "Node.js was not found. Install Node.js 20 or later, then check again."
+    old_node:
+      en-US: "Your Node.js version is too old. Update to version 20 or later, then check again."
+    missing_npx:
+      en-US: "npx was not found. Install npm with Node.js and check your PATH."
+    download_node:
+      en-US: "Download Node.js ↗"
+    github_unavailable:
+      en-US: "GitHub browser sign-in is unavailable in this build. Use a personal access token."
+    context_unavailable:
+      en-US: "Context7 sign-in is unavailable. Retry or use an API key."
+    invalid_key:
+      en-US: "Enter a valid token or key without spaces."
+    busy:
+      en-US: "The previous attempt is still running. Wait a moment and retry."
+    cancelled:
+      en-US: "Authorization was cancelled. Retry when ready."
+    fix_manual:
+      en-US: "Fix the errors in mcp.json and try again."
+    method_unavailable:
+      en-US: "This sign-in method is unavailable. Choose another method or update Holt."
     desktop:
-      en-US: "Open a design file in Figma Desktop and enable the local MCP server in Dev Mode, then retry."
+      en-US: "Open a design file in Figma Desktop. In Dev Mode, enable the desktop MCP server in the Inspect panel, then retry."
     page_title:
       en-US: MCP Servers
     page_subtitle:

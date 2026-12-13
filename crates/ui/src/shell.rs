@@ -2647,6 +2647,10 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // An MCP authorization stream and its secret input belong to this visit.
+        if !matches!(self.route, Route::Settings(SettingsSection::Mcp)) {
+            self.mcp_page = None;
+        }
         self.viewport_width = f32::from(window.viewport_size().width);
         // The window manager reads the title (Linux titlebars, taskbars); the
         // app's own chrome hides it on macOS. Only a change crosses the FFI.

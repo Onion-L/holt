@@ -497,6 +497,12 @@ impl McpPage {
                         }
                         page.load(cx);
                     }
+                    Err(_)
+                        if method == methods::GET_MCP_SETTINGS
+                            && page.servers.ready().is_some() =>
+                    {
+                        page.presets.read_failed = true;
+                    }
                     Err(holt_rpc::RpcError::UnknownMethod(_)) => {
                         page.servers = Loadable::Error(
                             t!("settings_providers_usage.mcp.version_skew").into_owned(),
@@ -1954,6 +1960,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
 
+    mod connection;
     mod management;
 
     use serde_json::{Value, json};
@@ -1963,6 +1970,7 @@ mod tests {
     struct FakeMcpEngine {
         catalog: Mutex<Option<Vec<Value>>>,
         calls: Mutex<Vec<(String, Value)>>,
+        streams: Mutex<BTreeMap<String, futures::channel::mpsc::UnboundedSender<Value>>>,
         fail_next: Mutex<bool>,
         pause: Mutex<Option<Arc<tokio::sync::Notify>>>,
         servers: Mutex<Vec<Value>>,
@@ -1995,6 +2003,15 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((method.into(), params.clone()));
+            if method == methods::CONNECT_MCP_PRESET {
+                let (tx, rx) = futures::channel::mpsc::unbounded();
+                self.streams
+                    .lock()
+                    .unwrap()
+                    .insert(params["presetId"].as_str().unwrap().to_owned(), tx);
+                return Ok(holt_rpc::RpcReply::Stream(Box::pin(rx)));
+            }
+            let snapshot = (method == methods::GET_MCP_SETTINGS).then(|| self.snapshot());
             let pause = self.pause.lock().unwrap().take();
             if let Some(release) = pause {
                 release.notified().await;
@@ -2039,7 +2056,7 @@ mod tests {
                     }
                     holt_rpc::RpcReply::value(&self.snapshot())
                 }
-                methods::GET_MCP_SETTINGS => holt_rpc::RpcReply::value(&self.snapshot()),
+                methods::GET_MCP_SETTINGS => holt_rpc::RpcReply::value(&snapshot.unwrap()),
                 methods::REMOVE_MCP_SERVER => {
                     let name = params["name"].as_str().unwrap().to_string();
                     self.removed.lock().unwrap().push(name.clone());
