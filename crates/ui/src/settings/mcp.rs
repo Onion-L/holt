@@ -6,8 +6,8 @@ mod presets;
 use std::collections::BTreeMap;
 
 use gpui::{
-    AnyElement, App, Context, Entity, Focusable, IntoElement, Render, SharedString, Task, Window,
-    div, prelude::*, px,
+    AnyElement, App, Context, Entity, EventEmitter, Focusable, IntoElement, Render, SharedString,
+    Task, Window, div, prelude::*, px,
 };
 use holt_rpc::methods;
 
@@ -19,6 +19,19 @@ use crate::{
     state::AppState,
     theme::Theme,
 };
+
+use presets::{ManageDialog, MenuOwner};
+
+/// What the MCP page asks the shell to report: the shared toast stack.
+/// Row-internal state never grows an error line; everything transient
+/// rides these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpPageEvent {
+    Error(SharedString),
+    Success(SharedString),
+}
+
+impl EventEmitter<McpPageEvent> for McpPage {}
 
 /// One server as the Get reply shapes it — the flat, hand-editable entry
 /// form the engine serves.
@@ -255,16 +268,14 @@ fn parse_import(text: &str) -> Result<ImportBatch, String> {
 
 /// What a probe reported, held per server name until the next probe.
 /// Success carries only the count — the tools themselves show up in the
-/// transcript the moment the model calls one.
+/// transcript the moment the model calls one. A failure leaves nothing:
+/// the slot reverts and the toast carries the reason.
 #[derive(Debug, Clone)]
 enum ProbeView {
     Running,
     Ok {
         tool_count: usize,
         at: std::time::Instant,
-    },
-    Failed {
-        reason: Option<String>,
     },
 }
 
@@ -418,6 +429,15 @@ pub struct McpPage {
     /// so loads and reloads never replay every knob slide at once (the
     /// Skills page's pattern).
     toggle_flip: Option<(String, std::time::Instant)>,
+    /// The open Manage-tools dialog (one at a time).
+    manage: Option<ManageDialog>,
+    /// The page's toast emissions for tests: no shell is mounted to read
+    /// the real stack.
+    #[cfg(test)]
+    test_toasts: Vec<(bool, String)>,
+    /// The focus handle a connect-dialog stage transition asked to start
+    /// with; consumed by the next render of the dialog.
+    connect_focus: Option<gpui::FocusHandle>,
     /// The server awaiting remove confirmation in a modal dialog.
     confirm_remove: Option<RemoveConfirm>,
     /// One slot per in-flight RPC: a dropped gpui `Task` cancels its
@@ -449,11 +469,35 @@ impl McpPage {
             editor: None,
             probe: BTreeMap::new(),
             toggle_flip: None,
+            manage: None,
+            #[cfg(test)]
+            test_toasts: Vec::new(),
+            connect_focus: None,
             confirm_remove: None,
             tasks: Vec::new(),
         };
         page.load(cx);
         page
+    }
+
+    /// Surface a failure through the shell's top-right error toast.
+    fn fail(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let message = message.into();
+        // The shell's subscriber turns this into a top-right toast; the
+        // test sink reads the same emissions without a shell.
+        #[cfg(test)]
+        self.test_toasts.push((false, message.to_string()));
+        cx.emit(McpPageEvent::Error(message));
+        cx.notify();
+    }
+
+    /// Surface a completed action through the shell's success toast.
+    fn pass(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let message = message.into();
+        #[cfg(test)]
+        self.test_toasts.push((true, message.to_string()));
+        cx.emit(McpPageEvent::Success(message));
+        cx.notify();
     }
 
     fn engine_call(
@@ -578,18 +622,26 @@ impl McpPage {
             methods::TEST_MCP_SERVER,
             serde_json::json!({ "name": name }),
             move |page, value, cx| {
-                let view = if value["status"] == "ok" {
-                    ProbeView::Ok {
-                        tool_count: value["toolCount"].as_u64().unwrap_or(0) as usize,
-                        at: std::time::Instant::now(),
-                    }
+                let succeeded = value["status"] == "ok";
+                if succeeded {
+                    page.probe.insert(
+                        name.clone(),
+                        ProbeView::Ok {
+                            tool_count: value["toolCount"].as_u64().unwrap_or(0) as usize,
+                            at: std::time::Instant::now(),
+                        },
+                    );
                 } else {
-                    ProbeView::Failed {
-                        reason: value["reason"].as_str().map(str::to_string),
-                    }
-                };
-                let succeeded = matches!(view, ProbeView::Ok { .. });
-                page.probe.insert(name.clone(), view);
+                    // A failure leaves no line behind: the slot reverts to
+                    // the menu trigger and the toast carries the reason.
+                    page.probe.remove(&name);
+                    let fallback = t!("settings_providers_usage.mcp.test_failed_default");
+                    let reason = value["reason"].as_str().unwrap_or(fallback.as_ref());
+                    page.fail(
+                        t!("settings_providers_usage.mcp.test_failed", reason = reason),
+                        cx,
+                    );
+                }
                 cx.notify();
                 // The ✓ pill is a transient confirmation: back to Test
                 // after a few seconds. The landing time guards against a
@@ -857,52 +909,49 @@ impl McpPage {
         Ok((name, server))
     }
 
-    /// The page's top action row — right-aligned, content-hugging.
-    fn render_actions(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut bar = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_end()
-            .gap_2()
-            .pt(px(12.0))
-            .pb(px(4.0));
-        for (slug, label, mode) in [
-            (
-                "add",
-                t!("settings_providers_usage.mcp.manual"),
-                EditorMode::Form,
-            ),
+    fn render_header(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let mut bar = div().flex().flex_wrap().items_center().gap_2();
+        for (slug, label, mode, base) in [
             (
                 "import",
                 t!("settings_providers_usage.mcp.import_json"),
                 EditorMode::Json,
+                widgets::quiet_text_button(theme),
+            ),
+            (
+                "add",
+                t!("settings_providers_usage.mcp.manual"),
+                EditorMode::Form,
+                widgets::card_action(theme).child(
+                    crate::icons::icon(crate::icons::PLUS)
+                        .size(px(14.))
+                        .text_color(theme.text),
+                ),
             ),
         ] {
-            let mut button = action(
-                widgets::outlined_action(theme),
-                format!("mcp-open-{slug}"),
-                theme,
-            )
-            .aria_label(label.clone())
-            .text_color(theme.text)
-            .hover(|s| widgets::ghost_hover(theme, s))
-            .on_click(cx.listener(move |page, _, _, cx| {
-                page.open_editor(None, cx);
-                if let Some(editor) = page.editor.as_mut() {
-                    editor.mode = mode;
-                }
-            }));
-            if mode == EditorMode::Form {
-                button = button.child(
-                    crate::icons::icon(crate::icons::PLUS)
-                        .size(px(13.))
-                        .text_color(theme.text_muted),
-                );
-            }
+            let button = action(base, format!("mcp-open-{slug}"), theme)
+                .aria_label(label.clone())
+                .hover(|s| widgets::ghost_hover(theme, s))
+                .on_click(cx.listener(move |page, _, _, cx| {
+                    page.open_editor(None, cx);
+                    if let Some(editor) = page.editor.as_mut() {
+                        editor.mode = mode;
+                    }
+                }));
             bar = bar.child(button.child(label));
         }
-        bar.into_any_element()
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                widgets::page_header(theme, &t!("settings_providers_usage.mcp.page_title"), None)
+                    .debug_selector(|| "mcp-title".into()),
+            )
+            .child(bar)
+            .into_any_element()
     }
 
     fn render_server_row(
@@ -929,16 +978,19 @@ impl McpPage {
         } else {
             widgets::toggle_switch(&toggle_theme, server.enabled)
         };
-        // The row: name + transport summary, the enabled toggle, and three
-        // quiet text actions.
+        // Match the preset rows' switch and menu positions.
         let mut row = widgets::card_row()
-            .child(widgets::card_tile(
-                theme,
-                crate::icons::icon(crate::icons::CUBE)
-                    .size(px(18.0))
-                    .text_color(theme.text_muted)
-                    .into_any_element(),
-            ))
+            .gap_2()
+            .child(
+                widgets::card_tile(
+                    theme,
+                    crate::icons::icon(crate::icons::CUBE)
+                        .size(px(18.0))
+                        .text_color(theme.text_muted)
+                        .into_any_element(),
+                )
+                .mr_1(),
+            )
             .child(
                 div()
                     .flex_1()
@@ -982,6 +1034,7 @@ impl McpPage {
                         name = name.as_str()
                     ))
                     .flex_none()
+                    .p_1()
                     .cursor_pointer()
                     .on_click(cx.listener(move |page, _, _, cx| {
                         let mut server = toggle_server.clone();
@@ -991,20 +1044,15 @@ impl McpPage {
                     }))
                     .child(switch),
             );
-        // The Test slot: the probe state lives here, in place — "Testing…"
-        // while running, a compact ✓ pill when it passed (click to run
-        // again), the plain action otherwise. Only a failure earns a line
-        // below the row, because the reason is the one thing this slot
-        // cannot carry.
-        match self.probe.get(&server.name) {
+        // The trigger slot: the same `···` menu the preset rows use —
+        // Test, Edit, Remove — with the probe's state riding it in place
+        // while a test runs ("Testing…") and a transient ✓ pill when it
+        // passed (click to run again). A failure leaves no line: the slot
+        // reverts and the toast carries the reason.
+        let trigger = match self.probe.get(&server.name) {
             Some(ProbeView::Running) => {
-                row = row.child(
-                    div()
-                        .flex_none()
-                        .text_size(crate::typography::ui_rems(12.0))
-                        .text_color(theme.text_muted.opacity(0.7))
-                        .child(t!("settings_providers_usage.mcp.testing")),
-                );
+                row = row.child(Self::testing_chip(theme, &name, cx));
+                None
             }
             Some(ProbeView::Ok { tool_count, .. }) => {
                 let count = *tool_count;
@@ -1027,95 +1075,23 @@ impl McpPage {
                         page.probe(cx, action_name.clone());
                     })),
                 );
+                None
             }
-            _ => {
-                let action_name = name.clone();
-                let action_theme = theme.clone();
-                row = row.child(
-                    widgets::ghost_action(theme)
-                        .id(SharedString::from(format!("mcp-test-{name}")))
-                        .tab_index(0)
-                        .focus_visible(|s| s.bg(theme.element_hover))
-                        .text_color(theme.text_muted)
-                        .hover(move |style| widgets::ghost_hover(&action_theme, style))
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            page.probe(cx, action_name.clone());
-                        }))
-                        .child(t!("settings_providers_usage.mcp.test")),
-                );
-            }
+            _ => Some(MenuOwner::Manual(name.clone())),
+        };
+        if let Some(owner) = trigger {
+            let open_menu = self.presets.menu.get() == Some(&owner);
+            let menu_card = open_menu.then(|| self.render_row_menu_card(theme, &owner, cx));
+            row = row.child(Self::more_trigger(
+                theme,
+                &owner,
+                SharedString::from(name.clone()),
+                &self.presets.menu,
+                menu_card,
+                cx,
+            ));
         }
-        // The row's quiet actions: (slug, localized label). The slug — not
-        // the label — keys the element id and the behavior, so a translation
-        // can never detach a button from its handler.
-        for (slug, label) in [
-            ("edit", t!("settings_providers_usage.mcp.edit")),
-            ("remove", t!("settings_providers_usage.mcp.remove")),
-        ] {
-            let action_theme = theme.clone();
-            let action_name = name.clone();
-            let selector_name = name.clone();
-            let danger = slug == "remove";
-            row = row.child(
-                widgets::ghost_action(theme)
-                    .id(SharedString::from(format!("mcp-{slug}-{name}")))
-                    .tab_index(0)
-                    .focus_visible(|s| s.bg(theme.element_hover))
-                    .debug_selector(move || format!("mcp-{slug}-{selector_name}"))
-                    .text_color(if danger {
-                        theme.danger_muted
-                    } else {
-                        theme.text_muted
-                    })
-                    .hover(move |style| widgets::ghost_hover(&action_theme, style))
-                    .on_click(cx.listener(move |page, _, window, cx| {
-                        cx.stop_propagation();
-                        match slug {
-                            "edit" => {
-                                let server = page.servers.ready().and_then(|servers| {
-                                    servers
-                                        .iter()
-                                        .find(|server| server.name == action_name)
-                                        .cloned()
-                                });
-                                page.open_editor(server.as_ref(), cx);
-                            }
-                            _ => {
-                                page.confirm_remove = Some(RemoveConfirm {
-                                    preset: None,
-                                    previous: window.focused(cx),
-                                    name: action_name.clone(),
-                                    cancel: cx.focus_handle(),
-                                    confirm: cx.focus_handle(),
-                                    focus_pending: true,
-                                });
-                                page.editor = None;
-                                cx.notify();
-                            }
-                        }
-                    }))
-                    .child(label),
-            );
-        }
-        let mut column = div().flex().flex_col().child(row);
-        // Only a failure earns a line — the reason is the one thing the
-        // compact slot cannot carry.
-        if let Some(ProbeView::Failed { reason }) = self.probe.get(&server.name) {
-            // The fallback stays a render-time read, so a language switch
-            // re-translates a reasonless failure with everything else.
-            let fallback = t!("settings_providers_usage.mcp.test_failed_default");
-            let reason = reason.as_deref().unwrap_or(fallback.as_ref());
-            column = column.child(widgets::card_divider(theme)).child(
-                widgets::card_details().child(
-                    widgets::error_strip(
-                        theme,
-                        t!("settings_providers_usage.mcp.test_failed", reason = reason),
-                    )
-                    .mt(px(0.0)),
-                ),
-            );
-        }
-        column.into_any_element()
+        row.into_any_element()
     }
 
     /// One labeled dialog field: label, then the bordered input.
@@ -1421,7 +1397,6 @@ impl McpPage {
                 );
             }
             for id in &editor.conflicts {
-                let key = id.clone();
                 let label = format!(
                     "{} · {id}",
                     t!("settings_providers_usage.mcp.view_existing")
@@ -1434,9 +1409,8 @@ impl McpPage {
                     )
                     .aria_label(label.clone())
                     .child(label)
-                    .on_click(cx.listener(move |page, _, window, cx| {
+                    .on_click(cx.listener(move |page, _, _, cx| {
                         page.editor = None;
-                        page.presets.reveal(&key, window, cx);
                         cx.notify();
                     })),
                 );
@@ -1668,6 +1642,13 @@ impl Render for McpPage {
         if std::mem::take(&mut self.focus_pending) {
             window.focus(&self.focus, cx);
         }
+        // The connect dialog's stage handover: focused before anything
+        // builds, exactly like the editor's own pending focus. The handle
+        // itself stays in the stage's state — the render-local clone would
+        // die with the frame and drop the focus with it.
+        if let Some(handle) = self.connect_focus.take() {
+            window.focus(&handle, cx);
+        }
         if let Some(editor) = &mut self.editor
             && std::mem::take(&mut editor.focus_pending)
         {
@@ -1691,24 +1672,11 @@ impl Render for McpPage {
             Loadable::Ready(servers) => self.render_catalog(&theme, servers.clone(), cx),
         };
         let mut page = widgets::wide_page_column()
-            .child(widgets::page_header(
-                &theme,
-                &t!("settings_providers_usage.mcp.page_title"),
-                self.servers.ready().map(|servers| {
-                    servers.len()
-                        + self.presets.catalog.as_ref().map_or(0, |cat| {
-                            cat.presets
-                                .iter()
-                                .filter(|p| p.installation.is_some())
-                                .count()
-                        })
-                }),
-            ))
+            .child(self.render_header(&theme, cx))
             .child(widgets::page_subtitle(
                 &theme,
                 t!("settings_providers_usage.mcp.page_subtitle"),
-            ))
-            .child(self.render_actions(&theme, cx));
+            ));
         if let Some(error) = self.validation_error.clone() {
             page = page.child(widgets::warning_strip(
                 &theme,
@@ -1726,19 +1694,26 @@ impl Render for McpPage {
             .track_focus(&self.focus)
             .tab_group()
             .on_key_down(tab_navigation)
+            .on_key_down(cx.listener(|page, ev: &gpui::KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && page.presets.menu.is_open() {
+                    page.close_row_menu(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(page.child(body));
-        // The dialogs ride the deferred layer above everything.
+        // The dialogs ride the deferred layer above everything. One at a
+        // time: each is a modal, so its state never overlaps another's.
         let viewport = window.viewport_size();
-        if self.editor.is_some() {
-            let dialog = self.render_editor_dialog(&theme, viewport, cx);
-            return div()
-                .size_full()
-                .child(page)
-                .child(dialog)
-                .into_any_element();
-        }
-        if self.confirm_remove.is_some() {
-            let dialog = self.render_remove_dialog(&theme, viewport, window, cx);
+        let dialog = if self.editor.is_some() {
+            Some(self.render_editor_dialog(&theme, viewport, cx))
+        } else if self.confirm_remove.is_some() {
+            Some(self.render_remove_dialog(&theme, viewport, window, cx))
+        } else if self.manage.is_some() {
+            Some(self.render_manage_dialog(&theme, viewport, window, cx))
+        } else {
+            self.render_connect_dialog(&theme, viewport, window, cx)
+        };
+        if let Some(dialog) = dialog {
             return div()
                 .size_full()
                 .child(page)
@@ -2083,12 +2058,17 @@ mod tests {
         }
     }
 
+    /// The page's toast emissions, read through the page itself: the
+    /// shell owns the real stack, and these tests mount the page alone.
+    type Toasts = Arc<Mutex<Vec<(bool, String)>>>;
+
     fn mount<'a>(
         cx: &'a mut gpui::TestAppContext,
         engine: &Arc<FakeMcpEngine>,
     ) -> (
         Entity<McpPage>,
         &'a mut gpui::VisualTestContext,
+        Toasts,
         impl Fn(&mut gpui::VisualTestContext) + use<>,
     ) {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2109,15 +2089,28 @@ mod tests {
         state.update(cx, |state, cx| state.attach_test_engine(client, cx));
         let (page, visual) = cx.add_window_view(|_window, cx| McpPage::new(state, cx));
 
+        let toasts: Toasts = Default::default();
+        let sink = toasts.clone();
+        let mirror = page.downgrade();
         let pump = move |visual: &mut gpui::VisualTestContext| {
             let _keep_dir = &dir;
             for _ in 0..6 {
                 runtime.block_on(async { tokio::task::yield_now().await });
                 visual.run_until_parked();
             }
+            // Mirror the page's emissions into the sink the tests read —
+            // after the park pass, so this pump's events are included. A
+            // weak handle: the pump itself must never keep the page alive
+            // (the leaving-settings release depends on that).
+            if let Some(page) = mirror.upgrade() {
+                let fresh = page.update(visual, |page, _| std::mem::take(&mut page.test_toasts));
+                if !fresh.is_empty() {
+                    sink.lock().unwrap().extend(fresh);
+                }
+            }
         };
 
-        (page, visual, pump)
+        (page, visual, toasts, pump)
     }
 
     #[gpui::test]
@@ -2131,15 +2124,23 @@ mod tests {
             })]),
             ..Default::default()
         });
-        let (page, visual, pump) = mount(cx, &engine);
+        let (page, visual, toasts, pump) = mount(cx, &engine);
         pump(visual);
 
+        let more = visual
+            .debug_bounds("mcp-more-manual-dashboard-icons")
+            .expect("row menu trigger")
+            .center();
+        visual.simulate_click(more, Default::default());
+        pump(visual);
         let remove_btn = visual
-            .debug_bounds("mcp-remove-dashboard-icons")
-            .expect("row remove action")
+            .debug_bounds("mcp-menu-manual-dashboard-icons-remove")
+            .expect("menu remove item")
             .center();
         visual.simulate_click(remove_btn, Default::default());
         pump(visual);
+        // The menu plays its exit phase, but its logic state reads closed.
+        assert!(!page.read_with(visual, |page, _| page.presets.menu.is_open()));
         assert!(visual.debug_bounds("mcp-remove-card").is_some());
         assert!(engine.removed.lock().unwrap().is_empty());
 
@@ -2153,8 +2154,16 @@ mod tests {
         assert!(visual.debug_bounds("mcp-remove-card").is_none());
         assert!(engine.removed.lock().unwrap().is_empty());
 
-        // Escape dismisses without removing.
-        visual.simulate_click(remove_btn, Default::default());
+        // Escape dismisses without removing. The wall clock steps past the
+        // previous menu's exit phase, so this press opens, not toggles.
+        management::settle(visual);
+        visual.simulate_click(more, Default::default());
+        pump(visual);
+        let item = visual
+            .debug_bounds("mcp-menu-manual-dashboard-icons-remove")
+            .expect("menu remove item again")
+            .center();
+        visual.simulate_click(item, Default::default());
         pump(visual);
         assert!(visual.debug_bounds("mcp-remove-card").is_some());
         visual.simulate_keystrokes("escape");
@@ -2163,7 +2172,14 @@ mod tests {
         assert!(engine.removed.lock().unwrap().is_empty());
 
         // Confirm closes the modal and removes the server.
-        visual.simulate_click(remove_btn, Default::default());
+        management::settle(visual);
+        visual.simulate_click(more, Default::default());
+        pump(visual);
+        let item = visual
+            .debug_bounds("mcp-menu-manual-dashboard-icons-remove")
+            .expect("menu remove item third")
+            .center();
+        visual.simulate_click(item, Default::default());
         pump(visual);
         let confirm_btn = visual
             .debug_bounds("mcp-remove-confirm")
@@ -2174,7 +2190,12 @@ mod tests {
 
         assert!(visual.debug_bounds("mcp-remove-card").is_none());
         assert_eq!(*engine.removed.lock().unwrap(), vec!["dashboard-icons"]);
-        assert!(visual.debug_bounds("mcp-remove-dashboard-icons").is_none());
+        assert!(
+            visual
+                .debug_bounds("mcp-more-manual-dashboard-icons")
+                .is_none()
+        );
+        assert!(toasts.lock().unwrap().is_empty());
         page.read_with(visual, |page, _| {
             assert!(page.confirm_remove.is_none());
             assert!(

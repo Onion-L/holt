@@ -4,8 +4,7 @@ use connect::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{
-    AnyElement, Context, IntoElement, ScrollAnchor, SharedString, Task, Window, div, img,
-    prelude::*, px,
+    AnyElement, Context, IntoElement, SharedString, Task, Window, div, img, prelude::*, px,
 };
 use holt_rpc::{
     RpcErrorCode,
@@ -19,8 +18,39 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{McpPage, RemoveConfirm, action, widgets};
-use crate::{i18n::t, icons, theme::Theme};
+use super::{McpPage, RemoveConfirm, action, tab_navigation, widgets};
+use crate::{i18n::t, icons, loaders, popover, theme::Theme};
+
+/// Which row owns the one open `···` menu. A preset id and a manual name
+/// can collide (a manual server squatting a preset's name reports
+/// `nameConflict`), so the two are distinct variants. One menu is ever
+/// mounted; the popup state rides beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum MenuOwner {
+    Preset(String),
+    Manual(String),
+}
+
+impl MenuOwner {
+    /// The element-id key: namespaced so a manual server and a preset can
+    /// never share a selector.
+    fn key(&self) -> String {
+        match self {
+            MenuOwner::Preset(id) => format!("preset-{id}"),
+            MenuOwner::Manual(name) => format!("manual-{name}"),
+        }
+    }
+}
+
+pub(super) type RowMenu = popover::Popup<MenuOwner>;
+
+/// The Manage-tools dialog: which installation's tool list it shows, plus
+/// its focus plumbing. The list itself stays in the row (`names`/`draft`).
+pub(super) struct ManageDialog {
+    pub(super) id: String,
+    focus: gpui::FocusHandle,
+    focus_pending: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Presets {
@@ -28,6 +58,9 @@ pub(super) struct Presets {
     rows: BTreeMap<String, Row>,
     serial: u64,
     pub(super) read_failed: bool,
+    /// The one open `···` menu: its owner key plus the popup state (open,
+    /// or playing the exit animation).
+    pub(super) menu: RowMenu,
     #[cfg(test)]
     pub(super) opened: Vec<String>,
 }
@@ -35,12 +68,10 @@ pub(super) struct Presets {
 struct Row {
     connection: Connection,
     focus: gpui::FocusHandle,
-    expanded: bool,
     names: Option<Vec<String>>,
     draft: Option<BTreeSet<String>>,
     error: Option<PresetError>,
     request: Option<(u64, Operation, Task<()>)>,
-    anchor: ScrollAnchor,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +95,42 @@ fn installation<'a>(
         .find(|p| p.id == id)?
         .installation
         .as_ref()
+}
+
+/// The row's display name: Figma's localized one, or the catalog's.
+fn display_name(preset: &PresetView) -> String {
+    if preset.id == "figma" {
+        t!("settings_providers_usage.mcp.figma_name").into_owned()
+    } else {
+        preset.display_name.clone()
+    }
+}
+
+/// One action row of the row menus, in the routines card menu's shape.
+/// The Remove slug carries the destructive tone, matching it.
+fn menu_item(
+    theme: &Theme,
+    owner: &MenuOwner,
+    slug: &str,
+    icon_path: &'static str,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    let key = owner.key();
+    let fade = format!("mcp-menu-{key}-{slug}");
+    let selector = format!("mcp-menu-{key}-{slug}");
+    let label = label.into();
+    let destructive = slug == "remove";
+    let (text_tone, icon_tone) = if destructive {
+        (theme.danger, theme.danger.opacity(0.8))
+    } else {
+        (theme.text, theme.text_muted)
+    };
+    popover::menu_row(theme, false, fade)
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .when(destructive, |row| row.text_color(text_tone))
+        .child(icons::icon(icon_path).size(px(14.0)).text_color(icon_tone))
+        .child(label)
 }
 
 impl Presets {
@@ -124,15 +191,6 @@ impl Presets {
             true
         });
     }
-
-    pub(super) fn reveal(&mut self, id: &str, window: &mut Window, cx: &mut Context<McpPage>) {
-        if let Some(row) = self.rows.get_mut(id) {
-            row.expanded = true;
-            window.focus(&row.focus, cx);
-            row.anchor.scroll_to(window, cx);
-            cx.notify();
-        }
-    }
 }
 
 impl McpPage {
@@ -160,7 +218,7 @@ impl McpPage {
         }
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             row.error = Some(PresetError::ConnectionFailed);
-            cx.notify();
+            self.fail(error_text(PresetError::ConnectionFailed), cx);
             return;
         };
         let target = McpServerTarget::Preset {
@@ -244,6 +302,15 @@ impl McpPage {
                     if let Some(row) = page.presets.rows.get_mut(&id) {
                         row.error = Some(error);
                     }
+                    // Failures report through the shell's toast stack; the
+                    // row itself never grows an error line.
+                    page.fail(error_text(error), cx);
+                    // A failed fetch leaves the Manage dialog nothing to
+                    // show; it goes with the toast. A failed Save keeps it
+                    // open — the draft survives for a retry.
+                    if op == Operation::Manage {
+                        page.manage = None;
+                    }
                     if matches!(
                         error,
                         PresetError::StaleInstallation
@@ -254,6 +321,20 @@ impl McpPage {
                     ) {
                         page.load(cx);
                     }
+                } else if op == Operation::Test {
+                    // The row's own count line refreshes with the probe;
+                    // the toast is the moment's confirmation.
+                    let count = page
+                        .presets
+                        .installation(&id)
+                        .and_then(|r| r.tool_count)
+                        .unwrap_or(0);
+                    page.pass(
+                        t!("settings_providers_usage.mcp.tools_count", count = count),
+                        cx,
+                    );
+                } else if op == Operation::Save {
+                    page.manage = None;
                 }
                 if page.presets.refreshing()
                     && matches!(op, Operation::Toggle | Operation::Save | Operation::Remove)
@@ -350,9 +431,7 @@ fn logo(id: &str, theme: &Theme) -> AnyElement {
     widgets::card_tile(theme, art).into_any_element()
 }
 
-/// One group's rows joined into a single card, each separated from the next
-/// by a hairline. Whatever a row expands to stays above the divider that
-/// ends it, so it reads as part of that row.
+/// A group of rows separated by hairlines.
 fn grouped_card(
     theme: &Theme,
     name: &'static str,
@@ -467,6 +546,94 @@ fn account(record: &InstallationView) -> Option<SharedString> {
     )
 }
 
+fn preset_heading(theme: &Theme, name: &str) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_2()
+        .child(widgets::row_title(theme, name.to_owned()))
+}
+
+fn info_column() -> gpui::Div {
+    div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
+}
+
+fn discovery_info(theme: &Theme, id: &str, heading: gpui::Div) -> gpui::Div {
+    let kind = if matches!(id, "figma" | "playwright") {
+        t!("settings_providers_usage.mcp.local")
+    } else {
+        t!("settings_providers_usage.mcp.remote")
+    };
+    let badge = widgets::card_caption(theme, kind)
+        .text_size(crate::typography::ui_rems(10.5))
+        .rounded_md()
+        .bg(theme.ink(0.06))
+        .px_1p5()
+        .py(px(1.));
+    let selector = format!("mcp-preset-summary-{id}");
+    info_column().child(heading.child(badge)).child(
+        widgets::row_description(theme, summary(id)).debug_selector(move || selector.clone()),
+    )
+}
+
+const CONNECT_MIN_WIDTH: gpui::Rems = gpui::rems(5.);
+
+/// Installed owns the focus handle and menu. Discover only mirrors the saved status.
+fn configured_row(theme: &Theme, preset: &PresetView, record: &InstallationView) -> AnyElement {
+    let id = preset.id.as_str();
+    let (state, label, color) = match preset.status {
+        PresetStatus::NameConflict => (
+            "conflict",
+            t!("settings_providers_usage.mcp.name_conflict"),
+            theme.danger_muted,
+        ),
+        PresetStatus::NeedsAuth => (
+            "needs-auth",
+            t!("settings_providers_usage.mcp.needs_auth"),
+            theme.danger_muted,
+        ),
+        _ if !record.enabled => (
+            "disabled",
+            t!("settings_providers_usage.mcp.disabled"),
+            theme.text_muted,
+        ),
+        _ => (
+            "configured",
+            t!("settings_providers_usage.mcp.configured"),
+            theme.text_muted,
+        ),
+    };
+    let status = format!("mcp-{state}-{id}");
+    let row = format!("mcp-discover-{id}");
+    widgets::card_row()
+        .flex_none()
+        .gap_3()
+        .id(SharedString::from(row.clone()))
+        .debug_selector(move || row.clone())
+        .child(logo(id, theme))
+        .child(discovery_info(
+            theme,
+            id,
+            preset_heading(theme, &display_name(preset)),
+        ))
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .gap_2()
+                .child(
+                    widgets::row_description(theme, label)
+                        .min_w(CONNECT_MIN_WIDTH)
+                        .text_center()
+                        .text_color(color)
+                        .debug_selector(move || status.clone()),
+                )
+                .child(div().flex_none().w(px(widgets::SMALL_ICON_BUTTON_SIZE))),
+        )
+        .into_any_element()
+}
+
 fn button(theme: &Theme, id: String, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
     let hover = theme.element_hover;
     let label = label.into();
@@ -502,7 +669,7 @@ impl McpPage {
         } else {
             catalog.preset_error.map(error_text)
         };
-        if let Some(error) = read_error {
+        if let Some(error) = read_error.clone() {
             list = list.child(widgets::error_strip(theme, error)).child(
                 button(
                     theme,
@@ -512,14 +679,23 @@ impl McpPage {
                 .on_click(cx.listener(|page, _, _, cx| page.load(cx))),
             );
         }
-        let (installed, discover): (Vec<_>, Vec<_>) = catalog
-            .presets
-            .into_iter()
-            .partition(|p| p.installation.is_some());
+        let rows = self.render_installed(theme, &catalog.presets, &servers, cx);
+        let count = rows.len();
         list = list.child(
-            widgets::card_caption(theme, t!("settings_providers_usage.mcp.installed")).mt(px(24.0)),
+            div()
+                .mt_6()
+                .flex()
+                .items_baseline()
+                .gap_2()
+                .child(widgets::section_label(
+                    theme,
+                    t!("settings_providers_usage.mcp.installed"),
+                ))
+                .when(count > 0 && read_error.is_none(), |header| {
+                    header.child(widgets::card_caption(theme, count.to_string()))
+                }),
         );
-        if installed.is_empty() && servers.is_empty() && catalog.preset_error.is_none() {
+        if rows.is_empty() && catalog.preset_error.is_none() {
             list = list.child(
                 widgets::row_description(theme, t!("settings_providers_usage.mcp.none_installed"))
                     .debug_selector(|| "mcp-none-installed".into())
@@ -527,39 +703,26 @@ impl McpPage {
                     .py_2(),
             );
         }
-        let rows = self.render_installed(theme, &installed, &servers, cx);
         if !rows.is_empty() {
             list = list.child(grouped_card(theme, "mcp-card-installed", px(8.0), rows));
         }
-        list = list.child(
-            widgets::card_caption(theme, t!("settings_providers_usage.mcp.discover")).mt(px(32.0)),
-        );
-        if discover.is_empty() && catalog.preset_error.is_none() {
-            list = list.child(
-                widgets::row_description(theme, t!("settings_providers_usage.mcp.all_installed"))
-                    .debug_selector(|| "mcp-all-installed".into())
-                    .mt(px(8.0))
-                    .py_2(),
-            );
-        }
-        if !discover.is_empty() {
-            let rows = self.render_presets(theme, &discover, cx);
-            list = list.child(grouped_card(theme, "mcp-card-discover", px(8.0), rows));
+        if !catalog.presets.is_empty() {
+            let discover = catalog
+                .presets
+                .iter()
+                .map(|preset| match &preset.installation {
+                    Some(record) => configured_row(theme, preset, record),
+                    None => self.render_preset(theme, preset, cx),
+                })
+                .collect();
+            list = list
+                .child(
+                    widgets::section_label(theme, t!("settings_providers_usage.mcp.discover"))
+                        .mt_6(),
+                )
+                .child(grouped_card(theme, "mcp-card-discover", px(8.0), discover));
         }
         list.into_any_element()
-    }
-
-    /// Each preset's row, in catalog order.
-    fn render_presets<'a>(
-        &mut self,
-        theme: &Theme,
-        presets: impl IntoIterator<Item = &'a PresetView>,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        presets
-            .into_iter()
-            .map(|preset| self.render_preset(theme, preset, cx))
-            .collect()
     }
 
     /// The Installed group's rows: installations in catalog order, then the
@@ -567,17 +730,412 @@ impl McpPage {
     fn render_installed(
         &mut self,
         theme: &Theme,
-        installed: &[PresetView],
+        catalog: &[PresetView],
         servers: &[super::McpServerView],
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let mut rows = self.render_presets(theme, installed, cx);
+        let mut rows: Vec<_> = catalog
+            .iter()
+            .filter(|preset| preset.installation.is_some())
+            .map(|preset| self.render_preset(theme, preset, cx))
+            .collect();
         rows.extend(
             servers
                 .iter()
                 .map(|server| self.render_server_row(theme, server, cx)),
         );
         rows
+    }
+
+    /// The `···` trigger for one row, with its menu attached while open.
+    /// The menu floats over the list — the row's height never changes.
+    /// Free function: callers hold the row's borrow while placing it.
+    pub(super) fn more_trigger(
+        theme: &Theme,
+        owner: &MenuOwner,
+        label: SharedString,
+        menu: &RowMenu,
+        card: Option<AnyElement>,
+        cx: &mut Context<McpPage>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let pressed = owner.clone();
+        let click_owner = owner.clone();
+        let key = owner.key();
+        let card_id: SharedString = format!("mcp-menu-card-{key}").into();
+        let aria = t!("settings_providers_usage.mcp.more", name = label.as_ref());
+        let mut trigger = action(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(widgets::SMALL_ICON_BUTTON_SIZE))
+                .rounded_md(),
+            format!("mcp-more-{key}"),
+            theme,
+        )
+        .aria_label(aria)
+        .hover(|s| widgets::ghost_hover(theme, s))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |page, _, _, _| {
+                // A press on a DIFFERENT row's trigger switches menus
+                // instead of being swallowed by the closing one.
+                page.presets
+                    .menu
+                    .note_trigger_press_matching(|open| *open == pressed);
+            }),
+        )
+        .on_click(cx.listener(move |page, _, _, cx| {
+            cx.stop_propagation();
+            // A press that found the menu open closes it (the card's
+            // mouse-down-out already began the close) — never reopen.
+            if page.presets.menu.take_press_was_open() {
+                page.close_row_menu(cx);
+            } else {
+                page.presets.menu.open(click_owner.clone());
+                cx.notify();
+            }
+        }))
+        .child(
+            icons::icon(icons::MENU_DOTS)
+                .size(px(16.))
+                .text_color(theme.text_muted),
+        );
+        if let Some(card) = card {
+            trigger =
+                trigger
+                    .bg(theme.element_hover)
+                    .relative()
+                    .child(popover::anchored_menu_below_end(
+                        card_id,
+                        card,
+                        menu.closing_since(),
+                    ));
+        }
+        trigger
+    }
+
+    /// The open menu's card. Content follows the owner: an installed or
+    /// discover preset's actions, or a manual server's Test/Edit/Remove.
+    /// Rows and the separator mirror the routines card's menu.
+    pub(super) fn render_row_menu_card(
+        &mut self,
+        theme: &Theme,
+        owner: &MenuOwner,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let preset = match owner {
+            MenuOwner::Preset(id) => self
+                .presets
+                .catalog
+                .as_ref()
+                .and_then(|c| c.presets.iter().find(|p| p.id == *id))
+                .cloned(),
+            MenuOwner::Manual(_) => None,
+        };
+        let card_selector = owner.key();
+        let mut card = popover::popover_card(theme)
+            .w(px(190.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .debug_selector(move || format!("mcp-menu-card-{card_selector}"))
+            .on_mouse_down_out(cx.listener(|page, _, _, cx| page.close_row_menu(cx)))
+            .on_key_down(cx.listener(|page, ev: &gpui::KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    page.close_row_menu(cx);
+                    cx.stop_propagation();
+                }
+            }));
+        if let Some(preset) = preset {
+            card = self.preset_menu_rows(card, theme, &preset, cx);
+        } else if let MenuOwner::Manual(name) = owner {
+            card = self.manual_menu_rows(card, theme, name, cx);
+        }
+        card.into_any_element()
+    }
+
+    /// Menu rows for a preset. Discover rows list their alternative sign-in
+    /// methods; installed rows list Test/Manage plus the account switchers,
+    /// with Remove behind a separator.
+    fn preset_menu_rows(
+        &mut self,
+        card: gpui::Div,
+        theme: &Theme,
+        preset: &PresetView,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let id = preset.id.clone();
+        let mut card = card;
+        if let Some(record) = &preset.installation {
+            let expected = record.installation_id;
+            let conflict = preset.status == PresetStatus::NameConflict;
+            if !conflict {
+                for (slug, label, icon_path, op) in [
+                    (
+                        "test",
+                        t!("settings_providers_usage.mcp.test_connection"),
+                        icons::REFRESH,
+                        Operation::Test,
+                    ),
+                    (
+                        "manage",
+                        t!("settings_providers_usage.mcp.manage"),
+                        icons::LIST,
+                        Operation::Manage,
+                    ),
+                ] {
+                    let key = id.clone();
+                    card = card.child(
+                        menu_item(
+                            theme,
+                            &MenuOwner::Preset(id.clone()),
+                            slug,
+                            icon_path,
+                            label,
+                        )
+                        .on_click(cx.listener(
+                            move |page, _, window, cx| {
+                                page.close_row_menu(cx);
+                                if op == Operation::Manage {
+                                    page.open_manage(&key, expected, window, cx);
+                                } else {
+                                    page.preset_request(&key, expected, op, window, cx);
+                                }
+                            },
+                        )),
+                    );
+                }
+                // Account switchers ride the same menu.
+                for method in &preset.methods {
+                    let (slug, label) = if connect::browser(*method) {
+                        ("switch", t!("settings_providers_usage.mcp.switch_account"))
+                    } else if connect::is_secret(*method) {
+                        ("key", t!("settings_providers_usage.mcp.replace_key"))
+                    } else {
+                        continue;
+                    };
+                    let key = id.clone();
+                    let method = *method;
+                    card = card.child(
+                        menu_item(
+                            theme,
+                            &MenuOwner::Preset(id.clone()),
+                            slug,
+                            icons::KEY_MINIMALISTIC,
+                            label,
+                        )
+                        .on_click(cx.listener(
+                            move |page, _, window, cx| {
+                                page.close_row_menu(cx);
+                                page.choose_method(&key, method, window, cx);
+                            },
+                        )),
+                    );
+                }
+            }
+            let key = id.clone();
+            let owner = MenuOwner::Preset(id.clone());
+            card = card.child(popover::menu_separator()).child(
+                menu_item(
+                    theme,
+                    &owner,
+                    "remove",
+                    icons::TRASH_BIN_MINIMALISTIC,
+                    t!("settings_providers_usage.mcp.remove"),
+                )
+                .on_click(cx.listener(move |page, _, window, cx| {
+                    page.close_row_menu(cx);
+                    page.confirm_remove = Some(RemoveConfirm {
+                        name: page.menu_display_name(&owner),
+                        preset: Some((key.clone(), expected)),
+                        cancel: cx.focus_handle(),
+                        confirm: cx.focus_handle(),
+                        previous: window.focused(cx),
+                        focus_pending: true,
+                    });
+                    cx.notify();
+                })),
+            );
+        } else {
+            // A discover row: its alternative sign-in methods beyond the
+            // first (the Connect button's own).
+            for method in preset.methods.iter().skip(1) {
+                let (slug, label, icon_path) = if connect::browser(*method) {
+                    (
+                        "browser",
+                        t!("settings_providers_usage.mcp.use_browser"),
+                        icons::REFRESH,
+                    )
+                } else if *method == PresetMethod::Token {
+                    (
+                        "use-token",
+                        t!("settings_providers_usage.mcp.use_token"),
+                        icons::KEY_MINIMALISTIC,
+                    )
+                } else {
+                    (
+                        "use-key",
+                        t!("settings_providers_usage.mcp.use_key"),
+                        icons::KEY_MINIMALISTIC,
+                    )
+                };
+                let key = id.clone();
+                let method = *method;
+                card = card.child(
+                    menu_item(
+                        theme,
+                        &MenuOwner::Preset(id.clone()),
+                        slug,
+                        icon_path,
+                        label,
+                    )
+                    .on_click(cx.listener(move |page, _, window, cx| {
+                        page.close_row_menu(cx);
+                        page.choose_method(&key, method, window, cx);
+                    })),
+                );
+            }
+        }
+        card
+    }
+
+    /// Menu rows for a manual server: Test, Edit, then the destructive
+    /// Remove behind a separator.
+    fn manual_menu_rows(
+        &mut self,
+        card: gpui::Div,
+        theme: &Theme,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let owner = MenuOwner::Manual(name.to_owned());
+        let test = name.to_owned();
+        let edit = name.to_owned();
+        let remove = name.to_owned();
+        card.child(
+            menu_item(
+                theme,
+                &owner,
+                "test",
+                icons::REFRESH,
+                t!("settings_providers_usage.mcp.test"),
+            )
+            .on_click(cx.listener(move |page, _, _, cx| {
+                page.close_row_menu(cx);
+                page.probe(cx, test.clone());
+            })),
+        )
+        .child(
+            menu_item(
+                theme,
+                &owner,
+                "edit",
+                icons::PEN,
+                t!("settings_providers_usage.mcp.edit"),
+            )
+            .on_click(cx.listener(move |page, _, _, cx| {
+                page.close_row_menu(cx);
+                let server = page
+                    .servers
+                    .ready()
+                    .and_then(|servers| servers.iter().find(|server| server.name == edit).cloned());
+                page.open_editor(server.as_ref(), cx);
+            })),
+        )
+        .child(popover::menu_separator())
+        .child(
+            menu_item(
+                theme,
+                &owner,
+                "remove",
+                icons::TRASH_BIN_MINIMALISTIC,
+                t!("settings_providers_usage.mcp.remove"),
+            )
+            .on_click(cx.listener(move |page, _, window, cx| {
+                page.close_row_menu(cx);
+                page.confirm_remove = Some(RemoveConfirm {
+                    preset: None,
+                    previous: window.focused(cx),
+                    name: remove.clone(),
+                    cancel: cx.focus_handle(),
+                    confirm: cx.focus_handle(),
+                    focus_pending: true,
+                });
+                page.editor = None;
+                cx.notify();
+            })),
+        )
+    }
+
+    pub(super) fn close_row_menu(&mut self, cx: &mut Context<Self>) {
+        if self.presets.menu.begin_close() {
+            popover::reap_popup(cx, |page: &mut Self| &mut page.presets.menu);
+            cx.notify();
+        }
+    }
+
+    /// The probe's in-place progress chip: the state a menu-started Test
+    /// shows on the row while it runs.
+    pub(super) fn testing_chip(theme: &Theme, key: &str, cx: &mut Context<McpPage>) -> AnyElement {
+        let chip_id = format!("mcp-testing-{key}");
+        let spinner_key = SharedString::from(chip_id.clone());
+        div()
+            .id(SharedString::from(chip_id.clone()))
+            .debug_selector(move || chip_id.clone())
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_size(crate::typography::ui_rems(12.0))
+            .text_color(theme.text_muted.opacity(0.7))
+            .child(loaders::mini_glyph_spinner(
+                spinner_key,
+                2.0,
+                theme.glyph,
+                cx.entity_id(),
+                cx,
+            ))
+            .child(t!("settings_providers_usage.mcp.testing"))
+            .into_any_element()
+    }
+
+    /// Open the Manage-tools dialog and fetch the tool list for it.
+    pub(super) fn open_manage(
+        &mut self,
+        id: &str,
+        expected: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.manage = Some(ManageDialog {
+            id: id.to_owned(),
+            focus: cx.focus_handle(),
+            focus_pending: true,
+        });
+        self.preset_request(id, expected, Operation::Manage, window, cx);
+    }
+
+    /// Close the Manage dialog: an in-flight fetch dies with it, and the
+    /// row's transient tool list goes with the dialog.
+    pub(super) fn close_manage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.manage.take()
+            && let Some(row) = self.presets.rows.get_mut(&dialog.id)
+        {
+            if row
+                .request
+                .as_ref()
+                .is_some_and(|(_, op, _)| matches!(op, Operation::Manage))
+            {
+                // Dropping the task cancels the RPC.
+                row.request = None;
+            }
+            row.names = None;
+            row.draft = None;
+            window.focus(&row.focus, cx);
+        }
+        cx.notify();
     }
 
     fn render_preset(
@@ -587,11 +1145,7 @@ impl McpPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = preset.id.as_str();
-        let name = if id == "figma" {
-            t!("settings_providers_usage.mcp.figma_name").into_owned()
-        } else {
-            preset.display_name.clone()
-        };
+        let name = display_name(preset);
         let conflict = preset.status == PresetStatus::NameConflict;
         let available = !conflict
             && self
@@ -599,35 +1153,55 @@ impl McpPage {
                 .catalog
                 .as_ref()
                 .is_some_and(|c| c.preset_error.is_none());
-        let row = self
-            .presets
-            .rows
-            .entry(id.to_owned())
-            .or_insert_with(|| Row {
-                focus: cx.focus_handle().tab_stop(false),
-                anchor: ScrollAnchor::for_handle(self.scroll.clone()),
-                connection: Connection::Idle,
-                expanded: false,
-                names: None,
-                draft: None,
-                error: None,
-                request: None,
-            });
-        let op = row.request.as_ref().map(|(_, op, _)| *op);
-        let busy = op.is_some() || row.connecting();
-        let ready = available
-            && !busy
-            && row.draft.is_none()
-            && !matches!(row.connection, Connection::Retry(_));
-        let editing = row.draft.is_some();
-        let mut heading = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_2()
-            .child(widgets::row_title(theme, name.clone()));
-        let mut info = div().flex_1().min_w_0().flex().flex_col().gap_1();
+        // The row's derived state, read in one block so the entry borrow
+        // releases before the free-built controls call back into `self`.
+        let (
+            op,
+            busy,
+            ready,
+            editing,
+            names,
+            draft,
+            connecting,
+            stage,
+            failed_runtime,
+            count_clean,
+        ) = {
+            let row = self
+                .presets
+                .rows
+                .entry(id.to_owned())
+                .or_insert_with(|| Row {
+                    focus: cx.focus_handle().tab_stop(false),
+                    connection: Connection::Idle,
+                    names: None,
+                    draft: None,
+                    error: None,
+                    request: None,
+                });
+            let op = row.request.as_ref().map(|(_, op, _)| *op);
+            let busy = op.is_some() || row.connecting();
+            let ready = available
+                && !busy
+                && row.draft.is_none()
+                && !matches!(row.connection, Connection::Retry(_));
+            (
+                op,
+                busy,
+                ready,
+                row.draft.is_some(),
+                row.names.clone(),
+                row.draft.clone(),
+                row.connecting(),
+                connect::Stage::of(row),
+                connect::runtime_error(row),
+                row.error.is_none(),
+            )
+        };
+        let mut info;
+        let mut heading = preset_heading(theme, &name);
         let mut controls = div().flex_none().flex().items_center().gap_2();
+        let mut trigger = None;
         if let Some(record) = &preset.installation {
             let expected = record.installation_id;
             if !record.enabled {
@@ -636,17 +1210,65 @@ impl McpPage {
                     t!("settings_providers_usage.mcp.disabled"),
                 ));
             }
-            info = info
-                .child(heading)
-                .child(widgets::row_description(theme, endpoint(id, record.method)));
-            if let Some(label) = account(record) {
-                info = info.child(widgets::row_description(theme, label));
+            // Standing tool counts: the fetched list while the Manage
+            // dialog holds it, the probe count otherwise.
+            if let Some(names) = &names {
+                // While the Manage dialog edits, the count reads the draft;
+                // otherwise it reads the saved set.
+                let enabled = names
+                    .iter()
+                    .filter(|n| match &draft {
+                        Some(draft) => !draft.contains(*n),
+                        None => !record.disabled_tools.contains(n),
+                    })
+                    .count();
+                let selector = format!("mcp-count-{id}-{enabled}-{}", names.len());
+                heading = heading.child(
+                    widgets::row_description(
+                        theme,
+                        t!(
+                            "settings_providers_usage.mcp.count",
+                            available = enabled,
+                            total = names.len()
+                        ),
+                    )
+                    .debug_selector(move || selector.clone()),
+                );
+            } else if let Some(count) = record.tool_count
+                && count_clean
+                && !busy
+            {
+                let label = if count == 1 {
+                    t!("settings_providers_usage.mcp.total.one")
+                } else {
+                    t!("settings_providers_usage.mcp.total.other", count = count)
+                };
+                heading = heading.child(widgets::card_caption(theme, label));
             }
+            let address = endpoint(id, record.method);
+            let detail = match account(record) {
+                Some(label) => format!("{label} · {address}").into(),
+                None => address,
+            };
+            info = info_column()
+                .child(heading)
+                .child(widgets::row_description(theme, detail).truncate());
             if preset.status == PresetStatus::NeedsAuth {
                 info = info.child(
                     widgets::row_description(theme, t!("settings_providers_usage.mcp.needs_auth"))
                         .text_color(theme.danger_muted),
                 );
+                // A standing authorization failure keeps its line: like the
+                // needs-auth line, it is state the row carries, not a
+                // transient report.
+                if let Some(error) = preset.auth_error.filter(|_| !connecting) {
+                    let selector = format!("mcp-preset-auth-error-{id}");
+                    info = info.child(
+                        widgets::row_description(theme, error_text(error))
+                            .text_color(theme.danger_muted)
+                            .debug_selector(move || selector.clone()),
+                    );
+                }
                 let label = if matches!(record.method, PresetMethod::Token | PresetMethod::ApiKey) {
                     t!("settings_providers_usage.mcp.replace_key")
                 } else {
@@ -663,33 +1285,12 @@ impl McpPage {
                     ));
                 }
             }
-            if let Some(names) = &row.names {
-                let available = names
-                    .iter()
-                    .filter(|n| match &row.draft {
-                        Some(draft) => !draft.contains(*n),
-                        None => !record.disabled_tools.contains(n),
-                    })
-                    .count();
-                let selector = format!("mcp-count-{id}-{available}-{}", names.len());
-                info = info.child(
-                    widgets::row_description(
-                        theme,
-                        t!(
-                            "settings_providers_usage.mcp.count",
-                            available = available,
-                            total = names.len()
-                        ),
-                    )
-                    .debug_selector(move || selector.clone()),
-                );
-            } else if let Some(count) = record.tool_count
-                && row.error.is_none()
-                && !busy
-            {
+            // Playwright's standing repair hint — a row line, never an
+            // expansion.
+            if record.repair_hint == Some(PresetRepairHint::InstallPlaywrightBrowser) {
                 info = info.child(widgets::row_description(
                     theme,
-                    t!("settings_providers_usage.mcp.total", count = count),
+                    t!("settings_providers_usage.mcp.browser_repair"),
                 ));
             }
             if !conflict {
@@ -717,58 +1318,61 @@ impl McpPage {
                     )
                 };
             }
-            let key = id.to_owned();
-            if !busy && !editing {
-                controls = controls.child(
-                    action(
-                        widgets::ghost_action(theme),
-                        format!("mcp-preset-more-{id}"),
+            // A reconnect in flight or failed runs the same in-place
+            // states as a discover row: progress and cancel on the chip,
+            // a Retry after a failure.
+            if matches!(
+                stage,
+                connect::Stage::Running | connect::Stage::Saving | connect::Stage::Retry(_)
+            ) {
+                controls =
+                    controls.child(connect::controls(theme, preset, stage, failed_runtime, cx));
+            }
+            // The menu trigger doubles as the probe's progress carrier: a
+            // menu-started Test shows its state here, in place.
+            if matches!(op, Some(Operation::Test)) {
+                trigger = Some(Self::testing_chip(theme, id, cx));
+            } else if !busy && !editing {
+                let owner = MenuOwner::Preset(id.to_owned());
+                let menu_card = (self.presets.menu.get() == Some(&owner))
+                    .then(|| self.render_row_menu_card(theme, &owner, cx));
+                trigger = Some(
+                    Self::more_trigger(
                         theme,
+                        &owner,
+                        name.clone().into(),
+                        &self.presets.menu,
+                        menu_card,
+                        cx,
                     )
-                    .aria_label(t!(
-                        "settings_providers_usage.mcp.more",
-                        name = name.as_str()
-                    ))
-                    .hover(|s| widgets::ghost_hover(theme, s))
-                    .aria_expanded(row.expanded)
-                    .when(row.expanded, |s| s.bg(theme.element_hover))
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        if let Some(row) = page.presets.rows.get_mut(&key) {
-                            row.expanded = !row.expanded;
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        icons::icon(icons::MENU_DOTS)
-                            .size(px(16.))
-                            .text_color(theme.text_muted),
-                    ),
+                    .into_any_element(),
                 );
             }
         } else {
-            heading = heading.child(widgets::badge(
-                theme,
-                if matches!(id, "figma" | "playwright") {
-                    t!("settings_providers_usage.mcp.local")
-                } else {
-                    t!("settings_providers_usage.mcp.remote")
-                },
-            ));
-            // One quiet line per row: what the service needs or asks for
-            // waits for the user's own request (see `connect::panel`).
-            info = info.child(heading).child(
-                widgets::row_description(theme, summary(id))
-                    .debug_selector(move || format!("mcp-preset-summary-{id}")),
-            );
-            if ready && let Some(&method) = preset.methods.first() {
-                controls = controls.child(connect::method_button(
-                    theme,
-                    id,
-                    "connect",
-                    method,
-                    t!("settings_providers_usage.mcp.connect"),
-                    cx,
-                ));
+            info = discovery_info(theme, id, heading);
+            if available {
+                controls =
+                    controls.child(connect::controls(theme, preset, stage, failed_runtime, cx));
+                // Alternative sign-in methods live in the same `···` menu;
+                // single-method rows carry no menu at all. A failed attempt
+                // keeps its menu — the alternatives are how you come back.
+                if preset.methods.len() > 1 && (ready || matches!(stage, connect::Stage::Retry(_)))
+                {
+                    let owner = MenuOwner::Preset(id.to_owned());
+                    let menu_card = (self.presets.menu.get() == Some(&owner))
+                        .then(|| self.render_row_menu_card(theme, &owner, cx));
+                    trigger = Some(
+                        Self::more_trigger(
+                            theme,
+                            &owner,
+                            name.clone().into(),
+                            &self.presets.menu,
+                            menu_card,
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
+                }
             }
         }
         if conflict {
@@ -798,210 +1402,158 @@ impl McpPage {
                     ),
                 );
         }
+        if let Some(trigger) = trigger {
+            controls = controls.child(trigger);
+        } else if preset.installation.is_none()
+            && available
+            && matches!(stage, connect::Stage::Idle | connect::Stage::Retry(_))
+        {
+            // Keep Connect aligned with rows that offer alternative sign-in methods.
+            controls = controls.child(div().flex_none().w(px(widgets::SMALL_ICON_BUTTON_SIZE)));
+        }
         let selector = format!("mcp-preset-{id}");
         let mut column = div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
-            .track_focus(&row.focus)
-            .tab_group()
-            .anchor_scroll(Some(row.anchor.clone()))
             .flex_none()
             .flex()
             .flex_col()
             .child(
                 widgets::card_row()
-                    .items_start()
+                    .gap_3()
                     .child(logo(id, theme))
                     .child(info)
                     .child(controls),
             );
-        // Everything the row shows below itself shares one inset detail
-        // area behind a divider, so it reads as part of this server's card.
-        let mut details = widgets::card_details();
-        let mut detail_count = 0usize;
-        if let Some(error) = row
-            .error
-            .or(preset.auth_error.filter(|_| !row.connecting()))
-        {
-            let selector = format!("mcp-preset-error-{id}");
-            detail_count += 1;
-            details = details.child(
-                widgets::error_strip(theme, error_text(error))
-                    .mt(px(0.0))
-                    .debug_selector(move || selector.clone()),
-            );
-        }
-        if id == "playwright"
-            && matches!(
-                row.error,
-                Some(
-                    PresetError::MissingRuntime
-                        | PresetError::NodeTooOld
-                        | PresetError::InvalidNodeVersion
-                        | PresetError::NodeExecutionFailed
-                        | PresetError::MissingNpx
-                        | PresetError::NpxExecutionFailed
-                )
-            )
-        {
-            detail_count += 1;
-            details = details.child(
-                div().flex().child(
-                    button(
-                        theme,
-                        "mcp-preset-node-download".into(),
-                        t!("settings_providers_usage.mcp.download_node"),
-                    )
-                    .role(gpui::Role::Link)
-                    .text_color(theme.accent)
-                    .on_click(|_, _, cx| cx.open_url("https://nodejs.org/en/download")),
-                ),
-            );
-        }
-        if row.connecting() {
-            let key = id.to_owned();
-            column = column.on_key_down(cx.listener(
-                move |page, ev: &gpui::KeyDownEvent, window, cx| {
-                    if ev.keystroke.key == "escape" {
-                        page.cancel_connect(&key, window, cx);
-                        cx.stop_propagation();
-                    }
-                },
-            ));
-        }
-        if self.presets.read_failed && matches!(row.connection, Connection::Refreshing(_)) {
-            detail_count += 1;
-            details = details.child(
-                div().flex().child(
-                    button(
-                        theme,
-                        format!("mcp-preset-reload-{id}"),
-                        t!("settings_providers_usage.mcp.reload"),
-                    )
-                    .on_click(cx.listener(|page, _, _, cx| page.load(cx))),
-                ),
-            );
-        } else if let Some(panel) = connect::panel(theme, preset, row, cx) {
-            detail_count += 1;
-            details = details.child(panel);
-        }
-        if let Some(op) = op
-            && !matches!(op, Operation::Connect(_))
-        {
-            let label = match op {
-                Operation::Test | Operation::Manage => t!("settings_providers_usage.mcp.testing"),
-                Operation::Remove => t!("settings_providers_usage.mcp.removing"),
-                _ => t!("settings_providers_usage.mcp.saving"),
-            };
-            let mut line = div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(widgets::row_description(theme, label));
-            if matches!(op, Operation::Test | Operation::Manage) {
-                let key = id.to_owned();
-                line = line.child(
-                    button(
-                        theme,
-                        format!("mcp-preset-cancel-{id}"),
-                        t!("settings_providers_usage.mcp.cancel"),
-                    )
-                    .on_click(cx.listener(move |page, _, window, cx| {
-                        if let Some(row) = page.presets.rows.get_mut(&key) {
-                            window.focus(&row.focus, cx);
-                            row.request = None;
-                        }
-                        cx.notify();
-                    })),
-                );
-            }
-            detail_count += 1;
-            details = details.child(line);
-        }
-        if row.expanded
-            && !busy
-            && let Some(record) = &preset.installation
-        {
-            let mut panel = div().flex().flex_col().gap_2();
-            if !editing {
-                let mut commands = div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_end()
-                    .gap_1();
-                let expected = record.installation_id;
-                if !conflict {
-                    if available {
-                        commands = connect::account_actions(commands, theme, preset, cx);
-                    }
-                    for (slug, label, op) in [
-                        (
-                            "test",
-                            t!("settings_providers_usage.mcp.test_connection"),
-                            Operation::Test,
-                        ),
-                        (
-                            "manage",
-                            t!("settings_providers_usage.mcp.manage"),
-                            Operation::Manage,
-                        ),
-                    ] {
-                        let key = id.to_owned();
-                        commands = commands.child(
-                            button(theme, format!("mcp-preset-{slug}-{id}"), label).on_click(
-                                cx.listener(move |page, _, window, cx| {
-                                    page.preset_request(&key, expected, op, window, cx)
-                                }),
-                            ),
-                        );
-                    }
-                }
-                let key = id.to_owned();
-                commands = commands.child(
-                    button(
-                        theme,
-                        format!("mcp-preset-remove-{id}"),
-                        t!("settings_providers_usage.mcp.remove"),
-                    )
-                    .text_color(theme.danger_muted)
-                    .on_click(cx.listener(move |page, _, window, cx| {
-                        page.confirm_remove = Some(RemoveConfirm {
-                            name: name.clone(),
-                            preset: Some((key.clone(), expected)),
-                            cancel: cx.focus_handle(),
-                            confirm: cx.focus_handle(),
-                            previous: window.focused(cx),
-                            focus_pending: true,
-                        });
-                        cx.notify();
-                    })),
-                );
-                panel = panel.child(commands);
-                if record.repair_hint == Some(PresetRepairHint::InstallPlaywrightBrowser) {
-                    panel = panel.child(widgets::row_description(
-                        theme,
-                        t!("settings_providers_usage.mcp.browser_repair"),
-                    ));
-                }
-            }
-            if let Some(names) = &row.names {
-                panel = panel.child(tool_list(theme, id, record, names, row.draft.as_ref(), cx));
-            }
-            detail_count += 1;
-            details = details.child(panel);
-        }
-        if detail_count > 0 {
-            column = column.child(widgets::card_divider(theme)).child(details);
+        if let Some(focus) = self.presets.rows.get(id).map(|row| row.focus.clone()) {
+            column = column.track_focus(&focus).tab_group();
         }
         column.into_any_element()
+    }
+
+    /// The Manage-tools dialog: the fetched tool list with per-tool
+    /// switches, opened from the row's `···` menu. While the fetch runs it
+    /// shows the probe's progress; Esc, an outside click or Cancel closes
+    /// it and drops an in-flight fetch with it.
+    pub(super) fn render_manage_dialog(
+        &mut self,
+        theme: &Theme,
+        viewport: gpui::Size<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(dialog) = self.manage.as_mut() else {
+            return div().into_any_element();
+        };
+        if std::mem::take(&mut dialog.focus_pending) {
+            window.focus(&dialog.focus, cx);
+        }
+        let id = dialog.id.clone();
+        let name = self.menu_display_name(&MenuOwner::Preset(id.clone()));
+        let (names, draft) = {
+            let Some(row) = self.presets.rows.get(&id) else {
+                return div().into_any_element();
+            };
+            (row.names.clone(), row.draft.clone())
+        };
+        let record = self.presets.installation(&id).cloned();
+        let cancel_focus = self.manage.as_ref().map(|dialog| dialog.focus.clone());
+        let card_selector = format!("mcp-manage-card-{id}");
+        let list_id = id.clone();
+        let loading_id = id.clone();
+
+        let mut card = popover::dialog_card(theme)
+            .w(px(440.0))
+            .id("mcp-manage-card")
+            .debug_selector(move || card_selector.clone())
+            .tab_group()
+            .on_key_down(tab_navigation)
+            .on_mouse_down_out(cx.listener(|page, _, window, cx| {
+                page.close_manage(window, cx);
+            }))
+            .on_key_down(cx.listener(|page, ev: &gpui::KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" {
+                    page.close_manage(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(popover::dialog_title(
+                theme,
+                &t!(
+                    "settings_providers_usage.mcp.manage_title",
+                    name = name.as_str()
+                ),
+            ));
+        if let Some(names) = names {
+            // The list carries its own Save/Cancel footer.
+            card = card.child(
+                div()
+                    .mt(px(12.0))
+                    .id("mcp-manage-list")
+                    .overflow_y_scroll()
+                    .max_h(viewport.height * 0.55)
+                    .child(tool_list(
+                        theme,
+                        &list_id,
+                        record.as_ref(),
+                        &names,
+                        draft.as_ref(),
+                        cx,
+                    )),
+            );
+        } else {
+            card = card
+                .child(
+                    div()
+                        .mt(px(16.0))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .debug_selector(move || format!("mcp-stage-managing-{loading_id}"))
+                        .child(widgets::row_description(
+                            theme,
+                            t!("settings_providers_usage.mcp.testing"),
+                        )),
+                )
+                .child(
+                    div().mt(px(16.0)).flex().flex_row().justify_end().child(
+                        popover::btn_ghost(
+                            theme,
+                            &t!("settings_providers_usage.mcp.cancel"),
+                            format!("mcp-manage-cancel-{id}"),
+                        )
+                        .id(SharedString::from(format!("mcp-manage-cancel-{id}")))
+                        .debug_selector(move || format!("mcp-manage-cancel-{id}"))
+                        .tab_index(0)
+                        .focus_visible(|s| s.bg(theme.accent.opacity(0.25)))
+                        .when_some(cancel_focus.clone(), |btn, handle| btn.track_focus(&handle))
+                        .on_click(cx.listener(|page, _, window, cx| page.close_manage(window, cx))),
+                    ),
+                );
+        }
+        popover::modal("mcp-manage-dialog", viewport, card.into_any_element())
+    }
+
+    /// The localized display name of the row a menu owner names, for the
+    /// remove dialog's title.
+    fn menu_display_name(&self, owner: &MenuOwner) -> String {
+        match owner {
+            MenuOwner::Preset(id) => self
+                .presets
+                .catalog
+                .as_ref()
+                .and_then(|c| c.presets.iter().find(|p| p.id == *id))
+                .map(display_name)
+                .unwrap_or_else(|| id.clone()),
+            MenuOwner::Manual(name) => name.clone(),
+        }
     }
 }
 
 fn tool_list(
     theme: &Theme,
     id: &str,
-    record: &InstallationView,
+    record: Option<&InstallationView>,
     names: &[String],
     draft: Option<&BTreeSet<String>>,
     cx: &mut Context<McpPage>,
@@ -1079,22 +1631,16 @@ fn tool_list(
             })),
         );
     }
-    let key = id.to_owned();
     let cancel = button(
         theme,
         format!("mcp-preset-cancel-{id}"),
         t!("settings_providers_usage.mcp.cancel"),
     )
     .on_click(cx.listener(move |page, _, window, cx| {
-        if let Some(row) = page.presets.rows.get_mut(&key) {
-            window.focus(&row.focus, cx);
-            row.draft = None;
-            row.error = None;
-        }
-        cx.notify();
+        page.close_manage(window, cx);
     }));
     let key = id.to_owned();
-    let expected = record.installation_id;
+    let expected = record.map(|record| record.installation_id);
     let save = action(
         widgets::outlined_action(theme),
         format!("mcp-preset-save-{id}"),
@@ -1103,7 +1649,9 @@ fn tool_list(
     .aria_label(t!("settings_providers_usage.mcp.save"))
     .child(t!("settings_providers_usage.mcp.save"))
     .on_click(cx.listener(move |page, _, window, cx| {
-        page.preset_request(&key, expected, Operation::Save, window, cx)
+        if let Some(expected) = expected {
+            page.preset_request(&key, expected, Operation::Save, window, cx);
+        }
     }));
     list.child(div().flex().justify_end().gap_2().child(cancel).child(save))
         .into_any_element()

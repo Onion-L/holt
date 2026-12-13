@@ -43,12 +43,18 @@ settings_providers_usage:
       zh-CN: "发现"
     none_installed:
       zh-CN: "还没有安装服务。可从下方选择，也可以手动添加。"
-    all_installed:
-      zh-CN: "已添加所有可用服务。"
+    configured:
+      zh-CN: "已配置"
+    name_conflict:
+      zh-CN: "名称冲突"
     custom:
       zh-CN: "手动配置"
     connect:
       zh-CN: "连接"
+    connecting:
+      zh-CN: "连接中…"
+    auth_title:
+      zh-CN: "连接 %{name}"
     reconnect:
       zh-CN: "重新登录"
     replace_key:
@@ -117,12 +123,17 @@ settings_providers_usage:
       zh-CN: "个人访问令牌"
     manage:
       zh-CN: "管理工具"
+    manage_title:
+      zh-CN: "管理工具 — %{name}"
     test_connection:
       zh-CN: "测试连接"
     count:
       zh-CN: "已启用 %{available} / %{total} 个工具"
     total:
-      zh-CN: "工具总数 · %{count}"
+      one:
+        zh-CN: "1 个工具"
+      other:
+        zh-CN: "%{count} 个工具"
     all_on:
       zh-CN: "全部开启"
     all_off:

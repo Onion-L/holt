@@ -1,5 +1,5 @@
-//! A row owns the stream, including the authorization deadline. A completed
-//! stream never moves a service between sections. Only the settings read can.
+//! A row owns the stream, including the authorization deadline. Only a
+//! settings read confirms the installation and updates both sections.
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::future::{Either, select};
@@ -8,6 +8,7 @@ use holt_rpc::mcp::{ConnectEvent, ConnectMcpPreset};
 
 use super::*;
 use crate::composer::{ComposerInput, ComposerInputEvent};
+use crate::settings::mcp::tab_navigation;
 
 pub(super) enum Connection {
     Idle,
@@ -21,6 +22,10 @@ pub(super) enum Connection {
         url: String,
         code: Option<String>,
         expires_at: u64,
+        /// State-backed so the focused id outlives the frame that painted
+        /// it — a handle owned only by the render pass dies with the frame
+        /// and the focus goes with it.
+        cancel: gpui::FocusHandle,
     },
     Testing,
     // Keep this row locked until Get resolves success or a cancel/commit race.
@@ -46,7 +51,9 @@ pub(super) fn method_button(
     let label = label.into();
     let hover = theme.ink(0.09);
     action(
-        widgets::card_action(theme),
+        widgets::card_action(theme)
+            .min_w(CONNECT_MIN_WIDTH)
+            .justify_center(),
         format!("mcp-preset-{slug}-{id}"),
         theme,
     )
@@ -56,23 +63,156 @@ pub(super) fn method_button(
     .on_click(cx.listener(move |page, _, window, cx| page.choose_method(&key, method, window, cx)))
 }
 
-pub(super) fn account_actions(
-    mut actions: gpui::Div,
+/// What a discover row's Connect button carries. The row never grows:
+/// running progress lives on the button, the interactive stages move into
+/// the centered dialog, and a failure reports by toast with a Retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stage {
+    /// No attempt: plain Connect.
+    Idle,
+    /// The last attempt failed; the button is Retry, carrying its method.
+    Retry(PresetMethod),
+    /// An attempt is in flight (checking, authorizing, testing, or a
+    /// dialog holds its input).
+    Running,
+    /// A commit may have landed; Get is confirming. Not cancellable.
+    Saving,
+}
+
+impl Stage {
+    pub(super) fn of(row: &Row) -> Self {
+        match &row.connection {
+            Connection::Idle => Stage::Idle,
+            Connection::Retry(method) => Stage::Retry(*method),
+            Connection::Refreshing(_) => Stage::Saving,
+            Connection::Secret { .. }
+            | Connection::Checking
+            | Connection::Testing
+            | Connection::Authorizing { .. } => Stage::Running,
+        }
+    }
+}
+
+/// Whether the last failure was Playwright's runtime probe: its Retry row
+/// carries the Node download link.
+pub(super) fn runtime_error(row: &Row) -> bool {
+    matches!(
+        row.error,
+        Some(
+            PresetError::MissingRuntime
+                | PresetError::NodeTooOld
+                | PresetError::InvalidNodeVersion
+                | PresetError::NodeExecutionFailed
+                | PresetError::MissingNpx
+                | PresetError::NpxExecutionFailed
+        )
+    )
+}
+
+/// The discover row's controls: the Connect button's state machine, plus
+/// the Node download link when a Playwright runtime probe failed.
+pub(super) fn controls(
     theme: &Theme,
     preset: &PresetView,
+    stage: Stage,
+    failed_runtime: bool,
     cx: &mut Context<McpPage>,
 ) -> gpui::Div {
-    for method in &preset.methods {
-        let (slug, label) = if browser(*method) {
-            ("switch", t!("settings_providers_usage.mcp.switch_account"))
-        } else if is_secret(*method) {
-            ("key", t!("settings_providers_usage.mcp.replace_key"))
-        } else {
-            continue;
-        };
-        actions = actions.child(method_button(theme, &preset.id, slug, *method, label, cx));
+    let id = preset.id.as_str();
+    let mut cluster = div().flex_none().flex().items_center().gap_2();
+    match stage {
+        Stage::Idle => {
+            if let Some(&method) = preset.methods.first() {
+                cluster = cluster.child(method_button(
+                    theme,
+                    id,
+                    "connect",
+                    method,
+                    t!("settings_providers_usage.mcp.connect"),
+                    cx,
+                ));
+            }
+        }
+        Stage::Retry(method) => {
+            let label = if id == "playwright" {
+                t!("settings_providers_usage.mcp.recheck")
+            } else {
+                t!("settings_providers_usage.mcp.retry")
+            };
+            cluster = cluster.child(method_button(theme, id, "retry", method, label, cx));
+            if failed_runtime {
+                cluster = cluster.child(
+                    button(
+                        theme,
+                        "mcp-preset-node-download".into(),
+                        t!("settings_providers_usage.mcp.download_node"),
+                    )
+                    .role(gpui::Role::Link)
+                    .text_color(theme.accent)
+                    .on_click(|_, _, cx| cx.open_url("https://nodejs.org/en/download")),
+                );
+            }
+        }
+        Stage::Running | Stage::Saving => {
+            let saving = stage == Stage::Saving;
+            let label = if saving {
+                t!("settings_providers_usage.mcp.saving")
+            } else {
+                t!("settings_providers_usage.mcp.connecting")
+            };
+            let stage_selector = format!(
+                "mcp-stage-{}-{id}",
+                if saving { "saving" } else { "connecting" }
+            );
+            let spinner_key = SharedString::from(stage_selector.clone());
+            let mut chip = div()
+                .id(SharedString::from(stage_selector.clone()))
+                .debug_selector(move || stage_selector.clone())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .pl_2()
+                .rounded(px(8.0))
+                .text_size(crate::typography::ui_rems(12.0))
+                .text_color(theme.text_muted)
+                .child(loaders::mini_glyph_spinner(
+                    spinner_key,
+                    2.0,
+                    theme.glyph,
+                    cx.entity_id(),
+                    cx,
+                ))
+                .child(label);
+            if !saving {
+                // The one cancellation affordance: a quiet × beside the
+                // running chip.
+                let key = id.to_owned();
+                let stop = format!("mcp-preset-stop-{id}");
+                let label: SharedString = t!("settings_providers_usage.mcp.cancel").into();
+                let accent = theme.accent;
+                chip =
+                    chip.child(
+                        widgets::small_icon_button(
+                            stop.clone().into(),
+                            icons::CLOSE,
+                            label.clone(),
+                            theme,
+                        )
+                        .debug_selector(move || stop.clone())
+                        .role(gpui::Role::Button)
+                        .aria_label(label)
+                        .tab_index(0)
+                        .focus_visible(move |s| s.bg(accent.opacity(0.18)))
+                        .on_click(cx.listener(
+                            move |page, _, window, cx| page.cancel_connect(&key, window, cx),
+                        )),
+                    );
+            }
+            cluster = cluster.child(chip);
+        }
     }
-    actions
+    cluster
 }
 
 fn key_link(theme: &Theme, id: &str) -> gpui::Stateful<gpui::Div> {
@@ -93,202 +233,11 @@ fn key_link(theme: &Theme, id: &str) -> gpui::Stateful<gpui::Div> {
         .on_click(|_, _, cx| cx.open_url(url))
 }
 
-pub(super) fn panel(
-    theme: &Theme,
-    preset: &PresetView,
-    row: &Row,
-    cx: &mut Context<McpPage>,
-) -> Option<AnyElement> {
-    let id = preset.id.as_str();
-    // The card's detail area supplies the inset around this panel.
-    let mut panel = div().flex().flex_col().gap_2();
-    let mut actions = div().flex().flex_wrap().items_center().gap_1();
-    let mut alternative = None;
-    let running = match row.request {
-        Some((_, Operation::Connect(method), _)) => Some(method),
-        _ => None,
-    };
-    let stage = match &row.connection {
-        Connection::Idle => return None,
-        Connection::Secret { method, input, .. } => {
-            let label = if *method == PresetMethod::Token {
-                t!("settings_providers_usage.mcp.token")
-            } else {
-                t!("settings_providers_usage.mcp.key")
-            };
-            panel = panel.child(McpPage::dialog_field(theme, &label, input));
-            let key = id.to_owned();
-            let method = *method;
-            actions = actions
-                .child(
-                    action(
-                        widgets::card_action(theme),
-                        format!("mcp-preset-submit-{id}"),
-                        theme,
-                    )
-                    .aria_label(t!("settings_providers_usage.mcp.verify"))
-                    .child(t!("settings_providers_usage.mcp.verify"))
-                    .on_click(cx.listener(move |page, _, window, cx| {
-                        page.connect(&key, method, window, cx)
-                    })),
-                )
-                .child(key_link(theme, id));
-            alternative = Some(method);
-            "secret"
-        }
-        Connection::Checking => {
-            let label = if id == "playwright" {
-                t!("settings_providers_usage.mcp.check_environment")
-            } else {
-                t!("settings_providers_usage.mcp.checking")
-            };
-            panel = panel.child(widgets::row_description(theme, label));
-            alternative = running.filter(|m| browser(*m));
-            "checking"
-        }
-        Connection::Authorizing {
-            url,
-            code,
-            expires_at,
-        } => {
-            let expiry = chrono::DateTime::from_timestamp(*expires_at as i64, 0)
-                .expect("validated deadline")
-                .with_timezone(&chrono::Local)
-                .format("%H:%M:%S")
-                .to_string();
-            let label = if code.is_some() {
-                t!(
-                    "settings_providers_usage.mcp.device_wait",
-                    time = expiry.as_str()
-                )
-            } else {
-                t!(
-                    "settings_providers_usage.mcp.oauth_wait",
-                    time = expiry.as_str()
-                )
-            };
-            panel = panel.child(widgets::row_description(theme, label));
-            if let Some(code) = code {
-                let code = code.clone();
-                actions = actions
-                    .child(widgets::row_title(theme, code.clone()))
-                    .child(
-                        button(
-                            theme,
-                            format!("mcp-preset-copy-{id}"),
-                            t!("settings_providers_usage.mcp.copy_code"),
-                        )
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()))
-                        }),
-                    );
-            }
-            let url = url.clone();
-            let expires_at = *expires_at;
-            actions = actions.child(
-                button(
-                    theme,
-                    format!("mcp-preset-reopen-{id}"),
-                    t!("settings_providers_usage.mcp.reopen"),
-                )
-                .on_click(cx.listener(move |page, _, _, cx| {
-                    if !remaining(expires_at).is_zero() {
-                        page.presets.open(&url, cx);
-                    }
-                })),
-            );
-            alternative = running;
-            "authorizing"
-        }
-        Connection::Testing => {
-            panel = panel.child(widgets::row_description(
-                theme,
-                t!("settings_providers_usage.mcp.testing"),
-            ));
-            "testing"
-        }
-        Connection::Refreshing(_) => {
-            panel = panel.child(widgets::row_description(
-                theme,
-                t!("settings_providers_usage.mcp.refreshing"),
-            ));
-            "refreshing"
-        }
-        Connection::Retry(method) => {
-            let label = if id == "playwright" {
-                t!("settings_providers_usage.mcp.recheck")
-            } else {
-                t!("settings_providers_usage.mcp.retry")
-            };
-            actions = actions.child(method_button(theme, id, "retry", *method, label, cx));
-            alternative = Some(*method);
-            "retry"
-        }
-    };
-    if let Some(current) = alternative {
-        for &method in &preset.methods {
-            if browser(current) && is_secret(method) {
-                let label = if method == PresetMethod::Token {
-                    t!("settings_providers_usage.mcp.use_token")
-                } else {
-                    t!("settings_providers_usage.mcp.use_key")
-                };
-                actions = actions
-                    .child(method_button(theme, id, "use-key", method, label, cx))
-                    .child(key_link(theme, id));
-            } else if is_secret(current) && browser(method) {
-                actions = actions.child(method_button(
-                    theme,
-                    id,
-                    "browser",
-                    method,
-                    t!("settings_providers_usage.mcp.use_browser"),
-                    cx,
-                ));
-            }
-        }
-    }
-    if row.connecting() && !matches!(row.connection, Connection::Refreshing(_)) {
-        let key = id.to_owned();
-        actions = actions.child(
-            button(
-                theme,
-                format!("mcp-preset-stop-{id}"),
-                t!("settings_providers_usage.mcp.cancel"),
-            )
-            .on_click(
-                cx.listener(move |page, _, window, cx| page.cancel_connect(&key, window, cx)),
-            ),
-        );
-    }
-    let selector = format!("mcp-stage-{stage}-{id}");
-    let mut panel = panel
-        .debug_selector(move || selector.clone())
-        .child(actions);
-    // A row keeps one description line. What the service needs or asks for
-    // shows only while the user's own request is in flight — not beside the
-    // error a failure explains, nor while a refresh runs on its own.
-    if matches!(
-        row.connection,
-        Connection::Secret { .. }
-            | Connection::Checking
-            | Connection::Authorizing { .. }
-            | Connection::Testing
-    ) && let Some(text) = note(id)
-    {
-        panel = panel.child(
-            widgets::row_description(theme, text)
-                .debug_selector(move || format!("mcp-preset-note-{id}")),
-        );
-    }
-    Some(panel.into_any_element())
-}
-
-fn is_secret(method: PresetMethod) -> bool {
+pub(super) fn is_secret(method: PresetMethod) -> bool {
     matches!(method, PresetMethod::Token | PresetMethod::ApiKey)
 }
 
-fn browser(method: PresetMethod) -> bool {
+pub(super) fn browser(method: PresetMethod) -> bool {
     matches!(method, PresetMethod::Device | PresetMethod::Oauth)
 }
 
@@ -364,7 +313,7 @@ async fn next_event(
 }
 
 impl McpPage {
-    fn choose_method(
+    pub(in crate::settings::mcp) fn choose_method(
         &mut self,
         id: &str,
         method: PresetMethod,
@@ -390,7 +339,6 @@ impl McpPage {
         row.request = None;
         row.error = None;
         row.connection = Connection::Idle;
-        row.expanded = false;
         if is_secret(method) {
             let label = if method == PresetMethod::Token {
                 t!("settings_providers_usage.mcp.token")
@@ -496,7 +444,7 @@ impl McpPage {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             row.connection = Connection::Retry(method);
             row.error = Some(PresetError::ConnectionFailed);
-            cx.notify();
+            self.fail(error_text(PresetError::ConnectionFailed), cx);
             return;
         };
         self.presets.serial += 1;
@@ -563,11 +511,16 @@ impl McpPage {
                 let time = remaining(expires_at);
                 if !time.is_zero() && time <= Duration::from_secs(900) {
                     *deadline = Some(cx.background_executor().timer(time));
+                    let cancel = cx.focus_handle();
                     row.connection = Connection::Authorizing {
                         url: url.clone(),
                         code: user_code,
                         expires_at,
+                        cancel: cancel.clone(),
                     };
+                    // The dialog's cancel button takes focus, so Escape and
+                    // Tab have a home from the first frame.
+                    self.connect_focus = Some(cancel);
                     self.presets.open(&url, cx);
                     return true;
                 }
@@ -590,6 +543,9 @@ impl McpPage {
         row.request = None;
         row.connection = Connection::Retry(method);
         row.error = Some(error);
+        // Failures surface through the shell's toast stack; the row keeps
+        // only the Retry affordance.
+        self.fail(error_text(error), cx);
         if matches!(
             error,
             PresetError::ConnectionFailed
@@ -600,5 +556,312 @@ impl McpPage {
             self.load(cx);
         }
         false
+    }
+}
+
+/// Which authorization stage wants the centered dialog.
+enum AuthStage {
+    Secret {
+        method: PresetMethod,
+        input: Entity<ComposerInput>,
+        invalid: bool,
+    },
+    Authorizing {
+        url: String,
+        code: Option<String>,
+        expires_at: u64,
+        /// State-backed so the focused id outlives the frame that painted
+        /// it — a handle owned only by the render pass dies with the frame
+        /// and the focus goes with it.
+        cancel: gpui::FocusHandle,
+    },
+}
+
+impl McpPage {
+    /// The one centered dialog the connect flow uses: a masked secret
+    /// input, or the browser sign-in's code and deadline. Opening it never
+    /// changes the list behind it; dismissing it cancels the attempt.
+    pub(in crate::settings::mcp) fn render_connect_dialog(
+        &mut self,
+        theme: &Theme,
+        viewport: gpui::Size<gpui::Pixels>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let id = self.presets.rows.iter().find_map(|(key, row)| {
+            matches!(
+                row.connection,
+                Connection::Secret { .. } | Connection::Authorizing { .. }
+            )
+            .then(|| key.clone())
+        })?;
+        let (name, methods) = self
+            .presets
+            .catalog
+            .as_ref()
+            .and_then(|c| c.presets.iter().find(|p| p.id == id))
+            .map(|p| (display_name(p), p.methods.clone()))
+            .unwrap_or_else(|| (id.clone(), Vec::new()));
+        let stage = {
+            let row = self.presets.rows.get(&id).expect("row from the scan above");
+            match &row.connection {
+                Connection::Secret { method, input, .. } => AuthStage::Secret {
+                    method: *method,
+                    input: input.clone(),
+                    invalid: row.error == Some(PresetError::InvalidParams),
+                },
+                Connection::Authorizing {
+                    url,
+                    code,
+                    expires_at,
+                    cancel,
+                } => AuthStage::Authorizing {
+                    url: url.clone(),
+                    code: code.clone(),
+                    expires_at: *expires_at,
+                    cancel: cancel.clone(),
+                },
+                _ => return None,
+            }
+        };
+
+        let out_key = id.clone();
+        let esc_key = id.clone();
+        let mut card = popover::dialog_card(theme)
+            .w(px(400.0))
+            .id("mcp-auth-card")
+            .debug_selector(|| "mcp-auth-card".into())
+            .tab_group()
+            .on_key_down(tab_navigation)
+            .on_mouse_down_out(cx.listener(move |page, _, window, cx| {
+                page.cancel_connect(&out_key, window, cx);
+            }))
+            .on_key_down(
+                cx.listener(move |page, ev: &gpui::KeyDownEvent, window, cx| {
+                    if ev.keystroke.key == "escape" {
+                        page.cancel_connect(&esc_key, window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .child(popover::dialog_title(
+                theme,
+                &t!(
+                    "settings_providers_usage.mcp.auth_title",
+                    name = name.as_str()
+                ),
+            ));
+        match stage {
+            AuthStage::Secret {
+                method,
+                input,
+                invalid,
+            } => {
+                let label = if method == PresetMethod::Token {
+                    t!("settings_providers_usage.mcp.token")
+                } else {
+                    t!("settings_providers_usage.mcp.key")
+                };
+                let field = div()
+                    .mt(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(Self::dialog_field(theme, &label, &input));
+                card = card.child(field);
+                if invalid {
+                    card = card.child(widgets::error_strip(
+                        theme,
+                        t!("settings_providers_usage.mcp.invalid_key"),
+                    ));
+                }
+                card = card.child(div().mt(px(8.0)).child(key_link(theme, &id)));
+                // The browser flow stays one click away from the input.
+                if methods.iter().any(|&m| browser(m)) {
+                    let key = id.clone();
+                    let browser_method = methods.iter().copied().find(|&m| browser(m));
+                    if let Some(browser_method) = browser_method {
+                        card = card.child(
+                            div().mt(px(8.0)).flex().child(
+                                button(
+                                    theme,
+                                    format!("mcp-preset-browser-{id}"),
+                                    t!("settings_providers_usage.mcp.use_browser"),
+                                )
+                                .on_click(cx.listener(
+                                    move |page, _, window, cx| {
+                                        page.choose_method(&key, browser_method, window, cx)
+                                    },
+                                )),
+                            ),
+                        );
+                    }
+                }
+                let cancel_key = id.clone();
+                let fade_key = SharedString::from(format!("mcp-auth-cancel-{id}"));
+                let cancel_selector = SharedString::from(format!("mcp-auth-cancel-{id}"));
+                card = card.child(
+                    div()
+                        .mt(px(16.0))
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            popover::btn_ghost(
+                                theme,
+                                &t!("settings_providers_usage.mcp.cancel"),
+                                fade_key.clone(),
+                            )
+                            .id(SharedString::from(fade_key.as_ref()))
+                            .debug_selector(move || cancel_selector.to_string())
+                            .tab_index(0)
+                            .focus_visible(|s| s.bg(theme.accent.opacity(0.25)))
+                            .on_click(cx.listener(
+                                move |page, _, window, cx| {
+                                    page.cancel_connect(&cancel_key, window, cx)
+                                },
+                            )),
+                        )
+                        .child({
+                            let key = id.clone();
+                            let submit_selector =
+                                SharedString::from(format!("mcp-auth-submit-{id}"));
+                            popover::btn_primary(theme, &t!("settings_providers_usage.mcp.verify"))
+                                .id(SharedString::from(format!("mcp-auth-submit-{id}")))
+                                .debug_selector(move || submit_selector.to_string())
+                                .tab_index(0)
+                                .focus_visible(|s| {
+                                    s.bg(theme.accent.opacity(0.25)).text_color(theme.text)
+                                })
+                                .on_click(cx.listener(move |page, _, window, cx| {
+                                    page.connect(&key, method, window, cx);
+                                }))
+                        }),
+                );
+            }
+            AuthStage::Authorizing {
+                url,
+                code,
+                expires_at,
+                cancel,
+            } => {
+                let expiry = chrono::DateTime::from_timestamp(expires_at as i64, 0)
+                    .expect("validated deadline")
+                    .with_timezone(&chrono::Local)
+                    .format("%H:%M:%S")
+                    .to_string();
+                let label = if code.is_some() {
+                    t!(
+                        "settings_providers_usage.mcp.device_wait",
+                        time = expiry.as_str()
+                    )
+                } else {
+                    t!(
+                        "settings_providers_usage.mcp.oauth_wait",
+                        time = expiry.as_str()
+                    )
+                };
+                card = card.child(div().mt(px(6.0)).child(popover::dialog_body(theme, label)));
+                if let Some(code) = &code {
+                    let code = code.clone();
+                    card = card.child(
+                        div()
+                            .mt(px(10.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(widgets::row_title(theme, code.clone()))
+                            .child({
+                                button(
+                                    theme,
+                                    format!("mcp-preset-copy-{id}"),
+                                    t!("settings_providers_usage.mcp.copy_code"),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()))
+                                })
+                            }),
+                    );
+                }
+                // The secret alternative rides the dialog: switching
+                // methods drops the browser stream without leaving it.
+                let mut alternative = div().mt(px(8.0)).flex().items_center().gap(px(10.0));
+                for method in &methods {
+                    if is_secret(*method) {
+                        let (label, slug) = if *method == PresetMethod::Token {
+                            (t!("settings_providers_usage.mcp.use_token"), "use-key")
+                        } else {
+                            (t!("settings_providers_usage.mcp.use_key"), "use-key")
+                        };
+                        let key = id.clone();
+                        let method = *method;
+                        alternative = alternative
+                            .child(
+                                button(theme, format!("mcp-preset-{slug}-{id}"), label).on_click(
+                                    cx.listener(move |page, _, window, cx| {
+                                        page.choose_method(&key, method, window, cx)
+                                    }),
+                                ),
+                            )
+                            .child(key_link(theme, &id));
+                    }
+                }
+                let note_id = id.clone();
+                let cancel_key = id.clone();
+                let fade_key = SharedString::from(format!("mcp-auth-cancel-{id}"));
+                let cancel_selector = SharedString::from(format!("mcp-auth-cancel-{id}"));
+                card = card
+                    .child(
+                        div().mt(px(8.0)).flex().child(
+                            button(
+                                theme,
+                                format!("mcp-preset-reopen-{id}"),
+                                t!("settings_providers_usage.mcp.reopen"),
+                            )
+                            .on_click(cx.listener(
+                                move |page, _, _, cx| {
+                                    if !remaining(expires_at).is_zero() {
+                                        page.presets.open(&url, cx);
+                                    }
+                                },
+                            )),
+                        ),
+                    )
+                    .child(alternative)
+                    .when_some(note(&note_id), |card, text| {
+                        card.child(
+                            div().mt(px(8.0)).child(
+                                widgets::row_description(theme, text)
+                                    .debug_selector(move || format!("mcp-preset-note-{note_id}")),
+                            ),
+                        )
+                    })
+                    .child(
+                        div().mt(px(16.0)).flex().flex_row().justify_end().child(
+                            popover::btn_ghost(
+                                theme,
+                                &t!("settings_providers_usage.mcp.cancel"),
+                                fade_key.clone(),
+                            )
+                            .id(SharedString::from(fade_key.as_ref()))
+                            .debug_selector(move || cancel_selector.to_string())
+                            .tab_index(0)
+                            .focus_visible(|s| s.bg(theme.accent.opacity(0.25)))
+                            .track_focus(&cancel)
+                            .on_click(cx.listener(
+                                move |page, _, window, cx| {
+                                    page.cancel_connect(&cancel_key, window, cx)
+                                },
+                            )),
+                        ),
+                    );
+            }
+        }
+        Some(popover::modal(
+            "mcp-auth-dialog",
+            viewport,
+            card.into_any_element(),
+        ))
     }
 }

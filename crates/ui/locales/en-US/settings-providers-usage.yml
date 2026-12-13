@@ -43,12 +43,18 @@ settings_providers_usage:
       en-US: "Discover"
     none_installed:
       en-US: "No servers installed. Choose a service below or add one manually."
-    all_installed:
-      en-US: "All available services have been added."
+    configured:
+      en-US: "Configured"
+    name_conflict:
+      en-US: "Name conflict"
     custom:
       en-US: "Manual"
     connect:
       en-US: "Connect"
+    connecting:
+      en-US: "Connecting…"
+    auth_title:
+      en-US: "Connect %{name}"
     reconnect:
       en-US: "Sign in again"
     replace_key:
@@ -117,12 +123,17 @@ settings_providers_usage:
       en-US: "Personal access token"
     manage:
       en-US: "Manage tools"
+    manage_title:
+      en-US: "Manage tools — %{name}"
     test_connection:
       en-US: "Test connection"
     count:
       en-US: "%{available} of %{total} tools enabled"
     total:
-      en-US: "Tools listed · %{count}"
+      one:
+        en-US: "1 tool"
+      other:
+        en-US: "%{count} tools"
     all_on:
       en-US: "Enable all"
     all_off:

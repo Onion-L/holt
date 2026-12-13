@@ -22,6 +22,34 @@ pub(super) fn click(visual: &mut gpui::VisualTestContext, selector: &'static str
     visual.run_until_parked();
 }
 
+/// Let a closed menu's exit phase actually finish: the reap checks wall
+/// time (the animation's own clock), so the test clock alone can't retire
+/// it, and a fresh press on the trigger must read as open, not toggle.
+pub(super) fn settle(visual: &mut gpui::VisualTestContext) {
+    std::thread::sleep(std::time::Duration::from_millis(140));
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    visual.run_until_parked();
+}
+
+/// One row's menu: open the `···` trigger, then click a menu item.
+pub(super) fn menu_click(visual: &mut gpui::VisualTestContext, key: &str, slug: &str) {
+    settle(visual);
+    click(visual, leak(format!("mcp-more-{key}")));
+    click(visual, leak(format!("mcp-menu-{key}-{slug}")));
+}
+
+/// A leaked &'static str so `click` keeps its signature.
+fn leak(value: String) -> &'static str {
+    Box::leak(value.into_boxed_str())
+}
+
+/// The menu's logic state: open (not mid-exit).
+fn menu_open(page: &Entity<McpPage>, visual: &mut gpui::VisualTestContext) -> bool {
+    page.read_with(visual, |page, _| page.presets.menu.is_open())
+}
+
 #[gpui::test]
 fn catalog_is_read_only_on_open_and_manual_state_is_independent(cx: &mut gpui::TestAppContext) {
     let engine = fixture();
@@ -29,7 +57,7 @@ fn catalog_is_read_only_on_open_and_manual_state_is_independent(cx: &mut gpui::T
     let discovery =
         ids.map(|id| json!({"id":id,"displayName":id,"methods":[],"status":"available"}));
     *engine.catalog.lock().unwrap() = Some(discovery.to_vec());
-    let (page, visual, pump) = mount(cx, &engine);
+    let (page, visual, _toasts, pump) = mount(cx, &engine);
     assert!(visual.debug_bounds("mcp-preset-github").is_none());
     pump(visual);
     assert!(visual.debug_bounds("mcp-none-installed").is_some());
@@ -57,8 +85,13 @@ fn catalog_is_read_only_on_open_and_manual_state_is_independent(cx: &mut gpui::T
     all[0]["authError"] = json!("authExpired");
     all[0]["installation"]["method"] = json!("device");
     apply(visual, json!({"presets":all}));
-    assert!(visual.debug_bounds("mcp-all-installed").is_some());
-    assert!(visual.debug_bounds("mcp-preset-error-github").is_some());
+    assert!(visual.debug_bounds("mcp-needs-auth-github").is_some());
+    assert!(visual.debug_bounds("mcp-disabled-deepwiki").is_some());
+    assert!(
+        visual
+            .debug_bounds("mcp-preset-auth-error-github")
+            .is_some()
+    );
     assert!(visual.debug_bounds("mcp-preset-toggle-github").is_some());
     let mut conflict = installed("deepwiki");
     conflict["status"] = json!("nameConflict");
@@ -71,7 +104,8 @@ fn catalog_is_read_only_on_open_and_manual_state_is_independent(cx: &mut gpui::T
     );
     assert!(visual.debug_bounds("mcp-preset-future").is_some());
     assert!(visual.debug_bounds("mcp-preset-toggle-deepwiki").is_none());
-    assert!(visual.debug_bounds("mcp-remove-deepwiki").is_some());
+    assert!(visual.debug_bounds("mcp-conflict-deepwiki").is_some());
+    assert!(visual.debug_bounds("mcp-more-manual-deepwiki").is_some());
     click(visual, "mcp-preset-existing-deepwiki");
     page.read_with(visual, |page, cx| {
         let editor = page.editor.as_ref().unwrap();
@@ -84,14 +118,14 @@ fn catalog_is_read_only_on_open_and_manual_state_is_independent(cx: &mut gpui::T
         json!({"servers":[manual],"validationError":"bad manual file","presets":[],"presetError":"storeInvalid"}),
     );
     assert!(visual.debug_bounds("mcp-reload").is_some());
-    assert!(visual.debug_bounds("mcp-remove-deepwiki").is_some());
+    assert!(visual.debug_bounds("mcp-more-manual-deepwiki").is_some());
     page.read_with(visual, |page, _| {
         assert_eq!(page.validation_error.as_deref(), Some("bad manual file"))
     });
     apply(visual, json!({"servers":[manual]}));
     assert!(visual.debug_bounds("mcp-reload").is_none());
-    assert!(visual.debug_bounds("mcp-remove-deepwiki").is_some());
-    assert!(visual.debug_bounds("mcp-all-installed").is_none());
+    assert!(visual.debug_bounds("mcp-more-manual-deepwiki").is_some());
+    assert!(visual.debug_bounds("mcp-card-discover").is_none());
     assert_eq!(
         *engine.calls.lock().unwrap(),
         [(methods::GET_MCP_SETTINGS.into(), json!({}))]
@@ -103,10 +137,10 @@ fn disabled_probe_filters_cancel_and_retry_use_only_the_expected_patch(
     cx: &mut gpui::TestAppContext,
 ) {
     let engine = fixture();
-    let (page, visual, pump) = mount(cx, &engine);
+    let (page, visual, toasts, pump) = mount(cx, &engine);
     pump(visual);
-    let act = |visual: &mut gpui::VisualTestContext, id| {
-        click(visual, id);
+    let act = |visual: &mut gpui::VisualTestContext, key: &str, slug: &str| {
+        menu_click(visual, key, slug);
         pump(visual);
     };
     let target = json!({"presetId":"deepwiki","expectedInstallationId":ID});
@@ -116,30 +150,58 @@ fn disabled_probe_filters_cancel_and_retry_use_only_the_expected_patch(
             page.presets.installation("deepwiki").unwrap().clone()
         })
     };
-    act(visual, "mcp-preset-more-deepwiki");
-    act(visual, "mcp-preset-test-deepwiki");
+    let dialog = |visual: &mut gpui::VisualTestContext| {
+        visual.debug_bounds("mcp-manage-card-deepwiki").is_some()
+    };
+    act(visual, "preset-deepwiki", "test");
     assert_eq!(last(), (methods::TEST_MCP_SERVER.into(), target.clone()));
     assert!(!saved(visual).enabled);
     assert!(visual.debug_bounds("mcp-count-deepwiki-2-2").is_some());
+
+    // A failed probe leaves no line: the toast carries the reason and the
+    // slot reverts to the menu trigger.
     *engine.fail_next.lock().unwrap() = true;
-    act(visual, "mcp-preset-test-deepwiki");
+    act(visual, "preset-deepwiki", "test");
     assert!(visual.debug_bounds("mcp-count-deepwiki-2-2").is_none());
-    assert!(visual.debug_bounds("mcp-preset-error-deepwiki").is_some());
-    act(visual, "mcp-preset-manage-deepwiki");
+    assert!(visual.debug_bounds("mcp-more-preset-deepwiki").is_some());
+    assert!(toasts.lock().unwrap().iter().any(|(ok, _)| !ok));
+    assert!(
+        toasts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .1
+            .contains("timed out")
+    );
+
+    // Manage opens the dialog and fetches the list into it.
+    *engine.fail_next.lock().unwrap() = false;
+    act(visual, "preset-deepwiki", "manage");
+    assert!(dialog(visual));
     assert_eq!(last(), (methods::TEST_MCP_SERVER.into(), target));
-    act(visual, "mcp-tool-deepwiki-list");
+    assert!(visual.debug_bounds("mcp-tool-deepwiki-list").is_some());
+    click(visual, "mcp-tool-deepwiki-list");
     assert!(visual.debug_bounds("mcp-count-deepwiki-1-2").is_some());
-    act(visual, "mcp-preset-cancel-deepwiki");
+
+    // Cancel closes the dialog and drops the draft with it.
+    click(visual, "mcp-preset-cancel-deepwiki");
+    pump(visual);
+    assert!(!dialog(visual));
     assert_eq!(engine.calls.lock().unwrap().len(), 4);
-    assert!(visual.debug_bounds("mcp-count-deepwiki-2-2").is_some());
-    act(visual, "mcp-preset-manage-deepwiki");
-    act(visual, "mcp-preset-none-deepwiki");
+
+    act(visual, "preset-deepwiki", "manage");
+    click(visual, "mcp-preset-none-deepwiki");
     assert!(visual.debug_bounds("mcp-count-deepwiki-0-2").is_some());
     *engine.fail_next.lock().unwrap() = true;
-    act(visual, "mcp-preset-save-deepwiki");
+    click(visual, "mcp-preset-save-deepwiki");
+    pump(visual);
     assert_eq!(saved(visual).disabled_tools, ["absent"]);
-    assert!(visual.debug_bounds("mcp-preset-error-deepwiki").is_some());
-    act(visual, "mcp-preset-save-deepwiki");
+    // A failed save keeps the dialog and its draft open for a retry.
+    assert!(dialog(visual));
+    *engine.fail_next.lock().unwrap() = false;
+    click(visual, "mcp-preset-save-deepwiki");
+    pump(visual);
     assert_eq!(
         last(),
         (
@@ -148,12 +210,19 @@ fn disabled_probe_filters_cancel_and_retry_use_only_the_expected_patch(
         )
     );
     assert!(!saved(visual).enabled);
-    act(visual, "mcp-preset-manage-deepwiki");
+    assert!(!dialog(visual));
+
+    // Reopening reflects the saved state; one re-enabled tool saves back.
+    act(visual, "preset-deepwiki", "manage");
     assert!(visual.debug_bounds("mcp-count-deepwiki-0-2").is_some());
-    act(visual, "mcp-tool-deepwiki-list");
-    act(visual, "mcp-preset-save-deepwiki");
+    click(visual, "mcp-tool-deepwiki-list");
+    click(visual, "mcp-preset-save-deepwiki");
+    pump(visual);
     assert_eq!(saved(visual).disabled_tools, ["absent", "read"]);
-    act(visual, "mcp-preset-toggle-deepwiki");
+    // The closed menu's exit overlay dead-hits the row for a beat.
+    settle(visual);
+    click(visual, "mcp-preset-toggle-deepwiki");
+    pump(visual);
     assert_eq!(
         last(),
         (
@@ -162,17 +231,18 @@ fn disabled_probe_filters_cancel_and_retry_use_only_the_expected_patch(
         )
     );
     assert!(saved(visual).enabled);
+    assert!(visual.debug_bounds("mcp-configured-deepwiki").is_some());
+    assert!(visual.debug_bounds("mcp-disabled-deepwiki").is_none());
 }
 
 #[gpui::test]
-fn preset_remove_decline_retry_and_return_to_discovery(cx: &mut gpui::TestAppContext) {
+fn preset_remove_decline_retry_and_restore_connect(cx: &mut gpui::TestAppContext) {
     let engine = fixture();
-    let (page, visual, pump) = mount(cx, &engine);
+    let (page, visual, toasts, pump) = mount(cx, &engine);
     pump(visual);
-    click(visual, "mcp-preset-more-deepwiki");
-    click(visual, "mcp-preset-remove-deepwiki");
+    menu_click(visual, "preset-deepwiki", "remove");
     click(visual, "mcp-remove-cancel");
-    click(visual, "mcp-preset-remove-deepwiki");
+    menu_click(visual, "preset-deepwiki", "remove");
     visual.simulate_keystrokes("tab");
     visual.update(|window, cx| {
         assert!(
@@ -189,7 +259,7 @@ fn preset_remove_decline_retry_and_return_to_discovery(cx: &mut gpui::TestAppCon
     assert_eq!(engine.calls.lock().unwrap().len(), 1);
     *engine.fail_next.lock().unwrap() = true;
     for fail in [true, false] {
-        click(visual, "mcp-preset-remove-deepwiki");
+        menu_click(visual, "preset-deepwiki", "remove");
         click(visual, "mcp-remove-confirm");
         pump(visual);
         assert_eq!(
@@ -199,15 +269,22 @@ fn preset_remove_decline_retry_and_return_to_discovery(cx: &mut gpui::TestAppCon
                 json!({"presetId":"deepwiki","expectedInstallationId":ID})
             )
         );
+        // A failed remove toasts and hands the row back; a successful one
+        // restores Connect on the same discovery entry.
+        assert_eq!(toasts.lock().unwrap().last().is_some(), fail);
+        if fail {
+            toasts.lock().unwrap().clear();
+        }
         assert_eq!(
-            visual.debug_bounds("mcp-preset-error-deepwiki").is_some(),
+            visual.debug_bounds("mcp-more-preset-deepwiki").is_some(),
             fail
         );
+        assert!(visual.debug_bounds("mcp-preset-summary-deepwiki").is_some());
         assert_eq!(
-            visual.debug_bounds("mcp-preset-more-deepwiki").is_some(),
-            fail
+            visual.debug_bounds("mcp-preset-connect-deepwiki").is_some(),
+            !fail
         );
-        assert!(visual.debug_bounds("mcp-preset-deepwiki").is_some());
+        assert_eq!(visual.debug_bounds("mcp-disabled-deepwiki").is_some(), fail);
     }
     assert!(visual.debug_bounds("mcp-none-installed").is_some());
 }
@@ -215,14 +292,14 @@ fn preset_remove_decline_retry_and_return_to_discovery(cx: &mut gpui::TestAppCon
 #[gpui::test]
 fn late_probe_cannot_populate_a_reinstalled_row(cx: &mut gpui::TestAppContext) {
     let engine = fixture();
-    let (page, visual, pump) = mount(cx, &engine);
+    let (page, visual, _toasts, pump) = mount(cx, &engine);
     pump(visual);
     let release = Arc::new(tokio::sync::Notify::new());
     *engine.pause.lock().unwrap() = Some(release.clone());
-    click(visual, "mcp-preset-more-deepwiki");
-    click(visual, "mcp-preset-manage-deepwiki");
+    menu_click(visual, "preset-deepwiki", "manage");
     pump(visual);
-    assert!(visual.debug_bounds("mcp-preset-cancel-deepwiki").is_some());
+    // The dialog's own Cancel covers the in-flight fetch.
+    assert!(visual.debug_bounds("mcp-manage-cancel-deepwiki").is_some());
     let mut next = engine.snapshot();
     next["presets"][0]["installation"]["installationId"] = json!(uuid::Uuid::new_v4());
     page.update(visual, |page, cx| {
@@ -237,31 +314,33 @@ fn late_probe_cannot_populate_a_reinstalled_row(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
-fn cancelling_a_probe_leaves_the_other_row_interactive(cx: &mut gpui::TestAppContext) {
+fn a_slow_probe_leaves_the_other_row_interactive(cx: &mut gpui::TestAppContext) {
     let engine = fixture();
     let mut other = installed("github");
     other["installation"]["installationId"] = json!(uuid::Uuid::new_v4());
     other["installation"]["method"] = json!("token");
     engine.catalog.lock().unwrap().as_mut().unwrap().push(other);
-    let (page, visual, pump) = mount(cx, &engine);
+    let (page, visual, toasts, pump) = mount(cx, &engine);
     pump(visual);
     let release = Arc::new(tokio::sync::Notify::new());
     *engine.pause.lock().unwrap() = Some(release.clone());
-    click(visual, "mcp-preset-more-deepwiki");
-    click(visual, "mcp-preset-test-deepwiki");
+    menu_click(visual, "preset-deepwiki", "test");
     pump(visual);
+    // The probe rides the trigger in place; the toggle yields to it.
+    assert!(visual.debug_bounds("mcp-testing-deepwiki").is_some());
     assert!(visual.debug_bounds("mcp-preset-toggle-deepwiki").is_none());
     click(visual, "mcp-preset-toggle-github");
     pump(visual);
     page.read_with(visual, |page, _| {
         assert!(page.presets.installation("github").unwrap().enabled)
     });
-    click(visual, "mcp-preset-cancel-deepwiki");
     release.notify_one();
     pump(visual);
-    assert!(visual.debug_bounds("mcp-count-deepwiki-2-2").is_none());
-    assert!(visual.debug_bounds("mcp-preset-error-deepwiki").is_none());
-    assert!(visual.debug_bounds("mcp-preset-test-deepwiki").is_some());
+    // The late probe lands on its own row only: a success toast, the
+    // refreshed count, the trigger back in place.
+    assert!(visual.debug_bounds("mcp-count-deepwiki-2-2").is_some());
+    assert!(toasts.lock().unwrap().iter().any(|(ok, _)| *ok));
+    assert!(visual.debug_bounds("mcp-more-preset-deepwiki").is_some());
 }
 
 /// A mixed catalog for layout checks: two installations, three services
@@ -312,12 +391,14 @@ fn inside(
 #[gpui::test]
 fn installed_servers_and_discovery_each_share_one_card(cx: &mut gpui::TestAppContext) {
     let engine = card_fixture();
-    let (_page, visual, pump) = mount(cx, &engine);
+    let (_page, visual, _toasts, pump) = mount(cx, &engine);
     visual.simulate_resize(gpui::size(px(1100.), px(1400.)));
     pump(visual);
     let installed = inside(visual, "mcp-preset-deepwiki", "mcp-card-installed");
     inside(visual, "mcp-preset-github", "mcp-card-installed");
-    inside(visual, "mcp-remove-docs", "mcp-card-installed");
+    inside(visual, "mcp-more-manual-docs", "mcp-card-installed");
+    inside(visual, "mcp-disabled-deepwiki", "mcp-card-discover");
+    inside(visual, "mcp-disabled-github", "mcp-card-discover");
     let discover = inside(visual, "mcp-preset-context7", "mcp-card-discover");
     inside(visual, "mcp-preset-playwright", "mcp-card-discover");
     inside(visual, "mcp-preset-figma", "mcp-card-discover");
@@ -332,7 +413,7 @@ fn installed_servers_and_discovery_each_share_one_card(cx: &mut gpui::TestAppCon
 #[gpui::test]
 fn rows_in_each_card_are_separated_by_hairlines(cx: &mut gpui::TestAppContext) {
     let engine = card_fixture();
-    let (_page, visual, pump) = mount(cx, &engine);
+    let (_page, visual, _toasts, pump) = mount(cx, &engine);
     visual.simulate_resize(gpui::size(px(1100.), px(1400.)));
     pump(visual);
     for (card, divider, above, below) in [
@@ -346,17 +427,29 @@ fn rows_in_each_card_are_separated_by_hairlines(cx: &mut gpui::TestAppContext) {
             "mcp-card-installed",
             "mcp-card-installed-divider-1",
             "mcp-preset-github",
-            "mcp-remove-docs",
+            "mcp-more-manual-docs",
         ),
         (
             "mcp-card-discover",
             "mcp-card-discover-divider-0",
+            "mcp-discover-deepwiki",
+            "mcp-discover-github",
+        ),
+        (
+            "mcp-card-discover",
+            "mcp-card-discover-divider-1",
+            "mcp-discover-github",
+            "mcp-preset-context7",
+        ),
+        (
+            "mcp-card-discover",
+            "mcp-card-discover-divider-2",
             "mcp-preset-context7",
             "mcp-preset-playwright",
         ),
         (
             "mcp-card-discover",
-            "mcp-card-discover-divider-1",
+            "mcp-card-discover-divider-3",
             "mcp-preset-playwright",
             "mcp-preset-figma",
         ),
@@ -380,43 +473,79 @@ fn rows_in_each_card_are_separated_by_hairlines(cx: &mut gpui::TestAppContext) {
             .debug_bounds("mcp-card-installed-divider-2")
             .is_none()
     );
-    assert!(visual.debug_bounds("mcp-card-discover-divider-2").is_none());
+    assert!(visual.debug_bounds("mcp-card-discover-divider-4").is_none());
 }
 
-/// A joined card keeps a row's expansion to itself: the detail area sits
-/// between the row and the hairline that ends it, and the next row follows.
+/// The `···` menu floats over the card: opening it never moves a row, and
+/// Escape or an outside click closes it again.
 #[gpui::test]
-fn an_expanded_row_keeps_its_detail_above_its_divider(cx: &mut gpui::TestAppContext) {
+fn a_row_menu_never_moves_the_list(cx: &mut gpui::TestAppContext) {
     let engine = card_fixture();
-    let (_page, visual, pump) = mount(cx, &engine);
+    let (page, visual, _toasts, pump) = mount(cx, &engine);
     visual.simulate_resize(gpui::size(px(1100.), px(1400.)));
     pump(visual);
-    let next = visual.debug_bounds("mcp-preset-github").unwrap();
-    click(visual, "mcp-preset-more-deepwiki");
+    let github = visual.debug_bounds("mcp-preset-github").unwrap();
+    let figma = visual.debug_bounds("mcp-preset-figma").unwrap();
+    let deepwiki = visual.debug_bounds("mcp-preset-deepwiki").unwrap();
+    click(visual, "mcp-more-preset-deepwiki");
+    // The menu mounts over the list; both neighbouring rows stay put.
+    assert!(menu_open(&page, visual));
+    assert!(
+        visual
+            .debug_bounds("mcp-menu-preset-deepwiki-test")
+            .is_some()
+    );
+    assert!(
+        visual
+            .debug_bounds("mcp-menu-preset-deepwiki-manage")
+            .is_some()
+    );
+    assert!(
+        visual
+            .debug_bounds("mcp-menu-preset-deepwiki-remove")
+            .is_some()
+    );
+    assert_eq!(visual.debug_bounds("mcp-preset-github").unwrap(), github);
+    assert_eq!(visual.debug_bounds("mcp-preset-figma").unwrap(), figma);
+    assert_eq!(
+        visual.debug_bounds("mcp-preset-deepwiki").unwrap(),
+        deepwiki
+    );
+    assert!(deepwiki.bottom() <= github.top(), "rows keep their order");
+    // The trigger toggles: a second click closes instead of reopening.
+    click(visual, "mcp-more-preset-deepwiki");
+    assert!(!menu_open(&page, visual));
+    // A settled re-open opens again; Escape closes it.
+    settle(visual);
+    click(visual, "mcp-more-preset-deepwiki");
+    assert!(menu_open(&page, visual));
+    visual.simulate_keystrokes("escape");
     pump(visual);
-    inside(visual, "mcp-preset-test-deepwiki", "mcp-card-installed");
-    let detail = visual.debug_bounds("mcp-preset-test-deepwiki").unwrap();
-    let divider = visual.debug_bounds("mcp-card-installed-divider-0").unwrap();
-    let moved = visual.debug_bounds("mcp-preset-github").unwrap();
-    assert!(
-        detail.bottom() <= divider.top(),
-        "{divider:?} cuts through the detail"
-    );
-    assert!(
-        divider.bottom() <= moved.top(),
-        "{divider:?} cuts through the next row"
-    );
-    assert!(moved.top() > next.top(), "the next row did not give way");
+    assert!(!menu_open(&page, visual));
+    assert_eq!(visual.debug_bounds("mcp-preset-github").unwrap(), github);
+    // A click on a different row's trigger switches menus (after the
+    // closing menu's exit overlay retires).
+    settle(visual);
+    click(visual, "mcp-more-preset-github");
+    assert!(menu_open(&page, visual));
+    page.read_with(visual, |page, _| {
+        assert_eq!(
+            page.presets.menu.get(),
+            Some(&MenuOwner::Preset("github".into()))
+        );
+    });
+    // The discover rows with a single method carry no menu at all.
+    assert!(visual.debug_bounds("mcp-more-preset-context7").is_none());
+    // An outside click (the row's own body) closes it.
+    click(visual, "mcp-preset-figma");
+    assert!(!menu_open(&page, visual));
 }
 
-/// A catalog row carries one description line. What the service needs or
-/// asks for shows only while the user's own request is in flight: under the
-/// code a sign-in waits on — never at rest, never while a refresh runs on
-/// its own, never beside the error a failure explains.
+/// A discover row carries one description line and never grows one: what
+/// the service asks for lives in the authorization dialog while the user's
+/// own request is in flight, and connecting never moves the row.
 #[gpui::test]
-fn a_discovery_row_shows_its_note_only_while_its_request_is_in_flight(
-    cx: &mut gpui::TestAppContext,
-) {
+fn a_discovery_row_shows_its_note_only_in_its_dialog(cx: &mut gpui::TestAppContext) {
     cx.update(crate::composer::init);
     let engine = Arc::new(FakeMcpEngine {
         catalog: Mutex::new(Some(vec![json!({
@@ -424,7 +553,7 @@ fn a_discovery_row_shows_its_note_only_while_its_request_is_in_flight(
         })])),
         ..Default::default()
     });
-    let (_page, visual, pump) = mount(cx, &engine);
+    let (page, visual, _toasts, pump) = mount(cx, &engine);
     visual.simulate_resize(gpui::size(px(1100.), px(1400.)));
     pump(visual);
     let send = |visual: &mut gpui::VisualTestContext, event: Value| {
@@ -433,60 +562,54 @@ fn a_discovery_row_shows_its_note_only_while_its_request_is_in_flight(
             .unwrap();
         pump(visual);
     };
-    inside(visual, "mcp-preset-summary-github", "mcp-preset-github");
-    assert!(visual.debug_bounds("mcp-preset-note-github").is_none());
     let row = visual.debug_bounds("mcp-preset-github").unwrap();
-    let summary = visual.debug_bounds("mcp-preset-summary-github").unwrap();
-    // Nothing stacks under the description: the row ends one bottom padding
-    // (12px) below that line, where one more line would add at least 22px.
-    let below = row.bottom() - summary.bottom();
-    assert!(
-        below <= px(16.0),
-        "{below} of row under the description line"
-    );
-    click(visual, "mcp-preset-connect-github");
-    pump(visual);
-    assert!(visual.debug_bounds("mcp-stage-checking-github").is_some());
-    inside(visual, "mcp-preset-note-github", "mcp-card-discover");
-    // Cancelling rereads settings on the row's own; the note is already gone.
-    let release = Arc::new(tokio::sync::Notify::new());
-    *engine.pause.lock().unwrap() = Some(release.clone());
-    click(visual, "mcp-preset-stop-github");
-    pump(visual);
-    assert!(visual.debug_bounds("mcp-stage-refreshing-github").is_some());
     assert!(visual.debug_bounds("mcp-preset-note-github").is_none());
-    release.notify_one();
-    pump(visual);
-    // Again, through to the browser: the note sits under the code to enter.
     click(visual, "mcp-preset-connect-github");
     pump(visual);
+    // Checking runs on the button; no dialog, no note, no movement.
+    assert!(visual.debug_bounds("mcp-stage-connecting-github").is_some());
+    assert!(visual.debug_bounds("mcp-auth-card").is_none());
+    assert!(visual.debug_bounds("mcp-preset-note-github").is_none());
+    assert_eq!(visual.debug_bounds("mcp-preset-github").unwrap(), row);
+
+    // The authorizing stage opens the dialog, the browser, and the note.
     send(
         visual,
         json!({"stage":"authorizing","url":"https://github.com/login/device",
             "userCode":"ABCD-1234","expiresAt":chrono::Utc::now().timestamp()+300}),
     );
-    let code = visual.debug_bounds("mcp-preset-copy-github").unwrap();
+    assert!(visual.debug_bounds("mcp-auth-card").is_some());
     let note = visual.debug_bounds("mcp-preset-note-github").unwrap();
-    assert!(
-        note.top() >= code.bottom(),
-        "{note:?} sits above the code {code:?}"
-    );
-    send(visual, json!({"stage":"failed","code":"authDenied"}));
-    assert!(visual.debug_bounds("mcp-preset-error-github").is_some());
+    let code = visual.debug_bounds("mcp-preset-copy-github").unwrap();
+    assert!(note.top() >= code.bottom(), "{note:?} sits above the code");
+    // The secret alternative rides the dialog, one click away.
+    assert!(visual.debug_bounds("mcp-preset-use-key-github").is_some());
+
+    // Esc cancels the attempt through the dialog; the refresh reads back.
+    let release = Arc::new(tokio::sync::Notify::new());
+    *engine.pause.lock().unwrap() = Some(release.clone());
+    visual.simulate_keystrokes("escape");
+    pump(visual);
+    assert!(visual.debug_bounds("mcp-stage-saving-github").is_some());
     assert!(visual.debug_bounds("mcp-preset-note-github").is_none());
+    release.notify_one();
+    pump(visual);
+    assert_eq!(visual.debug_bounds("mcp-preset-github").unwrap(), row);
+    assert!(visual.debug_bounds("mcp-preset-connect-github").is_some());
+    let _ = &page;
 }
 
 #[gpui::test]
 fn a_narrow_window_never_scrolls_the_cards_sideways(cx: &mut gpui::TestAppContext) {
     let engine = card_fixture();
-    let (page, visual, pump) = mount(cx, &engine);
+    let (page, visual, _toasts, pump) = mount(cx, &engine);
     visual.simulate_resize(gpui::size(px(640.), px(1400.)));
     pump(visual);
     let max_offset = visual.read(|cx| page.read(cx).scroll.max_offset());
     assert_eq!(max_offset.x, px(0.0), "the page never scrolls sideways");
     // Text truncates or wraps inside its row; nothing widens its card.
-    let manual = inside(visual, "mcp-remove-docs", "mcp-card-installed");
-    let preset = inside(visual, "mcp-preset-more-github", "mcp-card-installed");
+    let manual = inside(visual, "mcp-more-manual-docs", "mcp-card-installed");
+    let preset = inside(visual, "mcp-more-preset-github", "mcp-card-installed");
     let discover = inside(visual, "mcp-preset-connect-figma", "mcp-card-discover");
     assert_eq!(
         (manual.left(), manual.right()),

@@ -522,6 +522,7 @@ pub struct Shell {
     general_page: Option<Entity<crate::settings::general::GeneralPage>>,
     /// Update-check outcomes from the General page (dialog / notices).
     general_sub: Option<Subscription>,
+    mcp_sub: Option<Subscription>,
     usage_page: Option<Entity<crate::settings::usage::UsagePage>>,
     chat_manager_page: Option<Entity<ChatManagerPage>>,
     chat_manager_sub: Option<Subscription>,
@@ -951,6 +952,7 @@ impl Shell {
             skills_page: None,
             general_page: None,
             general_sub: None,
+            mcp_sub: None,
             usage_page: None,
             chat_manager_page: None,
             chat_manager_sub: None,
@@ -1549,8 +1551,29 @@ impl Shell {
             SettingsSection::Mcp => {
                 if self.mcp_page.is_none() {
                     let state = self.state.clone();
-                    self.mcp_page =
-                        Some(cx.new(|cx| crate::settings::mcp::McpPage::new(state, cx)));
+                    let page = cx.new(|cx| crate::settings::mcp::McpPage::new(state, cx));
+                    // The page's failures and results surface in the shell's
+                    // toast stack — the page itself never grows an error
+                    // line.
+                    self.mcp_sub = Some(cx.subscribe(
+                        &page,
+                        |this: &mut Shell, _, event: &crate::settings::mcp::McpPageEvent, cx| {
+                            use crate::settings::mcp::McpPageEvent;
+                            match event {
+                                McpPageEvent::Error(message) => this.push_holt_notice(
+                                    HoltNoticeKind::Error,
+                                    message.clone(),
+                                    cx,
+                                ),
+                                McpPageEvent::Success(message) => this.push_holt_notice(
+                                    HoltNoticeKind::Success,
+                                    message.clone(),
+                                    cx,
+                                ),
+                            }
+                        },
+                    ));
+                    self.mcp_page = Some(page);
                 }
                 match &self.mcp_page {
                     Some(page) => page.clone().into_any_element(),
@@ -2650,6 +2673,7 @@ impl Render for Shell {
         // An MCP authorization stream and its secret input belong to this visit.
         if !matches!(self.route, Route::Settings(SettingsSection::Mcp)) {
             self.mcp_page = None;
+            self.mcp_sub = None;
         }
         self.viewport_width = f32::from(window.viewport_size().width);
         // The window manager reads the title (Linux titlebars, taskbars); the

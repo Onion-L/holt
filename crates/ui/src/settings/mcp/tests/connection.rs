@@ -22,6 +22,9 @@ struct Harness<'a> {
     page: Entity<McpPage>,
     engine: Arc<FakeMcpEngine>,
     visual: &'a mut VisualTestContext,
+    /// The page's toasts: the shell owns the real stack, the tests record
+    /// the page's emissions.
+    toasts: Arc<Mutex<Vec<(bool, String)>>>,
     pump: Box<dyn Fn(&mut VisualTestContext)>,
 }
 
@@ -32,13 +35,14 @@ impl<'a> Harness<'a> {
             catalog: Mutex::new(Some(presets)),
             ..Default::default()
         });
-        let (page, visual, pump) = mount(cx, &engine);
+        let (page, visual, toasts, pump) = mount(cx, &engine);
         visual.simulate_resize(gpui::size(px(640.), px(1000.)));
         pump(visual);
         Self {
             page,
             engine,
             visual,
+            toasts,
             pump: Box::new(pump),
         }
     }
@@ -53,9 +57,15 @@ impl<'a> Harness<'a> {
         self.visual.debug_bounds(selector).is_some()
     }
     fn send(&mut self, id: &str, event: Value) {
-        self.engine.streams.lock().unwrap()[id]
-            .unbounded_send(event)
-            .unwrap();
+        let streams = self.engine.streams.lock().unwrap();
+        let tx = streams.get(id).unwrap_or_else(|| {
+            panic!(
+                "no stream for {id}; have {:?}",
+                streams.keys().collect::<Vec<_>>()
+            )
+        });
+        tx.unbounded_send(event).unwrap();
+        drop(streams);
         self.pump();
     }
     fn close(&mut self, id: &str) {
@@ -113,9 +123,61 @@ impl<'a> Harness<'a> {
 }
 
 #[gpui::test]
+fn connect_buttons_share_a_column_with_or_without_a_menu(cx: &mut gpui::TestAppContext) {
+    let mut h = Harness::new(cx, vec![available("github"), available("deepwiki")]);
+    for width in [640., 1100.] {
+        h.visual.simulate_resize(gpui::size(px(width), px(900.)));
+        h.pump();
+        let github = h.visual.debug_bounds("mcp-preset-connect-github").unwrap();
+        let wiki = h
+            .visual
+            .debug_bounds("mcp-preset-connect-deepwiki")
+            .unwrap();
+        let row = h.visual.debug_bounds("mcp-preset-deepwiki").unwrap();
+        assert_eq!(github.right(), wiki.right());
+        assert!((wiki.center().y - row.center().y).abs() <= px(1.));
+        let add = h.visual.debug_bounds("mcp-open-add").unwrap();
+        let title = h.visual.debug_bounds("mcp-title").unwrap();
+        assert!(add.left() > title.right());
+        assert!((add.center().y - title.center().y).abs() <= px(1.));
+    }
+}
+
+#[gpui::test]
+fn connecting_keeps_the_service_in_catalog_order(cx: &mut gpui::TestAppContext) {
+    let mut h = Harness::new(
+        cx,
+        vec![
+            available("context7"),
+            available("deepwiki"),
+            available("figma"),
+        ],
+    );
+    let position = |visual: &mut VisualTestContext| {
+        let card = visual.debug_bounds("mcp-card-discover").unwrap();
+        let summary = visual.debug_bounds("mcp-preset-summary-deepwiki").unwrap();
+        assert!(summary.top() > visual.debug_bounds("mcp-preset-context7").unwrap().bottom());
+        assert!(summary.bottom() < visual.debug_bounds("mcp-preset-figma").unwrap().top());
+        summary.top() - card.top()
+    };
+    let before = position(h.visual);
+    h.click("mcp-preset-connect-deepwiki");
+    h.send("deepwiki", json!({"stage":"testing"}));
+    h.succeed("deepwiki", "direct");
+    assert!(h.shown("mcp-preset-toggle-deepwiki"));
+    assert!(!h.shown("mcp-preset-connect-deepwiki"));
+    let status = h.visual.debug_bounds("mcp-configured-deepwiki").unwrap();
+    let connect = h.visual.debug_bounds("mcp-preset-connect-figma").unwrap();
+    assert_eq!(status.center().x, connect.center().x);
+    assert_eq!(position(h.visual), before);
+    assert_eq!(h.requests().len(), 1);
+}
+
+#[gpui::test]
 fn browser_sign_in_reuses_one_challenge_and_waits_for_persistence(cx: &mut gpui::TestAppContext) {
     let mut h = Harness::new(cx, vec![available("github"), available("context7")]);
     assert!(h.opened().is_empty());
+    // A double click on Connect starts one attempt, and the dialog with it.
     let pos = h
         .visual
         .debug_bounds("mcp-preset-connect-github")
@@ -132,6 +194,8 @@ fn browser_sign_in_reuses_one_challenge_and_waits_for_persistence(cx: &mut gpui:
     h.authorize("github", GITHUB);
     assert_eq!(h.opened(), [GITHUB]);
     assert_eq!(h.visual.opened_url().as_deref(), Some(GITHUB));
+    // The dialog carries the code: copy and reopen ride it.
+    assert!(h.shown("mcp-auth-card"));
     h.click("mcp-preset-copy-github");
     assert_eq!(
         h.visual.read_from_clipboard().unwrap().text().as_deref(),
@@ -140,31 +204,37 @@ fn browser_sign_in_reuses_one_challenge_and_waits_for_persistence(cx: &mut gpui:
     h.click("mcp-preset-reopen-github");
     assert_eq!(h.opened(), [GITHUB, GITHUB]);
     assert_eq!(h.requests().len(), 1);
-    h.click("mcp-preset-connect-context7");
-    assert_eq!(
-        h.requests()[1],
-        json!({"presetId":"context7","expectedInstallationId":null,"method":"oauth"})
-    );
-    h.authorize("context7", CONTEXT7);
-    assert_eq!(h.opened(), [GITHUB, GITHUB, CONTEXT7]);
-    assert!(!h.shown("mcp-preset-copy-context7"));
+
+    // The probe stage runs on the button; the dialog stays open.
     h.send("github", json!({"stage":"testing"}));
-    assert!(h.shown("mcp-stage-testing-github"));
+    assert!(h.shown("mcp-stage-connecting-github"));
     assert!(h.saved("github").is_none());
 
-    // Hold Get A with a snapshot taken before B commits. Get B must win.
+    // Commit A holds its read. The service still to discover connects on
+    // its own; its commit's read must win over the stale one.
     let release = Arc::new(tokio::sync::Notify::new());
     *h.engine.pause.lock().unwrap() = Some(release.clone());
     h.succeed("github", "device");
-    assert!(h.shown("mcp-stage-refreshing-github"));
+    assert!(h.shown("mcp-stage-saving-github"));
     assert!(h.saved("github").is_none());
     assert!(h.engine.pause.lock().unwrap().is_none());
-    h.send("context7", json!({"stage":"testing"}));
+    h.click("mcp-preset-connect-context7");
+    eprintln!(
+        "DBG reqs={:?} streams={:?}",
+        h.requests().len(),
+        h.engine.streams.lock().unwrap().keys().collect::<Vec<_>>()
+    );
+    h.authorize("context7", CONTEXT7);
+    assert_eq!(h.opened(), [GITHUB, GITHUB, CONTEXT7]);
+    assert!(h.shown("mcp-auth-card"));
+    assert!(!h.shown("mcp-preset-copy-context7"));
     h.succeed("context7", "oauth");
-    assert!(h.shown("mcp-all-installed"));
+    assert!(h.shown("mcp-configured-github"));
+    assert!(h.shown("mcp-configured-context7"));
     release.notify_one();
     h.pump();
-    assert!(h.shown("mcp-all-installed"));
+    assert!(h.shown("mcp-configured-github"));
+    assert!(h.shown("mcp-configured-context7"));
     for id in ["github", "context7"] {
         assert_eq!(h.saved(id).unwrap().tool_count, Some(3));
     }
@@ -177,6 +247,8 @@ fn switching_cancels_the_browser_and_never_refills_an_old_secret(cx: &mut gpui::
     h.click("mcp-preset-connect-github");
     h.authorize("github", GITHUB);
     let old = h.engine.streams.lock().unwrap()["github"].clone();
+    // The dialog itself carries the switch: choosing the token method
+    // drops the browser stream without leaving it.
     h.click("mcp-preset-use-key-github");
     assert!(old.is_closed());
     assert!(!h.shown("mcp-preset-reopen-github"));
@@ -187,27 +259,33 @@ fn switching_cancels_the_browser_and_never_refills_an_old_secret(cx: &mut gpui::
         assert_eq!(input.text(), "draft");
     });
     drop(draft);
-    h.click("mcp-preset-stop-github");
+    // Escape cancels the whole attempt; the draft goes with the dialog.
+    h.visual.simulate_keystrokes("escape");
+    h.pump();
     assert!(h.draft("github").is_none());
+    // From failure the row keeps both its Retry and its alternatives.
     h.click("mcp-preset-connect-github");
     h.send(
         "github",
         json!({"stage":"failed","code":"githubAppUnavailable"}),
     );
-    h.click("mcp-preset-use-key-github");
+    management::menu_click(h.visual, "preset-github", "use-token");
+    h.pump();
     h.draft("github").unwrap().read_with(h.visual, |input, _| {
         assert!(input.is_empty() && input.is_masked())
     });
-    h.click("mcp-preset-submit-github");
+    h.click("mcp-auth-submit-github");
     assert_eq!(h.requests().len(), 2);
     h.visual.simulate_input("newtoken");
-    h.click("mcp-preset-submit-github");
+    h.click("mcp-auth-submit-github");
     assert_eq!(
         h.requests()[2],
         json!({"method":"token","secret":"newtoken","presetId":"github","expectedInstallationId":null})
     );
     assert!(h.draft("github").is_none());
     h.succeed("github", "token");
+    // The closed menu's exit overlay still dead-hits for a beat.
+    management::settle(h.visual);
     h.click("mcp-preset-connect-context7");
     h.authorize("context7", CONTEXT7);
     h.click("mcp-preset-use-key-context7");
@@ -236,9 +314,10 @@ fn local_guidance_and_direct_connection_are_parameter_free(cx: &mut gpui::TestAp
     );
     h.click("mcp-preset-connect-playwright");
     for code in ["missingRuntime", "nodeTooOld", "missingNpx"] {
-        assert!(h.shown("mcp-stage-checking-playwright"));
+        assert!(h.shown("mcp-stage-connecting-playwright"));
         h.send("playwright", json!({"stage":"failed","code":code}));
         assert!(h.shown("mcp-preset-node-download"));
+        assert!(h.toasts.lock().unwrap().iter().any(|(ok, _)| !*ok));
         h.click("mcp-preset-retry-playwright");
     }
     h.succeed("playwright", "local");
@@ -247,14 +326,18 @@ fn local_guidance_and_direct_connection_are_parameter_free(cx: &mut gpui::TestAp
         "figma",
         json!({"stage":"failed","code":"desktopUnavailable","reason":"PRIVATE_MARKER"}),
     );
-    assert!(h.shown("mcp-preset-error-figma"));
+    // The failure reports by toast; the Retry button takes its place.
+    assert!(h.shown("mcp-preset-retry-figma"));
+    assert!(h.toasts.lock().unwrap().iter().any(|(ok, _)| !*ok));
     assert!(h.saved("figma").is_none());
     h.click("mcp-preset-retry-figma");
     h.succeed("figma", "desktop");
     h.click("mcp-preset-connect-deepwiki");
     h.send("deepwiki", json!({"stage":"testing"}));
     h.succeed("deepwiki", "direct");
-    assert!(h.shown("mcp-all-installed"));
+    assert!(h.shown("mcp-configured-playwright"));
+    assert!(h.shown("mcp-configured-figma"));
+    assert!(h.shown("mcp-configured-deepwiki"));
     assert!(h.opened().is_empty());
     for req in h.requests() {
         let method = match req["presetId"].as_str().unwrap() {
@@ -280,9 +363,10 @@ fn failed_replacement_preserves_the_disabled_account_until_get_confirms_a_change
     preset["installation"] = json!({"installationId":old,"method":"device","enabled":false,"accountLabel":"old","disabledTools":["read"]});
     let mut h = Harness::new(cx, vec![preset]);
     assert!(h.opened().is_empty());
-    assert!(h.shown("mcp-all-installed"));
+    assert!(h.shown("mcp-needs-auth-github"));
     h.click("mcp-preset-reconnect-github");
-    assert!(!h.shown("mcp-preset-toggle-github"));
+    // The attempt takes over the row's controls; the primary button yields.
+    assert!(!h.shown("mcp-preset-reconnect-github"));
     assert_eq!(
         h.requests()[0],
         json!({"method":"device","presetId":"github","expectedInstallationId":old})
@@ -292,9 +376,11 @@ fn failed_replacement_preserves_the_disabled_account_until_get_confirms_a_change
     assert_eq!(saved.account_label.as_deref(), Some("old"));
     assert!(!saved.enabled);
     assert_eq!(saved.disabled_tools, ["read"]);
-    h.click("mcp-preset-more-github");
-    assert!(h.shown("mcp-preset-key-github"));
-    h.click("mcp-preset-switch-github");
+    // The row's `···` menu still reaches the key method.
+    management::menu_click(h.visual, "preset-github", "key");
+    h.pump();
+    assert!(h.shown("mcp-auth-card"));
+    h.click("mcp-preset-browser-github");
     h.send("github", json!({"stage":"testing"}));
     h.commit("github", "device");
     h.click("mcp-preset-stop-github");
@@ -312,8 +398,10 @@ fn a_failed_read_after_commit_retries_get_without_submitting_again(cx: &mut gpui
     h.succeed("deepwiki", "direct");
     assert!(h.saved("deepwiki").is_none());
     assert!(!h.shown("mcp-preset-connect-deepwiki"));
-    h.click("mcp-preset-reload-deepwiki");
-    assert!(h.shown("mcp-all-installed"));
+    // The failed read surfaces as the page's one reload affordance.
+    assert!(h.shown("mcp-reload"));
+    h.click("mcp-reload");
+    assert!(h.shown("mcp-configured-deepwiki"));
     assert!(!h.shown("mcp-reload"));
     assert_eq!(h.requests().len(), 1);
 }
@@ -323,7 +411,10 @@ fn empty_stream_interruption_busy_and_late_frames_reconcile_by_get(cx: &mut gpui
     let mut h = Harness::new(cx, vec![available("deepwiki")]);
     h.click("mcp-preset-connect-deepwiki");
     h.close("deepwiki");
-    assert!(h.shown("mcp-preset-error-deepwiki"));
+    // The interruption reports by toast; the button becomes Retry.
+    assert!(h.shown("mcp-preset-retry-deepwiki"));
+    assert!(h.toasts.lock().unwrap().iter().any(|(ok, _)| !*ok));
+    h.toasts.lock().unwrap().clear();
     h.click("mcp-preset-retry-deepwiki");
     let late = h.engine.streams.lock().unwrap()["deepwiki"].clone();
     h.send("deepwiki", json!({"stage":"testing"}));
@@ -339,8 +430,7 @@ fn empty_stream_interruption_busy_and_late_frames_reconcile_by_get(cx: &mut gpui
     h.send("deepwiki", json!({"stage":"testing"}));
     h.commit("deepwiki", "direct");
     h.close("deepwiki");
-    assert!(h.shown("mcp-all-installed"));
-    assert!(!h.shown("mcp-preset-error-deepwiki"));
+    assert!(h.shown("mcp-configured-deepwiki"));
     assert_eq!(h.requests().len(), 4);
 }
 
@@ -366,13 +456,29 @@ fn only_the_expected_authority_opens_and_the_deadline_retires_the_stream(
 }
 
 #[gpui::test]
-fn leaving_settings_releases_authorization_and_the_other_rows_secret(
-    cx: &mut gpui::TestAppContext,
-) {
-    let mut h = Harness::new(cx, vec![available("github"), available("context7")]);
-    h.click("mcp-preset-connect-github");
-    h.authorize("github", GITHUB);
+fn leaving_settings_releases_authorization_and_the_secret_draft(cx: &mut gpui::TestAppContext) {
+    // An authorization stream in flight closes with the page.
+    {
+        let mut h = Harness::new(cx, vec![available("github")]);
+        h.click("mcp-preset-connect-github");
+        h.authorize("github", GITHUB);
+        let Harness {
+            page,
+            engine,
+            visual,
+            toasts: _,
+            pump,
+        } = h;
+        drop(page);
+        visual.update(|window, _| window.remove_window());
+        pump(visual);
+        assert!(engine.streams.lock().unwrap()["github"].is_closed());
+    }
+    // A secret draft drops with it.
+    cx.update(crate::composer::init);
+    let mut h = Harness::new(cx, vec![available("context7")]);
     h.click("mcp-preset-connect-context7");
+    h.authorize("context7", CONTEXT7);
     h.click("mcp-preset-use-key-context7");
     h.visual.simulate_input("temporary");
     let input = h.draft("context7").unwrap().downgrade();
@@ -380,13 +486,14 @@ fn leaving_settings_releases_authorization_and_the_other_rows_secret(
         page,
         engine,
         visual,
+        toasts: _,
         pump,
     } = h;
     drop(page);
     visual.update(|window, _| window.remove_window());
     pump(visual);
     assert!(input.upgrade().is_none());
-    assert!(engine.streams.lock().unwrap()["github"].is_closed());
+    assert!(engine.streams.lock().unwrap()["context7"].is_closed());
 }
 
 #[gpui::test]
@@ -399,19 +506,21 @@ fn update_key_uses_existing_identity_and_cancelled_draft_never_reaches_rpc(
     item["installation"] =
         json!({"installationId":old,"method":"apiKey","enabled":false,"disabledTools":[]});
     let mut h = Harness::new(cx, vec![item]);
+    // Reconnect opens the dialog's input straight away; Escape discards.
     h.click("mcp-preset-reconnect-context7");
     h.visual.simulate_input("discard");
     h.visual.simulate_keystrokes("escape");
     h.pump();
     assert!(h.draft("context7").is_none());
     assert!(h.requests().is_empty());
-    h.click("mcp-preset-more-context7");
-    h.click("mcp-preset-key-context7");
+    // The row's `···` menu reaches the key method again.
+    management::menu_click(h.visual, "preset-context7", "key");
+    h.pump();
     h.draft("context7")
         .unwrap()
         .read_with(h.visual, |v, _| assert!(v.is_empty() && v.is_masked()));
     h.visual.simulate_input("replacement");
-    h.click("mcp-preset-submit-context7");
+    h.click("mcp-auth-submit-context7");
     assert_eq!(
         h.requests(),
         [
@@ -425,6 +534,8 @@ fn update_key_uses_existing_identity_and_cancelled_draft_never_reaches_rpc(
     assert!(h.draft("context7").is_none());
     assert_eq!(h.saved("context7").unwrap().installation_id, old);
     assert!(!h.saved("context7").unwrap().enabled);
+    // Retry re-opens the dialog with an empty masked input; the browser
+    // method stays one click away inside it.
     h.click("mcp-preset-retry-context7");
     h.draft("context7")
         .unwrap()
