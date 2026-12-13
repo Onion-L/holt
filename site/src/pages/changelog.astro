@@ -7,11 +7,11 @@ import ChangelogController from '../components/ChangelogController';
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Holt Changelog — All Releases, Features & Fixes</title>
-<meta name="description" content="Every Holt release: features and fixes, version by version. See what's new in v0.10.7 and all previous releases." />
-<meta name="keywords" content="Holt changelog, software releases, feature updates, bug fixes, release notes, v0.10.7, v0.10.6, developer tools" />
+<meta name="description" content="Every Holt release: features and fixes, version by version. See what's new in v0.11.0 and all previous releases." />
+<meta name="keywords" content="Holt changelog, software releases, feature updates, bug fixes, release notes, v0.11.0, v0.10.7, developer tools" />
 <link rel="canonical" href="https://holt.onionl5236.workers.dev/changelog" />
 <meta property="og:title" content="Holt Changelog — All Releases, Features & Fixes" />
-<meta property="og:description" content="Every Holt release: features and fixes, version by version. See what's new in v0.10.7 and all previous releases." />
+<meta property="og:description" content="Every Holt release: features and fixes, version by version. See what's new in v0.11.0 and all previous releases." />
 <meta property="og:url" content="https://holt.onionl5236.workers.dev/changelog" />
 <meta property="og:type" content="website" />
 <meta property="og:image" content="https://holt.onionl5236.workers.dev/assets/og.png" />
@@ -21,7 +21,7 @@ import ChangelogController from '../components/ChangelogController';
 <meta property="og:site_name" content="Holt" />
 <meta name="twitter:card" content="summary_large_image" />
 <meta name="twitter:title" content="Holt Changelog — All Releases, Features & Fixes" />
-<meta name="twitter:description" content="Every Holt release: features and fixes, version by version. See what's new in v0.10.7 and all previous releases." />
+<meta name="twitter:description" content="Every Holt release: features and fixes, version by version. See what's new in v0.11.0 and all previous releases." />
 <meta name="twitter:image" content="https://holt.onionl5236.workers.dev/assets/og.png" />
 <meta name="theme-color" content="#121316" />
 <link rel="icon" type="image/png" href="/assets/favicon.png" />
@@ -36,7 +36,7 @@ import ChangelogController from '../components/ChangelogController';
         "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
         "url": "https://holt.onionl5236.workers.dev/changelog",
         "dateCreated": "2026-09-20",
-        "version": "0.10.7"
+        "version": "0.11.0"
     }
 </script>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -153,11 +153,38 @@ import ChangelogController from '../components/ChangelogController';
 <div class="wrap">
   <ol class="vers">
 
+    <li class="ver" id="v0.11.0">
+      <div class="vhead">
+        <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.11.0">0.11.0</a>
+        <span class="vdate mono">Dec 14, 2026</span>
+        <span class="stamp mono">current</span>
+      </div>
+      <div class="vgrid">
+        <section class="vcol f">
+          <h3 class="cat mono">Features</h3>
+          <ul>
+            <li>Settings → MCP now includes 19 built-in service presets grouped across five categories (Development &amp; Debugging, Documentation &amp; Research, Databases, Deployment &amp; Monitoring, Design &amp; Collaboration) with bundled local icons, pre-connect permission and plan notes, and live name and description search.</li>
+            <li>Sign in with one click using GitHub Device Flow or OAuth 2.0 + PKCE with dynamic client registration across Postman, Context7, Hugging Face, Firecrawl, Supabase, Neon, Sentry, Cloudflare, Linear, and Notion — alongside API-key or token fallbacks, automatic token refresh, and private local credential storage in <code>mcp-presets.json</code>.</li>
+            <li>Connect directly to keyless documentation and code-search MCP services (Grep, DeepWiki, OpenAI Docs, Microsoft Learn, AWS Knowledge), Figma Desktop, and sandboxed local servers (Playwright and Chrome DevTools) with pinned package versions, Node.js version checks, and browser repair guidance.</li>
+            <li>Supabase and Neon install in read-only mode by default to guard against unintended writes; use <strong>Allow writes</strong> in the row menu to re-probe the server, refresh tool counts, and re-ask session approvals once write tools are enabled.</li>
+            <li>Manage installed presets with per-tool filters, connection testing, enable switches, and conflict detection alongside manual <code>mcp.json</code> servers.</li>
+          </ul>
+        </section>
+        <section class="vcol x">
+          <h3 class="cat mono">Fixes</h3>
+          <ul>
+            <li>Drain HTTP responses on rejected OAuth loopback callbacks before closing the socket so browsers display the refusal page cleanly instead of a connection reset.</li>
+            <li>Scope MCP session grants to each installation UUID so switching accounts or toggling write access re-prompts for approval instead of reusing prior exemptions.</li>
+            <li>Filter trace-level OAuth exchange events from application logs across both sinks, and skip taking the engine instance lock when scanning a data directory for credentials.</li>
+          </ul>
+        </section>
+      </div>
+    </li>
+
     <li class="ver" id="v0.10.7">
       <div class="vhead">
         <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.10.7">0.10.7</a>
         <span class="vdate mono">Dec 12, 2026</span>
-        <span class="stamp mono">current</span>
       </div>
       <div class="vgrid">
         <section class="vcol f">
