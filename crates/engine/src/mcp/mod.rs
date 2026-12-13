@@ -17,9 +17,11 @@
 //! with deferred-tool support keep the schemas out of the static context
 //! until a real loader result's `added_tool_names` delivers them.
 
+mod chrome_devtools;
 pub(crate) mod config;
-mod context7;
 mod github;
+mod local;
+mod oauth;
 mod playwright;
 mod preset_auth;
 mod preset_connect;
@@ -91,7 +93,7 @@ pub(crate) struct McpPool {
     #[cfg(test)]
     github_endpoint: std::sync::OnceLock<String>,
     #[cfg(test)]
-    context7_endpoint: std::sync::OnceLock<String>,
+    oauth_endpoints: std::sync::Mutex<BTreeMap<&'static str, String>>,
 }
 
 impl McpPool {
@@ -108,13 +110,23 @@ impl McpPool {
             #[cfg(test)]
             github_endpoint: Default::default(),
             #[cfg(test)]
-            context7_endpoint: Default::default(),
+            oauth_endpoints: Default::default(),
         })
     }
 
     pub(crate) fn with_clock(mut self, clock: crate::Clock) -> Self {
         self.clock = clock;
         self
+    }
+
+    #[cfg(test)]
+    pub(super) fn oauth_endpoint(&self, preset_id: &str) -> String {
+        self.oauth_endpoints
+            .lock()
+            .expect("oauth test endpoints")
+            .get(preset_id)
+            .cloned()
+            .unwrap_or_else(|| panic!("{preset_id} needs a local fixture"))
     }
 
     fn now(&self) -> u64 {
@@ -241,6 +253,13 @@ async fn connect_fresh(name: &str, server: &McpServer) -> Option<(Arc<LiveServer
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct BrowserHint {
+    pub preset_id: &'static str,
+    pub failed: fn(&str) -> bool,
+    pub text: &'static str,
+}
+
 /// One live server connection: the running client service over its
 /// transport. Holding it keeps the child (or HTTP session) alive; dropping
 /// the last reference shuts it down. The per-call timeout (the server's
@@ -249,7 +268,8 @@ async fn connect_fresh(name: &str, server: &McpServer) -> Option<(Arc<LiveServer
 pub(crate) struct LiveServer {
     service: RunningService<RoleClient, ()>,
     tool_timeout: Duration,
-    playwright: Option<playwright::Session>,
+    _local: Option<local::Session>,
+    browser_hint: Option<BrowserHint>,
     preset_http: Option<preset_connect::PresetHttp>,
 }
 
@@ -318,8 +338,11 @@ impl LiveServer {
         let result = self.call(name, arguments).await.map_err(|error| {
             if let Some(http) = &self.preset_http {
                 http.call_error()
-            } else if self.playwright.is_some() && playwright::browser_launch_failed(&error) {
-                playwright::BROWSER_REPAIR.into()
+            } else if let Some(hint) = &self.browser_hint
+                && (hint.failed)(&error)
+            {
+                tracing::debug!(preset = hint.preset_id, "mcp browser repair hint matched");
+                hint.text.into()
             } else {
                 error
             }
@@ -336,11 +359,12 @@ impl LiveServer {
             text.push_str("[non-text content blocks were dropped]");
         }
         let failed = result.is_error.unwrap_or(false);
-        if self.playwright.is_some()
+        if let Some(hint) = &self.browser_hint
             && (failed || text.trim_start().starts_with("### Error"))
-            && playwright::browser_launch_failed(&text)
+            && (hint.failed)(&text)
         {
-            return Err(playwright::BROWSER_REPAIR.into());
+            tracing::debug!(preset = hint.preset_id, "mcp browser repair hint matched");
+            return Err(hint.text.into());
         }
         if failed {
             return Err(if text.trim().is_empty() {
@@ -426,7 +450,8 @@ pub(crate) async fn connect(server: &McpServer) -> Result<LiveServer, String> {
             Ok(LiveServer {
                 service,
                 tool_timeout,
-                playwright: None,
+                _local: None,
+                browser_hint: None,
                 preset_http: None,
             })
         }
@@ -478,7 +503,8 @@ async fn connect_http(
     Ok(LiveServer {
         service,
         tool_timeout,
-        playwright: None,
+        _local: None,
+        browser_hint: None,
         preset_http: None,
     })
 }

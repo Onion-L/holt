@@ -1,0 +1,1 @@
+{"resource":"https://huggingface.co/mcp?login","authorization_servers":["https://huggingface.co"],"bearer_methods_supported":["header"],"scopes_supported":["openid","profile","read-mcp","read-repos","contribute-repos","write-repos","jobs"]}

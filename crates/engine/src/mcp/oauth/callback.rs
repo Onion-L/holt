@@ -8,7 +8,7 @@ use tokio::{
     time::timeout,
 };
 
-use super::{ISSUER, UNAVAILABLE, valid_secret};
+use super::{UNAVAILABLE, valid_secret};
 
 const PATH: &str = "/oauth/callback";
 /// How long a rejected connection takes whatever its peer is still sending
@@ -33,12 +33,17 @@ impl Listener {
         format!("http://{}{PATH}", self.host)
     }
 
-    pub(super) async fn receive(self, state: &str) -> Result<String, PresetError> {
+    pub(super) async fn receive(
+        self,
+        state: &str,
+        expected_issuer: &str,
+        require_iss: bool,
+    ) -> Result<(String, Option<String>), PresetError> {
         loop {
             let (mut stream, _) = self.socket.accept().await.map_err(|_| UNAVAILABLE)?;
             let result = timeout(
                 Duration::from_secs(3),
-                read_callback(&mut stream, &self.host, state),
+                read_callback(&mut stream, &self.host, state, expected_issuer, require_iss),
             )
             .await
             .ok()
@@ -80,7 +85,9 @@ async fn read_callback(
     stream: &mut TcpStream,
     host: &str,
     state: &str,
-) -> Option<Result<String, PresetError>> {
+    expected_issuer: &str,
+    require_iss: bool,
+) -> Option<Result<(String, Option<String>), PresetError>> {
     let mut buffer = [0u8; 8192];
     let mut used = 0;
     loop {
@@ -116,11 +123,16 @@ async fn read_callback(
             return None;
         }
     }
-    if params.get("state")? != state || params.get("iss")? != ISSUER {
+    if params.get("state")? != state {
         return None;
     }
+    let iss = params.get("iss").map(|value| value.as_ref());
+    if (require_iss && iss.is_none()) || iss.is_some_and(|value| value != expected_issuer) {
+        return None;
+    }
+    let received_issuer = iss.map(str::to_owned);
     match (params.get("code"), params.get("error")) {
-        (Some(code), None) if valid_secret(code) => Some(Ok(code.to_string())),
+        (Some(code), None) if valid_secret(code) => Some(Ok((code.to_string(), received_issuer))),
         (None, Some(error)) => Some(Err(match error.as_ref() {
             "invalid_scope" | "insufficient_scope" => PresetError::PermissionDenied,
             "temporarily_unavailable" | "server_error" => PresetError::ConnectionFailed,

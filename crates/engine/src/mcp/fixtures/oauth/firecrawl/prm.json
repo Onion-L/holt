@@ -1,0 +1,1 @@
+{"authorization_servers":["https://www.firecrawl.dev"],"bearer_methods_supported":["header"],"resource":"https://mcp.firecrawl.dev/v2/mcp-oauth","resource_name":"Firecrawl MCP Account","scopes_supported":["firecrawl:global"]}

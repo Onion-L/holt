@@ -5,6 +5,16 @@ use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub enum Category {
+    Development,
+    Docs,
+    Database,
+    Deployment,
+    Collaboration,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum PresetMethod {
     Device,
     Token,
@@ -40,7 +50,7 @@ pub enum PresetError {
     Cancelled,
     MethodUnavailable,
     GithubAppUnavailable,
-    Context7OauthUnavailable,
+    AuthUnavailable,
     InvalidToolName,
     MissingRuntime,
     NodeTooOld,
@@ -71,7 +81,14 @@ pub struct PresetSettings {
 pub struct PresetView {
     pub id: String,
     pub display_name: String,
+    pub category: Category,
     pub methods: Vec<PresetMethod>,
+    pub endpoint: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub key_url: Option<String>,
+    pub auth_hosts: Vec<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub node_min: Option<String>,
     pub status: PresetStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_error: Option<PresetError>,
@@ -82,7 +99,7 @@ pub struct PresetView {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PresetRepairHint {
-    InstallPlaywrightBrowser,
+    InstallBrowser,
     CheckStorageAndReconnect,
 }
 
@@ -93,6 +110,8 @@ pub struct InstallationView {
     pub method: PresetMethod,
     pub enabled: bool,
     pub disabled_tools: Vec<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub read_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -139,6 +158,12 @@ pub struct UpdateMcpPreset {
         deserialize_with = "some"
     )]
     pub disabled_tools: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some"
+    )]
+    pub read_only: Option<bool>,
 }
 
 impl fmt::Debug for ConnectMcpPreset {
@@ -198,11 +223,12 @@ mod tests {
         for input in [
             json!({"presetId":"github","expectedInstallationId":identity,"enabled":false}),
             json!({"presetId":"github","expectedInstallationId":identity,"disabledTools":[]}),
+            json!({"presetId":"supabase","expectedInstallationId":identity,"readOnly":false}),
         ] {
             let patch: UpdateMcpPreset = from_value(input.clone()).unwrap();
             assert_eq!(to_value(patch).unwrap(), input);
         }
-        for key in ["enabled", "disabledTools", "credential", "name"] {
+        for key in ["enabled", "disabledTools", "readOnly", "credential", "name"] {
             let mut input = json!({"presetId":"github","expectedInstallationId":identity});
             input[key] = serde_json::Value::Null;
             assert!(from_value::<UpdateMcpPreset>(input).is_err());
@@ -266,5 +292,43 @@ mod tests {
             let event: ConnectEvent = from_value(extra).unwrap();
             assert_eq!(to_value(event).unwrap(), frame);
         }
+    }
+
+    #[test]
+    fn preset_view_requires_new_fields_without_defaults() {
+        let valid = json!({
+            "id": "context7",
+            "displayName": "Context7",
+            "category": "docs",
+            "methods": ["oauth", "apiKey"],
+            "endpoint": "https://mcp.context7.com/mcp/oauth",
+            "keyUrl": "https://context7.com/dashboard",
+            "authHosts": ["clerk.context7.com"],
+            "nodeMin": null,
+            "status": "available"
+        });
+        assert!(from_value::<PresetView>(valid.clone()).is_ok());
+        for missing in ["category", "endpoint", "keyUrl", "authHosts", "nodeMin"] {
+            let mut incomplete = valid.clone();
+            incomplete.as_object_mut().unwrap().remove(missing);
+            assert!(
+                from_value::<PresetView>(incomplete).is_err(),
+                "missing {missing} must fail deserialization"
+            );
+        }
+        let installation = json!({
+            "installationId": Uuid::new_v4(),
+            "method": "oauth",
+            "enabled": true,
+            "disabledTools": [],
+            "readOnly": null
+        });
+        assert!(from_value::<InstallationView>(installation.clone()).is_ok());
+        let mut incomplete = installation;
+        incomplete.as_object_mut().unwrap().remove("readOnly");
+        assert!(
+            from_value::<InstallationView>(incomplete).is_err(),
+            "missing readOnly must fail deserialization"
+        );
     }
 }

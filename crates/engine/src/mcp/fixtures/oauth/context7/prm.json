@@ -1,0 +1,1 @@
+{"resource":"https://mcp.context7.com/mcp/oauth","authorization_servers":["https://clerk.context7.com","https://context7.com"],"scopes_supported":["profile","email"],"bearer_methods_supported":["header"]}

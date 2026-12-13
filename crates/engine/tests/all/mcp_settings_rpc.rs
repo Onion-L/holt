@@ -161,23 +161,58 @@ async fn settings_read_is_offline_and_reports_both_sources_without_credentials()
         rows.iter()
             .map(|row| row["id"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["github", "context7", "deepwiki", "playwright", "figma"]
+        [
+            "github",
+            "playwright",
+            "grep",
+            "chrome-devtools",
+            "postman",
+            "context7",
+            "deepwiki",
+            "openai-docs",
+            "microsoft-learn",
+            "aws-knowledge",
+            "hugging-face",
+            "firecrawl",
+            "supabase",
+            "neon",
+            "sentry",
+            "cloudflare",
+            "figma",
+            "linear",
+            "notion",
+        ]
     );
-    assert_eq!(rows[0]["status"], "available");
-    assert_eq!(rows[1]["status"], "needsAuth");
-    assert_eq!(rows[1]["authError"], "authExpired");
-    assert_eq!(rows[3]["status"], "installed");
+    assert_eq!(rows.len(), 19);
+    let mut category_counts = [0usize; 5];
+    for row in rows {
+        match row["category"].as_str().unwrap() {
+            "development" => category_counts[0] += 1,
+            "docs" => category_counts[1] += 1,
+            "database" => category_counts[2] += 1,
+            "deployment" => category_counts[3] += 1,
+            "collaboration" => category_counts[4] += 1,
+            other => panic!("unexpected category {other}"),
+        }
+    }
+    assert_eq!(category_counts, [5, 7, 2, 2, 3]);
+    let row = |id: &str| rows.iter().find(|row| row["id"] == id).unwrap();
+    assert_eq!(row("github")["status"], "available");
+    assert_eq!(row("context7")["status"], "needsAuth");
+    assert_eq!(row("context7")["authError"], "authExpired");
+    assert_eq!(row("playwright")["status"], "installed");
     assert_eq!(
-        rows[3]["installation"]["repairHint"],
-        "installPlaywrightBrowser"
+        row("playwright")["installation"]["repairHint"],
+        "installBrowser"
     );
     for private in [
         "issuer",
         "credential",
         "clientId",
-        "npx",
         "--isolated",
-        "https://",
+        "accessToken",
+        "refreshToken",
+        "scopes",
     ] {
         assert!(!view["presets"].to_string().contains(private));
     }
@@ -205,7 +240,7 @@ async fn preset_patches_are_partial_strict_and_bound_to_the_installation() {
     assert_eq!(
         view["presets"][0]["installation"],
         json!({
-            "installationId":identity,"enabled":false,"disabledTools":["hidden"],"method":"token","accountLabel":"alice"
+            "installationId":identity,"enabled":false,"disabledTools":["hidden"],"readOnly":null,"method":"token","accountLabel":"alice"
         })
     );
     assert_eq!(view["presets"][0]["status"], "installed");
@@ -226,7 +261,15 @@ async fn preset_patches_are_partial_strict_and_bound_to_the_installation() {
             .unwrap()["token"],
         "PRIVATE_MARKER"
     );
-    assert_eq!(record, installation);
+    let mut expected_installation = installation.clone();
+    assert_eq!(
+        expected_installation
+            .as_object_mut()
+            .unwrap()
+            .remove("readOnly"),
+        Some(Value::Null)
+    );
+    assert_eq!(record, &expected_installation);
 
     for invalid in [
         json!({}),
@@ -235,6 +278,8 @@ async fn preset_patches_are_partial_strict_and_bound_to_the_installation() {
         json!({"disabledTools":["bad name"]}),
         json!({"disabledTools":["x".repeat(65)]}),
         json!({"disabledTools":null,"enabled":true}),
+        json!({"readOnly":null}),
+        json!({"readOnly":false}),
         json!({"enabled":true,"method":"device"}),
         json!({"enabled":true,"secret":"PRIVATE_MARKER"}),
         json!({"enabled":true,"name":"other"}),
@@ -303,10 +348,18 @@ async fn conflicts_follow_live_edits_and_removing_one_source_keeps_the_other() {
     fs::write(&manual, conflict).unwrap();
     let view = settings(&client).await;
     assert_eq!(view["servers"].as_array().unwrap().len(), 2);
-    assert_eq!(view["presets"][0]["status"], "nameConflict");
-    assert_eq!(view["presets"][0]["installation"]["enabled"], true);
-    assert_eq!(view["presets"][2]["status"], "nameConflict");
-    assert!(view["presets"][2]["installation"].is_null());
+    fn preset<'a>(view: &'a Value, id: &str) -> &'a Value {
+        view["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap()
+    }
+    assert_eq!(preset(&view, "github")["status"], "nameConflict");
+    assert_eq!(preset(&view, "github")["installation"]["enabled"], true);
+    assert_eq!(preset(&view, "deepwiki")["status"], "nameConflict");
+    assert!(preset(&view, "deepwiki")["installation"].is_null());
     client
         .call(methods::SAVE_MCP_SERVER, save.clone())
         .await

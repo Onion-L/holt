@@ -12,14 +12,21 @@ use super::{
 
 const VERIFY: &str = "https://github.com/login/device";
 const GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
-const SCOPE: &str = "repo";
 const MAX_LIFETIME_SECS: u64 = 900;
 const FAILED: PresetError = PresetError::ConnectionFailed;
+
+fn github_scope() -> Result<&'static str, PresetError> {
+    super::presets::find("github")
+        .and_then(|preset| preset.auth)
+        .and_then(|auth| auth.scopes.first().copied())
+        .ok_or(FAILED)
+}
 
 pub(super) struct Device {
     clock: crate::Clock,
     http: Client,
     client_id: &'static str,
+    scope: &'static str,
     token_url: String,
     device_code: String,
     interval: u64,
@@ -49,10 +56,11 @@ impl McpPool {
             .timeout(Duration::from_millis(config::DEFAULT_STARTUP_TIMEOUT_MS))
             .build()
             .map_err(|_| FAILED)?;
+        let scope = github_scope()?;
         let body = post(
             &http,
             &format!("{base}/login/device/code"),
-            &[("client_id", client_id), ("scope", SCOPE)],
+            &[("client_id", client_id), ("scope", scope)],
         )
         .await?;
         if let Some(error) = body["error"].as_str() {
@@ -91,6 +99,7 @@ impl McpPool {
                 clock: self.clock.clone(),
                 http,
                 client_id,
+                scope,
                 token_url: format!("{base}/login/oauth/access_token"),
                 device_code: device_code.into(),
                 interval,
@@ -152,7 +161,7 @@ impl Device {
                 {
                     return Err(FAILED);
                 }
-                if body["scope"] != SCOPE {
+                if body["scope"] != self.scope {
                     return Err(PresetError::PermissionDenied);
                 }
                 let expires_at = body
@@ -167,7 +176,7 @@ impl Device {
                 Ok(Some(Credential::Device {
                     expires_at,
                     access_token: token.into(),
-                    scopes: vec![SCOPE.into()],
+                    scopes: vec![self.scope.into()],
                 }))
             }
         }

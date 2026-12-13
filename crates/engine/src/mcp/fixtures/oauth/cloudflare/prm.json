@@ -1,0 +1,1 @@
+{"resource":"https://mcp.cloudflare.com/mcp","authorization_servers":["https://mcp.cloudflare.com"],"scopes_supported":["user:read","account:read"],"bearer_methods_supported":["header"],"resource_name":"Cloudflare API MCP Server"}

@@ -36,6 +36,7 @@ impl Selection {
 pub(crate) struct MountedTools {
     pub(crate) tools: Vec<AgentTool>,
     pub(crate) installations: HashMap<String, Uuid>,
+    pub(crate) revoked_grants: Vec<Uuid>,
 }
 
 /// A slot belongs to one manual definition or one preset credential version.
@@ -121,6 +122,21 @@ impl McpPool {
     }
 
     pub(crate) async fn agent_tools(self: &Arc<Self>, selection: Selection) -> MountedTools {
+        self.mount_tools(selection, true).await
+    }
+
+    pub(crate) async fn preview_agent_tools(
+        self: &Arc<Self>,
+        selection: Selection,
+    ) -> MountedTools {
+        self.mount_tools(selection, false).await
+    }
+
+    async fn mount_tools(
+        self: &Arc<Self>,
+        selection: Selection,
+        consume_revocations: bool,
+    ) -> MountedTools {
         let groups = join_all(
             selection
                 .0
@@ -147,6 +163,9 @@ impl McpPool {
         mounted
             .installations
             .retain(|name, _| !ambiguous.contains(name));
+        if consume_revocations {
+            mounted.revoked_grants = self.state().revoked_grants.drain().collect();
+        }
         mounted
     }
 
@@ -164,7 +183,7 @@ impl McpPool {
                 installation_id, ..
             } => {
                 match self
-                    .open_installed(&name, *installation_id, Purpose::Runtime)
+                    .open_installed(&name, *installation_id, Purpose::Runtime, None)
                     .await
                 {
                     Ok((version, live, list)) => (live, list, Some(version.installation_id)),

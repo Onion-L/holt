@@ -45,8 +45,12 @@ impl PoolState {
     }
 
     fn invalidate(&mut self, id: &str, version: Version, error: Option<PresetError>) {
+        self.auth.entry(version.installation_id).or_default().error = error;
+        self.bump(id, version);
+    }
+
+    pub(super) fn bump(&mut self, id: &str, version: Version) {
         let auth = self.auth.entry(version.installation_id).or_default();
-        auth.error = error;
         auth.generation += 1;
         auth.refreshing = Weak::new();
         if !self.servers.get().contains_key(id) {
@@ -104,7 +108,8 @@ impl McpPool {
                     .credential
                     .as_ref()
                     .ok_or(PresetError::AuthExpired)?;
-                let result = self.refresh_context7(credential).await;
+                let preset = super::presets::find(id).ok_or(PresetError::AuthDenied)?;
+                let result = self.refresh_oauth(preset, credential).await;
                 let mut state = self.state();
                 state.validate_version(id, version)?;
                 let result = result.and_then(|credential| {

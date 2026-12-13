@@ -516,7 +516,10 @@ pub(crate) fn sanitize_child_env(
     env
 }
 
-pub(super) fn playwright_env(path: String) -> std::collections::HashMap<String, String> {
+pub(super) fn local_env(
+    path: String,
+    extra: &[(&str, &str)],
+) -> std::collections::HashMap<String, String> {
     let mut env = sanitize_child_env(&BTreeMap::new());
     env.retain(|key, _| {
         matches!(
@@ -541,6 +544,9 @@ pub(super) fn playwright_env(path: String) -> std::collections::HashMap<String, 
         )
     });
     env.insert("PATH".into(), path);
+    for (name, value) in extra {
+        env.insert(env_key((*name).to_owned()), (*value).to_owned());
+    }
     env
 }
 

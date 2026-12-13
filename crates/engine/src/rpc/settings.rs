@@ -196,19 +196,28 @@ impl EngineService {
         Ok(self.runtime.mcp.clone().connect_preset(request))
     }
 
-    pub(super) fn update_mcp_preset(
+    pub(super) async fn update_mcp_preset(
         &self,
         params: serde_json::Value,
     ) -> Result<RpcReply, RpcError> {
         if !params.is_object() {
             return Err(RpcError::BadParams("expected an MCP preset update".into()));
         }
-        let request = serde_json::from_value(params)
+        let request: holt_rpc::mcp::UpdateMcpPreset = serde_json::from_value(params)
             .map_err(|_| RpcError::BadParams("invalid MCP preset update".into()))?;
-        self.runtime
-            .mcp
-            .update_preset(request)
-            .map_err(preset_error)?;
+        if request.read_only.is_some() {
+            self.runtime
+                .mcp
+                .clone()
+                .set_read_only(request)
+                .await
+                .map_err(preset_error)?;
+        } else {
+            self.runtime
+                .mcp
+                .update_preset(request)
+                .map_err(preset_error)?;
+        }
         RpcReply::value(&self.mcp_settings_state())
     }
 

@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
     time::Duration,
@@ -27,9 +28,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    LiveServer, McpPool, ProbeFailure, config, connect_http, github, playwright,
+    BrowserHint, LiveServer, McpPool, ProbeFailure, config, connect_http, github, local,
     preset_auth::Version,
-    presets::{self, Candidate, Credential, Target},
+    presets::{self, Candidate, Credential, Preset, Target},
     tool_name_is_legal,
 };
 
@@ -74,28 +75,51 @@ pub(super) enum Purpose {
 
 enum Probe {
     Http {
-        url: &'static str,
+        url: Cow<'static, str>,
         bearer: bool,
         desktop: bool,
     },
-    Local(Box<playwright::Launch>),
+    Local(Box<local::Launch>),
 }
 
 impl Probe {
-    async fn prepare(target: Target, installing: bool) -> Result<Self, PresetError> {
+    fn endpoint_url(
+        url: &'static str,
+        read_only_param: Option<&'static str>,
+        read_only: bool,
+    ) -> Cow<'static, str> {
+        match (read_only, read_only_param) {
+            (true, Some(param)) => Cow::Owned(format!("{url}?{param}")),
+            _ => Cow::Borrowed(url),
+        }
+    }
+
+    async fn prepare(
+        target: Target,
+        read_only_param: Option<&'static str>,
+        browser_hint: Option<BrowserHint>,
+        read_only: bool,
+        installing: bool,
+    ) -> Result<Self, PresetError> {
         Ok(match target {
             Target::Https { url, bearer } => Self::Http {
-                url,
+                url: Self::endpoint_url(url, read_only_param, read_only),
                 bearer,
                 desktop: false,
             },
             Target::Loopback(url) => Self::Http {
-                url,
+                url: Cow::Borrowed(url),
                 bearer: false,
                 desktop: true,
             },
-            Target::Local { command, args } => Self::Local(Box::new(
-                playwright::Launch::check(command, args, installing).await?,
+            Target::Local {
+                command,
+                args,
+                env,
+                node_min,
+            } => Self::Local(Box::new(
+                local::Launch::check(command, args, env, node_min, browser_hint, installing)
+                    .await?,
             )),
         })
     }
@@ -104,6 +128,7 @@ impl Probe {
 impl McpPool {
     async fn authorize(
         &self,
+        preset: &'static Preset,
         method: PresetMethod,
     ) -> Result<Option<(ConnectEvent, Exchange)>, PresetError> {
         match method {
@@ -112,7 +137,7 @@ impl McpPool {
                 Ok(Some((event, device.exchange().boxed())))
             }
             PresetMethod::Oauth => {
-                let (event, login) = self.context7_login().await?;
+                let (event, login) = self.oauth_login(preset).await?;
                 Ok(Some((event, login.exchange().boxed())))
             }
             _ => Ok(None),
@@ -123,26 +148,32 @@ impl McpPool {
         let checking = stream::iter([ConnectEvent::Checking]);
         let prepare = || {
             let target = presets::resolve(&request)?;
+            let preset = presets::find(&request.preset_id).ok_or(PresetError::InvalidParams)?;
             let attempt = self.attempts[request.preset_id.as_str()]
                 .clone()
                 .try_lock_owned()
                 .map_err(|_| PresetError::Busy)?;
             self.check_install(&request.preset_id, request.expected_installation_id)?;
-            Ok((attempt, target))
+            Ok((attempt, preset, target))
         };
         let prepared = prepare();
         let authorization = stream::once(async move {
             let failed = |code| stream::iter([ConnectEvent::Failed { code }]).boxed();
-            let (attempt, target) = match prepared {
+            let (attempt, preset, target) = match prepared {
                 Ok(prepared) => prepared,
                 Err(code) => return failed(code),
             };
             let installing = request.expected_installation_id.is_none();
-            let probe = match Probe::prepare(target, installing).await {
+            let hint = preset
+                .browser_hint
+                .then(|| presets::browser_hint(preset.id))
+                .flatten();
+            let probe = match Probe::prepare(target, preset.read_only, hint, true, installing).await
+            {
                 Ok(probe) => probe,
                 Err(code) => return failed(code),
             };
-            let (event, exchange) = match self.authorize(request.method).await {
+            let (event, exchange) = match self.authorize(preset, request.method).await {
                 Ok(pair) => pair.unzip(),
                 Err(code) => return failed(code),
             };
@@ -225,7 +256,9 @@ impl McpPool {
         id: &str,
         expected: Uuid,
     ) -> Result<(Version, LiveServer, Vec<Tool>), PresetError> {
-        let (version, live, tools) = self.open_installed(id, expected, Purpose::Probe).await?;
+        let (version, live, tools) = self
+            .open_installed(id, expected, Purpose::Probe, None)
+            .await?;
         Ok((
             version,
             Arc::into_inner(live).expect("probe owns its connection"),
@@ -238,6 +271,7 @@ impl McpPool {
         id: &str,
         expected: Uuid,
         purpose: Purpose,
+        override_read_only: Option<bool>,
     ) -> Result<(Version, Arc<LiveServer>, Vec<Tool>), PresetError> {
         let preset = presets::find(id).ok_or(PresetError::InvalidParams)?;
         let mut rejected = None;
@@ -268,7 +302,13 @@ impl McpPool {
                         Err(code) => return Err(code),
                     }
                 }
-                let probe = Probe::prepare(target, false).await?;
+                let read_only = override_read_only.or(installed.read_only).unwrap_or(false);
+                let hint = preset
+                    .browser_hint
+                    .then(|| presets::browser_hint(preset.id))
+                    .flatten();
+                let probe =
+                    Probe::prepare(target, preset.read_only, hint, read_only, false).await?;
                 let (mut live, tools) = self
                     .connect_listed(probe, installed.credential.as_ref())
                     .await?;
@@ -385,16 +425,17 @@ impl McpPool {
             return Err(PresetError::InvalidParams);
         }
         #[cfg(test)]
-        let url = {
+        let url: Cow<'static, str> = {
             let endpoint = self
                 .probe_endpoint
                 .get()
                 .expect("preset probe needs a loopback fixture");
-            format!(
-                "{}{}",
-                endpoint,
-                reqwest_mcp::Url::parse(url).unwrap().path()
-            )
+            let parsed = reqwest_mcp::Url::parse(&url).unwrap();
+            let suffix = match parsed.query() {
+                Some(query) => format!("{}?{query}", parsed.path()),
+                None => parsed.path().to_owned(),
+            };
+            Cow::Owned(format!("{endpoint}{suffix}"))
         };
         let startup = Duration::from_millis(config::DEFAULT_STARTUP_TIMEOUT_MS);
         let fallback = if desktop {
@@ -445,7 +486,7 @@ impl McpPool {
             ),
             failure: failure.clone(),
         };
-        let mut transport = StreamableHttpClientTransportConfig::with_uri(url.to_owned());
+        let mut transport = StreamableHttpClientTransportConfig::with_uri(url.into_owned());
         transport.auth_header = token.cloned();
         let result = connect_http(
             client,

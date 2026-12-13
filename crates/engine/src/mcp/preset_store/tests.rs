@@ -26,6 +26,7 @@ fn oauth(value: &str) -> Credential {
         expires_at: Some(1893456000),
         issuer: "https://clerk.context7.com".into(),
         client_id: "client_MARKER".into(),
+        client_secret: None,
         scopes: vec!["scope_MARKER".into()],
     }
 }
@@ -54,7 +55,7 @@ fn missing_store_stays_absent_and_manual_config_is_independent() {
             let pool = McpPool::load(dir.path()).unwrap();
             let settings = pool.settings().catalog;
             assert_eq!(settings.preset_error, None);
-            assert_eq!(settings.presets.len(), 5);
+            assert_eq!(settings.presets.len(), super::super::presets::CATALOG.len());
             assert!(
                 settings
                     .presets
@@ -96,7 +97,7 @@ fn retired_records_survive_writes_verbatim_but_are_never_active() {
         .unwrap();
     assert!(fs::read_to_string(&path).unwrap().contains(retired));
     let settings = PresetStore::load(dir.path()).settings();
-    assert_eq!(settings.presets.len(), 5);
+    assert_eq!(settings.presets.len(), super::super::presets::CATALOG.len());
     assert!(!serde_json::to_string(&settings).unwrap().contains("MARKER"));
     assert_eq!(settings.presets[0].status, PresetStatus::Installed);
 }
@@ -320,29 +321,49 @@ fn only_whitelisted_fields_reach_settings_after_restart() {
         );
     }
     let settings = PresetStore::load(dir.path()).settings();
-    assert!(
-        settings
-            .presets
-            .iter()
-            .all(|preset| preset.status == PresetStatus::Installed)
-    );
+    for id in ["github", "playwright", "context7", "deepwiki", "figma"] {
+        assert_eq!(
+            settings
+                .presets
+                .iter()
+                .find(|preset| preset.id == id)
+                .unwrap()
+                .status,
+            PresetStatus::Installed,
+            "{id}"
+        );
+    }
     let public = serde_json::to_value(&settings).unwrap();
+    let context7_view = public["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|preset| preset["id"] == "context7")
+        .unwrap();
     assert_eq!(
-        public["presets"][1],
+        *context7_view,
         json!({
-            "id":"context7", "displayName":"Context7", "methods":["oauth","apiKey"], "status":"installed",
-            "installation":{"installationId":identity,"method":"oauth","enabled":true,"disabledTools":[],"accountLabel":"verified-team"}
+            "id":"context7",
+            "displayName":"Context7",
+            "category":"docs",
+            "methods":["oauth","apiKey"],
+            "endpoint":"https://mcp.context7.com/mcp/oauth",
+            "keyUrl":"https://context7.com/dashboard",
+            "authHosts":["clerk.context7.com"],
+            "nodeMin":null,
+            "status":"installed",
+            "installation":{"installationId":identity,"method":"oauth","enabled":true,"disabledTools":[],"readOnly":null,"accountLabel":"verified-team"}
         })
     );
     for marker in [
         "MARKER",
         "credential",
-        "http",
-        "npx",
         "--isolated",
         "issuer",
         "clientId",
         "scopes",
+        "accessToken",
+        "refreshToken",
     ] {
         assert!(!public.to_string().contains(marker));
     }
@@ -366,17 +387,24 @@ fn replacement_preserves_latest_choices_and_rejects_late_writes_even_after_reins
         }),
         account_label: None,
     };
-    store.update("context7", first, Some(false), None).unwrap();
+    store
+        .update("context7", first, Some(false), None, None)
+        .unwrap();
     store
         .update(
             "context7",
             first,
             None,
             Some(vec!["lookup".into(), "lookup".into()]),
+            None,
         )
         .unwrap();
     assert_eq!(
-        store.update("context7", first, None, Some(vec!["bad tool".into()])),
+        store.update("context7", first, None, Some(vec!["bad tool".into()]), None),
+        Err(PresetError::InvalidParams)
+    );
+    assert_eq!(
+        store.update("context7", first, None, None, Some(false)),
         Err(PresetError::InvalidParams)
     );
     store
@@ -392,7 +420,14 @@ fn replacement_preserves_latest_choices_and_rejects_late_writes_even_after_reins
     let second = store.install("context7", Some(first), replacement).unwrap();
     assert_ne!(first, second);
     let store = PresetStore::load(dir.path());
-    let installed = store.settings().presets[1].installation.clone().unwrap();
+    let installed = store
+        .settings()
+        .presets
+        .into_iter()
+        .find(|preset| preset.id == "context7")
+        .unwrap()
+        .installation
+        .unwrap();
     assert_eq!(installed.installation_id, second);
     assert_eq!(installed.account_label, None);
     assert!(!installed.enabled);
@@ -406,7 +441,10 @@ fn replacement_preserves_latest_choices_and_rejects_late_writes_even_after_reins
             Err(stale)
         );
         assert_eq!(store.refresh("context7", old, oauth("LATE")), Err(stale));
-        assert_eq!(store.update("context7", old, Some(true), None), Err(stale));
+        assert_eq!(
+            store.update("context7", old, Some(true), None, None),
+            Err(stale)
+        );
         assert_eq!(store.remove("context7", old), Err(stale));
         assert_eq!(fs::read(&store.path).unwrap(), before);
     };
@@ -422,9 +460,13 @@ fn replacement_preserves_latest_choices_and_rejects_late_writes_even_after_reins
         .unwrap();
     assert_ne!(third, second);
     reject_stale(second);
-    let installed = PresetStore::load(dir.path()).settings().presets[1]
+    let installed = PresetStore::load(dir.path())
+        .settings()
+        .presets
+        .into_iter()
+        .find(|preset| preset.id == "context7")
+        .unwrap()
         .installation
-        .clone()
         .unwrap();
     assert!(installed.enabled && installed.disabled_tools.is_empty());
     assert_eq!(installed.installation_id, third);
@@ -507,4 +549,170 @@ fn private_at_creation_and_repaired_on_load() {
     fs::set_permissions(&store.path, fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(PresetStore::load(dir.path()).settings(), store.settings());
     assert_eq!(mode(), 0o600);
+}
+
+#[test]
+fn legacy_five_preset_store_without_new_fields_stays_valid_and_rejects_bad_client_secrets() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(FILE_NAME);
+    let legacy = json!({
+        "schemaVersion": 1,
+        "installations": {
+            "github": {
+                "installationId": Uuid::new_v4(),
+                "method": "device",
+                "enabled": true,
+                "disabledTools": [],
+                "credential": {
+                    "type": "device",
+                    "accessToken": "DEVICE_MARKER",
+                    "scopes": ["repo"]
+                }
+            },
+            "context7": {
+                "installationId": Uuid::new_v4(),
+                "method": "oauth",
+                "enabled": true,
+                "disabledTools": [],
+                "credential": {
+                    "type": "oauth",
+                    "accessToken": "OAUTH_MARKER",
+                    "refreshToken": "REFRESH_MARKER",
+                    "issuer": "https://clerk.context7.com",
+                    "clientId": "public-client",
+                    "scopes": ["profile", "email"]
+                }
+            },
+            "deepwiki": {
+                "installationId": Uuid::new_v4(),
+                "method": "direct",
+                "enabled": true,
+                "disabledTools": []
+            },
+            "playwright": {
+                "installationId": Uuid::new_v4(),
+                "method": "local",
+                "enabled": true,
+                "disabledTools": []
+            },
+            "figma": {
+                "installationId": Uuid::new_v4(),
+                "method": "desktop",
+                "enabled": true,
+                "disabledTools": []
+            }
+        }
+    });
+    fs::write(&path, legacy.to_string()).unwrap();
+    let store = PresetStore::load(dir.path());
+    let settings = store.settings();
+    assert_eq!(settings.preset_error, None);
+    for id in ["github", "playwright", "context7", "deepwiki", "figma"] {
+        let preset = settings.presets.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(preset.status, PresetStatus::Installed, "{id}");
+        let installation_id = preset.installation.as_ref().unwrap().installation_id;
+        assert_eq!(
+            store.installation(id, installation_id).unwrap().read_only,
+            None
+        );
+    }
+
+    // Invalid client_secret on install or on disk is rejected.
+    for bad_secret in ["", "bad secret", "line\nbreak"] {
+        let mut cred = oauth("OAUTH_MARKER");
+        if let Credential::Oauth { client_secret, .. } = &mut cred {
+            *client_secret = Some(bad_secret.into());
+        }
+        assert_eq!(
+            store.install(
+                "context7",
+                Some(
+                    settings
+                        .presets
+                        .iter()
+                        .find(|p| p.id == "context7")
+                        .unwrap()
+                        .installation
+                        .as_ref()
+                        .unwrap()
+                        .installation_id
+                ),
+                Candidate {
+                    method: PresetMethod::Oauth,
+                    credential: Some(cred),
+                    account_label: None,
+                },
+            ),
+            Err(PresetError::InvalidParams)
+        );
+    }
+
+    // Refresh cannot add, change, or drop client_secret.
+    let context7_id = settings
+        .presets
+        .iter()
+        .find(|p| p.id == "context7")
+        .unwrap()
+        .installation
+        .as_ref()
+        .unwrap()
+        .installation_id;
+    let mut added_secret = oauth("NEXT_MARKER");
+    if let Credential::Oauth { client_secret, .. } = &mut added_secret {
+        *client_secret = Some("SECRET_MARKER".into());
+    }
+    assert_eq!(
+        store.refresh("context7", context7_id, added_secret),
+        Err(PresetError::InvalidParams)
+    );
+    let with_secret = Candidate {
+        method: PresetMethod::Oauth,
+        credential: Some(Credential::Oauth {
+            access_token: "ACCESS_1".into(),
+            refresh_token: Some("REFRESH_1".into()),
+            expires_at: None,
+            issuer: "https://clerk.context7.com".into(),
+            client_id: "client_1".into(),
+            client_secret: Some("SECRET_1".into()),
+            scopes: vec!["profile".into()],
+        }),
+        account_label: None,
+    };
+    let next_id = store
+        .install("context7", Some(context7_id), with_secret)
+        .unwrap();
+    for changed in [None, Some("SECRET_2")] {
+        let cred = Credential::Oauth {
+            access_token: "ACCESS_2".into(),
+            refresh_token: Some("REFRESH_2".into()),
+            expires_at: None,
+            issuer: "https://clerk.context7.com".into(),
+            client_id: "client_1".into(),
+            client_secret: changed.map(String::from),
+            scopes: vec!["profile".into()],
+        };
+        assert_eq!(
+            store.refresh("context7", next_id, cred),
+            Err(PresetError::InvalidParams)
+        );
+    }
+    let matching = Credential::Oauth {
+        access_token: "ACCESS_2".into(),
+        refresh_token: Some("REFRESH_2".into()),
+        expires_at: None,
+        issuer: "https://clerk.context7.com".into(),
+        client_id: "client_1".into(),
+        client_secret: Some("SECRET_1".into()),
+        scopes: vec!["profile".into()],
+    };
+    store.refresh("context7", next_id, matching).unwrap();
+
+    // A non-readonly preset carrying readOnly on disk fails validation.
+    let mut bad = disk(&path);
+    bad["installations"]["deepwiki"]["readOnly"] = json!(true);
+    fs::write(&path, bad.to_string()).unwrap();
+    assert_eq!(
+        PresetStore::load(dir.path()).settings().preset_error,
+        Some(PresetError::StoreInvalid)
+    );
 }

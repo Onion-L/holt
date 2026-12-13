@@ -91,6 +91,11 @@ pub(crate) struct GateGrants {
 }
 
 impl GateGrants {
+    pub(crate) fn revoke_installation(&mut self, id: Uuid) {
+        self.mcp_tools
+            .retain(|(_, installation)| *installation != Some(id));
+    }
+
     /// Record what an always-allow verdict granted: the command's text for
     /// bash, the resolved absolute path for write/edit, the tool name and
     /// installation for MCP, and the exact tool name for Routine creation.
@@ -1224,5 +1229,68 @@ mod tests {
                 }
             }
         );
+    }
+
+    #[test]
+    fn revoke_installation_clears_only_matching_mcp_grants() {
+        let mut grants = GateGrants::default();
+        let target = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let cwd = "/tmp/repo";
+        grants.record(
+            "mcp__supabase__list_tables",
+            Some(target),
+            &serde_json::json!({}),
+            cwd,
+        );
+        grants.record(
+            "mcp__supabase__run_sql",
+            Some(target),
+            &serde_json::json!({}),
+            cwd,
+        );
+        grants.record(
+            "mcp__neon__list_branches",
+            Some(other),
+            &serde_json::json!({}),
+            cwd,
+        );
+        grants.record("mcp__manual__echo", None, &serde_json::json!({}), cwd);
+        grants.record(
+            "bash",
+            None,
+            &serde_json::json!({"command": "cargo test"}),
+            cwd,
+        );
+        grants.record("write", None, &serde_json::json!({"path": "foo.txt"}), cwd);
+
+        grants.revoke_installation(target);
+
+        assert!(!grants.passes(
+            "mcp__supabase__list_tables",
+            Some(target),
+            &serde_json::json!({}),
+            cwd
+        ));
+        assert!(!grants.passes(
+            "mcp__supabase__run_sql",
+            Some(target),
+            &serde_json::json!({}),
+            cwd
+        ));
+        assert!(grants.passes(
+            "mcp__neon__list_branches",
+            Some(other),
+            &serde_json::json!({}),
+            cwd
+        ));
+        assert!(grants.passes("mcp__manual__echo", None, &serde_json::json!({}), cwd));
+        assert!(grants.passes(
+            "bash",
+            None,
+            &serde_json::json!({"command": "cargo test"}),
+            cwd
+        ));
+        assert!(grants.passes("write", None, &serde_json::json!({"path": "foo.txt"}), cwd));
     }
 }

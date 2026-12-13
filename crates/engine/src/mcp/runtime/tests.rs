@@ -197,6 +197,13 @@ async fn mcp_gate_rpc_pending_approval_stays_on_a_and_grants_never_cross_account
 #[tokio::test]
 async fn mcp_gate_rpc_rotation_changes_the_connection_but_keeps_the_chat_grant() {
     let server = test_http::serve(|path, body| {
+        if path == "/.well-known/oauth-authorization-server" {
+            return response(
+                "200 OK",
+                "application/json",
+                br#"{"issuer":"https://clerk.context7.com","authorization_endpoint":"https://clerk.context7.com/oauth/authorize","token_endpoint":"https://clerk.context7.com/oauth/token"}"#,
+            );
+        }
         if path == "/oauth/token" {
             return response(
                 "200 OK",
@@ -223,9 +230,10 @@ async fn mcp_gate_rpc_rotation_changes_the_connection_but_keeps_the_chat_grant()
         .service
         .runtime
         .mcp
-        .context7_endpoint
-        .set(server.base.clone())
-        .unwrap();
+        .oauth_endpoints
+        .lock()
+        .unwrap()
+        .insert("context7", server.base.clone());
     rpc::setup_chat(&engine, CHAT).await;
     run(&engine, &fixture, CHAT, "first", true).await;
     clock.advance(chrono::Duration::seconds(1));
@@ -301,7 +309,14 @@ async fn mcp_gate_rpc_expired_authorization_skips_turns_until_an_explicit_login(
                 json!({"type":"device","accessToken":"PRIVATE_A","expiresAt":now + 60,"scopes":["repo"]}),
             )
         };
-        let auth = test_http::serve(|_, _| {
+        let auth = test_http::serve(|path, _| {
+            if path == "/.well-known/oauth-authorization-server" {
+                return response(
+                    "200 OK",
+                    "application/json",
+                    br#"{"issuer":"https://clerk.context7.com","authorization_endpoint":"https://clerk.context7.com/oauth/authorize","token_endpoint":"https://clerk.context7.com/oauth/token"}"#,
+                );
+            }
             response(
                 "400 Bad Request",
                 "application/json",
@@ -336,7 +351,10 @@ async fn mcp_gate_rpc_expired_authorization_skips_turns_until_an_explicit_login(
         let engine = attach(fixture.engine_with_clock(&provider, clock.clone()), &server);
         let pool = &engine.service.runtime.mcp;
         if renewable {
-            pool.context7_endpoint.set(auth.base.clone()).unwrap();
+            pool.oauth_endpoints
+                .lock()
+                .unwrap()
+                .insert("context7", auth.base.clone());
         } else {
             pool.github_endpoint.set(auth.base.clone()).unwrap();
         }
@@ -369,7 +387,14 @@ async fn mcp_gate_rpc_expired_authorization_skips_turns_until_an_explicit_login(
         }
         assert_eq!(requests(&server, "tools/call").len(), 1);
         assert_eq!(requests(&server, "initialize").len(), 1);
-        assert_eq!(auth.requests().len(), usize::from(renewable));
+        assert_eq!(auth.requests().len(), usize::from(renewable) * 2);
+        assert_eq!(
+            auth.requests()
+                .iter()
+                .filter(|head| head.starts_with("POST /oauth/token "))
+                .count(),
+            usize::from(renewable)
+        );
         let view = client
             .call(methods::GET_MCP_SETTINGS, json!({}))
             .await
@@ -408,7 +433,14 @@ async fn mcp_gate_rpc_expired_authorization_skips_turns_until_an_explicit_login(
         let calls = requests(&server, "tools/call");
         assert_eq!(calls.len(), 2);
         assert!(calls[1].contains("Bearer PRIVATE_B"));
-        assert_eq!(auth.requests().len(), usize::from(renewable));
+        assert_eq!(auth.requests().len(), usize::from(renewable) * 2);
+        assert_eq!(
+            auth.requests()
+                .iter()
+                .filter(|head| head.starts_with("POST /oauth/token "))
+                .count(),
+            usize::from(renewable)
+        );
         let visible = format!(
             "{} {} {:?}",
             fs::read_to_string(
@@ -972,4 +1004,80 @@ async fn mcp_settings_filters_survive_restart_but_not_removal() {
     log.read_to_string(&mut logs).unwrap();
     assert!(logs.contains("capture-start"));
     assert!(!logs.contains("PRIVATE_MARKER"));
+}
+
+#[tokio::test]
+async fn read_only_toggle_updates_turn_toolset_and_revokes_session_grant() {
+    let server = test_http::serve(|path, body| {
+        if path == "/mcp?read_only=true" {
+            return reply(
+                body,
+                json!({"tools":[{"name":"list_tables","inputSchema":{"type":"object"}}]}),
+            );
+        }
+        reply(
+            body,
+            json!({"tools":[
+                {"name":"list_tables","inputSchema":{"type":"object"}},
+                {"name":"run_sql","inputSchema":{"type":"object"}}
+            ]}),
+        )
+    })
+    .await;
+    let fixture = Fixture::new();
+    let call = "mcp__supabase__list_tables";
+    let provider = ScriptedProvider::new(vec![
+        ScriptedReply::tool_call("first", call, json!({})),
+        ScriptedReply::text("done-1"),
+        ScriptedReply::tool_call("second", call, json!({})),
+        ScriptedReply::text("done-2"),
+        ScriptedReply::tool_call("third", call, json!({})),
+        ScriptedReply::text("done-3"),
+    ]);
+    let engine = attach(fixture.engine(&provider), &server);
+    let client = memory_client(engine.clone());
+    let id = login(&client, "supabase", "token", None, "PRIVATE_PAT").await;
+    let pool = &engine.service.runtime.mcp;
+    assert_eq!(
+        pool.agent_tools(pool.selection())
+            .await
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        ["mcp__supabase__list_tables"]
+    );
+
+    rpc::setup_chat(&engine, CHAT).await;
+    run(&engine, &fixture, CHAT, "first", true).await;
+    run(&engine, &fixture, CHAT, "second", false).await;
+    assert_eq!(
+        rpc::gate_state(&engine, CHAT, "second").await,
+        "settled:exempted"
+    );
+
+    // Switching to writable updates the toolset and records revocation without losing it to a preview.
+    client
+        .call(
+            methods::UPDATE_MCP_PRESET,
+            json!({"presetId":"supabase","expectedInstallationId":id,"readOnly":false}),
+        )
+        .await
+        .unwrap();
+    client
+        .call(methods::PREVIEW_CHAT_CONTEXT, json!({"chatId": CHAT}))
+        .await
+        .unwrap();
+    assert!(pool.state().revoked_grants.contains(&id));
+
+    run(&engine, &fixture, CHAT, "third", true).await;
+    assert_eq!(
+        rpc::gate_state(&engine, CHAT, "third").await,
+        "settled:alwaysAllowed"
+    );
+    let requests = provider.requests();
+    let last_tools = &requests.last().unwrap().tool_names;
+    assert!(last_tools.contains(&"mcp__supabase__list_tables".into()));
+    assert!(last_tools.contains(&"mcp__supabase__run_sql".into()));
+    assert!(pool.state().revoked_grants.is_empty());
 }

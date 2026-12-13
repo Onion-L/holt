@@ -1429,6 +1429,7 @@ impl EngineService {
             provider_mode,
             workflow_requested,
             mcp: Default::default(),
+            preview: true,
             search_backend: self.search_backend(),
             providers: Some(self.providers.clone()),
             attribution: None,
@@ -1485,6 +1486,7 @@ impl EngineService {
             tools,
             mcp_bootstrap,
             mcp_installations: _,
+            mcp_revoked_grants: _,
         } = assembled;
         let history = chat
             .history

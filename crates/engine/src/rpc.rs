@@ -266,7 +266,7 @@ impl RpcService for EngineService {
             methods::GET_MCP_SETTINGS => RpcReply::value(&self.mcp_settings_state()),
             methods::CONNECT_MCP_PRESET => self.connect_mcp_preset(params),
             methods::SAVE_MCP_SERVER => self.save_mcp_server(params),
-            methods::UPDATE_MCP_PRESET => self.update_mcp_preset(params),
+            methods::UPDATE_MCP_PRESET => self.update_mcp_preset(params).await,
             methods::REMOVE_MCP_SERVER => self.remove_mcp_server(params),
             methods::TEST_MCP_SERVER => self.test_mcp_server(params).await,
             // The composer's slash menu (ADR-compaction-is-not-a-turn/0025/0037): the commands this

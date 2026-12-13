@@ -1968,6 +1968,7 @@ pub(crate) struct MainContextAssembly {
     /// Real Turns include the MCP snapshot; the first preview pass skips it
     /// so slow servers do not hold back System prompt, skills, and History.
     pub(crate) mcp: crate::mcp::Selection,
+    pub(crate) preview: bool,
     pub(crate) search_backend: Option<Arc<dyn crate::tools::SearchBackend>>,
     pub(crate) providers: Option<Arc<crate::providers::ProviderAdapter>>,
     pub(crate) attribution: Option<crate::tools::ChangeAttribution>,
@@ -1981,6 +1982,7 @@ pub(crate) struct AssembledMainContext {
     pub(crate) system_prompt: String,
     pub(crate) tools: Vec<holt_core::agent::types::AgentTool>,
     pub(crate) mcp_installations: std::collections::HashMap<String, uuid::Uuid>,
+    pub(crate) mcp_revoked_grants: Vec<uuid::Uuid>,
     pub(crate) mcp_bootstrap: Option<Vec<holt_core::ai::types::Message>>,
 }
 
@@ -2005,6 +2007,7 @@ pub(crate) async fn assemble_main_context(
         provider_mode,
         workflow_requested,
         mcp,
+        preview,
         search_backend,
         providers,
         attribution,
@@ -2124,7 +2127,12 @@ pub(crate) async fn assemble_main_context(
     let crate::mcp::MountedTools {
         tools: snapshot,
         installations: mcp_installations,
-    } = runtime.mcp.agent_tools(mcp).await;
+        revoked_grants: mcp_revoked_grants,
+    } = if preview {
+        runtime.mcp.preview_agent_tools(mcp).await
+    } else {
+        runtime.mcp.agent_tools(mcp).await
+    };
     let mcp_bootstrap = if snapshot.is_empty() {
         None
     } else {
@@ -2149,6 +2157,7 @@ pub(crate) async fn assemble_main_context(
         tools,
         mcp_bootstrap,
         mcp_installations,
+        mcp_revoked_grants,
     }
 }
 
@@ -2523,6 +2532,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
             provider_mode,
             workflow_requested,
             mcp: runtime.mcp_selection(&chat, plan_mode, provider_mode),
+            preview: false,
             search_backend,
             providers,
             attribution,
@@ -2538,7 +2548,17 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
         tools,
         mcp_bootstrap,
         mcp_installations,
+        mcp_revoked_grants,
     } = assembled;
+    if !mcp_revoked_grants.is_empty() {
+        let mut grants = chat
+            .grants
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for id in mcp_revoked_grants {
+            grants.revoke_installation(id);
+        }
+    }
     // The permission gate (ADR-permission-modes-gate-mutations-no-os-sandbox): the before-tool-call hook that pauses
     // every mutating call behind the Turn's snapshotted mode. The title
     // task and compaction mount no tools and never pass through here.
@@ -3518,6 +3538,7 @@ mod tests {
                 provider_mode,
                 workflow_requested,
                 mcp: Default::default(),
+                preview: true,
                 search_backend: None,
                 providers: None,
                 attribution: None,

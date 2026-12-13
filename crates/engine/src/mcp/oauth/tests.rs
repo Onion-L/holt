@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    mcp::preset_connect::tests::{answer, engine, events, installed, page, subscribe},
+    mcp::{
+        preset_connect::tests::{answer, engine, events, installed, page, subscribe},
+        presets::{self, CONTEXT7_ISSUER as ISSUER, CONTEXT7_RESOURCE as RESOURCE},
+    },
     tools::test_http::{self, Server, response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -16,9 +19,67 @@ use tokio::{
 
 const PRM: &str = "/.well-known/oauth-protected-resource/mcp/oauth";
 const ASM: &str = "/.well-known/oauth-authorization-server";
+const OIDC: &str = "/.well-known/openid-configuration";
 const REG: &str = "/oauth/register";
+const AUTHORIZE: &str = "https://clerk.context7.com/oauth/authorize";
+const REGISTER: &str = "https://clerk.context7.com/oauth/register";
+const TOKEN: &str = "https://clerk.context7.com/oauth/token";
 const EXCHANGE: &str = "/oauth/token";
 const PROBE: &str = "/mcp/oauth";
+
+// Snapshots in fixtures/oauth/<id>/{prm,as}.json were fetched on 2026-12-14.
+const OAUTH_FIXTURES: &[(&str, &str, &str)] = &[
+    (
+        "context7",
+        include_str!("../fixtures/oauth/context7/prm.json"),
+        include_str!("../fixtures/oauth/context7/as.json"),
+    ),
+    (
+        "postman",
+        include_str!("../fixtures/oauth/postman/prm.json"),
+        include_str!("../fixtures/oauth/postman/as.json"),
+    ),
+    (
+        "hugging-face",
+        include_str!("../fixtures/oauth/hugging-face/prm.json"),
+        include_str!("../fixtures/oauth/hugging-face/as.json"),
+    ),
+    (
+        "firecrawl",
+        include_str!("../fixtures/oauth/firecrawl/prm.json"),
+        include_str!("../fixtures/oauth/firecrawl/as.json"),
+    ),
+    (
+        "supabase",
+        include_str!("../fixtures/oauth/supabase/prm.json"),
+        include_str!("../fixtures/oauth/supabase/as.json"),
+    ),
+    (
+        "neon",
+        include_str!("../fixtures/oauth/neon/prm.json"),
+        include_str!("../fixtures/oauth/neon/as.json"),
+    ),
+    (
+        "sentry",
+        include_str!("../fixtures/oauth/sentry/prm.json"),
+        include_str!("../fixtures/oauth/sentry/as.json"),
+    ),
+    (
+        "cloudflare",
+        include_str!("../fixtures/oauth/cloudflare/prm.json"),
+        include_str!("../fixtures/oauth/cloudflare/as.json"),
+    ),
+    (
+        "linear",
+        include_str!("../fixtures/oauth/linear/prm.json"),
+        include_str!("../fixtures/oauth/linear/as.json"),
+    ),
+    (
+        "notion",
+        include_str!("../fixtures/oauth/notion/prm.json"),
+        include_str!("../fixtures/oauth/notion/as.json"),
+    ),
+];
 
 fn document(path: &str, body: &[u8]) -> Value {
     match path {
@@ -60,9 +121,10 @@ fn client(dir: &Path, server: &Server) -> RpcClient {
         .service
         .runtime
         .mcp
-        .context7_endpoint
-        .set(server.base.clone())
-        .unwrap();
+        .oauth_endpoints
+        .lock()
+        .unwrap()
+        .insert("context7", server.base.clone());
     memory_client(engine)
 }
 
@@ -71,6 +133,14 @@ fn request() -> Value {
 }
 
 async fn begin(client: &RpcClient, params: Value) -> (RpcSubscription, HashMap<String, String>) {
+    begin_client(client, params, "public-client").await
+}
+
+async fn begin_client(
+    client: &RpcClient,
+    params: Value,
+    expected_client_id: &str,
+) -> (RpcSubscription, HashMap<String, String>) {
     let mut stream = subscribe(client, params).await;
     assert_eq!(stream.recv().await.unwrap(), json!({"stage":"checking"}));
     let event = stream.recv().await.unwrap();
@@ -81,7 +151,7 @@ async fn begin(client: &RpcClient, params: Value) -> (RpcSubscription, HashMap<S
     assert_eq!(url.as_str().split('?').next().unwrap(), AUTHORIZE);
     let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
     assert_eq!(params["resource"], RESOURCE);
-    assert_eq!(params["client_id"], "public-client");
+    assert_eq!(params["client_id"], expected_client_id);
     assert_eq!(params["code_challenge_method"], "S256");
     assert_eq!(params["response_type"], "code");
     assert!(!params.contains_key("code_verifier") && !params.contains_key("client_secret"));
@@ -166,6 +236,7 @@ async fn closed(url: &Url) {
 
 #[tokio::test]
 async fn discovery_rejects_unreviewed_destinations_before_registration() {
+    let context7 = presets::find("context7").unwrap();
     for (path, field, bad) in [
         (PRM, "resource", json!("https://mcp.context7.com/mcp")),
         (
@@ -185,13 +256,19 @@ async fn discovery_rejects_unreviewed_destinations_before_registration() {
         ),
         (
             ASM,
-            "registration_endpoint",
-            json!("https://clerk.context7.com:9443/oauth/register"),
+            "authorization_endpoint",
+            json!("https://other.context7.com/oauth/authorize"),
         ),
         (
             ASM,
+            "registration_endpoint",
+            json!("https://clerk.context7.com:9443/oauth/register"),
+        ),
+        (ASM, "registration_endpoint", Value::Null),
+        (
+            ASM,
             "token_endpoint",
-            json!("https://clerk.context7.com/oauth/other"),
+            json!("https://other.context7.com/oauth/token"),
         ),
         (ASM, "code_challenge_methods_supported", json!(["plain"])),
         (
@@ -210,9 +287,12 @@ async fn discovery_rejects_unreviewed_destinations_before_registration() {
         .await;
         let dir = tempdir().unwrap();
         let pool = McpPool::load(dir.path()).unwrap();
-        pool.context7_endpoint.set(server.base.clone()).unwrap();
+        pool.oauth_endpoints
+            .lock()
+            .unwrap()
+            .insert("context7", server.base.clone());
         assert_eq!(
-            pool.context7_login().await.err(),
+            pool.oauth_login(context7).await.err(),
             Some(UNAVAILABLE),
             "{field}"
         );
@@ -224,6 +304,23 @@ async fn discovery_rejects_unreviewed_destinations_before_registration() {
                 .all(|head| head.starts_with("GET "))
         );
     }
+
+    // Same-origin different-path token endpoint is accepted.
+    let server = test_http::serve(move |target, body| {
+        let mut data = document(target, body);
+        if target == ASM {
+            data["token_endpoint"] = json!("https://clerk.context7.com/oauth/other");
+        }
+        response("200 OK", "application/json", data.to_string().as_bytes())
+    })
+    .await;
+    let dir = tempdir().unwrap();
+    let pool = McpPool::load(dir.path()).unwrap();
+    pool.oauth_endpoints
+        .lock()
+        .unwrap()
+        .insert("context7", server.base.clone());
+    assert!(pool.oauth_login(context7).await.is_ok());
 }
 
 #[tokio::test]
@@ -257,7 +354,7 @@ async fn redirects_and_wrong_registration_are_rejected_and_api_key_still_works()
         let frames = events(stream).await;
         assert_eq!(
             frames.last().unwrap(),
-            &json!({"stage":"failed","code":"context7OauthUnavailable"})
+            &json!({"stage":"failed","code":"authUnavailable"})
         );
         assert!(sink.requests().is_empty());
         assert!(!dir.path().join("mcp-presets.json").exists());
@@ -561,10 +658,307 @@ async fn public_registration_pkce_and_one_exchange_survive_restart_only_after_pr
     assert!(credential["expiresAt"].as_u64().unwrap() > chrono::Utc::now().timestamp() as u64);
     let pool = McpPool::load(dir.path()).unwrap();
     let view = serde_json::to_value(pool.settings().catalog).unwrap();
+    let context7 = view["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|preset| preset["id"] == "context7")
+        .unwrap();
     assert_eq!(
-        view["presets"][1]["installation"]["installationId"],
+        context7["installation"]["installationId"],
         record["installationId"]
     );
     assert!(!view.to_string().contains("PRIVATE_MARKER"));
     assert!(!view.to_string().contains("public-client"));
+}
+
+fn target_origins(server: &Server, mcp_path: &str) -> Vec<Origin> {
+    server
+        .requests()
+        .into_iter()
+        .filter_map(|head| {
+            if let Some(line) = head
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("x-test-target:"))
+            {
+                let raw = line.split_once(':').unwrap().1.trim();
+                Some(Url::parse(raw).unwrap().origin())
+            } else {
+                let first = head.lines().next().unwrap_or("");
+                let path = first.split_whitespace().nth(1).unwrap_or("");
+                assert_eq!(path, mcp_path, "unexpected non-oauth request:\n{head}");
+                None
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn fixtures_allow_only_reviewed_origins_and_complete_oauth() {
+    for &(id, prm_raw, as_raw) in OAUTH_FIXTURES {
+        let preset = presets::find(id).unwrap();
+        let auth = preset.auth.unwrap();
+        let Target::Https {
+            url: resource_url, ..
+        } = preset.target(PresetMethod::Oauth).unwrap()
+        else {
+            panic!("{id} missing https oauth target");
+        };
+        let path_and_query = |url: &Url| match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_owned(),
+        };
+        let resource_parsed = Url::parse(resource_url).unwrap();
+        let resource_pq = path_and_query(&resource_parsed);
+        let probe_pq = match preset.read_only {
+            Some(param) => format!("{resource_pq}?{param}"),
+            None => resource_pq.clone(),
+        };
+        let prm_pq = if let Some(prm_url) = auth.resource_metadata {
+            path_and_query(&Url::parse(prm_url).unwrap())
+        } else {
+            let trimmed = resource_parsed.path().trim_matches('/');
+            if trimmed.is_empty() {
+                "/.well-known/oauth-protected-resource".into()
+            } else {
+                format!("/{}/.well-known/oauth-protected-resource", trimmed)
+            }
+        };
+        let prm_canonical_path = {
+            let trimmed = resource_parsed.path().trim_matches('/');
+            if trimmed.is_empty() {
+                "/.well-known/oauth-protected-resource".into()
+            } else {
+                format!("/.well-known/oauth-protected-resource/{trimmed}")
+            }
+        };
+        let as_doc: Value = serde_json::from_str(as_raw).unwrap();
+        let issuer_str = as_doc["issuer"].as_str().unwrap().to_owned();
+        let issuer_origin = Url::parse(&issuer_str).unwrap().origin();
+        let expected_origins: HashSet<Origin> = [resource_parsed.origin(), issuer_origin.clone()]
+            .into_iter()
+            .collect();
+        let reg_path =
+            path_and_query(&Url::parse(as_doc["registration_endpoint"].as_str().unwrap()).unwrap());
+        let token_path =
+            path_and_query(&Url::parse(as_doc["token_endpoint"].as_str().unwrap()).unwrap());
+        let require_iss = as_doc
+            .get("authorization_response_iss_parameter_supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let prm_owned = prm_raw.to_owned();
+        let as_owned = as_raw.to_owned();
+
+        let server = test_http::serve({
+            let resource_pq = resource_pq.clone();
+            let probe_pq = probe_pq.clone();
+            let prm_pq = prm_pq.clone();
+            let prm_canonical_path = prm_canonical_path.clone();
+            let reg_path = reg_path.clone();
+            let token_path = token_path.clone();
+            move |path, body| {
+                if body.is_empty() && path == resource_pq {
+                    return response("401 Unauthorized", "application/json", b"{}");
+                }
+                if body.is_empty() && (path == prm_pq || path == prm_canonical_path) {
+                    return response("200 OK", "application/json", prm_owned.as_bytes());
+                }
+                if body.is_empty() && path == ASM {
+                    return response("200 OK", "application/json", as_owned.as_bytes());
+                }
+                if path == reg_path {
+                    let reg: Value = serde_json::from_slice(body).unwrap();
+                    let reply = json!({
+                        "client_id": "fixture-client",
+                        "redirect_uris": reg["redirect_uris"],
+                        "token_endpoint_auth_method": reg["token_endpoint_auth_method"],
+                    });
+                    return response("200 OK", "application/json", reply.to_string().as_bytes());
+                }
+                if path == token_path {
+                    let reply = json!({
+                        "access_token": "PRIVATE_FIXTURE_ACCESS",
+                        "refresh_token": "PRIVATE_FIXTURE_REFRESH",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    });
+                    return response("200 OK", "application/json", reply.to_string().as_bytes());
+                }
+                if path == probe_pq {
+                    return answer(body, page("lookup"));
+                }
+                response("404 Not Found", "application/json", b"{}")
+            }
+        })
+        .await;
+
+        let dir = tempdir().unwrap();
+        let engine = engine(dir.path(), &server);
+        engine
+            .service
+            .runtime
+            .mcp
+            .oauth_endpoints
+            .lock()
+            .unwrap()
+            .insert(preset.id, server.base.clone());
+        let rpc = memory_client(engine);
+        let mut stream = subscribe(
+            &rpc,
+            json!({"presetId":id,"method":"oauth","expectedInstallationId":null}),
+        )
+        .await;
+        assert_eq!(stream.recv().await.unwrap(), json!({"stage":"checking"}));
+        let event = stream.recv().await.unwrap();
+        assert_eq!(event["stage"], "authorizing");
+        let auth_url = Url::parse(event["url"].as_str().unwrap()).unwrap();
+        assert_eq!(auth_url.origin(), issuer_origin);
+        let params: HashMap<_, _> = auth_url.query_pairs().into_owned().collect();
+        let mut cb = Url::parse(&params["redirect_uri"]).unwrap();
+        {
+            let mut pairs = cb.query_pairs_mut();
+            pairs.append_pair("state", &params["state"]);
+            pairs.append_pair("code", "PRIVATE_FIXTURE_CODE");
+            if require_iss {
+                pairs.append_pair("iss", &issuer_str);
+            }
+        }
+        send(&cb, StatusCode::OK).await;
+        let frames = events(stream).await;
+        assert_eq!(
+            frames.last().unwrap()["stage"],
+            "succeeded",
+            "{id}: {frames:?}"
+        );
+        let seen_origins: HashSet<Origin> =
+            target_origins(&server, &probe_pq).into_iter().collect();
+        assert_eq!(seen_origins, expected_origins, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn transport_rejects_unallowed_origins_without_network_io() {
+    let server = test_http::serve(|_, _| panic!("unexpected request")).await;
+    let preset = presets::find("context7").unwrap();
+    let auth = preset.auth.unwrap();
+    let transport = OAuthTransport::connect(
+        RESOURCE,
+        auth.resource_metadata,
+        auth.issuers,
+        server.base.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        transport.allowed_origins(),
+        [Url::parse(RESOURCE).unwrap().origin()]
+            .into_iter()
+            .collect()
+    );
+    for bad in [
+        "http://mcp.context7.com/.well-known/oauth-protected-resource/mcp/oauth",
+        "https://clerk.context7.com/.well-known/oauth-authorization-server",
+        "https://evil.invalid/oauth/token",
+        "https://context7.com/oauth/token",
+    ] {
+        let req = oauth2::http::Request::builder()
+            .method("GET")
+            .uri(bad)
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(transport.send(req).await.err(), Some(UNAVAILABLE), "{bad}");
+    }
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn oidc_fallback_without_iss_parameter_completes_discovery_and_login() {
+    let server = test_http::serve(|path, body| {
+        if path == ASM {
+            return response("404 Not Found", "application/json", b"{}");
+        }
+        if path == OIDC {
+            let doc = json!({
+                "issuer": ISSUER,
+                "authorization_endpoint": AUTHORIZE,
+                "token_endpoint": TOKEN,
+                "registration_endpoint": REGISTER,
+                "response_types_supported": ["code"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["none"]
+            });
+            return response("200 OK", "application/json", doc.to_string().as_bytes());
+        }
+        fixture(path, body)
+    })
+    .await;
+    let dir = tempdir().unwrap();
+    let rpc = client(dir.path(), &server);
+    let (stream, params) = begin(&rpc, request()).await;
+    let mut cb = Url::parse(&params["redirect_uri"]).unwrap();
+    cb.query_pairs_mut()
+        .append_pair("state", &params["state"])
+        .append_pair("code", "PRIVATE_MARKER_CODE");
+    send(&cb, StatusCode::OK).await;
+    assert_eq!(events(stream).await.last().unwrap()["stage"], "succeeded");
+}
+
+#[tokio::test]
+async fn dcr_returning_client_secret_uses_client_secret_post_and_persists_secret() {
+    let server = test_http::serve(|path, body| {
+        if path == ASM {
+            let doc = json!({
+                "issuer": ISSUER,
+                "authorization_endpoint": AUTHORIZE,
+                "token_endpoint": TOKEN,
+                "registration_endpoint": REGISTER,
+                "response_types_supported": ["code"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+                "authorization_response_iss_parameter_supported": true
+            });
+            return response("200 OK", "application/json", doc.to_string().as_bytes());
+        }
+        if path == REG {
+            let reg: Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(reg["token_endpoint_auth_method"], "client_secret_post");
+            let reply = json!({
+                "client_id": "conf-client",
+                "client_secret": "PRIVATE_MARKER_SECRET",
+                "redirect_uris": reg["redirect_uris"],
+                "token_endpoint_auth_method": "client_secret_post"
+            });
+            return response("201 Created", "application/json", reply.to_string().as_bytes());
+        }
+        fixture(path, body)
+    })
+    .await;
+    let dir = tempdir().unwrap();
+    let rpc = client(dir.path(), &server);
+    let (stream, params) = begin_client(&rpc, request(), "conf-client").await;
+    assert_eq!(params["client_id"], "conf-client");
+    send(&callback(&params), StatusCode::OK).await;
+    assert_eq!(events(stream).await.last().unwrap()["stage"], "succeeded");
+
+    let token_idx = server
+        .requests()
+        .iter()
+        .position(|head| head.starts_with("POST /oauth/token "))
+        .unwrap();
+    assert!(
+        !server.requests()[token_idx]
+            .to_lowercase()
+            .contains("authorization:")
+    );
+    let form: HashMap<_, _> = oauth2::url::form_urlencoded::parse(&server.bodies()[token_idx])
+        .into_owned()
+        .collect();
+    assert_eq!(form["client_id"], "conf-client");
+    assert_eq!(form["client_secret"], "PRIVATE_MARKER_SECRET");
+
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("mcp-presets.json")).unwrap())
+            .unwrap();
+    let cred = &saved["installations"]["context7"]["credential"];
+    assert_eq!(cred["clientId"], "conf-client");
+    assert_eq!(cred["clientSecret"], "PRIVATE_MARKER_SECRET");
 }

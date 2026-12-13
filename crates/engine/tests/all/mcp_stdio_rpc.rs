@@ -187,9 +187,14 @@ async fn playwright_rechecks_the_environment_before_starting_an_isolated_probe()
         .call(methods::GET_MCP_SETTINGS, json!({}))
         .await
         .unwrap();
-    let installation = &settings["presets"][3]["installation"];
+    let installation = &settings["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|preset| preset["id"] == "playwright")
+        .unwrap()["installation"];
     assert_eq!(installation["enabled"], true);
-    assert_eq!(installation["repairHint"], "installPlaywrightBrowser");
+    assert_eq!(installation["repairHint"], "installBrowser");
     let target =
         json!({"presetId":"playwright","expectedInstallationId":installation["installationId"]});
     let test = client

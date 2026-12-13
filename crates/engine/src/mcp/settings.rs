@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::Arc,
 };
@@ -13,9 +13,11 @@ use uuid::Uuid;
 use super::{
     EngineError, McpPool, McpServer, McpStore,
     preset_auth::{AuthState, Version},
+    preset_connect::Purpose,
     preset_store::PresetStore,
     presets::{self, Candidate},
     runtime::Slot,
+    tool_name_is_legal,
 };
 
 pub(super) struct PoolState {
@@ -24,6 +26,7 @@ pub(super) struct PoolState {
     pub(super) auth: HashMap<Uuid, AuthState>,
     tool_counts: HashMap<Uuid, usize>,
     pub(super) connections: HashMap<String, Arc<Slot>>,
+    pub(super) revoked_grants: HashSet<Uuid>,
 }
 
 pub(crate) struct Settings {
@@ -40,6 +43,7 @@ impl PoolState {
             auth: HashMap::new(),
             tool_counts: HashMap::new(),
             connections: HashMap::new(),
+            revoked_grants: HashSet::new(),
         })
     }
 
@@ -149,12 +153,16 @@ impl McpPool {
     }
 
     pub(crate) fn update_preset(&self, request: UpdateMcpPreset) -> Result<(), PresetError> {
+        if request.read_only.is_some() {
+            return Err(PresetError::InvalidParams);
+        }
         let mut state = self.state();
         state.presets.update(
             &request.preset_id,
             request.expected_installation_id,
             request.enabled,
             request.disabled_tools,
+            None,
         )?;
         if request.enabled == Some(false) && !state.servers.get().contains_key(&request.preset_id) {
             state.connections.remove(&request.preset_id);
@@ -162,11 +170,75 @@ impl McpPool {
         Ok(())
     }
 
+    pub(crate) async fn set_read_only(
+        self: &Arc<Self>,
+        request: UpdateMcpPreset,
+    ) -> Result<PresetSettings, PresetError> {
+        let Some(read_only) = request.read_only else {
+            return Err(PresetError::InvalidParams);
+        };
+        let preset = presets::find(&request.preset_id).ok_or(PresetError::InvalidParams)?;
+        if preset.read_only.is_none()
+            || request
+                .disabled_tools
+                .as_ref()
+                .is_some_and(|names| names.iter().any(|name| !tool_name_is_legal(name)))
+        {
+            return Err(PresetError::InvalidParams);
+        }
+        let _attempt = self.attempts[preset.id]
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| PresetError::Busy)?;
+        self.state()
+            .check_identity(preset.id, Some(request.expected_installation_id))?;
+        let (version, live, tools) = self
+            .open_installed(
+                preset.id,
+                request.expected_installation_id,
+                Purpose::Probe,
+                Some(read_only),
+            )
+            .await?;
+        Arc::into_inner(live)
+            .expect("probe owns its connection")
+            .shutdown()
+            .await;
+        let mut state = self.state();
+        state.check_identity(preset.id, Some(request.expected_installation_id))?;
+        state.validate_version(preset.id, version)?;
+        state.presets.update(
+            preset.id,
+            request.expected_installation_id,
+            request.enabled,
+            request.disabled_tools,
+            Some(read_only),
+        )?;
+        state.bump(preset.id, version);
+        state
+            .revoked_grants
+            .insert(request.expected_installation_id);
+        state
+            .tool_counts
+            .insert(request.expected_installation_id, tools.len());
+        if request.enabled == Some(false) && !state.servers.get().contains_key(preset.id) {
+            state.connections.remove(preset.id);
+        }
+        let mut catalog = state.presets.settings_at(self.now());
+        if let Some(view) = catalog.presets.iter_mut().find(|row| row.id == preset.id)
+            && let Some(record) = &mut view.installation
+        {
+            record.tool_count = Some(tools.len());
+        }
+        Ok(catalog)
+    }
+
     pub(crate) fn remove_preset(&self, id: &str, expected: Uuid) -> Result<(), PresetError> {
         let mut state = self.state();
         state.presets.remove(id, expected)?;
         state.auth.remove(&expected);
         state.tool_counts.remove(&expected);
+        state.revoked_grants.remove(&expected);
         if !state.servers.get().contains_key(id) {
             state.connections.remove(id);
         }
@@ -201,6 +273,7 @@ impl McpPool {
         if let Some(old) = expected {
             state.auth.remove(&old);
             state.tool_counts.remove(&old);
+            state.revoked_grants.remove(&old);
         }
         state.connections.remove(id);
         Ok(identity)
@@ -272,9 +345,13 @@ mod tests {
         let first_version = pool.state().version(first);
         pool.record_tool_count(id, first_version, 3).unwrap();
         let count = |pool: &McpPool| {
-            pool.settings().catalog.presets[2]
+            pool.settings()
+                .catalog
+                .presets
+                .into_iter()
+                .find(|preset| preset.id == id)
+                .unwrap()
                 .installation
-                .as_ref()
                 .unwrap()
                 .tool_count
         };
@@ -313,7 +390,14 @@ mod tests {
             let restarted = McpPool::load(dir.path()).unwrap().settings();
             assert_eq!(restarted.servers.contains_key(id), save.is_ok());
             assert_eq!(
-                restarted.catalog.presets[2].installation.is_some(),
+                restarted
+                    .catalog
+                    .presets
+                    .iter()
+                    .find(|preset| preset.id == id)
+                    .unwrap()
+                    .installation
+                    .is_some(),
                 installed.is_ok()
             );
             match installed {

@@ -1,12 +1,21 @@
 use std::{fs, path::Path, sync::Arc, time::Duration};
 
-use holt_rpc::{RpcClient, RpcSubscription, memory_client, methods};
+use holt_rpc::{
+    RpcClient, RpcSubscription,
+    mcp::{PresetError, PresetMethod},
+    memory_client, methods,
+};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio::sync::Notify;
 
 use crate::{
     EngineConfig, LocalEngine,
+    mcp::{
+        McpPool,
+        preset_connect::{Probe, Purpose},
+        presets::{self, Candidate, Credential},
+    },
     tools::test_http::{self, Server, response},
 };
 
@@ -876,4 +885,209 @@ async fn late_test_does_not_publish_into_a_new_installation() {
         installed(&client, "deepwiki").await["installationId"],
         old["installationId"]
     );
+}
+
+#[tokio::test]
+async fn probe_prepare_appends_read_only_query_only_when_enabled_and_supported() {
+    for (id, method, read_only, expected_url) in [
+        (
+            "supabase",
+            PresetMethod::Oauth,
+            true,
+            "https://mcp.supabase.com/mcp?read_only=true",
+        ),
+        (
+            "supabase",
+            PresetMethod::Token,
+            false,
+            "https://mcp.supabase.com/mcp",
+        ),
+        (
+            "neon",
+            PresetMethod::ApiKey,
+            true,
+            "https://mcp.neon.tech/mcp?readonly=true",
+        ),
+        (
+            "neon",
+            PresetMethod::Oauth,
+            false,
+            "https://mcp.neon.tech/mcp",
+        ),
+        (
+            "context7",
+            PresetMethod::Oauth,
+            true,
+            "https://mcp.context7.com/mcp/oauth",
+        ),
+    ] {
+        let preset = presets::find(id).unwrap();
+        let target = preset.target(method).unwrap();
+        let probe = Probe::prepare(target, preset.read_only, None, read_only, false)
+            .await
+            .unwrap();
+        let Probe::Http { url, .. } = probe else {
+            panic!("expected http probe");
+        };
+        assert_eq!(url, expected_url, "{id} read_only={read_only}");
+    }
+}
+
+#[tokio::test]
+async fn pool_state_bump_advances_generation_and_preserves_auth_error() {
+    let dir = tempdir().unwrap();
+    let server = test_http::serve(|_, body| answer(body, page("lookup"))).await;
+    let pool = Arc::new(McpPool::load(dir.path()).unwrap());
+    pool.probe_endpoint.set(server.base.clone()).unwrap();
+    let id = pool
+        .install_preset(
+            "supabase",
+            None,
+            Candidate {
+                method: PresetMethod::Token,
+                credential: Some(Credential::Token {
+                    token: "PRIVATE_TOKEN".into(),
+                }),
+                account_label: None,
+            },
+            1,
+        )
+        .unwrap();
+    let (v0, live, _) = pool.open_preset("supabase", id).await.unwrap();
+    live.shutdown().await;
+    pool.open_installed("supabase", id, Purpose::Runtime, None)
+        .await
+        .unwrap();
+    assert!(pool.state().connections.contains_key("supabase"));
+
+    pool.reject_authorization("supabase", v0);
+    let (v1, err_before) = {
+        let state = pool.state();
+        (
+            state.version(id),
+            state.auth.get(&id).and_then(|auth| auth.error),
+        )
+    };
+    assert_eq!(err_before, Some(PresetError::AuthDenied));
+    assert_ne!(v1, v0);
+
+    {
+        let mut state = pool.state();
+        state.bump("supabase", v1);
+    }
+    let state = pool.state();
+    assert_ne!(state.version(id), v1);
+    assert_eq!(
+        state.auth.get(&id).and_then(|auth| auth.error),
+        Some(PresetError::AuthDenied)
+    );
+    assert!(!state.connections.contains_key("supabase"));
+}
+
+#[tokio::test]
+async fn supabase_installs_read_only_and_toggle_probes_before_committing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fail = Arc::new(AtomicBool::new(false));
+    let server = test_http::serve({
+        let fail = fail.clone();
+        move |path, body| {
+            if fail.load(Ordering::Relaxed) {
+                return response("500 Internal Server Error", "text/plain", b"down");
+            }
+            if path == "/mcp?read_only=true" {
+                answer(body, page("list_tables"))
+            } else {
+                let mut two = page("list_tables");
+                two["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name":"run_sql","inputSchema":{"type":"object"}}));
+                answer(body, two)
+            }
+        }
+    })
+    .await;
+    let dir = tempdir().unwrap();
+    let pool_owner = engine(dir.path(), &server);
+    let client = memory_client(pool_owner.clone());
+    let connect = json!({
+        "presetId": "supabase",
+        "method": "token",
+        "secret": "PRIVATE_PAT",
+        "expectedInstallationId": null
+    });
+    assert_eq!(
+        events(subscribe(&client, connect).await)
+            .await
+            .last()
+            .unwrap(),
+        &json!({"stage":"succeeded","toolCount":1})
+    );
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|head| head.starts_with("POST /mcp?read_only=true HTTP"))
+    );
+    let record = installed(&client, "supabase").await;
+    let id: uuid::Uuid = serde_json::from_value(record["installationId"].clone()).unwrap();
+    assert_eq!(record["readOnly"], true);
+    let disk_path = dir.path().join("mcp-presets.json");
+    let before_bytes = fs::read(&disk_path).unwrap();
+    let v_before = pool_owner.service.runtime.mcp.state().version(id);
+
+    // Failed probe during readOnly toggle leaves disk, generation, and revoked_grants untouched.
+    fail.store(true, Ordering::Relaxed);
+    let patch = json!({
+        "presetId": "supabase",
+        "expectedInstallationId": id,
+        "readOnly": false
+    });
+    assert!(
+        client
+            .call(methods::UPDATE_MCP_PRESET, patch.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&disk_path).unwrap(), before_bytes);
+    {
+        let state = pool_owner.service.runtime.mcp.state();
+        assert_eq!(state.version(id), v_before);
+        assert!(state.revoked_grants.is_empty());
+    }
+
+    // Populate a cached runtime connection first, then toggle readOnly -> false.
+    fail.store(false, Ordering::Relaxed);
+    {
+        let mcp = &pool_owner.service.runtime.mcp;
+        let _ = mcp.agent_tools(mcp.selection()).await;
+        assert!(mcp.state().connections.contains_key("supabase"));
+    }
+    let updated = client
+        .call(methods::UPDATE_MCP_PRESET, patch)
+        .await
+        .unwrap();
+    let row = updated["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "supabase")
+        .unwrap();
+    assert_eq!(row["installation"]["readOnly"], false);
+    assert_eq!(row["installation"]["toolCount"], 2);
+    assert!(
+        server
+            .requests()
+            .last()
+            .unwrap()
+            .starts_with("POST /mcp HTTP")
+    );
+    {
+        let state = pool_owner.service.runtime.mcp.state();
+        assert_ne!(state.version(id), v_before);
+        assert!(state.revoked_grants.contains(&id));
+        assert!(!state.connections.contains_key("supabase"));
+    }
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&disk_path).unwrap()).unwrap();
+    assert_eq!(saved["installations"]["supabase"]["readOnly"], false);
 }

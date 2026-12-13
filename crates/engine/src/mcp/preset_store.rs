@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
-use super::presets::{self, CATALOG, Candidate, Credential, Installation};
+use super::presets::{self, CATALOG, Candidate, Credential, Installation, Preset};
 
 const FILE_NAME: &str = "mcp-presets.json";
 const VERSION: u64 = 1;
@@ -20,7 +20,7 @@ const VERSION: u64 = 1;
 #[derive(Clone, Serialize)]
 #[serde(untagged)]
 enum Record {
-    Known(Installation),
+    Known(Box<Installation>),
     Retired(Box<RawValue>),
 }
 
@@ -63,7 +63,7 @@ fn installations<'de, D: Deserializer<'de>>(
                     {
                         return Err(de::Error::custom("invalid installation"));
                     }
-                    Record::Known(installation)
+                    Record::Known(Box::new(installation))
                 } else {
                     Record::Retired(raw.to_owned())
                 };
@@ -79,7 +79,7 @@ fn installations<'de, D: Deserializer<'de>>(
 impl Snapshot {
     fn get(&self, id: &str) -> Option<&Installation> {
         match self.installations.get(id)? {
-            Record::Known(installation) => Some(installation),
+            Record::Known(installation) => Some(installation.as_ref()),
             Record::Retired(_) => None,
         }
     }
@@ -206,7 +206,7 @@ impl PresetStore {
         candidate: Candidate,
     ) -> Result<Uuid, PresetError> {
         let installation_id = Uuid::new_v4();
-        self.commit(id, expected, |previous| {
+        self.commit(id, expected, |preset, previous| {
             Ok(Some(Installation {
                 installation_id,
                 method: candidate.method,
@@ -216,6 +216,7 @@ impl PresetStore {
                 disabled_tools: previous
                     .map(|record| record.disabled_tools)
                     .unwrap_or_default(),
+                read_only: preset.read_only.map(|_| true),
             }))
         })?;
         Ok(installation_id)
@@ -227,12 +228,16 @@ impl PresetStore {
         expected: Uuid,
         enabled: Option<bool>,
         disabled_tools: Option<Vec<String>>,
+        read_only: Option<bool>,
     ) -> Result<(), PresetError> {
-        if enabled.is_none() && disabled_tools.is_none() {
+        if enabled.is_none() && disabled_tools.is_none() && read_only.is_none() {
             return Err(PresetError::InvalidParams);
         }
-        self.commit(id, Some(expected), |previous| {
+        self.commit(id, Some(expected), |preset, previous| {
             let mut record = previous.ok_or(PresetError::StaleInstallation)?;
+            if read_only.is_some() && preset.read_only.is_none() {
+                return Err(PresetError::InvalidParams);
+            }
             if let Some(enabled) = enabled {
                 record.enabled = enabled;
             }
@@ -240,6 +245,9 @@ impl PresetStore {
                 names.sort_unstable();
                 names.dedup();
                 record.disabled_tools = names;
+            }
+            if let Some(read_only) = read_only {
+                record.read_only = Some(read_only);
             }
             Ok(Some(record))
         })
@@ -251,19 +259,24 @@ impl PresetStore {
         expected: Uuid,
         credential: Credential,
     ) -> Result<(), PresetError> {
-        self.commit(id, Some(expected), |previous| {
+        self.commit(id, Some(expected), |_, previous| {
             let mut record = previous.ok_or(PresetError::StaleInstallation)?;
             match (&record.credential, &credential) {
                 (
                     Some(Credential::Oauth {
-                        client_id, scopes, ..
+                        client_id,
+                        client_secret,
+                        scopes,
+                        ..
                     }),
                     Credential::Oauth {
                         client_id: next_client,
+                        client_secret: next_secret,
                         scopes: next_scopes,
                         ..
                     },
                 ) if client_id == next_client
+                    && client_secret == next_secret
                     && next_scopes.iter().all(|scope| scopes.contains(scope)) => {}
                 _ => return Err(PresetError::InvalidParams),
             }
@@ -273,14 +286,17 @@ impl PresetStore {
     }
 
     pub(super) fn remove(&self, id: &str, expected: Uuid) -> Result<(), PresetError> {
-        self.commit(id, Some(expected), |_| Ok(None))
+        self.commit(id, Some(expected), |_, _| Ok(None))
     }
 
     fn commit(
         &self,
         id: &str,
         expected: Option<Uuid>,
-        change: impl FnOnce(Option<Installation>) -> Result<Option<Installation>, PresetError>,
+        change: impl FnOnce(
+            &'static Preset,
+            Option<Installation>,
+        ) -> Result<Option<Installation>, PresetError>,
     ) -> Result<(), PresetError> {
         let preset = presets::find(id).ok_or(PresetError::InvalidParams)?;
         let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -290,11 +306,12 @@ impl PresetStore {
             return Err(PresetError::StaleInstallation);
         }
         let mut next = current.clone();
-        if let Some(record) = change(previous.cloned())? {
+        if let Some(record) = change(preset, previous.cloned())? {
             if !record.valid_for(preset) {
                 return Err(PresetError::InvalidParams);
             }
-            next.installations.insert(id.into(), Record::Known(record));
+            next.installations
+                .insert(id.into(), Record::Known(Box::new(record)));
         } else {
             next.installations.remove(id);
         }

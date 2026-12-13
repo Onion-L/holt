@@ -33,8 +33,20 @@ fn clock() -> Clock {
 fn load(dir: &Path, server: &Server, clock: Clock) -> Arc<McpPool> {
     let pool = McpPool::load(dir).unwrap().with_clock(clock);
     pool.probe_endpoint.set(server.base.clone()).unwrap();
-    pool.context7_endpoint.set(server.base.clone()).unwrap();
+    pool.oauth_endpoints
+        .lock()
+        .unwrap()
+        .insert(ID, server.base.clone());
     Arc::new(pool)
+}
+
+fn as_metadata() -> Vec<u8> {
+    let doc = json!({
+        "issuer": CONTEXT7_ISSUER,
+        "authorization_endpoint": "https://clerk.context7.com/oauth/authorize",
+        "token_endpoint": "https://clerk.context7.com/oauth/token"
+    });
+    response("200 OK", "application/json", doc.to_string().as_bytes())
 }
 
 fn install(pool: &McpPool, expiry: u64) -> Uuid {
@@ -49,6 +61,7 @@ fn install(pool: &McpPool, expiry: u64) -> Uuid {
                 expires_at: Some(expiry),
                 issuer: CONTEXT7_ISSUER.into(),
                 client_id: "public-client".into(),
+                client_secret: None,
                 scopes: vec!["profile".into()],
             }),
             account_label: Some("team".into()),
@@ -79,7 +92,15 @@ fn writes(pool: &McpPool) -> usize {
 }
 
 fn row(pool: &McpPool) -> Value {
-    serde_json::to_value(&pool.settings().catalog.presets[1]).unwrap()
+    serde_json::to_value(
+        pool.settings()
+            .catalog
+            .presets
+            .iter()
+            .find(|preset| preset.id == ID)
+            .unwrap(),
+    )
+    .unwrap()
 }
 
 fn rotated() -> Vec<u8> {
@@ -115,9 +136,13 @@ impl Gate {
 async fn gated_refresh(gate: Gate) -> Server {
     test_http::serve_async(move |path, body| {
         let gate = gate.clone();
-        let mcp = (path != "/oauth/token").then(|| answer(body, page("lookup")));
+        let immediate = if path == "/.well-known/oauth-authorization-server" {
+            Some(as_metadata())
+        } else {
+            (path != "/oauth/token").then(|| answer(body, page("lookup")))
+        };
         async move {
-            if let Some(reply) = mcp {
+            if let Some(reply) = immediate {
                 return reply;
             }
             gate.block().await;
@@ -135,14 +160,23 @@ async fn explicit_test_and_connection_share_rotation_and_restart_uses_saved_cred
     let clock = clock();
     let engine = engine_with_clock(dir.path(), &server, clock.clone());
     let pool = engine.service.runtime.mcp.clone();
-    pool.context7_endpoint.set(server.base.clone()).unwrap();
+    pool.oauth_endpoints
+        .lock()
+        .unwrap()
+        .insert(ID, server.base.clone());
     let id = install(&pool, NOW);
     let client = memory_client(engine);
     let before = client
         .call(methods::GET_MCP_SETTINGS, json!({}))
         .await
         .unwrap();
-    assert_eq!(before["presets"][1]["status"], "installed");
+    let before_row = before["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|preset| preset["id"] == ID)
+        .unwrap();
+    assert_eq!(before_row["status"], "installed");
     assert!(server.requests().is_empty());
     let test = tokio::spawn(async move {
         client
@@ -162,6 +196,7 @@ async fn explicit_test_and_connection_share_rotation_and_restart_uses_saved_cred
         expected_installation_id: id,
         enabled: Some(false),
         disabled_tools: Some(vec!["other".into()]),
+        read_only: None,
     })
     .unwrap();
     gate.release.notify_one();
@@ -194,9 +229,10 @@ async fn explicit_test_and_connection_share_rotation_and_restart_uses_saved_cred
     restored.probe_preset(ID, id).await.unwrap();
     assert_eq!(writes(&restored), 0);
     let heads = server.requests();
-    assert!(heads[0].starts_with("POST /oauth/token "));
-    assert!(!heads[0].to_lowercase().contains("authorization:"));
-    let fields = oauth2::url::form_urlencoded::parse(&server.bodies()[0])
+    assert!(heads[0].starts_with("GET /.well-known/oauth-authorization-server "));
+    assert!(heads[1].starts_with("POST /oauth/token "));
+    assert!(!heads[1].to_lowercase().contains("authorization:"));
+    let fields = oauth2::url::form_urlencoded::parse(&server.bodies()[1])
         .into_owned()
         .collect::<std::collections::HashMap<_, _>>();
     assert_eq!(fields["refresh_token"], "PRIVATE_REFRESH");
@@ -204,7 +240,7 @@ async fn explicit_test_and_connection_share_rotation_and_restart_uses_saved_cred
     assert_eq!(fields["client_id"], "public-client");
     assert_eq!(fields["resource"], CONTEXT7_RESOURCE);
     assert!(!fields.contains_key("client_secret"));
-    for head in &heads[1..] {
+    for head in &heads[2..] {
         assert!(head.contains("Bearer PRIVATE_NEW"));
         assert!(head.starts_with("POST /mcp/oauth "));
     }
@@ -218,11 +254,15 @@ async fn handshake_started_before_rotation_cannot_publish_a_stale_connection() {
         let lists = AtomicUsize::new(0);
         move |path, body| {
             let gate = gate.clone();
+            let discovery = path == "/.well-known/oauth-authorization-server";
             let refresh = path == "/oauth/token";
-            let first_list = !refresh
+            let first_list = !discovery
+                && !refresh
                 && serde_json::from_slice::<Value>(body).unwrap()["method"] == "tools/list"
                 && lists.fetch_add(1, Ordering::Relaxed) == 0;
-            let reply = if refresh {
+            let reply = if discovery {
+                as_metadata()
+            } else if refresh {
                 rotated()
             } else {
                 answer(body, page("lookup"))
@@ -276,13 +316,23 @@ async fn late_rotation_cannot_replace_another_account_or_restore_a_removed_insta
         assert_eq!(writes(&pool), 2);
         let restored = load(dir.path(), &server, clock());
         assert_eq!(restored.state().presets.identity(ID).unwrap(), expected);
-        assert_eq!(server.requests().len(), 1);
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .filter(|head| head.starts_with("POST /oauth/token "))
+                .count(),
+            1
+        );
     }
 }
 
 #[tokio::test]
 async fn failed_save_blocks_reuse_of_the_consumed_refresh_token_until_reauthorization() {
     let server = test_http::serve(|path, _| {
+        if path == "/.well-known/oauth-authorization-server" {
+            return as_metadata();
+        }
         assert_eq!(path, "/oauth/token");
         rotated()
     })
@@ -303,7 +353,14 @@ async fn failed_save_blocks_reuse_of_the_consumed_refresh_token_until_reauthoriz
             "checkStorageAndReconnect"
         );
     }
-    assert_eq!(server.requests().len(), 1);
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|head| head.starts_with("POST /oauth/token "))
+            .count(),
+        1
+    );
     assert_eq!(writes(&pool), 2);
     for current in [&pool, &load(dir.path(), &server, clock())] {
         let saved = current.state().presets.installation(ID, id).unwrap();
@@ -359,6 +416,9 @@ async fn timed_out_refresh_can_retry_but_a_revoked_grant_requires_login() {
         let received = received.clone();
         let attempts = AtomicUsize::new(0);
         move |path, _| {
+            if path == "/.well-known/oauth-authorization-server" {
+                return as_metadata();
+            }
             assert_eq!(path, "/oauth/token");
             if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
                 received.notify_one();
@@ -396,14 +456,26 @@ async fn timed_out_refresh_can_retry_but_a_revoked_grant_requires_login() {
         assert_eq!(row(&pool)["status"], "needsAuth");
         assert_eq!(row(&pool)["authError"], "authDenied");
     }
-    assert_eq!(server.requests().len(), 2);
-    assert_eq!(server.bodies()[0], server.bodies()[1]);
+    let token_indices: Vec<_> = server
+        .requests()
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, head)| head.starts_with("POST /oauth/token ").then_some(idx))
+        .collect();
+    assert_eq!(token_indices.len(), 2);
+    assert_eq!(
+        server.bodies()[token_indices[0]],
+        server.bodies()[token_indices[1]]
+    );
     assert_eq!(writes(&pool), 1);
 }
 
 #[tokio::test]
 async fn a_rejected_handshake_can_refresh_once_but_a_second_401_stops_it() {
     let server = test_http::serve(|path, _| {
+        if path == "/.well-known/oauth-authorization-server" {
+            return as_metadata();
+        }
         if path == "/oauth/token" {
             rotated()
         } else {
@@ -420,23 +492,26 @@ async fn a_rejected_handshake_can_refresh_once_but_a_second_401_stops_it() {
     );
     assert_eq!(row(&pool)["status"], "needsAuth");
     let requests = server.requests();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     assert!(requests[0].contains("Bearer PRIVATE_OLD"));
-    assert!(requests[1].starts_with("POST /oauth/token "));
-    assert!(requests[2].contains("Bearer PRIVATE_NEW"));
+    assert!(requests[1].starts_with("GET /.well-known/oauth-authorization-server "));
+    assert!(requests[2].starts_with("POST /oauth/token "));
+    assert!(requests[3].contains("Bearer PRIVATE_NEW"));
     let new_id = replace(&pool, id);
     assert_eq!(
         pool.probe_preset(ID, new_id).await,
         Err(PresetError::AuthDenied)
     );
-    assert_eq!(server.requests().len(), 4);
+    assert_eq!(server.requests().len(), 5);
     assert_eq!(row(&pool)["authError"], "authDenied");
 }
 
 async fn gated_call(gate: Gate, status: &'static str) -> Server {
     test_http::serve_async(move |path, body| {
         let gate = gate.clone();
-        let result = if path == "/oauth/token" {
+        let result = if path == "/.well-known/oauth-authorization-server" {
+            Some(as_metadata())
+        } else if path == "/oauth/token" {
             Some(rotated())
         } else if serde_json::from_slice::<Value>(body).unwrap()["method"] == "tools/call" {
             None
@@ -545,4 +620,75 @@ async fn tool_401_only_rejects_its_own_credential_version_and_never_replays() {
             _ => assert_eq!(view["status"], "installed"),
         }
     }
+}
+
+#[tokio::test]
+async fn refresh_restores_and_preserves_client_secret() {
+    let server = test_http::serve(|path, body| {
+        if path == "/.well-known/oauth-authorization-server" {
+            let doc = json!({
+                "issuer": CONTEXT7_ISSUER,
+                "authorization_endpoint": "https://clerk.context7.com/oauth/authorize",
+                "token_endpoint": "https://clerk.context7.com/oauth/token",
+                "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"]
+            });
+            return response("200 OK", "application/json", doc.to_string().as_bytes());
+        }
+        if path == "/oauth/token" {
+            return rotated();
+        }
+        answer(body, page("lookup"))
+    })
+    .await;
+    let dir = tempdir().unwrap();
+    let pool = load(dir.path(), &server, clock());
+    let id = pool
+        .install_preset(
+            ID,
+            None,
+            Candidate {
+                method: PresetMethod::Oauth,
+                credential: Some(Credential::Oauth {
+                    access_token: "PRIVATE_OLD".into(),
+                    refresh_token: Some("PRIVATE_REFRESH".into()),
+                    expires_at: Some(NOW),
+                    issuer: CONTEXT7_ISSUER.into(),
+                    client_id: "confidential-client".into(),
+                    client_secret: Some("PRIVATE_CLIENT_SECRET".into()),
+                    scopes: vec!["profile".into()],
+                }),
+                account_label: None,
+            },
+            1,
+        )
+        .unwrap();
+
+    pool.probe_preset(ID, id).await.unwrap();
+
+    let heads = server.requests();
+    let token_idx = heads
+        .iter()
+        .position(|head| head.starts_with("POST /oauth/token "))
+        .unwrap();
+    assert!(!heads[token_idx].to_lowercase().contains("authorization:"));
+    let fields: std::collections::HashMap<_, _> =
+        oauth2::url::form_urlencoded::parse(&server.bodies()[token_idx])
+            .into_owned()
+            .collect();
+    assert_eq!(fields["client_id"], "confidential-client");
+    assert_eq!(fields["client_secret"], "PRIVATE_CLIENT_SECRET");
+    assert_eq!(fields["refresh_token"], "PRIVATE_REFRESH");
+
+    let saved = pool.state().presets.installation(ID, id).unwrap();
+    let Some(Credential::Oauth {
+        client_secret,
+        access_token,
+        ..
+    }) = saved.credential
+    else {
+        panic!("expected OAuth credential");
+    };
+    assert_eq!(access_token, "PRIVATE_NEW");
+    assert_eq!(client_secret.as_deref(), Some("PRIVATE_CLIENT_SECRET"));
+    assert!(!row(&pool).to_string().contains("PRIVATE"));
 }
