@@ -95,7 +95,7 @@ fn openrouter_qwen_tee_records_use_the_encrypted_routes_limits_and_prices() {
             "qwen/qwen3.8-27b:tee",
             "qwen/qwen3.8-27b",
             65_536,
-            cost(0.034, 1.25, 0.01632, 0.0),
+            cost(0.06, 1.25, 0.01632, 0.0),
         ),
     ] {
         let model = get_model("openrouter", id);
@@ -107,6 +107,30 @@ fn openrouter_qwen_tee_records_use_the_encrypted_routes_limits_and_prices() {
         assert_eq!(model.max_tokens, max_tokens);
         assert_eq!(model.cost, expected_cost);
     }
+}
+
+#[test]
+fn refreshed_catalog_uses_model_output_caps_not_context_windows() {
+    for (id, context_window, max_tokens) in [
+        ("bytedance-seed/seed-2-1-turbo", 262_144, 235_929),
+        ("inclusionai/ling-3.2-flash", 262_144, 235_929),
+        ("thinkingmachines/inkling", 1_048_576, 262_144),
+    ] {
+        let model = get_model("openrouter", id);
+        assert_eq!(model.context_window, context_window);
+        assert_eq!(model.max_tokens, max_tokens);
+    }
+    let glm = get_model("baseten", "zai-org/GLM-5.4");
+    assert_eq!(glm.context_window, 1_048_576);
+    assert_eq!(glm.max_tokens, 131_072);
+}
+
+#[test]
+fn openrouter_refresh_preserves_distinct_cache_read_and_write_rates() {
+    let qwen = get_model("openrouter", "qwen/qwen3.8-max-0902");
+    assert_eq!(qwen.cost, cost(2.0, 6.0, 0.25, 2.5));
+    let inkling = get_model("openrouter", "thinkingmachines/inkling");
+    assert_eq!(inkling.cost, cost(1.2, 5.0, 0.27, 0.0));
 }
 
 #[test]
