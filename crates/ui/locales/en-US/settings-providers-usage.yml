@@ -33,10 +33,134 @@ settings_providers_usage:
     cancel:
       en-US: Cancel
   mcp:
+    manual:
+      en-US: "Add manually"
+    import_json:
+      en-US: "Import JSON"
+    installed:
+      en-US: "Installed"
+    discover:
+      en-US: "Discover"
+    none_installed:
+      en-US: "No servers installed. Choose a service below or add one manually."
+    all_installed:
+      en-US: "All available services have been added."
+    custom:
+      en-US: "Manual"
+    connect:
+      en-US: "Connect"
+    reconnect:
+      en-US: "Sign in again"
+    replace_key:
+      en-US: "Update key"
+    more:
+      en-US: "More actions for %{name}"
+    switch:
+      en-US: "Enable %{name}"
+    disabled:
+      en-US: "Disabled"
+    needs_auth:
+      en-US: "Authorization required"
+    view_existing:
+      en-US: "View existing configuration"
+    conflict:
+      en-US: "A manual server uses this name. Rename or remove it to use the built-in service."
+    reserved:
+      en-US: "%{name} is already installed. Choose another name."
+    imported:
+      en-US: "Imported %{name}"
+    store_error:
+      en-US: "Cannot read mcp-presets.json. Check the file and its permissions, then reload."
+    store_new:
+      en-US: "This preset file needs a newer version of Holt."
+    reload:
+      en-US: "Reload"
+    remove_preset:
+      en-US: "This removes the configuration and credentials from Holt on this device. You can revoke any third-party access separately with the service."
+    github_summary:
+      en-US: "Browse repositories and work on issues and pull requests."
+    github_note:
+      en-US: "Sign-in requests the repo scope for read and write access, including private repositories you can access. Use a fine-grained token to select repositories."
+    context7_summary:
+      en-US: "Look up library documentation and code examples for a specific version."
+    context7_note:
+      en-US: "Sign in to select a team workspace, or use an API key."
+    deepwiki_summary:
+      en-US: "Explore documentation and source code in public repositories."
+    deepwiki_note:
+      en-US: "Public repositories only. No sign-in required."
+    playwright_summary:
+      en-US: "Automate browser tasks on this device."
+    playwright_note:
+      en-US: "Requires Node.js 20+ and npx. The first run may download and run official components locally."
+    figma_name:
+      en-US: "Figma Desktop"
+    figma_summary:
+      en-US: "Read designs and selected layers from the desktop app."
+    figma_note:
+      en-US: "Requires a Dev or Full seat. Open a design file in Figma Desktop and enable the local MCP server in Dev Mode."
+    local:
+      en-US: "Local"
+    remote:
+      en-US: "Remote"
+    unknown:
+      en-US: "Built-in MCP server"
+    account:
+      en-US: "Account · %{name}"
+    device:
+      en-US: "Signed in via GitHub"
+    oauth:
+      en-US: "Browser sign-in"
+    key:
+      en-US: "API key"
+    token:
+      en-US: "Personal access token"
+    manage:
+      en-US: "Manage tools"
+    test_connection:
+      en-US: "Test connection"
+    count:
+      en-US: "%{available} of %{total} tools enabled"
+    total:
+      en-US: "Tools listed · %{count}"
+    all_on:
+      en-US: "Enable all"
+    all_off:
+      en-US: "Disable all"
+    empty_tools:
+      en-US: "No tools listed."
+    saving:
+      en-US: "Saving…"
+    removing:
+      en-US: "Removing…"
+    browser_repair:
+      en-US: "If the browser fails to start, check Chrome or approve Playwright’s browser_install tool, then retry."
+    denied:
+      en-US: "Authorization failed. Sign in again or update your key."
+    network:
+      en-US: "Connection failed. Check the service and network, then retry."
+    timeout:
+      en-US: "Connection timed out. Try again."
+    permission:
+      en-US: "Access denied. Check the permissions for this resource."
+    org:
+      en-US: "Your organization restricts access. Check its GitHub policy."
+    save_failed:
+      en-US: "Could not save changes. Check disk space and file permissions, then retry."
+    rotation_failed:
+      en-US: "Could not save the renewed credentials. Check storage and sign in again."
+    invalid_tools:
+      en-US: "The server returned an invalid tool list."
+    changed:
+      en-US: "The installation changed. Reload settings and try again."
+    runtime:
+      en-US: "Check that Node.js 20 or later and npx are installed and can run."
+    desktop:
+      en-US: "Open a design file in Figma Desktop and enable the local MCP server in Dev Mode, then retry."
     page_title:
       en-US: MCP Servers
     page_subtitle:
-      en-US: "External tool providers; their tools join every chat behind the same permission gate."
+      en-US: "Manage tools for regular chats on this device. Changes apply from the next turn."
     version_skew:
       en-US: MCP servers aren't available — the engine doesn't support them yet
     empty:
@@ -76,7 +200,7 @@ settings_providers_usage:
     edit_title:
       en-US: "Edit %{name}"
     add_hint:
-      en-US: "Tools become mcp__<name>__tool in every chat, behind the same permission gate."
+      en-US: "Tools appear as mcp__<name>__tool in regular chats and follow the chat’s permission settings."
     mode_form:
       en-US: Form
     mode_json:

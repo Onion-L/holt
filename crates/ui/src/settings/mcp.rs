@@ -1,16 +1,13 @@
-//! The MCP Servers settings page (ADR-mcp-servers-join-as-engine-clients-behind-the-gate, ticket 08): device-level MCP
-//! server definitions managed over the four settings RPCs — the list with
-//! each server's transport and enabled state, add/edit and JSON-import
-//! dialogs, the enabled toggle (effective from the next Turn), removal
-//! behind a confirmation, and the Test probe surfacing status, tool
-//! count, or the failure reason. The page renders RPC reply shapes only —
-//! it never learns the MCP protocol exists.
+//! Manual MCP definitions and the engine's read-only preset catalog share
+//! one page. Only manual definitions ever enter the editor or JSON payloads.
+
+mod presets;
 
 use std::collections::BTreeMap;
 
 use gpui::{
-    AnyElement, App, Context, Entity, IntoElement, Render, SharedString, Task, Window, div,
-    prelude::*, px,
+    AnyElement, App, Context, Entity, Focusable, IntoElement, Render, SharedString, Task, Window,
+    div, prelude::*, px,
 };
 use holt_rpc::methods;
 
@@ -179,12 +176,18 @@ impl McpServerView {
     }
 }
 
+#[derive(Debug, Default)]
+struct ImportBatch {
+    entries: Vec<(String, McpServerView)>,
+    errors: Vec<String>,
+}
+
 /// Parse pasted JSON into importable entries (ADR-mcp-servers-join-as-engine-clients-behind-the-gate ticket 08): the
 /// Claude-style `{"mcpServers": {…}}` wrapper maps names from its keys; a
 /// bare single-server object takes its name from a `"name"` field. Only
 /// the essentials pre-validate here — the engine's strict parse is the
 /// authority and its errors surface per entry.
-fn parse_import(text: &str) -> Result<Vec<(String, McpServerView)>, String> {
+fn parse_import(text: &str) -> Result<ImportBatch, String> {
     let value: serde_json::Value = serde_json::from_str(text.trim()).map_err(|error| {
         t!(
             "settings_providers_usage.mcp.import_not_json",
@@ -214,31 +217,40 @@ fn parse_import(text: &str) -> Result<Vec<(String, McpServerView)>, String> {
     if entries.is_empty() {
         return Err(t!("settings_providers_usage.mcp.import_no_servers").into_owned());
     }
-    let mut parsed = Vec::with_capacity(entries.len());
+    let mut batch = ImportBatch::default();
     for (name, server) in entries {
         if name.is_empty()
             || !name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         {
-            return Err(t!(
-                "settings_providers_usage.mcp.import_bad_name",
-                name = name.as_str()
-            )
-            .into_owned());
+            batch.errors.push(
+                t!(
+                    "settings_providers_usage.mcp.import_bad_name",
+                    name = name.as_str()
+                )
+                .into_owned(),
+            );
+            continue;
         }
         let mut view = McpServerView::parse(&server);
         view.name = name.clone();
         if view.command.is_none() && view.url.is_none() {
-            return Err(t!(
-                "settings_providers_usage.mcp.import_needs_transport",
-                name = name.as_str()
-            )
-            .into_owned());
+            batch.errors.push(
+                t!(
+                    "settings_providers_usage.mcp.import_needs_transport",
+                    name = name.as_str()
+                )
+                .into_owned(),
+            );
+            continue;
         }
-        parsed.push((name, view));
+        batch.entries.push((name, view));
     }
-    Ok(parsed)
+    if batch.entries.is_empty() {
+        return Err(batch.errors.join("\n"));
+    }
+    Ok(batch)
 }
 
 /// What a probe reported, held per server name until the next probe.
@@ -290,6 +302,9 @@ struct McpEditor {
     startup_timeout: Entity<ComposerInput>,
     tool_timeout: Entity<ComposerInput>,
     enabled: bool,
+    conflicts: Vec<String>,
+    imported: Vec<String>,
+    focus_pending: bool,
     /// The last save's failure, shown inline until the form changes.
     error: Option<String>,
 }
@@ -324,36 +339,75 @@ fn parse_pair_lines(text: &str, separator: char) -> BTreeMap<String, String> {
     map
 }
 
-async fn import_entries(
-    client: &holt_rpc::RpcClient,
-    entries: Vec<(String, McpServerView)>,
-) -> Vec<String> {
-    let mut errors = Vec::new();
-    for (name, server) in entries {
-        if let Err(error) = client
+#[derive(Default)]
+struct ImportReport {
+    saved: Vec<String>,
+    conflicts: Vec<String>,
+    errors: Vec<String>,
+}
+
+fn reserved(name: &str) -> String {
+    t!("settings_providers_usage.mcp.reserved", name = name).into_owned()
+}
+
+async fn import_entries(client: &holt_rpc::RpcClient, batch: ImportBatch) -> ImportReport {
+    let mut report = ImportReport {
+        errors: batch.errors,
+        ..Default::default()
+    };
+    for (name, server) in batch.entries {
+        match client
             .call(
                 methods::SAVE_MCP_SERVER,
                 serde_json::json!({ "name": name, "server": server.to_payload() }),
             )
             .await
         {
-            errors.push(
+            Ok(_) => report.saved.push(name),
+            Err(error) if error.code() == Some(holt_rpc::RpcErrorCode::McpNameConflict) => {
+                report.errors.push(reserved(&name));
+                report.conflicts.push(name);
+            }
+            Err(error) => report.errors.push(
                 t!(
                     "settings_providers_usage.mcp.import_entry_failed",
                     name = name.as_str(),
                     error = error
                 )
                 .into_owned(),
-            );
-            if error.code() != Some(holt_rpc::RpcErrorCode::McpNameConflict) {
-                break;
-            }
+            ),
         }
     }
-    errors
+    report
+}
+
+fn tab_navigation(event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut App) {
+    if event.keystroke.key == "tab" {
+        if event.keystroke.modifiers.shift {
+            window.focus_prev(cx);
+        } else {
+            window.focus_next(cx);
+        }
+        cx.stop_propagation();
+    }
+}
+
+fn action(base: gpui::Div, id: String, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    let accent = theme.accent;
+    base.id(SharedString::from(id.clone()))
+        .debug_selector(move || id.clone())
+        .role(gpui::Role::Button)
+        .tab_index(0)
+        .cursor_pointer()
+        .focus_visible(move |s| s.bg(accent.opacity(0.18)).text_color(accent))
 }
 
 pub struct McpPage {
+    presets: presets::Presets,
+    scroll: gpui::ScrollHandle,
+    focus: gpui::FocusHandle,
+    focus_pending: bool,
+    revision: u64,
     state: Entity<AppState>,
     servers: Loadable<Vec<McpServerView>>,
     validation_error: Option<String>,
@@ -373,8 +427,11 @@ pub struct McpPage {
 }
 
 struct RemoveConfirm {
+    preset: Option<(String, uuid::Uuid)>,
+    previous: Option<gpui::FocusHandle>,
     name: String,
-    focus: gpui::FocusHandle,
+    cancel: gpui::FocusHandle,
+    confirm: gpui::FocusHandle,
     focus_pending: bool,
 }
 
@@ -383,6 +440,11 @@ impl McpPage {
         let mut page = Self {
             state,
             servers: Loadable::Idle,
+            presets: Default::default(),
+            scroll: Default::default(),
+            focus: cx.focus_handle().tab_stop(false),
+            focus_pending: true,
+            revision: 0,
             validation_error: None,
             editor: None,
             probe: BTreeMap::new(),
@@ -405,11 +467,36 @@ impl McpPage {
             self.servers = Loadable::Error(crate::state::engine_not_connected().into());
             return;
         };
+        let revision = self.revision;
+        let name = params["name"].as_str().map(str::to_owned);
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = engine.client().call(method, params).await;
             this.update(cx, |page, cx| {
+                if method == methods::GET_MCP_SETTINGS && revision != page.revision {
+                    return;
+                }
                 match result {
-                    Ok(value) => then(page, value, cx),
+                    Ok(value) => {
+                        if matches!(
+                            method,
+                            methods::SAVE_MCP_SERVER | methods::REMOVE_MCP_SERVER
+                        ) {
+                            page.editor = None;
+                            page.confirm_remove = None;
+                            if revision != page.revision {
+                                page.load(cx);
+                                return;
+                            }
+                        }
+                        then(page, value, cx);
+                    }
+                    Err(error) if error.code() == Some(holt_rpc::RpcErrorCode::McpNameConflict) => {
+                        if let (Some(editor), Some(name)) = (page.editor.as_mut(), name) {
+                            editor.error = Some(reserved(&name));
+                            editor.conflicts = vec![name];
+                        }
+                        page.load(cx);
+                    }
                     Err(holt_rpc::RpcError::UnknownMethod(_)) => {
                         page.servers = Loadable::Error(
                             t!("settings_providers_usage.mcp.version_skew").into_owned(),
@@ -431,13 +518,12 @@ impl McpPage {
 
     /// Fresh Get: definitions plus any file-level validation error.
     fn load(&mut self, cx: &mut Context<Self>) {
+        self.revision += 1;
         self.engine_call(
             cx,
             methods::GET_MCP_SETTINGS,
             serde_json::json!({}),
-            |page, value, _cx| {
-                page.apply_state(value);
-            },
+            |page, value, _cx| page.apply_state(value),
         );
     }
 
@@ -446,11 +532,7 @@ impl McpPage {
             cx,
             methods::SAVE_MCP_SERVER,
             serde_json::json!({ "name": name, "server": server.to_payload() }),
-            |page, value, _cx| {
-                page.editor = None;
-                page.confirm_remove = None;
-                page.apply_state(value);
-            },
+            |page, value, _| page.apply_state(value),
         );
     }
 
@@ -459,25 +541,23 @@ impl McpPage {
             cx,
             methods::REMOVE_MCP_SERVER,
             serde_json::json!({ "name": name }),
-            |page, value, _cx| {
-                page.editor = None;
-                page.confirm_remove = None;
-                page.apply_state(value);
-            },
+            |page, value, _| page.apply_state(value),
         );
     }
 
-    fn import(&mut self, cx: &mut Context<Self>, entries: Vec<(String, McpServerView)>) {
+    fn import(&mut self, cx: &mut Context<Self>, entries: ImportBatch) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
         };
         self.tasks.push(cx.spawn(async move |this, cx| {
-            let errors = import_entries(engine.client(), entries).await;
+            let report = import_entries(engine.client(), entries).await;
             this.update(cx, |page, cx| {
-                if errors.is_empty() {
+                if report.errors.is_empty() {
                     page.editor = None;
                 } else if let Some(editor) = page.editor.as_mut() {
-                    editor.error = Some(errors.join("\n"));
+                    editor.conflicts = report.conflicts;
+                    editor.error = Some(report.errors.join("\n"));
+                    editor.imported = report.saved;
                 }
                 page.load(cx);
             })
@@ -536,6 +616,20 @@ impl McpPage {
     }
 
     fn apply_state(&mut self, value: serde_json::Value) {
+        self.revision += 1;
+        self.presets.apply(&value);
+        if self
+            .confirm_remove
+            .as_ref()
+            .and_then(|c| c.preset.as_ref())
+            .is_some_and(|(id, expected)| {
+                self.presets
+                    .installation(id)
+                    .is_none_or(|r| r.installation_id != *expected)
+            })
+        {
+            self.confirm_remove = None;
+        }
         self.servers = Loadable::Ready(
             value["servers"]
                 .as_array()
@@ -680,6 +774,9 @@ impl McpPage {
             }),
             enabled: server.map(|server| server.enabled).unwrap_or(true),
             error: None,
+            conflicts: vec![],
+            imported: vec![],
+            focus_pending: true,
         };
         self.editor = Some(editor);
         self.confirm_remove = None;
@@ -756,29 +853,49 @@ impl McpPage {
 
     /// The page's top action row — right-aligned, content-hugging.
     fn render_actions(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let add_theme = theme.clone();
-        div()
+        let mut bar = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_end()
-            .gap(px(8.0))
-            .pb(px(4.0))
-            .child(
-                widgets::outlined_action(theme)
-                    .id("mcp-open-add")
-                    .text_color(theme.text)
-                    .hover(move |style| widgets::ghost_hover(&add_theme, style))
-                    .on_click(cx.listener(|page, _, _, cx| {
-                        page.open_editor(None, cx);
-                    }))
-                    .child(
-                        crate::icons::icon(crate::icons::PLUS)
-                            .size(px(13.0))
-                            .text_color(theme.text_muted),
-                    )
-                    .child(t!("settings_providers_usage.mcp.add_server")),
+            .gap_2()
+            .py_2();
+        for (slug, label, mode) in [
+            (
+                "add",
+                t!("settings_providers_usage.mcp.manual"),
+                EditorMode::Form,
+            ),
+            (
+                "import",
+                t!("settings_providers_usage.mcp.import_json"),
+                EditorMode::Json,
+            ),
+        ] {
+            let mut button = action(
+                widgets::outlined_action(theme),
+                format!("mcp-open-{slug}"),
+                theme,
             )
-            .into_any_element()
+            .aria_label(label.clone())
+            .text_color(theme.text)
+            .hover(|s| widgets::ghost_hover(theme, s))
+            .on_click(cx.listener(move |page, _, _, cx| {
+                page.open_editor(None, cx);
+                if let Some(editor) = page.editor.as_mut() {
+                    editor.mode = mode;
+                }
+            }));
+            if mode == EditorMode::Form {
+                button = button.child(
+                    crate::icons::icon(crate::icons::PLUS)
+                        .size(px(13.))
+                        .text_color(theme.text_muted),
+                );
+            }
+            bar = bar.child(button.child(label));
+        }
+        bar.into_any_element()
     }
 
     fn render_server_row(
@@ -808,6 +925,7 @@ impl McpPage {
         // The row: name + transport summary, the enabled toggle, and three
         // quiet text actions.
         let mut row = widgets::list_row()
+            .child(widgets::row_tile(theme, crate::icons::CUBE))
             .child(
                 div()
                     .flex_1()
@@ -835,15 +953,21 @@ impl McpPage {
                             .text_size(crate::typography::ui_rems(11.5))
                             .text_color(theme.text_muted)
                             .child(SharedString::from(format!(
-                                "{} · {}",
+                                "{} · {} · {}",
+                                t!("settings_providers_usage.mcp.custom"),
                                 if server.is_http() { "http" } else { "stdio" },
                                 server.transport_summary()
                             ))),
                     ),
             )
             .child(
-                div()
-                    .id(SharedString::from(format!("mcp-toggle-{name}")))
+                action(div(), format!("mcp-toggle-{name}"), theme)
+                    .role(gpui::Role::Switch)
+                    .aria_toggled(server.enabled.into())
+                    .aria_label(t!(
+                        "settings_providers_usage.mcp.switch",
+                        name = name.as_str()
+                    ))
                     .flex_none()
                     .cursor_pointer()
                     .on_click(cx.listener(move |page, _, _, cx| {
@@ -882,6 +1006,8 @@ impl McpPage {
                         t!("settings_providers_usage.mcp.tools_count", count = count),
                     )
                     .id(SharedString::from(format!("mcp-test-{name}")))
+                    .tab_index(0)
+                    .focus_visible(|s| s.bg(theme.element_hover))
                     .cursor_pointer()
                     .hover(move |style| style.bg(badge_theme.success.opacity(0.25)))
                     .on_click(cx.listener(move |page, _, _, cx| {
@@ -895,6 +1021,8 @@ impl McpPage {
                 row = row.child(
                     widgets::ghost_action(theme)
                         .id(SharedString::from(format!("mcp-test-{name}")))
+                        .tab_index(0)
+                        .focus_visible(|s| s.bg(theme.element_hover))
                         .text_color(theme.text_muted)
                         .hover(move |style| widgets::ghost_hover(&action_theme, style))
                         .on_click(cx.listener(move |page, _, _, cx| {
@@ -918,6 +1046,8 @@ impl McpPage {
             row = row.child(
                 widgets::ghost_action(theme)
                     .id(SharedString::from(format!("mcp-{slug}-{name}")))
+                    .tab_index(0)
+                    .focus_visible(|s| s.bg(theme.element_hover))
                     .debug_selector(move || format!("mcp-{slug}-{selector_name}"))
                     .text_color(if danger {
                         theme.danger_muted
@@ -925,7 +1055,7 @@ impl McpPage {
                         theme.text_muted
                     })
                     .hover(move |style| widgets::ghost_hover(&action_theme, style))
-                    .on_click(cx.listener(move |page, _, _, cx| {
+                    .on_click(cx.listener(move |page, _, window, cx| {
                         cx.stop_propagation();
                         match slug {
                             "edit" => {
@@ -939,8 +1069,11 @@ impl McpPage {
                             }
                             _ => {
                                 page.confirm_remove = Some(RemoveConfirm {
+                                    preset: None,
+                                    previous: window.focused(cx),
                                     name: action_name.clone(),
-                                    focus: cx.focus_handle(),
+                                    cancel: cx.focus_handle(),
+                                    confirm: cx.focus_handle(),
                                     focus_pending: true,
                                 });
                                 page.editor = None;
@@ -999,7 +1132,14 @@ impl McpPage {
         let adding = editing.is_none();
         let transport = editor.transport;
         let json_mode = adding && editor.mode == EditorMode::Json;
-        let mut form = div().mt(px(12.0)).flex().flex_col().gap(px(12.0));
+        let mut form = div()
+            .id("mcp-form")
+            .overflow_y_scroll()
+            .max_h(viewport.height * 0.65)
+            .mt(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0));
         // The mode picker — adding only: the structured form, or a pasted
         // mcpServers JSON blob. Editing is form-only.
         if adding {
@@ -1030,6 +1170,8 @@ impl McpPage {
                                 "json"
                             }
                         )))
+                        .tab_index(0)
+                        .focus_visible(|s| s.bg(theme.accent.opacity(0.25)))
                         .rounded(px(8.0))
                         .border_1()
                         .border_color(if selected { theme.accent } else { theme.border })
@@ -1045,7 +1187,10 @@ impl McpPage {
                         .on_click(cx.listener(move |page, _, _, cx| {
                             if let Some(editor) = page.editor.as_mut() {
                                 editor.mode = option;
+                                editor.focus_pending = true;
                                 editor.error = None;
+                                editor.conflicts.clear();
+                                editor.imported.clear();
                             }
                             cx.notify();
                         }))
@@ -1098,6 +1243,8 @@ impl McpPage {
                                 "http"
                             }
                         )))
+                        .tab_index(0)
+                        .focus_visible(|s| s.bg(theme.accent.opacity(0.25)))
                         .rounded(px(8.0))
                         .border_1()
                         .border_color(if selected { theme.accent } else { theme.border })
@@ -1114,6 +1261,8 @@ impl McpPage {
                             if let Some(editor) = page.editor.as_mut() {
                                 editor.transport = option;
                                 editor.error = None;
+                                editor.conflicts.clear();
+                                editor.imported.clear();
                             }
                             cx.notify();
                         }))
@@ -1217,6 +1366,8 @@ impl McpPage {
             form = form.child(
                 div()
                     .id("mcp-editor-enabled")
+                    .tab_index(0)
+                    .focus_visible(|s| s.bg(theme.accent.opacity(0.25)))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1239,11 +1390,46 @@ impl McpPage {
         }
         if let Some(error) = &editor.error {
             form = form.child(widgets::error_strip(theme, error.clone()));
+            for name in &editor.imported {
+                form = form.child(
+                    widgets::row_description(
+                        theme,
+                        t!(
+                            "settings_providers_usage.mcp.imported",
+                            name = name.as_str()
+                        ),
+                    )
+                    .text_color(theme.text),
+                );
+            }
+            for id in &editor.conflicts {
+                let key = id.clone();
+                let label = format!(
+                    "{} · {id}",
+                    t!("settings_providers_usage.mcp.view_existing")
+                );
+                form = form.child(
+                    action(
+                        widgets::ghost_action(theme),
+                        format!("mcp-existing-{id}"),
+                        theme,
+                    )
+                    .aria_label(label.clone())
+                    .child(label)
+                    .on_click(cx.listener(move |page, _, window, cx| {
+                        page.editor = None;
+                        page.presets.reveal(&key, window, cx);
+                        cx.notify();
+                    })),
+                );
+            }
         }
         let cancel_theme = theme.clone();
         let card = popover::dialog_card(theme)
             .w(px(440.0))
             .id("mcp-editor-card")
+            .tab_group()
+            .on_key_down(tab_navigation)
             // A mask click dismisses — the same outside-click close the
             // popover menus use.
             .on_mouse_down_out(cx.listener(|page, _, _, cx| {
@@ -1290,6 +1476,8 @@ impl McpPage {
                             "mcp-editor-cancel",
                         )
                         .id("mcp-editor-cancel")
+                        .tab_index(0)
+                        .focus_visible(|s| s.bg(theme.accent.opacity(0.25)))
                         .hover(move |style| widgets::ghost_hover(&cancel_theme, style))
                         .on_click(cx.listener(|page, _, _, cx| {
                             page.editor = None;
@@ -1299,6 +1487,10 @@ impl McpPage {
                     .child(if json_mode {
                         popover::btn_primary(theme, &t!("settings_providers_usage.mcp.import"))
                             .id("mcp-editor-import")
+                            .tab_index(0)
+                            .focus_visible(|s| {
+                                s.bg(theme.accent.opacity(0.25)).text_color(theme.text)
+                            })
                             .on_click(cx.listener(|page, _, _, cx| {
                                 let text = page
                                     .editor
@@ -1309,6 +1501,8 @@ impl McpPage {
                                     Ok(entries) => page.import(cx, entries),
                                     Err(error) => {
                                         if let Some(editor) = page.editor.as_mut() {
+                                            editor.conflicts.clear();
+                                            editor.imported.clear();
                                             editor.error = Some(error);
                                         }
                                         cx.notify();
@@ -1318,10 +1512,16 @@ impl McpPage {
                     } else {
                         popover::btn_primary(theme, &t!("settings_providers_usage.mcp.save"))
                             .id("mcp-editor-save")
+                            .tab_index(0)
+                            .focus_visible(|s| {
+                                s.bg(theme.accent.opacity(0.25)).text_color(theme.text)
+                            })
                             .on_click(cx.listener(|page, _, _, cx| match page.editor_server(cx) {
                                 Ok((name, server)) => page.save(cx, name, server),
                                 Err(error) => {
                                     if let Some(editor) = page.editor.as_mut() {
+                                        editor.conflicts.clear();
+                                        editor.imported.clear();
                                         editor.error = Some(error);
                                     }
                                     cx.notify();
@@ -1331,6 +1531,13 @@ impl McpPage {
             )
             .into_any_element();
         popover::modal("mcp-editor-dialog", viewport, card)
+    }
+
+    fn dismiss_remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(previous) = self.confirm_remove.take().and_then(|c| c.previous) {
+            window.focus(&previous, cx);
+        }
+        cx.notify();
     }
 
     fn render_remove_dialog(
@@ -1344,22 +1551,36 @@ impl McpPage {
             return div().into_any_element();
         };
         if std::mem::take(&mut confirm.focus_pending) {
-            window.focus(&confirm.focus, cx);
+            window.focus(&confirm.cancel, cx);
         }
         let name = confirm.name.clone();
-        let focus = confirm.focus.clone();
+        let preset = confirm.preset.clone();
+        let body = if preset.is_some() {
+            t!("settings_providers_usage.mcp.remove_preset")
+        } else {
+            t!("settings_providers_usage.mcp.remove_confirm_body")
+        };
+
         let card = popover::dialog_card(theme)
             .id("mcp-remove-card")
             .debug_selector(|| "mcp-remove-card".into())
-            .track_focus(&focus)
-            .on_mouse_down_out(cx.listener(|page, _, _, cx| {
-                page.confirm_remove = None;
-                cx.notify();
-            }))
-            .on_key_down(cx.listener(|page, ev: &gpui::KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" {
-                    page.confirm_remove = None;
-                    cx.notify();
+            .on_mouse_down_out(cx.listener(|page, _, window, cx| page.dismiss_remove(window, cx)))
+            .tab_group()
+            .on_key_down(cx.listener(|page, ev: &gpui::KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "tab"
+                    && let Some(dialog) = &page.confirm_remove
+                {
+                    window.focus(
+                        if dialog.cancel.is_focused(window) {
+                            &dialog.confirm
+                        } else {
+                            &dialog.cancel
+                        },
+                        cx,
+                    );
+                    cx.stop_propagation();
+                } else if ev.keystroke.key == "escape" {
+                    page.dismiss_remove(window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -1370,10 +1591,7 @@ impl McpPage {
                     name = name.as_str()
                 ),
             ))
-            .child(div().mt(px(6.0)).child(popover::dialog_body(
-                theme,
-                t!("settings_providers_usage.mcp.remove_confirm_body"),
-            )))
+            .child(div().mt(px(6.0)).child(popover::dialog_body(theme, body)))
             .child(
                 div()
                     .mt(px(16.0))
@@ -1388,19 +1606,36 @@ impl McpPage {
                             "mcp-remove-cancel",
                         )
                         .id("mcp-remove-cancel")
+                        .track_focus(&confirm.cancel)
+                        .tab_index(0)
+                        .focus_visible(|s| s.bg(theme.accent.opacity(0.25)))
                         .debug_selector(|| "mcp-remove-cancel".into())
-                        .on_click(cx.listener(|page, _, _, cx| {
-                            page.confirm_remove = None;
-                            cx.notify();
-                        })),
+                        .on_click(
+                            cx.listener(|page, _, window, cx| page.dismiss_remove(window, cx)),
+                        ),
                     )
                     .child(
                         popover::btn_danger(theme, &t!("settings_providers_usage.mcp.remove"))
                             .id("mcp-remove-confirm")
+                            .track_focus(&confirm.confirm)
+                            .tab_index(0)
+                            .focus_visible(|s| {
+                                s.bg(theme.accent.opacity(0.25)).text_color(theme.text)
+                            })
                             .debug_selector(|| "mcp-remove-confirm".into())
-                            .on_click(cx.listener(move |page, _, _, cx| {
-                                page.confirm_remove = None;
-                                page.remove(cx, name.clone());
+                            .on_click(cx.listener(move |page, _, window, cx| {
+                                page.dismiss_remove(window, cx);
+                                if let Some((id, expected)) = &preset {
+                                    page.preset_request(
+                                        id,
+                                        *expected,
+                                        presets::Operation::Remove,
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    page.remove(cx, name.clone());
+                                }
                                 cx.notify();
                             })),
                     ),
@@ -1412,6 +1647,20 @@ impl McpPage {
 
 impl Render for McpPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_pending) {
+            window.focus(&self.focus, cx);
+        }
+        if let Some(editor) = &mut self.editor
+            && std::mem::take(&mut editor.focus_pending)
+        {
+            let input = match editor.mode {
+                EditorMode::Json => &editor.json,
+                EditorMode::Form if editor.editing.is_none() => &editor.name,
+                EditorMode::Form if editor.transport == EditorTransport::Http => &editor.url,
+                EditorMode::Form => &editor.command,
+            };
+            window.focus(&input.focus_handle(cx), cx);
+        }
         let theme = Theme::of(cx).clone();
         let body = match &self.servers {
             Loadable::Idle | Loadable::Loading => {
@@ -1421,28 +1670,21 @@ impl Render for McpPage {
             Loadable::Error(error) => {
                 widgets::error_strip(&theme, error.clone()).into_any_element()
             }
-            Loadable::Ready(servers) => {
-                let servers = servers.clone();
-                let mut column = div().mt(px(14.0)).flex().flex_col().gap(px(2.0));
-                if servers.is_empty() {
-                    column = column.child(
-                        div()
-                            .text_size(crate::typography::ui_rems(12.5))
-                            .text_color(theme.text_muted)
-                            .child(t!("settings_providers_usage.mcp.empty")),
-                    );
-                }
-                for server in servers {
-                    column = column.child(self.render_server_row(&theme, &server, cx));
-                }
-                column.into_any_element()
-            }
+            Loadable::Ready(servers) => self.render_catalog(&theme, servers.clone(), cx),
         };
-        let mut page = widgets::page_column()
+        let mut page = widgets::wide_page_column()
             .child(widgets::page_header(
                 &theme,
                 &t!("settings_providers_usage.mcp.page_title"),
-                self.servers.ready().map(Vec::len),
+                self.servers.ready().map(|servers| {
+                    servers.len()
+                        + self.presets.catalog.as_ref().map_or(0, |cat| {
+                            cat.presets
+                                .iter()
+                                .filter(|p| p.installation.is_some())
+                                .count()
+                        })
+                }),
             ))
             .child(widgets::page_subtitle(
                 &theme,
@@ -1458,16 +1700,32 @@ impl Render for McpPage {
                 ),
             ));
         }
-        page = page.child(body);
+        let page = div()
+            .id("mcp-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .track_focus(&self.focus)
+            .tab_group()
+            .on_key_down(tab_navigation)
+            .child(page.child(body));
         // The dialogs ride the deferred layer above everything.
         let viewport = window.viewport_size();
         if self.editor.is_some() {
             let dialog = self.render_editor_dialog(&theme, viewport, cx);
-            return div().child(page).child(dialog).into_any_element();
+            return div()
+                .size_full()
+                .child(page)
+                .child(dialog)
+                .into_any_element();
         }
         if self.confirm_remove.is_some() {
             let dialog = self.render_remove_dialog(&theme, viewport, window, cx);
-            return div().child(page).child(dialog).into_any_element();
+            return div()
+                .size_full()
+                .child(page)
+                .child(dialog)
+                .into_any_element();
         }
         page.into_any_element()
     }
@@ -1582,7 +1840,8 @@ mod tests {
   }
 }"#,
         )
-        .unwrap();
+        .unwrap()
+        .entries;
         assert_eq!(entries.len(), 1);
         let (name, view) = &entries[0];
         assert_eq!(name, "dashboard-icons");
@@ -1603,13 +1862,15 @@ mod tests {
                 "b": { "url": "https://b/mcp" }
             }}"#,
         )
-        .unwrap();
+        .unwrap()
+        .entries;
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].0, "a");
         assert_eq!(entries[1].0, "b");
         // A bare single-server object needs an explicit name.
         let (name, view) = parse_import(r#"{ "name": "solo", "url": "https://solo/mcp" }"#)
             .unwrap()
+            .entries
             .pop()
             .unwrap();
         assert_eq!(name, "solo");
@@ -1677,12 +1938,13 @@ mod tests {
         let engine = fixture.engine(&ScriptedProvider::new(vec![]));
         let client = holt_rpc::memory_client(std::sync::Arc::new(engine));
         let entries = parse_import(
-            r#"{"mcpServers":{"deepwiki":{"command":"first"},"other":{"command":"second"}}}"#,
+            r#"{"mcpServers":{"broken":{},"deepwiki":{"command":"first"},"other":{"command":"second"}}}"#,
         )
         .unwrap();
-        let errors = import_entries(&client, entries).await;
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].contains("deepwiki"));
+        let report = import_entries(&client, entries).await;
+        assert_eq!(report.errors.len(), 2);
+        assert_eq!(report.conflicts, ["deepwiki"]);
+        assert_eq!(report.saved, ["other"]);
         let settings = client
             .call(methods::GET_MCP_SETTINGS, serde_json::json!({}))
             .await
@@ -1692,18 +1954,29 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
 
+    mod management;
+
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
     struct FakeMcpEngine {
-        servers: std::sync::Mutex<Vec<serde_json::Value>>,
-        removed: std::sync::Mutex<Vec<String>>,
+        catalog: Mutex<Option<Vec<Value>>>,
+        calls: Mutex<Vec<(String, Value)>>,
+        fail_next: Mutex<bool>,
+        pause: Mutex<Option<Arc<tokio::sync::Notify>>>,
+        servers: Mutex<Vec<Value>>,
+        removed: Mutex<Vec<String>>,
     }
 
     impl FakeMcpEngine {
         fn snapshot(&self) -> serde_json::Value {
             let servers = self.servers.lock().unwrap().clone();
-            serde_json::json!({
-                "servers": servers,
-                "validationError": null,
-            })
+            let mut value = json!({"servers":servers,"validationError":null});
+            if let Some(catalog) = &*self.catalog.lock().unwrap() {
+                value["presets"] = json!(catalog);
+            }
+            value
         }
     }
 
@@ -1714,7 +1987,58 @@ mod tests {
             method: &str,
             params: serde_json::Value,
         ) -> Result<holt_rpc::RpcReply, holt_rpc::RpcError> {
+            // AppState also starts unrelated chat and connectivity subscriptions.
+            if !method.contains("Mcp") {
+                return Err(holt_rpc::RpcError::UnknownMethod(method.to_owned()));
+            }
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.into(), params.clone()));
+            let pause = self.pause.lock().unwrap().take();
+            if let Some(release) = pause {
+                release.notified().await;
+            }
+            let fail = std::mem::take(&mut *self.fail_next.lock().unwrap());
+            if method == methods::TEST_MCP_SERVER {
+                return holt_rpc::RpcReply::value(&if fail {
+                    json!({"status":"failed","errorCode":"timeout"})
+                } else {
+                    json!({"status":"ok","toolCount":2,"toolNames":["list","read"]})
+                });
+            }
+            if fail {
+                return Err(holt_rpc::RpcError::Failed("write failed".into()));
+            }
             match method {
+                methods::UPDATE_MCP_PRESET | methods::REMOVE_MCP_SERVER
+                    if params.get("presetId").is_some() =>
+                {
+                    {
+                        let mut state = self.catalog.lock().unwrap();
+                        let row = state
+                            .as_mut()
+                            .unwrap()
+                            .iter_mut()
+                            .find(|p| p["id"] == params["presetId"])
+                            .unwrap();
+                        assert_eq!(
+                            row["installation"]["installationId"],
+                            params["expectedInstallationId"]
+                        );
+                        if method == methods::REMOVE_MCP_SERVER {
+                            row["installation"] = Value::Null;
+                            row["status"] = json!("available");
+                        } else {
+                            for key in ["enabled", "disabledTools"] {
+                                if let Some(value) = params.get(key) {
+                                    row["installation"][key] = value.clone();
+                                }
+                            }
+                        }
+                    }
+                    holt_rpc::RpcReply::value(&self.snapshot())
+                }
                 methods::GET_MCP_SETTINGS => holt_rpc::RpcReply::value(&self.snapshot()),
                 methods::REMOVE_MCP_SERVER => {
                     let name = params["name"].as_str().unwrap().to_string();
@@ -1730,17 +2054,14 @@ mod tests {
         }
     }
 
-    #[gpui::test]
-    fn removing_a_server_asks_in_a_confirm_dialog(cx: &mut gpui::TestAppContext) {
-        let engine = std::sync::Arc::new(FakeMcpEngine {
-            servers: std::sync::Mutex::new(vec![serde_json::json!({
-                "name": "dashboard-icons",
-                "command": "npx",
-                "args": ["-y", "mcp-remote", "https://dashboardicons.com/api/mcp"],
-                "enabled": true,
-            })]),
-            removed: std::sync::Mutex::new(Vec::new()),
-        });
+    fn mount<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        engine: &Arc<FakeMcpEngine>,
+    ) -> (
+        Entity<McpPage>,
+        &'a mut gpui::VisualTestContext,
+        impl Fn(&mut gpui::VisualTestContext) + use<>,
+    ) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1759,12 +2080,29 @@ mod tests {
         state.update(cx, |state, cx| state.attach_test_engine(client, cx));
         let (page, visual) = cx.add_window_view(|_window, cx| McpPage::new(state, cx));
 
-        let pump = |visual: &mut gpui::VisualTestContext| {
+        let pump = move |visual: &mut gpui::VisualTestContext| {
+            let _keep_dir = &dir;
             for _ in 0..6 {
                 runtime.block_on(async { tokio::task::yield_now().await });
                 visual.run_until_parked();
             }
         };
+
+        (page, visual, pump)
+    }
+
+    #[gpui::test]
+    fn removing_a_server_asks_in_a_confirm_dialog(cx: &mut gpui::TestAppContext) {
+        let engine = std::sync::Arc::new(FakeMcpEngine {
+            servers: std::sync::Mutex::new(vec![serde_json::json!({
+                "name": "dashboard-icons",
+                "command": "npx",
+                "args": ["-y", "mcp-remote", "https://dashboardicons.com/api/mcp"],
+                "enabled": true,
+            })]),
+            ..Default::default()
+        });
+        let (page, visual, pump) = mount(cx, &engine);
         pump(visual);
 
         let remove_btn = visual

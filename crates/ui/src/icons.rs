@@ -39,9 +39,27 @@ const FONT_ASSET_PATHS: &[(&str, &[u8])] = &[
     ),
 ];
 
-fn load_font_asset(path: &str) -> Option<Cow<'static, [u8]>> {
+const MCP_MARKS: &[(&str, &[u8])] = &[
+    ("mcp/github.svg", include_bytes!("../assets/mcp/github.svg")),
+    (
+        "mcp/context7.png",
+        include_bytes!("../assets/mcp/context7.png"),
+    ),
+    (
+        "mcp/deepwiki.png",
+        include_bytes!("../assets/mcp/deepwiki.png"),
+    ),
+    (
+        "mcp/playwright.svg",
+        include_bytes!("../assets/mcp/playwright.svg"),
+    ),
+    ("mcp/figma.svg", include_bytes!("../assets/mcp/figma.svg")),
+];
+
+fn load_embedded_asset(path: &str) -> Option<Cow<'static, [u8]>> {
     FONT_ASSET_PATHS
         .iter()
+        .chain(MCP_MARKS)
         .find(|(asset_path, _)| *asset_path == path)
         .map(|(_, bytes)| Cow::Borrowed(*bytes))
 }
@@ -148,7 +166,7 @@ macro_rules! icon_assets {
                     $(concat!("icons/", $path, ".svg") => Some(Cow::Borrowed(
                         include_bytes!(concat!("../assets/icons/", $path, ".svg")).as_slice(),
                     )),)+
-                    _ => load_font_asset(path)
+                    _ => load_embedded_asset(path)
                         .or_else(|| load_provider_asset(path))
                         .or_else(|| crate::provider_logos::load_svg_asset(path))
                         .or_else(|| load_app_asset(path)),
@@ -161,6 +179,7 @@ macro_rules! icon_assets {
                     .iter()
                     .copied()
                     .chain(FONT_ASSET_PATHS.iter().map(|(asset_path, _)| *asset_path))
+                    .chain(MCP_MARKS.iter().map(|(asset_path, _)| *asset_path))
                     .chain(PROVIDER_ASSET_PATHS.iter().copied())
                     .chain(APP_ASSET_PATHS.iter().copied())
                     .filter(|p| p.starts_with(path))

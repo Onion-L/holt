@@ -593,3 +593,71 @@ async fn ambiguous_tool_names_never_inherit_another_sources_grant() {
     assert!(mounted.tools.is_empty());
     assert!(mounted.installations.is_empty());
 }
+
+#[tokio::test]
+async fn mcp_settings_filters_survive_restart_but_not_removal() {
+    let fixture = Fixture::new();
+    let id = seed(&fixture);
+    let provider = ScriptedProvider::new(vec![]);
+    let target = json!({"presetId":"context7","expectedInstallationId":id});
+    {
+        let first = server().await;
+        let engine = attach(fixture.engine(&provider), &first);
+        let mut update = target.clone();
+        update["disabledTools"] = json!(["hidden", "lookup"]);
+        engine
+            .handle(methods::UPDATE_MCP_PRESET, update)
+            .await
+            .unwrap();
+        let pool = &engine.service.runtime.mcp;
+        assert!(pool.agent_tools(pool.selection()).await.tools.is_empty());
+        assert_eq!(requests(&first, "tools/list").len(), 1);
+    }
+
+    // The hidden tool has returned and another tool is new since the last listing.
+    let upstream = test_http::serve(|_, body| {
+        answer(
+            body,
+            json!({"tools":[
+                {"name":"hidden","inputSchema":{"type":"object"}},
+                {"name":"lookup","inputSchema":{"type":"object"}},
+                {"name":"new","inputSchema":{"type":"object"}}
+            ]}),
+        )
+    })
+    .await;
+    let engine = attach(fixture.engine(&provider), &upstream);
+    let client = memory_client(engine.clone());
+    let pool = &engine.service.runtime.mcp;
+    let names = || async {
+        pool.agent_tools(pool.selection())
+            .await
+            .tools
+            .into_iter()
+            .map(|t| t.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names().await, ["mcp__context7__new"]);
+    let mut update = target.clone();
+    update["disabledTools"] = json!(["hidden"]);
+    client
+        .call(methods::UPDATE_MCP_PRESET, update)
+        .await
+        .unwrap();
+    assert_eq!(names().await, [TOOL, "mcp__context7__new"]);
+
+    client
+        .call(methods::REMOVE_MCP_SERVER, target)
+        .await
+        .unwrap();
+    assert!(names().await.is_empty());
+    let path = fixture.data_dir.path().join("mcp-presets.json");
+    assert!(!fs::read_to_string(&path).unwrap().contains("PRIVATE_A"));
+    assert_ne!(login(&client, None, "PRIVATE_B").await, id);
+    assert_eq!(
+        installed(&client, "context7").await["disabledTools"],
+        json!([])
+    );
+    assert_eq!(names().await.len(), 3);
+    assert!(!fs::read_to_string(path).unwrap().contains("PRIVATE_A"));
+}

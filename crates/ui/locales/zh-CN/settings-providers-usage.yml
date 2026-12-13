@@ -33,10 +33,134 @@ settings_providers_usage:
     cancel:
       zh-CN: 取消
   mcp:
+    manual:
+      zh-CN: "手动添加"
+    import_json:
+      zh-CN: "导入 JSON"
+    installed:
+      zh-CN: "已安装"
+    discover:
+      zh-CN: "发现"
+    none_installed:
+      zh-CN: "还没有安装服务。可从下方选择，也可以手动添加。"
+    all_installed:
+      zh-CN: "已添加所有可用服务。"
+    custom:
+      zh-CN: "手动配置"
+    connect:
+      zh-CN: "连接"
+    reconnect:
+      zh-CN: "重新登录"
+    replace_key:
+      zh-CN: "更新密钥"
+    more:
+      zh-CN: "%{name} 的更多操作"
+    switch:
+      zh-CN: "启用 %{name}"
+    disabled:
+      zh-CN: "已停用"
+    needs_auth:
+      zh-CN: "需要重新授权"
+    view_existing:
+      zh-CN: "查看已有配置"
+    conflict:
+      zh-CN: "同名的手动配置优先生效。要使用内置服务，请先移除同名配置或修改其名称。"
+    reserved:
+      zh-CN: "已安装 %{name}，请使用其他名称。"
+    imported:
+      zh-CN: "已导入 %{name}"
+    store_error:
+      zh-CN: "无法读取 mcp-presets.json。请检查文件内容和权限，再重新加载。"
+    store_new:
+      zh-CN: "预设文件由新版 Holt 创建，请更新 Holt。"
+    reload:
+      zh-CN: "重新加载"
+    remove_preset:
+      zh-CN: "仅移除本机 Holt 中的配置和凭据。第三方授权可另行在服务方撤销。"
+    github_summary:
+      zh-CN: "查看仓库，处理 Issue 和 PR。"
+    github_note:
+      zh-CN: "登录会申请 repo 读写权限，范围包括你有权访问的私有仓库。要限定仓库，可改用细粒度 Token。"
+    context7_summary:
+      zh-CN: "查询库文档和对应版本的代码示例。"
+    context7_note:
+      zh-CN: "登录后选择团队空间，也可使用 API Key。"
+    deepwiki_summary:
+      zh-CN: "查询公开仓库的文档和源码。"
+    deepwiki_note:
+      zh-CN: "仅限公开仓库，无需登录。"
+    playwright_summary:
+      zh-CN: "在本机自动操作浏览器。"
+    playwright_note:
+      zh-CN: "需要 Node.js 20 或更高版本及 npx。首次运行可能下载官方组件并在本机执行。"
+    figma_name:
+      zh-CN: "Figma 桌面端"
+    figma_summary:
+      zh-CN: "读取桌面应用中的设计稿和选中图层。"
+    figma_note:
+      zh-CN: "需要 Dev 或 Full 席位。请在 Figma 桌面端打开设计文件，并在开发模式下启用本地 MCP 服务。"
+    local:
+      zh-CN: "本机"
+    remote:
+      zh-CN: "远程"
+    unknown:
+      zh-CN: "内置 MCP 服务"
+    account:
+      zh-CN: "账号 · %{name}"
+    device:
+      zh-CN: "GitHub 登录"
+    oauth:
+      zh-CN: "浏览器登录"
+    key:
+      zh-CN: "API Key"
+    token:
+      zh-CN: "个人访问令牌"
+    manage:
+      zh-CN: "管理工具"
+    test_connection:
+      zh-CN: "测试连接"
+    count:
+      zh-CN: "已启用 %{available} / %{total} 个工具"
+    total:
+      zh-CN: "工具总数 · %{count}"
+    all_on:
+      zh-CN: "全部开启"
+    all_off:
+      zh-CN: "全部关闭"
+    empty_tools:
+      zh-CN: "服务未列出工具。"
+    saving:
+      zh-CN: "正在保存…"
+    removing:
+      zh-CN: "正在移除…"
+    browser_repair:
+      zh-CN: "浏览器无法启动时，请检查 Chrome，或批准 Playwright 的 browser_install 工具安装浏览器后重试。"
+    denied:
+      zh-CN: "授权失效，请重新登录或更新密钥。"
+    network:
+      zh-CN: "连接失败，请检查服务和网络后重试。"
+    timeout:
+      zh-CN: "连接超时，请重试。"
+    permission:
+      zh-CN: "无权访问，请检查该资源的权限。"
+    org:
+      zh-CN: "组织限制了访问，请检查 GitHub 组织策略。"
+    save_failed:
+      zh-CN: "保存失败，请检查磁盘空间和文件权限后重试。"
+    rotation_failed:
+      zh-CN: "无法保存刷新后的凭据。请检查磁盘空间和写入权限，再重新登录。"
+    invalid_tools:
+      zh-CN: "服务返回的工具列表无效。"
+    changed:
+      zh-CN: "安装信息已变化，请重新加载设置后重试。"
+    runtime:
+      zh-CN: "请检查 Node.js 20 或更高版本和 npx 是否已安装并能正常运行。"
+    desktop:
+      zh-CN: "请在 Figma 桌面端打开设计文件，在开发模式中启用本地 MCP 服务后重试。"
     page_title:
       zh-CN: MCP 服务器
     page_subtitle:
-      zh-CN: "外部工具提供商；其工具将在同一权限门槛下加入每个会话。"
+      zh-CN: "管理本机普通聊天可用的工具。更改从下一轮对话生效。"
     version_skew:
       zh-CN: MCP 服务器不可用 — 引擎尚不支持该功能
     empty:
@@ -76,7 +200,7 @@ settings_providers_usage:
     edit_title:
       zh-CN: "编辑 %{name}"
     add_hint:
-      zh-CN: "工具在每个会话中以 mcp__<name>__tool 的形式出现，并受同一权限门槛约束。"
+      zh-CN: "工具在普通聊天中以 mcp__<name>__tool 的形式出现，调用时沿用聊天的权限设置。"
     mode_form:
       zh-CN: 表单
     mode_json:
