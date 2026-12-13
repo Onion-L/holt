@@ -11,6 +11,9 @@ use tokio::{
 use super::{ISSUER, UNAVAILABLE, valid_secret};
 
 const PATH: &str = "/oauth/callback";
+/// How long a rejected connection takes whatever its peer is still sending
+/// before it is dropped.
+const DRAIN: Duration = Duration::from_secs(1);
 
 pub(super) struct Listener {
     socket: TcpListener,
@@ -54,6 +57,21 @@ impl Listener {
             if let Some(result) = result {
                 return result;
             }
+            // A socket dropped over bytes it never read is reset, and on
+            // Windows the reset discards the reply the peer has not read yet.
+            // Finish the reply, then take the rest of the request.
+            let _ = stream.shutdown().await;
+            let _ = timeout(DRAIN, drain(&mut stream)).await;
+        }
+    }
+}
+
+/// Reads and discards until the peer closes or the read fails.
+async fn drain(stream: &mut TcpStream) {
+    let mut buffer = [0u8; 8192];
+    while let Ok(count) = stream.read(&mut buffer).await {
+        if count == 0 {
+            break;
         }
     }
 }

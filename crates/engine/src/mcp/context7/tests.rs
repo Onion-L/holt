@@ -9,7 +9,10 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs, net::SocketAddr, path::Path};
 use tempfile::tempdir;
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
 
 const PRM: &str = "/.well-known/oauth-protected-resource/mcp/oauth";
 const ASM: &str = "/.well-known/oauth-authorization-server";
@@ -116,6 +119,38 @@ async fn send(url: &Url, status: StatusCode) {
         .map_err(reqwest_mcp::Error::without_url)
         .unwrap();
     assert!(!page.contains("PRIVATE_MARKER") && !page.contains("state"));
+}
+
+/// A plain GET on a raw socket, sent and left open.
+async fn raw_get(url: &Url) -> tokio::net::TcpStream {
+    let mut stream = tokio::net::TcpStream::connect(address(url)).await.unwrap();
+    let head = format!(
+        "GET {}?{} HTTP/1.1\r\nHost: {}:{}\r\n\r\n",
+        url.path(),
+        url.query().unwrap(),
+        url.host_str().unwrap(),
+        url.port().unwrap()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream
+}
+
+/// A GET read to EOF. The HTTP client stops at the declared length, so only
+/// this sees a listener that resets the connection instead of closing it.
+async fn send_to_end(url: &Url, status: StatusCode) {
+    let mut stream = raw_get(url).await;
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("the listener reset the connection");
+    let response = String::from_utf8(response).unwrap();
+    assert!(
+        response.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+        "{response}"
+    );
+    assert!(response.ends_with("Return to Holt to check the connection."));
+    assert!(!response.contains("PRIVATE_MARKER") && !response.contains("state"));
 }
 
 fn address(url: &Url) -> SocketAddr {
@@ -256,12 +291,20 @@ async fn forged_callbacks_cannot_consume_state_or_trigger_an_exchange() {
         ),
         format!("code=fake&state={}", params["state"]),
         format!("{}&code=second", url.query().unwrap()),
-        format!("{}&padding={}", url.query().unwrap(), "x".repeat(8300)),
     ] {
         let mut forged = url.clone();
         forged.set_query(Some(&query));
         send(&forged, StatusCode::BAD_REQUEST).await;
     }
+    // A head past the listener's read buffer is still unread when the 400 is
+    // written.
+    let mut oversized = url.clone();
+    oversized.set_query(Some(&format!(
+        "{}&padding={}",
+        url.query().unwrap(),
+        "x".repeat(8300)
+    )));
+    send_to_end(&oversized, StatusCode::BAD_REQUEST).await;
     assert_eq!(server.requests().len(), 3);
     send(&url, StatusCode::OK).await;
     assert_eq!(events(stream).await.last().unwrap()["stage"], "succeeded");
@@ -274,6 +317,23 @@ async fn forged_callbacks_cannot_consume_state_or_trigger_an_exchange() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn a_refused_connection_that_never_closes_does_not_block_the_real_callback() {
+    let server = test_http::serve(fixture).await;
+    let dir = tempdir().unwrap();
+    let rpc = client(dir.path(), &server);
+    let (stream, params) = begin(&rpc, request()).await;
+    let url = callback(&params);
+    let mut forged = url.clone();
+    forged.set_query(Some("code=fake&state=wrong"));
+    // The forger never closes: it may cost the real callback the drain, no more.
+    let _held = raw_get(&forged).await;
+    tokio::time::timeout(Duration::from_secs(5), send(&url, StatusCode::OK))
+        .await
+        .unwrap();
+    assert_eq!(events(stream).await.last().unwrap()["stage"], "succeeded");
 }
 
 #[tokio::test]
