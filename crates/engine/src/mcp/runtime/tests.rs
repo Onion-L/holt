@@ -827,6 +827,11 @@ fn check_credentials(dir: &std::path::Path, allowed: Option<&std::path::Path>) {
         if path.is_dir() {
             check_credentials(&path, allowed);
         } else if path.is_file() {
+            // The running engine holds a byte-range lock on its instance lock:
+            // a Windows reader gets ERROR_LOCK_VIOLATION, not content.
+            if path.file_name().unwrap() == "engine.lock" {
+                continue;
+            }
             let bytes = fs::read(&path).unwrap();
             let text = String::from_utf8_lossy(&bytes);
             assert!(!text.contains("PRIVATE_MARKER_A"), "{path:?}");
