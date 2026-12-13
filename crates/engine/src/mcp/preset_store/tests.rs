@@ -258,6 +258,7 @@ fn strict_records_reject_untrusted_destinations_credentials_and_identities() {
             Candidate {
                 method: PresetMethod::Device,
                 credential: Some(Credential::Device {
+                    expires_at: None,
                     access_token: "TOKEN_MARKER".into(),
                     scopes: vec!["admin:org".into()]
                 }),
@@ -285,6 +286,7 @@ fn only_whitelisted_fields_reach_settings_after_restart() {
             Candidate {
                 method: PresetMethod::Device,
                 credential: Some(Credential::Device {
+                    expires_at: None,
                     access_token: "DEVICE_MARKER".into(),
                     scopes: vec!["repo".into()],
                 }),

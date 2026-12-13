@@ -4,11 +4,12 @@ use std::{
 };
 
 use holt_rpc::mcp::{ConnectEvent, PresetError};
-use oauth2::{TokenResponse, basic::BasicTokenType};
+use oauth2::{AccessToken, RefreshToken, TokenResponse, basic::BasicTokenType};
 use reqwest_mcp::{Method, StatusCode, Url};
 use rmcp::transport::auth::{
-    AuthorizationManager, AuthorizationMetadataSource, OAuthHttpClient, OAuthHttpClientFuture,
-    OAuthHttpRedirectPolicy, OAuthHttpRequest, default_oauth_http_client,
+    AuthorizationManager, AuthorizationMetadata, AuthorizationMetadataSource, CredentialStore,
+    InMemoryCredentialStore, OAuthHttpClient, OAuthHttpClientFuture, OAuthHttpRedirectPolicy,
+    OAuthHttpRequest, OAuthTokenResponse, StoredCredentials, default_oauth_http_client,
 };
 use serde_json::Value;
 use tokio::time::{Instant, timeout_at};
@@ -85,11 +86,28 @@ impl OAuthTransport {
         let body: Value = serde_json::from_slice(response.body()).unwrap_or(Value::Null);
         if !status.is_success() || body.get("error").is_some() {
             return Err(match (status, body["error"].as_str()) {
+                (StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT, _) => {
+                    PresetError::Timeout
+                }
+                (StatusCode::TOO_MANY_REQUESTS, _) => PresetError::ConnectionFailed,
+                (status, _) if status.is_server_error() => PresetError::ConnectionFailed,
+                (_, Some("server_error" | "temporarily_unavailable")) => {
+                    PresetError::ConnectionFailed
+                }
                 (_, Some("invalid_scope" | "insufficient_scope")) => PresetError::PermissionDenied,
-                (_, Some("access_denied" | "invalid_grant")) => PresetError::AuthDenied,
+                (
+                    _,
+                    Some(
+                        "access_denied"
+                        | "invalid_grant"
+                        | "invalid_client"
+                        | "invalid_token"
+                        | "unauthorized_client"
+                        | "unsupported_grant_type",
+                    ),
+                ) => PresetError::AuthDenied,
                 (StatusCode::FORBIDDEN, _) => PresetError::PermissionDenied,
                 (StatusCode::UNAUTHORIZED, _) => PresetError::AuthDenied,
-                (status, _) if status.is_server_error() => PresetError::ConnectionFailed,
                 _ => UNAVAILABLE,
             });
         }
@@ -131,6 +149,7 @@ impl OAuthHttpClient for OAuthTransport {
 }
 
 pub(super) struct Login {
+    clock: crate::Clock,
     manager: AuthorizationManager,
     transport: Arc<OAuthTransport>,
     client_id: String,
@@ -140,7 +159,9 @@ pub(super) struct Login {
 }
 
 impl McpPool {
-    pub(super) async fn context7_login(&self) -> Result<(ConnectEvent, Login), PresetError> {
+    async fn context7_manager(
+        &self,
+    ) -> Result<(AuthorizationManager, Arc<OAuthTransport>), PresetError> {
         let transport = Arc::new(OAuthTransport {
             client: Box::new(default_oauth_http_client().map_err(|_| UNAVAILABLE)?),
             failure: OnceLock::new(),
@@ -151,10 +172,67 @@ impl McpPool {
                 .expect("Context7 needs a local fixture")
                 .clone(),
         });
-        let mut manager =
-            AuthorizationManager::new_with_oauth_http_client(RESOURCE, transport.clone())
-                .await
-                .map_err(|_| UNAVAILABLE)?;
+        let manager = AuthorizationManager::new_with_oauth_http_client(RESOURCE, transport.clone())
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        Ok((manager, transport))
+    }
+
+    pub(super) async fn refresh_context7(
+        &self,
+        credential: &Credential,
+    ) -> Result<Credential, PresetError> {
+        let Credential::Oauth {
+            access_token,
+            refresh_token: Some(refresh),
+            client_id,
+            issuer,
+            scopes,
+            ..
+        } = credential
+        else {
+            return Err(PresetError::AuthExpired);
+        };
+        if issuer != ISSUER || !config::valid_server_name(client_id) {
+            return Err(PresetError::AuthDenied);
+        }
+        let (mut manager, transport) = self.context7_manager().await?;
+        let mut metadata = AuthorizationMetadata::default();
+        metadata.issuer = Some(issuer.clone());
+        metadata.authorization_endpoint = AUTHORIZE.into();
+        metadata.token_endpoint = TOKEN.into();
+        manager.set_metadata(metadata);
+        manager
+            .configure_client_id(client_id)
+            .map_err(|_| UNAVAILABLE)?;
+        let mut token = OAuthTokenResponse::new(
+            AccessToken::new(access_token.clone()),
+            BasicTokenType::Bearer,
+            Default::default(),
+        );
+        token.set_refresh_token(Some(RefreshToken::new(refresh.clone())));
+        let store = InMemoryCredentialStore::new();
+        store
+            .save(
+                StoredCredentials::new(client_id.clone(), Some(token), scopes.clone(), None)
+                    .with_issuer(Some(issuer.clone())),
+            )
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        manager.set_credential_store(store);
+        let token = manager
+            .refresh_token()
+            .await
+            .map_err(|_| transport.error(PresetError::AuthDenied))?;
+        let granted = manager.get_current_scopes().await;
+        if granted.iter().any(|scope| !scopes.contains(scope)) {
+            return Err(PresetError::PermissionDenied);
+        }
+        oauth_credential(token, client_id.clone(), granted, self.now())
+    }
+
+    pub(super) async fn context7_login(&self) -> Result<(ConnectEvent, Login), PresetError> {
+        let (mut manager, transport) = self.context7_manager().await?;
         let challenge = format!("Bearer resource_metadata=\"{RESOURCE_METADATA}\"");
         let resolution = manager
             .resolve_metadata_from_challenge(Some(&challenge))
@@ -213,11 +291,12 @@ impl McpPool {
         let event = ConnectEvent::Authorizing {
             url,
             user_code: None,
-            expires_at: chrono::Utc::now().timestamp() as u64 + LIFETIME.as_secs(),
+            expires_at: self.now() + LIFETIME.as_secs(),
         };
         Ok((
             event,
             Login {
+                clock: self.clock.clone(),
                 manager,
                 transport,
                 client_id: registration.client_id,
@@ -242,34 +321,46 @@ impl Login {
             .exchange_code_for_token_with_issuer(&code, &self.state, Some(ISSUER))
             .await
             .map_err(|_| self.transport.error(PresetError::AuthDenied))?;
-        let access_token = token.access_token().secret();
-        let refresh_token = token.refresh_token().map(|token| token.secret().clone());
-        let scopes = self.manager.get_current_scopes().await;
-        if !matches!(token.token_type(), BasicTokenType::Bearer)
-            || !valid_secret(access_token)
-            || refresh_token
-                .as_deref()
-                .is_some_and(|value| !valid_secret(value))
-            || scopes.iter().any(|scope| !valid_secret(scope))
-        {
-            return Err(PresetError::AuthDenied);
-        }
-        let expires_at = token
-            .expires_in()
-            .map(|ttl| {
-                let now = chrono::Utc::now().timestamp() as u64;
-                now.checked_add(ttl.as_secs())
-                    .filter(|expiry| *expiry > now)
-                    .ok_or(PresetError::AuthExpired)
-            })
-            .transpose()?;
-        Ok(Credential::Oauth {
-            access_token: access_token.clone(),
-            refresh_token,
-            expires_at,
-            issuer: ISSUER.into(),
-            client_id: self.client_id,
-            scopes,
-        })
+        oauth_credential(
+            token,
+            self.client_id,
+            self.manager.get_current_scopes().await,
+            self.clock.now().timestamp().max(0) as u64,
+        )
     }
+}
+
+fn oauth_credential(
+    token: OAuthTokenResponse,
+    client_id: String,
+    scopes: Vec<String>,
+    now: u64,
+) -> Result<Credential, PresetError> {
+    let access_token = token.access_token().secret();
+    let refresh_token = token.refresh_token().map(|token| token.secret().clone());
+    if !matches!(token.token_type(), BasicTokenType::Bearer)
+        || !valid_secret(access_token)
+        || refresh_token
+            .as_deref()
+            .is_some_and(|value| !valid_secret(value))
+        || scopes.iter().any(|scope| !valid_secret(scope))
+    {
+        return Err(PresetError::AuthDenied);
+    }
+    let expires_at = token
+        .expires_in()
+        .map(|ttl| {
+            now.checked_add(ttl.as_secs())
+                .filter(|expiry| *expiry > now)
+                .ok_or(PresetError::AuthExpired)
+        })
+        .transpose()?;
+    Ok(Credential::Oauth {
+        access_token: access_token.clone(),
+        refresh_token,
+        expires_at,
+        issuer: ISSUER.into(),
+        client_id,
+        scopes,
+    })
 }

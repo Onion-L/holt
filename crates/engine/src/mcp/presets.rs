@@ -108,16 +108,20 @@ impl Preset {
             .map(|(_, target)| *target)
     }
 
-    pub(super) fn view(&self, installed: Option<&Installation>) -> PresetView {
+    pub(super) fn view(&self, installed: Option<&Installation>, now: u64) -> PresetView {
+        let auth_error = installed
+            .filter(|record| record.expired(now) && !record.can_refresh())
+            .map(|_| PresetError::AuthExpired);
         PresetView {
             id: self.id.into(),
             display_name: self.display_name.into(),
             methods: self.connections.iter().map(|(method, _)| *method).collect(),
             status: match installed {
                 None => PresetStatus::Available,
-                Some(record) if record.needs_auth() => PresetStatus::NeedsAuth,
+                Some(_) if auth_error.is_some() => PresetStatus::NeedsAuth,
                 Some(_) => PresetStatus::Installed,
             },
+            auth_error,
             installation: installed.map(|record| InstallationView {
                 installation_id: record.installation_id,
                 method: record.method,
@@ -167,6 +171,8 @@ pub(super) enum Credential {
     },
     Device {
         access_token: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expires_at: Option<u64>,
         scopes: Vec<String>,
     },
     Oauth {
@@ -207,12 +213,21 @@ pub(super) struct Installation {
 }
 
 impl Installation {
-    fn needs_auth(&self) -> bool {
-        matches!(&self.credential, Some(Credential::Oauth {
-            expires_at: Some(expiry),
-            refresh_token: None,
-            ..
-        }) if *expiry <= chrono::Utc::now().timestamp() as u64)
+    pub(super) fn expired(&self, now: u64) -> bool {
+        matches!(&self.credential, Some(
+            Credential::Oauth { expires_at: Some(expiry), .. }
+            | Credential::Device { expires_at: Some(expiry), .. }
+        ) if *expiry <= now)
+    }
+
+    pub(super) fn can_refresh(&self) -> bool {
+        matches!(
+            &self.credential,
+            Some(Credential::Oauth {
+                refresh_token: Some(_),
+                ..
+            })
+        )
     }
 
     pub(super) fn valid_for(&self, preset: &Preset) -> bool {
@@ -240,6 +255,7 @@ impl Installation {
                 Some(Credential::Device {
                     access_token,
                     scopes,
+                    ..
                 }),
             ) => valid_secret(access_token) && scopes == &["repo"],
             (
@@ -330,7 +346,7 @@ mod tests {
             assert!(crate::mcp::config::valid_server_name(preset.id));
             assert_eq!((preset.id, preset.display_name), (id, name));
             assert_eq!(preset.connections, connections);
-            let view = preset.view(None);
+            let view = preset.view(None, 0);
             assert_eq!(
                 view.methods,
                 connections.iter().map(|entry| entry.0).collect::<Vec<_>>()

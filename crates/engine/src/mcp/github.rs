@@ -17,6 +17,7 @@ const MAX_LIFETIME_SECS: u64 = 900;
 const FAILED: PresetError = PresetError::ConnectionFailed;
 
 pub(super) struct Device {
+    clock: crate::Clock,
     http: Client,
     client_id: &'static str,
     token_url: String,
@@ -82,11 +83,12 @@ impl McpPool {
         let event = ConnectEvent::Authorizing {
             url: VERIFY.into(),
             user_code: Some(user_code.into()),
-            expires_at: chrono::Utc::now().timestamp() as u64 + lifetime,
+            expires_at: self.now() + lifetime,
         };
         Ok((
             event,
             Device {
+                clock: self.clock.clone(),
                 http,
                 client_id,
                 token_url: format!("{base}/login/oauth/access_token"),
@@ -153,7 +155,17 @@ impl Device {
                 if body["scope"] != SCOPE {
                     return Err(PresetError::PermissionDenied);
                 }
+                let expires_at = body
+                    .get("expires_in")
+                    .map(|ttl| {
+                        let now = self.clock.now().timestamp().max(0) as u64;
+                        now.checked_add(ttl.as_u64().ok_or(FAILED)?)
+                            .filter(|expiry| *expiry > now)
+                            .ok_or(PresetError::AuthExpired)
+                    })
+                    .transpose()?;
                 Ok(Some(Credential::Device {
+                    expires_at,
                     access_token: token.into(),
                     scopes: vec![SCOPE.into()],
                 }))

@@ -151,6 +151,7 @@ impl Launch {
             .map_err(|_| failed)?;
         Ok(LiveServer {
             service,
+            preset_http: None,
             tool_timeout: Duration::from_millis(config::DEFAULT_TOOL_TIMEOUT_MS),
             playwright: Some(Session {
                 _process: process,

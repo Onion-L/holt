@@ -71,7 +71,7 @@ async fn polls_on_the_requested_schedule_and_slow_down_persists() {
     let credential = after_delay(device.exchange(), 8).await.unwrap();
     assert!(!format!("{credential:?}").contains("PRIVATE"));
     assert!(
-        matches!(credential, Credential::Device { access_token, scopes }
+        matches!(credential, Credential::Device { access_token, scopes, .. }
         if access_token == "PRIVATE_TOKEN" && scopes == ["repo"])
     );
     let times = times.lock().unwrap();

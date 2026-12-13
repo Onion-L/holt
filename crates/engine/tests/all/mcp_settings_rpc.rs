@@ -154,6 +154,7 @@ async fn settings_read_is_offline_and_reports_both_sources_without_credentials()
     );
     assert_eq!(rows[0]["status"], "available");
     assert_eq!(rows[1]["status"], "needsAuth");
+    assert_eq!(rows[1]["authError"], "authExpired");
     assert_eq!(rows[3]["status"], "installed");
     assert_eq!(
         rows[3]["installation"]["repairHint"],

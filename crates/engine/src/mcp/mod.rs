@@ -21,6 +21,7 @@ pub(crate) mod config;
 mod context7;
 mod github;
 mod playwright;
+mod preset_auth;
 mod preset_connect;
 mod preset_store;
 mod presets;
@@ -79,6 +80,7 @@ fn expand(value: &str) -> String {
 /// the whole engine; connections start lazily (nothing spawns at app
 /// startup) and are shared by every chat on the device.
 pub(crate) struct McpPool {
+    clock: crate::Clock,
     state: Mutex<PoolState>,
     attempts: HashMap<&'static str, Arc<tokio::sync::Mutex<()>>>,
     #[cfg(test)]
@@ -97,6 +99,7 @@ pub(crate) struct McpPool {
 impl McpPool {
     pub(crate) fn load(data_dir: &Path) -> Result<Self, EngineError> {
         Ok(Self {
+            clock: crate::Clock::default(),
             state: Mutex::new(PoolState::load(data_dir)?),
             attempts: presets::CATALOG
                 .iter()
@@ -110,6 +113,15 @@ impl McpPool {
             context7_endpoint: Default::default(),
             connecting: tokio::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    pub(crate) fn with_clock(mut self, clock: crate::Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn now(&self) -> u64 {
+        self.clock.now().timestamp().max(0) as u64
     }
 
     fn state(&self) -> MutexGuard<'_, PoolState> {
@@ -319,6 +331,7 @@ pub(crate) struct LiveServer {
     service: RunningService<RoleClient, ()>,
     tool_timeout: Duration,
     playwright: Option<playwright::Session>,
+    preset_http: Option<preset_connect::PresetHttp>,
 }
 
 impl LiveServer {
@@ -384,7 +397,9 @@ impl LiveServer {
         arguments: &serde_json::Value,
     ) -> Result<String, String> {
         let result = self.call(name, arguments).await.map_err(|error| {
-            if self.playwright.is_some() && playwright::browser_launch_failed(&error) {
+            if let Some(http) = &self.preset_http {
+                http.call_error()
+            } else if self.playwright.is_some() && playwright::browser_launch_failed(&error) {
                 playwright::BROWSER_REPAIR.into()
             } else {
                 error
@@ -493,6 +508,7 @@ pub(crate) async fn connect(server: &McpServer) -> Result<LiveServer, String> {
                 service,
                 tool_timeout,
                 playwright: None,
+                preset_http: None,
             })
         }
         ServerTransport::Http {
@@ -544,6 +560,7 @@ async fn connect_http(
         service,
         tool_timeout,
         playwright: None,
+        preset_http: None,
     })
 }
 

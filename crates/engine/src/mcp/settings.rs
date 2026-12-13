@@ -6,19 +6,21 @@ use std::{
 
 use holt_rpc::{
     RpcError, RpcErrorCode,
-    mcp::{PresetError, PresetSettings, PresetStatus, UpdateMcpPreset},
+    mcp::{PresetError, PresetRepairHint, PresetSettings, PresetStatus, UpdateMcpPreset},
 };
 use uuid::Uuid;
 
 use super::{
     EngineError, LiveServer, McpPool, McpServer, McpStore,
+    preset_auth::{AuthState, Version},
     preset_store::PresetStore,
     presets::{self, Candidate},
 };
 
 pub(super) struct PoolState {
     pub(super) servers: McpStore,
-    presets: PresetStore,
+    pub(super) presets: PresetStore,
+    pub(super) auth: HashMap<Uuid, AuthState>,
     tool_counts: HashMap<Uuid, usize>,
     pub(super) connections: HashMap<String, Arc<LiveServer>>,
 }
@@ -34,6 +36,7 @@ impl PoolState {
         Ok(Self {
             servers: McpStore::load(data_dir)?,
             presets: PresetStore::load(data_dir),
+            auth: HashMap::new(),
             tool_counts: HashMap::new(),
             connections: HashMap::new(),
         })
@@ -63,7 +66,11 @@ impl PoolState {
         }
     }
 
-    fn check_install(&mut self, id: &str, expected: Option<Uuid>) -> Result<(), PresetError> {
+    pub(super) fn check_install(
+        &mut self,
+        id: &str,
+        expected: Option<Uuid>,
+    ) -> Result<(), PresetError> {
         presets::find(id).ok_or(PresetError::InvalidParams)?;
         self.refresh()
             .map_err(|_| PresetError::ManualConfigInvalid)?;
@@ -82,13 +89,24 @@ impl McpPool {
         let mut state = self.state();
         let validation_error = state.refresh().err();
         let servers = state.servers.get().clone();
-        let mut catalog = state.presets.settings();
+        let mut catalog = state.presets.settings_at(self.now());
         for preset in &mut catalog.presets {
-            if servers.contains_key(&preset.id) {
-                preset.status = PresetStatus::NameConflict;
-            }
             if let Some(record) = &mut preset.installation {
                 record.tool_count = state.tool_counts.get(&record.installation_id).copied();
+                if let Some(error) = state
+                    .auth
+                    .get(&record.installation_id)
+                    .and_then(|auth| auth.error)
+                {
+                    preset.status = PresetStatus::NeedsAuth;
+                    preset.auth_error = Some(error);
+                    if error == PresetError::RefreshSaveFailed {
+                        record.repair_hint = Some(PresetRepairHint::CheckStorageAndReconnect);
+                    }
+                }
+            }
+            if servers.contains_key(&preset.id) {
+                preset.status = PresetStatus::NameConflict;
             }
         }
         Settings {
@@ -146,21 +164,12 @@ impl McpPool {
     pub(crate) fn remove_preset(&self, id: &str, expected: Uuid) -> Result<(), PresetError> {
         let mut state = self.state();
         state.presets.remove(id, expected)?;
+        state.auth.remove(&expected);
         state.tool_counts.remove(&expected);
         if !state.servers.get().contains_key(id) {
             state.connections.remove(id);
         }
         Ok(())
-    }
-
-    pub(super) fn probe_installation(
-        &self,
-        id: &str,
-        expected: Uuid,
-    ) -> Result<presets::Installation, PresetError> {
-        let mut state = self.state();
-        state.check_install(id, Some(expected))?;
-        state.presets.installation(id, expected)
     }
 
     pub(super) fn check_install(
@@ -189,6 +198,7 @@ impl McpPool {
         let identity = state.presets.install(id, expected, candidate)?;
         state.tool_counts.insert(identity, tool_count);
         if let Some(old) = expected {
+            state.auth.remove(&old);
             state.tool_counts.remove(&old);
         }
         state.connections.remove(id);
@@ -198,14 +208,12 @@ impl McpPool {
     pub(super) fn record_tool_count(
         &self,
         id: &str,
-        expected: Uuid,
+        version: Version,
         count: usize,
     ) -> Result<(), PresetError> {
         let mut state = self.state();
-        if state.presets.identity(id)? != Some(expected) {
-            return Err(PresetError::StaleInstallation);
-        }
-        state.tool_counts.insert(expected, count);
+        state.validate_version(id, version)?;
+        state.tool_counts.insert(version.installation_id, count);
         Ok(())
     }
 }
@@ -260,7 +268,8 @@ mod tests {
             pool.check_install(id, None),
             Err(PresetError::StaleInstallation)
         );
-        pool.record_tool_count(id, first, 3).unwrap();
+        let first_version = pool.state().version(first);
+        pool.record_tool_count(id, first_version, 3).unwrap();
         let count = |pool: &McpPool| {
             pool.settings().catalog.presets[2]
                 .installation
@@ -271,14 +280,15 @@ mod tests {
         assert_eq!(count(&pool), Some(3));
         assert_eq!(count(&McpPool::load(dir.path()).unwrap()), None);
         let second = pool.install_preset(id, Some(first), direct(), 2).unwrap();
+        let second_version = pool.state().version(second);
         assert_eq!(
-            pool.record_tool_count(id, first, 9),
+            pool.record_tool_count(id, first_version, 9),
             Err(PresetError::StaleInstallation)
         );
         assert_eq!(count(&pool), Some(2));
         pool.remove_preset(id, second).unwrap();
         assert_eq!(
-            pool.record_tool_count(id, second, 2),
+            pool.record_tool_count(id, second_version, 2),
             Err(PresetError::StaleInstallation)
         );
     }

@@ -320,7 +320,8 @@ impl LocalEngine {
             config.data_dir.clone(),
             chats,
             config.stream_fn.clone(),
-            crate::mcp::McpPool::load(&config.data_dir)?,
+            crate::mcp::McpPool::load(&config.data_dir)?
+                .with_clock(config.clock.clone().unwrap_or_default()),
             config.exec_shell.clone(),
         ));
         let background = crate::background::BackgroundProcesses::new();

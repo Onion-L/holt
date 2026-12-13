@@ -11,12 +11,20 @@ use crate::{
 };
 
 pub(crate) fn engine(dir: &Path, server: &Server) -> Arc<LocalEngine> {
+    engine_with_clock(dir, server, crate::Clock::system())
+}
+
+pub(crate) fn engine_with_clock(
+    dir: &Path,
+    server: &Server,
+    clock: crate::Clock,
+) -> Arc<LocalEngine> {
     let engine = LocalEngine::assemble(&EngineConfig {
         data_dir: dir.to_owned(),
         personal_skills_dir: Some(dir.join("skills")),
         stream_fn: None,
         search_backend_resolver: None,
-        clock: None,
+        clock: Some(clock),
         exec_shell: None,
     })
     .unwrap();
@@ -298,6 +306,7 @@ async fn cancelling_a_device_exchange_allows_pat_and_discards_a_late_token() {
     let late = crate::mcp::presets::Candidate {
         method: holt_rpc::mcp::PresetMethod::Device,
         credential: Some(crate::mcp::presets::Credential::Device {
+            expires_at: None,
             access_token: "PRIVATE_MARKER_TOKEN".into(),
             scopes: vec!["repo".into()],
         }),

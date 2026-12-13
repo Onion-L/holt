@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -14,7 +14,7 @@ use reqwest_mcp::{
     header::{HeaderName, HeaderValue},
 };
 use rmcp::{
-    model::{ClientJsonRpcMessage, ServerJsonRpcMessage},
+    model::{ClientJsonRpcMessage, ServerJsonRpcMessage, Tool},
     transport::{
         common::client_side_sse::BoxedSseResponse,
         streamable_http_client::{
@@ -27,12 +27,44 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    McpPool, ProbeFailure, config, connect_http, github, playwright,
+    LiveServer, McpPool, ProbeFailure, config, connect_http, github, playwright,
+    preset_auth::Version,
     presets::{self, Candidate, Credential, Target},
-    probe_connected,
+    tool_name_is_legal,
 };
 
 type Exchange = BoxFuture<'static, Result<Credential, PresetError>>;
+
+pub(super) struct PresetHttp {
+    _guard: tokio_util::sync::DropGuard,
+    failure: Arc<Mutex<Option<PresetError>>>,
+    owner: Option<(Weak<McpPool>, &'static str, Version)>,
+    fallback: PresetError,
+}
+
+impl PresetHttp {
+    fn error(&self) -> Option<PresetError> {
+        *self
+            .failure
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(super) fn call_error(&self) -> String {
+        match self.error() {
+            Some(PresetError::AuthDenied) => {
+                if let Some((pool, id, version)) = &self.owner && let Some(pool) = pool.upgrade() {
+                    pool.reject_authorization(id, *version);
+                }
+                "MCP authorization was rejected. Check the connection in Settings. The tool call was not retried."
+            }
+            Some(PresetError::PermissionDenied) => "Permission denied for this MCP operation.",
+            Some(PresetError::OrganizationRestricted) => "Organization policy blocks this MCP operation.",
+            Some(PresetError::Timeout) => "The MCP request timed out.",
+            _ => "The MCP tool call failed.",
+        }.into()
+    }
+}
 
 enum Probe {
     Http {
@@ -169,20 +201,67 @@ impl McpPool {
     }
 
     pub(crate) async fn probe_preset(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         expected: Uuid,
     ) -> Result<Vec<String>, PresetError> {
-        let installed = self.probe_installation(id, expected)?;
-        let target = presets::find(id)
-            .and_then(|preset| preset.target(installed.method))
-            .ok_or(PresetError::InvalidParams)?;
-        let probe = Probe::prepare(target, false).await?;
-        let names = self
-            .probe_candidate(probe, installed.credential.as_ref())
-            .await?;
-        self.record_tool_count(id, expected, names.len())?;
-        Ok(names)
+        let (version, live, tools) = self.open_preset(id, expected).await?;
+        live.shutdown().await;
+        self.record_tool_count(id, version, tools.len())?;
+        Ok(tools
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect())
+    }
+
+    pub(super) async fn open_preset(
+        self: &Arc<Self>,
+        id: &str,
+        expected: Uuid,
+    ) -> Result<(Version, LiveServer, Vec<Tool>), PresetError> {
+        let preset = presets::find(id).ok_or(PresetError::InvalidParams)?;
+        let mut rejected = None;
+        loop {
+            let (installed, version, refreshed) = self.authorized(id, expected, rejected).await?;
+            let target = preset
+                .target(installed.method)
+                .ok_or(PresetError::InvalidParams)?;
+            let connect = async {
+                let probe = Probe::prepare(target, false).await?;
+                self.connect_listed(probe, installed.credential.as_ref())
+                    .await
+            };
+            let result = if matches!(target, Target::Local { .. }) {
+                tokio::time::timeout(
+                    Duration::from_millis(config::DEFAULT_STARTUP_TIMEOUT_MS),
+                    connect,
+                )
+                .await
+                .map_err(|_| PresetError::Timeout)?
+            } else {
+                connect.await
+            };
+            match result {
+                Ok((mut live, tools)) => {
+                    self.state().validate_version(id, version)?;
+                    if let Some(http) = live.preset_http.as_mut()
+                        && installed.credential.is_some()
+                    {
+                        http.owner = Some((Arc::downgrade(self), preset.id, version));
+                    }
+                    return Ok((version, live, tools));
+                }
+                Err(PresetError::AuthDenied) if installed.can_refresh() && !refreshed => {
+                    rejected = Some(version);
+                }
+                Err(code) => {
+                    if code == PresetError::AuthDenied && installed.credential.is_some() {
+                        self.reject_authorization(id, version);
+                    }
+                    return Err(code);
+                }
+            }
+        }
     }
 
     async fn probe_candidate(
@@ -190,13 +269,51 @@ impl McpPool {
         probe: Probe,
         credential: Option<&Credential>,
     ) -> Result<Vec<String>, PresetError> {
+        if let Probe::Local(launch) = probe {
+            return launch.probe().await;
+        }
+        let (live, tools) = self.connect_listed(probe, credential).await?;
+        live.shutdown().await;
+        Ok(tools
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect())
+    }
+
+    async fn connect_listed(
+        &self,
+        probe: Probe,
+        credential: Option<&Credential>,
+    ) -> Result<(LiveServer, Vec<Tool>), PresetError> {
+        let live = self.connect_candidate(probe, credential).await?;
+        let startup = Duration::from_millis(config::DEFAULT_STARTUP_TIMEOUT_MS);
+        let result = tokio::time::timeout(startup, live.list_tools()).await;
+        if let Some(code) = live.preset_http.as_ref().and_then(PresetHttp::error) {
+            return Err(code);
+        }
+        let tools = result.map_err(|_| PresetError::Timeout)?.map_err(|_| {
+            live.preset_http
+                .as_ref()
+                .map_or(PresetError::ConnectionFailed, |http| http.fallback)
+        })?;
+        if tools.iter().any(|tool| !tool_name_is_legal(&tool.name)) {
+            return Err(PresetError::InvalidToolName);
+        }
+        Ok((live, tools))
+    }
+
+    async fn connect_candidate(
+        &self,
+        probe: Probe,
+        credential: Option<&Credential>,
+    ) -> Result<LiveServer, PresetError> {
         let (url, bearer, desktop) = match probe {
             Probe::Http {
                 url,
                 bearer,
                 desktop,
             } => (url, bearer, desktop),
-            Probe::Local(launch) => return launch.probe().await,
+            Probe::Local(launch) => return launch.connect().await,
         };
         let token = match credential {
             Some(Credential::Token { token }) => Some(token),
@@ -272,25 +389,29 @@ impl McpPool {
         };
         let mut transport = StreamableHttpClientTransportConfig::with_uri(url.to_owned());
         transport.auth_header = token.cloned();
-        let result = async {
-            let live = connect_http(
-                client,
-                transport,
-                startup,
-                Duration::from_millis(config::DEFAULT_TOOL_TIMEOUT_MS),
-            )
-            .await?;
-            probe_connected(live, startup).await
-        }
+        let result = connect_http(
+            client,
+            transport,
+            startup,
+            Duration::from_millis(config::DEFAULT_TOOL_TIMEOUT_MS),
+        )
         .await;
-        if let Some(code) = *failure.lock().unwrap_or_else(|e| e.into_inner()) {
+        let http = PresetHttp {
+            _guard,
+            failure,
+            owner: None,
+            fallback,
+        };
+        if let Some(code) = http.error() {
             return Err(code);
         }
-        result.map_err(|error| match error {
+        let mut live = result.map_err(|error| match error {
             ProbeFailure::Timeout => PresetError::Timeout,
             ProbeFailure::InvalidName(_) => PresetError::InvalidToolName,
             ProbeFailure::Service(_) => fallback,
-        })
+        })?;
+        live.preset_http = Some(http);
+        Ok(live)
     }
 }
 

@@ -32,6 +32,7 @@ pub enum PresetError {
     StoreTooNew,
     ManualConfigInvalid,
     SaveFailed,
+    RefreshSaveFailed,
     InvalidParams,
     StaleInstallation,
     NameConflict,
@@ -73,6 +74,8 @@ pub struct PresetView {
     pub methods: Vec<PresetMethod>,
     pub status: PresetStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_error: Option<PresetError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub installation: Option<InstallationView>,
 }
 
@@ -80,6 +83,7 @@ pub struct PresetView {
 #[serde(rename_all = "camelCase")]
 pub enum PresetRepairHint {
     InstallPlaywrightBrowser,
+    CheckStorageAndReconnect,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

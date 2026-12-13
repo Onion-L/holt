@@ -134,12 +134,14 @@ pub(super) struct PresetStore {
     path: PathBuf,
     state: Mutex<Result<Snapshot, PresetError>>,
     #[cfg(test)]
-    fault: Option<Fault>,
+    pub(super) fault: Option<Fault>,
+    #[cfg(test)]
+    pub(super) writes: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq)]
-enum Fault {
+pub(super) enum Fault {
     Create,
     Write,
     Replace,
@@ -153,16 +155,25 @@ impl PresetStore {
             path,
             #[cfg(test)]
             fault: None,
+            #[cfg(test)]
+            writes: Default::default(),
         }
     }
 
-    pub(super) fn settings(&self) -> PresetSettings {
+    #[cfg(test)]
+    fn settings(&self) -> PresetSettings {
+        self.settings_at(chrono::Utc::now().timestamp() as u64)
+    }
+
+    pub(super) fn settings_at(&self, now: u64) -> PresetSettings {
         let guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let state = guard.as_ref();
         PresetSettings {
             presets: CATALOG
                 .iter()
-                .map(|preset| preset.view(state.ok().and_then(|snapshot| snapshot.get(preset.id))))
+                .map(|preset| {
+                    preset.view(state.ok().and_then(|snapshot| snapshot.get(preset.id)), now)
+                })
                 .collect(),
             preset_error: state.err().copied(),
         }
@@ -234,10 +245,6 @@ impl PresetStore {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "credential refresh follows in task 07")
-    )]
     pub(super) fn refresh(
         &self,
         id: &str,
@@ -297,6 +304,9 @@ impl PresetStore {
     }
 
     fn persist(&self, next: &Snapshot) -> io::Result<()> {
+        #[cfg(test)]
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let bytes = serde_json::to_vec_pretty(next)?;
         let parent = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         #[cfg(test)]

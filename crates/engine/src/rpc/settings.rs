@@ -234,8 +234,8 @@ impl EngineService {
     }
 
     /// `TestMcpServer` — the probe reply: status, tool count and names,
-    /// or the failure reason. Reads the current definitions without
-    /// disturbing the pool's live connections.
+    /// or the failure reason. A preset probe can rotate expired credentials
+    /// and invalidate the connection bound to the old token.
     pub(super) async fn test_mcp_server(
         &self,
         params: serde_json::Value,
