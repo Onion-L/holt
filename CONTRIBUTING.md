@@ -138,6 +138,11 @@ mismatch, so the release procedure is:
    `site/src/pages/changelog.astro`.
 2. Commit as `chore: bump workspace version to X.Y.Z`, then
    `git tag vX.Y.Z` and push the commit and the tag.
+3. Audit the built-in MCP catalog (`crates/engine/src/mcp/presets.rs`): re-verify
+   upstream endpoints, OAuth issuers, and pinned local package versions, then run
+   `cargo test -p holt-engine --test all mcp_live_rpc -- --ignored --nocapture`
+   to confirm keyless presets, Chrome DevTools, and every OAuth flow's
+   `authorizing` stage before cutting the release.
 
 If you forget the bump, the workflow fails before building anything; delete
 the tag, bump, and re-tag. A tag whose release already exists is refused.

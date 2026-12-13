@@ -77,7 +77,7 @@ Plain JSON/JSONL under the data dir. The records below are engine-owned and writ
 - `turn-changes/<chatId>/<messageId>.json` — workspace-git
 - `subagents/<parentChatId>/` — subagents; its `workflows/<runId>/` — workflows
 - `images/` — workspace-files
-- `mcp-presets.json` — engine-owned MCP preset installations and credentials ([toolset-mechanics](docs/subsystems/toolset-mechanics.md)). Plaintext, private to the OS user (0600 on Unix, user data directory ACLs on Windows); other programs running as that user can read it. Excluded from import, export and diagnostics.
+- `mcp-presets.json` — engine-owned MCP preset installations, preferences (`enabled`, `disabledTools`, `readOnly`), and credentials (including optional DCR `clientSecret`) ([toolset-mechanics](docs/subsystems/toolset-mechanics.md)). Plaintext, private to the OS user (0600 on Unix, user data directory ACLs on Windows); other programs running as that user can read it. Excluded from import, export and diagnostics.
 - `mcp.json`, `web-search.json`, `search-backends.json` (user-written), `title-settings.json`, `goal-settings.json`, `skill-settings.json`, `permission-mode-default.json`, `routines.json` — their owning pages
 - `device-id` (plain text), `engine.lock`, `logs/` — shell-registry
 - `ui-settings.json`, `composer-defaults.json`, `agent-identities.json` — the UI's own device preferences, not engine records: written by the UI with the same tmp + rename discipline, and described where they live — [`settings.rs`](crates/ui/src/settings.rs), [`settings/composer.rs`](crates/ui/src/settings/composer.rs), [`agent_avatar.rs`](crates/ui/src/transcript/agent_avatar.rs) (the avatar half in [subagents](docs/subsystems/subagents.md))

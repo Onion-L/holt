@@ -23,7 +23,7 @@ in the same commit.
 | --- | --- |
 | [run-loop](subsystems/run-loop.md) | [turn-completion-is-an-engine-owned-event](#turn-completion-is-an-engine-owned-event) · [agent-core-is-a-holt-owned-workspace-crate](#agent-core-is-a-holt-owned-workspace-crate) · [foreign-thinking-is-dropped-not-replayed-as-text](#foreign-thinking-is-dropped-not-replayed-as-text) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [context-report-captures-the-main-request](#context-report-captures-the-main-request) · [context-report-falls-back-to-a-next-request-preview](#context-report-falls-back-to-a-next-request-preview) · [context-preview-loads-mcp-independently](#context-preview-loads-mcp-independently) · [context-report-counts-mcp-tools-by-loading-state](#context-report-counts-mcp-tools-by-loading-state) · [context-preview-targets-the-queue-head](#context-preview-targets-the-queue-head) · [mcp-connections-are-per-server-single-flight](#mcp-connections-are-per-server-single-flight) · [retry-now-wakes-only-the-current-backoff](#retry-now-wakes-only-the-current-backoff) · [retry-now-names-the-backoff-it-answers](#retry-now-names-the-backoff-it-answers) · [workflow-tool-requires-explicit-slash-invocation](#workflow-tool-requires-explicit-slash-invocation) |
 | [persistence](subsystems/persistence.md) | [history-is-a-separate-persisted-record](#history-is-a-separate-persisted-record) · [transcript-append-only-log-per-chat-lock](#transcript-append-only-log-per-chat-lock) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) |
-| [toolset-mechanics](subsystems/toolset-mechanics.md) | [in-process-ripgrep-for-content-search](#in-process-ripgrep-for-content-search) · [web-tools-full-text-ungated-pluggable-search](#web-tools-full-text-ungated-pluggable-search) · [agents-read-chats-through-validated-chat-links](#agents-read-chats-through-validated-chat-links) · [mcp-servers-join-as-engine-clients-behind-the-gate](#mcp-servers-join-as-engine-clients-behind-the-gate) · [mcp-tool-schemas-defer-through-a-loader](#mcp-tool-schemas-defer-through-a-loader) · [todo-card-is-the-record](#todo-card-is-the-record) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [model-facing-time-is-pulled-not-embedded](#model-facing-time-is-pulled-not-embedded) · [agent-commands-run-under-git-bash-on-windows](#agent-commands-run-under-git-bash-on-windows) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [mcp-presets-are-a-compiled-catalog](#mcp-presets-are-a-compiled-catalog) · [mcp-presets-use-a-separate-private-store](#mcp-presets-use-a-separate-private-store) · [preset-installations-commit-only-after-a-successful-probe](#preset-installations-commit-only-after-a-successful-probe) · [mcp-presets-authorize-through-public-client-flows](#mcp-presets-authorize-through-public-client-flows) · [playwright-preset-pins-its-package-and-installs-nothing](#playwright-preset-pins-its-package-and-installs-nothing) · [mcp-grants-follow-the-mounted-installation](#mcp-grants-follow-the-mounted-installation) |
+| [toolset-mechanics](subsystems/toolset-mechanics.md) | [in-process-ripgrep-for-content-search](#in-process-ripgrep-for-content-search) · [web-tools-full-text-ungated-pluggable-search](#web-tools-full-text-ungated-pluggable-search) · [agents-read-chats-through-validated-chat-links](#agents-read-chats-through-validated-chat-links) · [mcp-servers-join-as-engine-clients-behind-the-gate](#mcp-servers-join-as-engine-clients-behind-the-gate) · [mcp-tool-schemas-defer-through-a-loader](#mcp-tool-schemas-defer-through-a-loader) · [todo-card-is-the-record](#todo-card-is-the-record) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [model-facing-time-is-pulled-not-embedded](#model-facing-time-is-pulled-not-embedded) · [agent-commands-run-under-git-bash-on-windows](#agent-commands-run-under-git-bash-on-windows) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [mcp-presets-are-a-compiled-catalog](#mcp-presets-are-a-compiled-catalog) · [mcp-presets-use-a-separate-private-store](#mcp-presets-use-a-separate-private-store) · [preset-installations-commit-only-after-a-successful-probe](#preset-installations-commit-only-after-a-successful-probe) · [mcp-presets-authorize-through-public-client-flows](#mcp-presets-authorize-through-public-client-flows) · [playwright-preset-pins-its-package-and-installs-nothing](#playwright-preset-pins-its-package-and-installs-nothing) · [mcp-grants-follow-the-mounted-installation](#mcp-grants-follow-the-mounted-installation) · [mcp-presets-allow-origin-scoped-oauth-endpoints](#mcp-presets-allow-origin-scoped-oauth-endpoints) · [mcp-presets-without-a-key-fallback](#mcp-presets-without-a-key-fallback) · [mcp-presets-read-only-toggles-through-a-probe](#mcp-presets-read-only-toggles-through-a-probe) |
 | [provider-transport](subsystems/provider-transport.md) | [three-layer-provider-catalog](#three-layer-provider-catalog) · [custom-providers-accept-plaintext-http](#custom-providers-accept-plaintext-http) · [fetched-models-carry-the-dialogs-reasoning-flag](#fetched-models-carry-the-dialogs-reasoning-flag) · [compiled-model-catalog-refreshes-from-models-dev](#compiled-model-catalog-refreshes-from-models-dev) · [retired-models-leave-the-compiled-catalog](#retired-models-leave-the-compiled-catalog) · [provider-overlay-carries-overrides-not-a-snapshot](#provider-overlay-carries-overrides-not-a-snapshot) · [released-boot-snapshots-are-pinned-by-content](#released-boot-snapshots-are-pinned-by-content) · [fetched-models-adopt-the-catalogs-record](#fetched-models-adopt-the-catalogs-record) · [provider-definition-and-key-land-as-one-operation](#provider-definition-and-key-land-as-one-operation) |
 | [subagents](subsystems/subagents.md) | [subagents-use-independent-history-and-foreground-results](#subagents-use-independent-history-and-foreground-results) · [agent-fan-out-is-one-call-with-display-only-item-parts](#agent-fan-out-is-one-call-with-display-only-item-parts) · [subagent-spend-is-visible-not-bounded](#subagent-spend-is-visible-not-bounded) · [workflows-run-scripts-in-the-background-and-report-by-continuation](#workflows-run-scripts-in-the-background-and-report-by-continuation) · [workflow-runs-declare-their-plan-up-front](#workflow-runs-declare-their-plan-up-front) |
 | [workflows](subsystems/workflows.md) | [workflow-tool-requires-explicit-slash-invocation](#workflow-tool-requires-explicit-slash-invocation) |
@@ -1986,15 +1986,18 @@ mounted (makes reports disagree with real model capability).
 
 ## mcp-presets-are-a-compiled-catalog
 
-`2bac43f6`. The five services, their order and every fixed target — HTTPS
-URLs, the Figma loopback address, the pinned `npx` arguments — are
-compiled into the engine. The UI carries only the icon and copy keyed by
-id. Rejected: a remote catalog, which would let a changed entry redirect
-a credential or run a new local command without a release's review, and
-a client-supplied target, which would turn the settings RPC into an open
-proxy. A new service is one catalog record, copy, an icon and a
-verification sample; only a new authentication protocol extends the
-connection code.
+`2bac43f6`. The 19 services across five fixed categories (`Development`,
+`Docs`, `Database`, `Deployment`, `Collaboration`), their order, and every
+fixed target — HTTPS URLs, optional read-only query flags, the Figma
+loopback address, and pinned `npx` arguments — are compiled into the
+engine. The UI carries only the icon and copy keyed by id, driving endpoints,
+auth host allowlists, key links, categories, and Node minimum versions from
+the engine's `PresetView`. Rejected: a remote catalog, which would let a
+changed entry redirect a credential or run a new local command without a
+release's review, and a client-supplied target, which would turn the
+settings RPC into an open proxy. Every service declaring an `Auth` spec
+shares the generic OAuth engine; only a fundamentally different
+authentication protocol extends connection code.
 
 ## mcp-presets-use-a-separate-private-store
 
@@ -2028,28 +2031,38 @@ the attempt.
 ## mcp-presets-authorize-through-public-client-flows
 
 `d08a22fb`, `e9cf4fd5`, `2e3281d4`. GitHub signs in through the Device
-Flow and Context7 through a dynamically registered public client with a
-loopback redirect and PKCE. A build carries at most a public client ID
-and Holt runs no login relay. Rejected: embedding a client secret,
-which is extractable from every installed binary, and borrowing another
-application's client ID. The authorization endpoints are pinned to the
-reviewed issuers and discovery may not redirect elsewhere; each service
-keeps its key path for when its flow is unavailable. Recovery is
-explicit: an expired grant marks the row `needsAuth`, a Turn never opens
-a browser, and a failed call is never replayed because a write may have
-landed. rmcp's auth module logs exchange details at debug, so both
-application log sinks drop its events even under `RUST_LOG=trace`.
+Flow and OAuth presets sign in through dynamically registered OAuth clients
+with a loopback redirect and PKCE. A build carries at most a public
+GitHub client ID and Holt runs no login relay. Rejected: embedding a
+vendor client secret, which is extractable from every installed binary, and
+borrowing another application's client ID. Because servers such as
+Supabase and Hugging Face return a per-installation `client_secret` from
+dynamic client registration and reject public refresh requests without it,
+Holt persists that server-issued `client_secret` alongside the installation's
+refresh token in the private 0600 store rather than baking any vendor secret
+into the binary. Authorization discovery and HTTP exchanges follow the
+service's reviewed `issuers` list and require same-origin endpoints without
+cross-origin redirects (see
+[mcp-presets-allow-origin-scoped-oauth-endpoints](#mcp-presets-allow-origin-scoped-oauth-endpoints));
+services with a fallback key path keep it for when browser login is
+unavailable (see [mcp-presets-without-a-key-fallback](#mcp-presets-without-a-key-fallback)).
+Recovery is explicit: an expired grant marks the row `needsAuth`, a Turn
+never opens a browser, and a failed call is never replayed because a write
+may have landed. rmcp's auth module logs exchange details at debug, so
+both application log sinks drop its events even under `RUST_LOG=trace`.
 
 ## playwright-preset-pins-its-package-and-installs-nothing
 
-`0af1a6c6`. The preset runs one reviewed `@playwright/mcp` version
-through `npx --isolated`, in a fresh empty directory with a restricted
-environment. Holt checks for Node.js 20 or newer and for npx, reports
-what is missing, and installs or upgrades nothing. Rejected: bundling or
+`0af1a6c6`. Local presets (`playwright` and `chrome-devtools`) run one
+reviewed `npx` package version with service-specific isolation flags, in a
+fresh empty directory with a restricted environment. Holt checks for
+Node.js meeting each preset's `node_min` (`20.0` for Playwright, `20.19` for
+Chrome DevTools) and for npx, reports what is missing with the preset's
+minimum version, and installs or upgrades nothing. Rejected: bundling or
 auto-installing a runtime, a system change the user did not ask for; an
 unpinned `latest`, which would let an upstream release change what runs
-without review; and the user's everyday browser profile, whose signed-in
-sessions the agent's actions would inherit.
+without review; and the user's everyday browser profile for Playwright,
+whose signed-in sessions the agent's actions would inherit.
 
 ## mcp-grants-follow-the-mounted-installation
 
@@ -2061,5 +2074,50 @@ up the current installation when an approval settles could grant that new
 account permission for a call still bound to the previous connection.
 Clearing grants on a switch has the same race with pending approvals.
 Binding grants to access tokens or connection versions would instead make
-ordinary token refresh prompt again. The installation UUID survives a
-refresh and changes on replacement or reinstall.
+ordinary token refresh prompt again. The installation UUID survives an
+ordinary token refresh and changes on replacement or reinstall. Toggling a
+database preset's read-only mode (`readOnly`) keeps the installation UUID
+but enqueues a per-installation grant revocation on the pool, which Turn
+assembly drains to call `GateGrants::revoke_installation`, ensuring tools
+previously approved under read-only mode ask again once writes are
+enabled without making token refresh re-prompt.
+
+## mcp-presets-allow-origin-scoped-oauth-endpoints
+
+The generic OAuth engine pins each OAuth preset's allowed `issuers` (exact
+scheme + host + port origin) and accepts any discovery, registration,
+authorization, or token endpoint URL whose origin belongs to that list
+with `RedirectPolicy::none()`. Rejected: maintaining an explicit static
+table of every authorization, registration, and token endpoint URL across
+10 OAuth services (27+ individual URLs) plus exact path matching, which
+breaks whenever an upstream server rotates path segments while keeping the
+same trusted origin. Requiring endpoints to match reviewed `issuers` by
+origin preserves SSRF and authorization-redirect bounds with a single rule;
+services whose upstream endpoints ever move off-origin require an explicit
+catalog update.
+
+## mcp-presets-without-a-key-fallback
+
+`sentry` and `notion` offer browser OAuth sign-in without an inline API
+key or personal-token fallback. Rejected: supporting Sentry's non-standard
+`Sentry-Bearer` header path inside the generic `Target::Https` credential
+plumbing or surfacing Notion's hosted MCP token path, which is restricted
+to Business and Enterprise plans and rejects standard internal integration
+tokens with unclear failures. Users requiring custom headers or plan-gated
+tokens use `mcp.json` manual servers instead.
+
+## mcp-presets-read-only-toggles-through-a-probe
+
+Database presets (`supabase`, `neon`) install in read-only mode by default
+via their server-enforced query flags (`?read_only=true` / `?readonly=true`)
+and expose an `Allow writes` switch on `UpdateMcpPreset`. Switching
+`readOnly` probes the endpoint with the requested setting and fetches the
+live tool list before committing the toggle, returning the fresh
+`tool_count` and queueing session-grant revocation
+([mcp-grants-follow-the-mounted-installation](#mcp-grants-follow-the-mounted-installation)).
+Rejected: saving `readOnly` optimistically and failing lazily on the next
+Turn, which leaves UI state and tool counts out of sync when offline or
+unauthorized; also rejected client-side tool-name filtering, because SQL
+tools execute write queries unless enforced server-side. The trade-off is
+that flipping `Allow writes` pays one network round-trip and temporarily
+shows the row's testing indicator.
