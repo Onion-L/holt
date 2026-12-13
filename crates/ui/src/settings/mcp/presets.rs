@@ -347,17 +347,30 @@ fn logo(id: &str, theme: &Theme) -> AnyElement {
     } else {
         img(path).size(px(24.)).rounded(px(5.)).into_any_element()
     };
-    div()
-        .flex_none()
-        .size(px(36.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(10.))
-        .border_1()
-        .border_color(theme.border)
-        .child(art)
-        .into_any_element()
+    widgets::card_tile(theme, art).into_any_element()
+}
+
+/// One group's rows joined into a single card, each separated from the next
+/// by a hairline. Whatever a row expands to stays above the divider that
+/// ends it, so it reads as part of that row.
+fn grouped_card(
+    theme: &Theme,
+    name: &'static str,
+    top: gpui::Pixels,
+    rows: Vec<AnyElement>,
+) -> gpui::Div {
+    let mut card = widgets::settings_card(theme)
+        .mt(top)
+        .debug_selector(move || name.to_owned());
+    for (index, row) in rows.into_iter().enumerate() {
+        if index > 0 {
+            let selector = format!("{name}-divider-{}", index - 1);
+            card =
+                card.child(widgets::card_divider(theme).debug_selector(move || selector.clone()));
+        }
+        card = card.child(row);
+    }
+    card
 }
 
 fn error_text(code: PresetError) -> SharedString {
@@ -393,31 +406,32 @@ fn error_text(code: PresetError) -> SharedString {
     .into()
 }
 
-fn description(id: &str) -> (SharedString, Option<SharedString>) {
-    let (summary, note) = match id {
-        "github" => (
-            t!("settings_providers_usage.mcp.github_summary"),
-            t!("settings_providers_usage.mcp.github_note"),
-        ),
-        "context7" => (
-            t!("settings_providers_usage.mcp.context7_summary"),
-            t!("settings_providers_usage.mcp.context7_note"),
-        ),
-        "deepwiki" => (
-            t!("settings_providers_usage.mcp.deepwiki_summary"),
-            t!("settings_providers_usage.mcp.deepwiki_note"),
-        ),
-        "playwright" => (
-            t!("settings_providers_usage.mcp.playwright_summary"),
-            t!("settings_providers_usage.mcp.playwright_note"),
-        ),
-        "figma" => (
-            t!("settings_providers_usage.mcp.figma_summary"),
-            t!("settings_providers_usage.mcp.figma_note"),
-        ),
-        _ => return (t!("settings_providers_usage.mcp.unknown").into(), None),
+fn summary(id: &str) -> SharedString {
+    match id {
+        "github" => t!("settings_providers_usage.mcp.github_summary"),
+        "context7" => t!("settings_providers_usage.mcp.context7_summary"),
+        "deepwiki" => t!("settings_providers_usage.mcp.deepwiki_summary"),
+        "playwright" => t!("settings_providers_usage.mcp.playwright_summary"),
+        "figma" => t!("settings_providers_usage.mcp.figma_summary"),
+        _ => t!("settings_providers_usage.mcp.unknown"),
+    }
+    .into()
+}
+
+/// What a service needs, or what its sign-in asks for. It shows under the
+/// row only while the user's own connection request is in flight (see
+/// `connect::panel`) — the moment it matters — so a catalog row carries one
+/// description line only.
+fn note(id: &str) -> Option<SharedString> {
+    let note = match id {
+        "github" => t!("settings_providers_usage.mcp.github_note"),
+        "context7" => t!("settings_providers_usage.mcp.context7_note"),
+        "deepwiki" => t!("settings_providers_usage.mcp.deepwiki_note"),
+        "playwright" => t!("settings_providers_usage.mcp.playwright_note"),
+        "figma" => t!("settings_providers_usage.mcp.figma_note"),
+        _ => return None,
     };
-    (summary.into(), Some(note.into()))
+    Some(note.into())
 }
 
 fn endpoint(id: &str, method: PresetMethod) -> SharedString {
@@ -469,7 +483,7 @@ impl McpPage {
         servers: Vec<super::McpServerView>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut list = div().flex().flex_col().w_full().gap_1();
+        let mut list = div().flex().flex_col().w_full();
         let Some(catalog) = self.presets.catalog.clone() else {
             if servers.is_empty() {
                 list = list.child(widgets::row_description(
@@ -477,8 +491,9 @@ impl McpPage {
                     t!("settings_providers_usage.mcp.empty"),
                 ));
             }
-            for server in servers {
-                list = list.child(self.render_server_row(theme, &server, cx));
+            let rows = self.render_installed(theme, &[], &servers, cx);
+            if !rows.is_empty() {
+                list = list.child(grouped_card(theme, "mcp-card-installed", px(12.0), rows));
             }
             return list.into_any_element();
         };
@@ -502,35 +517,67 @@ impl McpPage {
             .into_iter()
             .partition(|p| p.installation.is_some());
         list = list.child(
-            widgets::section_label(theme, t!("settings_providers_usage.mcp.installed")).mt_3(),
+            widgets::card_caption(theme, t!("settings_providers_usage.mcp.installed")).mt(px(24.0)),
         );
         if installed.is_empty() && servers.is_empty() && catalog.preset_error.is_none() {
             list = list.child(
                 widgets::row_description(theme, t!("settings_providers_usage.mcp.none_installed"))
                     .debug_selector(|| "mcp-none-installed".into())
+                    .mt(px(8.0))
                     .py_2(),
             );
         }
-        for preset in installed {
-            list = list.child(self.render_preset(theme, &preset, cx));
-        }
-        for server in servers {
-            list = list.child(self.render_server_row(theme, &server, cx));
+        let rows = self.render_installed(theme, &installed, &servers, cx);
+        if !rows.is_empty() {
+            list = list.child(grouped_card(theme, "mcp-card-installed", px(8.0), rows));
         }
         list = list.child(
-            widgets::section_label(theme, t!("settings_providers_usage.mcp.discover")).mt_5(),
+            widgets::card_caption(theme, t!("settings_providers_usage.mcp.discover")).mt(px(32.0)),
         );
         if discover.is_empty() && catalog.preset_error.is_none() {
             list = list.child(
                 widgets::row_description(theme, t!("settings_providers_usage.mcp.all_installed"))
                     .debug_selector(|| "mcp-all-installed".into())
+                    .mt(px(8.0))
                     .py_2(),
             );
         }
-        for preset in discover {
-            list = list.child(self.render_preset(theme, &preset, cx));
+        if !discover.is_empty() {
+            let rows = self.render_presets(theme, &discover, cx);
+            list = list.child(grouped_card(theme, "mcp-card-discover", px(8.0), rows));
         }
         list.into_any_element()
+    }
+
+    /// Each preset's row, in catalog order.
+    fn render_presets<'a>(
+        &mut self,
+        theme: &Theme,
+        presets: impl IntoIterator<Item = &'a PresetView>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        presets
+            .into_iter()
+            .map(|preset| self.render_preset(theme, preset, cx))
+            .collect()
+    }
+
+    /// The Installed group's rows: installations in catalog order, then the
+    /// manual servers.
+    fn render_installed(
+        &mut self,
+        theme: &Theme,
+        installed: &[PresetView],
+        servers: &[super::McpServerView],
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut rows = self.render_presets(theme, installed, cx);
+        rows.extend(
+            servers
+                .iter()
+                .map(|server| self.render_server_row(theme, server, cx)),
+        );
+        rows
     }
 
     fn render_preset(
@@ -699,7 +746,6 @@ impl McpPage {
                 );
             }
         } else {
-            let (summary, note) = description(id);
             heading = heading.child(widgets::badge(
                 theme,
                 if matches!(id, "figma" | "playwright") {
@@ -708,12 +754,12 @@ impl McpPage {
                     t!("settings_providers_usage.mcp.remote")
                 },
             ));
-            info = info
-                .child(heading)
-                .child(widgets::row_description(theme, summary).text_color(theme.text));
-            if let Some(note) = note {
-                info = info.child(widgets::row_description(theme, note));
-            }
+            // One quiet line per row: what the service needs or asks for
+            // waits for the user's own request (see `connect::panel`).
+            info = info.child(heading).child(
+                widgets::row_description(theme, summary(id))
+                    .debug_selector(move || format!("mcp-preset-summary-{id}")),
+            );
             if ready && let Some(&method) = preset.methods.first() {
                 controls = controls.child(connect::method_button(
                     theme,
@@ -762,22 +808,26 @@ impl McpPage {
             .flex_none()
             .flex()
             .flex_col()
-            .border_b_1()
-            .border_color(theme.border)
             .child(
-                widgets::list_row()
+                widgets::card_row()
                     .items_start()
                     .child(logo(id, theme))
                     .child(info)
                     .child(controls),
             );
+        // Everything the row shows below itself shares one inset detail
+        // area behind a divider, so it reads as part of this server's card.
+        let mut details = widgets::card_details();
+        let mut detail_count = 0usize;
         if let Some(error) = row
             .error
             .or(preset.auth_error.filter(|_| !row.connecting()))
         {
             let selector = format!("mcp-preset-error-{id}");
-            column = column.child(
+            detail_count += 1;
+            details = details.child(
                 widgets::error_strip(theme, error_text(error))
+                    .mt(px(0.0))
                     .debug_selector(move || selector.clone()),
             );
         }
@@ -794,8 +844,9 @@ impl McpPage {
                 )
             )
         {
-            column = column.child(
-                div().flex().px_3().child(
+            detail_count += 1;
+            details = details.child(
+                div().flex().child(
                     button(
                         theme,
                         "mcp-preset-node-download".into(),
@@ -819,8 +870,9 @@ impl McpPage {
             ));
         }
         if self.presets.read_failed && matches!(row.connection, Connection::Refreshing(_)) {
-            column = column.child(
-                div().flex().px_3().pb_2().child(
+            detail_count += 1;
+            details = details.child(
+                div().flex().child(
                     button(
                         theme,
                         format!("mcp-preset-reload-{id}"),
@@ -830,7 +882,8 @@ impl McpPage {
                 ),
             );
         } else if let Some(panel) = connect::panel(theme, preset, row, cx) {
-            column = column.child(panel);
+            detail_count += 1;
+            details = details.child(panel);
         }
         if let Some(op) = op
             && !matches!(op, Operation::Connect(_))
@@ -844,8 +897,6 @@ impl McpPage {
                 .flex()
                 .items_center()
                 .gap_2()
-                .px_3()
-                .pb_2()
                 .child(widgets::row_description(theme, label));
             if matches!(op, Operation::Test | Operation::Manage) {
                 let key = id.to_owned();
@@ -864,13 +915,14 @@ impl McpPage {
                     })),
                 );
             }
-            column = column.child(line);
+            detail_count += 1;
+            details = details.child(line);
         }
         if row.expanded
             && !busy
             && let Some(record) = &preset.installation
         {
-            let mut panel = div().flex().flex_col().gap_2().px_3().pb_3();
+            let mut panel = div().flex().flex_col().gap_2();
             if !editing {
                 let mut commands = div()
                     .flex()
@@ -936,7 +988,11 @@ impl McpPage {
             if let Some(names) = &row.names {
                 panel = panel.child(tool_list(theme, id, record, names, row.draft.as_ref(), cx));
             }
-            column = column.child(panel);
+            detail_count += 1;
+            details = details.child(panel);
+        }
+        if detail_count > 0 {
+            column = column.child(widgets::card_divider(theme)).child(details);
         }
         column.into_any_element()
     }

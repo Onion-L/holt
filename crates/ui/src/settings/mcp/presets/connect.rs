@@ -44,13 +44,14 @@ pub(super) fn method_button(
 ) -> gpui::Stateful<gpui::Div> {
     let key = id.to_owned();
     let label = label.into();
+    let hover = theme.ink(0.09);
     action(
-        widgets::outlined_action(theme),
+        widgets::card_action(theme),
         format!("mcp-preset-{slug}-{id}"),
         theme,
     )
     .aria_label(label.clone())
-    .hover(|s| widgets::ghost_hover(theme, s))
+    .hover(move |s| s.bg(hover))
     .child(label)
     .on_click(cx.listener(move |page, _, window, cx| page.choose_method(&key, method, window, cx)))
 }
@@ -99,7 +100,8 @@ pub(super) fn panel(
     cx: &mut Context<McpPage>,
 ) -> Option<AnyElement> {
     let id = preset.id.as_str();
-    let mut panel = div().flex().flex_col().gap_2().px_3().pb_3();
+    // The card's detail area supplies the inset around this panel.
+    let mut panel = div().flex().flex_col().gap_2();
     let mut actions = div().flex().flex_wrap().items_center().gap_1();
     let mut alternative = None;
     let running = match row.request {
@@ -120,7 +122,7 @@ pub(super) fn panel(
             actions = actions
                 .child(
                     action(
-                        widgets::outlined_action(theme),
+                        widgets::card_action(theme),
                         format!("mcp-preset-submit-{id}"),
                         theme,
                     )
@@ -260,12 +262,26 @@ pub(super) fn panel(
         );
     }
     let selector = format!("mcp-stage-{stage}-{id}");
-    Some(
-        panel
-            .debug_selector(move || selector.clone())
-            .child(actions)
-            .into_any_element(),
-    )
+    let mut panel = panel
+        .debug_selector(move || selector.clone())
+        .child(actions);
+    // A row keeps one description line. What the service needs or asks for
+    // shows only while the user's own request is in flight — not beside the
+    // error a failure explains, nor while a refresh runs on its own.
+    if matches!(
+        row.connection,
+        Connection::Secret { .. }
+            | Connection::Checking
+            | Connection::Authorizing { .. }
+            | Connection::Testing
+    ) && let Some(text) = note(id)
+    {
+        panel = panel.child(
+            widgets::row_description(theme, text)
+                .debug_selector(move || format!("mcp-preset-note-{id}")),
+        );
+    }
+    Some(panel.into_any_element())
 }
 
 fn is_secret(method: PresetMethod) -> bool {

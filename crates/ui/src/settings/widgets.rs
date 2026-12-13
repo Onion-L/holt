@@ -172,6 +172,104 @@ pub fn row_tile(theme: &Theme, icon_path: &'static str) -> gpui::Div {
         )
 }
 
+/// Corner radius of a settings card.
+pub const CARD_RADIUS: f32 = 12.0;
+
+/// A settings card: the grouped-list surface — rounded, hairline-bordered,
+/// one step off the page — holding [`card_row`]s separated by
+/// [`card_divider`]s. The clip keeps any row wash inside the rounded
+/// silhouette.
+pub fn settings_card(theme: &Theme) -> gpui::Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .rounded(px(CARD_RADIUS))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.surface_card)
+        .overflow_hidden()
+}
+
+/// A row inside a [`settings_card`]: `px-4 py-3 gap-3.5`. The caller adds
+/// `.id(..)`, `.items_start()` where a text block outgrows its tile, and any
+/// hover wash — gpui panics on a second `.hover(..)`.
+pub fn card_row() -> gpui::Div {
+    div()
+        .w_full()
+        .px(px(16.0))
+        .py(px(12.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(14.0))
+}
+
+/// The detail area under a [`card_row`] — what a row expands to, flush with
+/// the row's own inset behind a [`card_divider`]. It carries the padding, so
+/// its children bring none of their own.
+pub fn card_details() -> gpui::Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .px(px(16.0))
+        .py(px(12.0))
+}
+
+/// The hairline between two rows of one card, or between a row and its
+/// [`card_details`].
+pub fn card_divider(theme: &Theme) -> gpui::Div {
+    div().flex_none().w_full().h(px(1.0)).bg(theme.border)
+}
+
+/// The identity tile on a card row: a 40px rounded square one step lighter
+/// than the card, with no border of its own.
+pub fn card_tile(theme: &Theme, art: AnyElement) -> gpui::Div {
+    div()
+        .flex_none()
+        .size(px(40.0))
+        .rounded(px(10.0))
+        .bg(theme.ink(0.05))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(art)
+}
+
+/// A filled quiet action for card rows (Connect, Sign in): a 30px fill one
+/// step off the card under a hairline, labeled in the page text color. The
+/// caller adds `.id(..)`, click, children and its own `.hover(..)` (gpui
+/// panics on a second hover).
+pub fn card_action(theme: &Theme) -> gpui::Div {
+    div()
+        .flex_none()
+        .h(px(30.0))
+        .px(px(12.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.ink(0.05))
+        .text_size(crate::typography::ui_rems(12.5))
+        .text_color(theme.text)
+        .cursor_pointer()
+}
+
+/// The small muted caption above a card ("Your servers") — quieter than
+/// [`section_label`], which heads a page's flat row groups.
+pub fn card_caption(theme: &Theme, label: impl Into<SharedString>) -> gpui::Div {
+    div()
+        .text_size(crate::typography::ui_rems(12.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(theme.text_muted)
+        .child(label.into())
+}
+
 /// Row title. These metrics intentionally match the Shortcuts rows, whose
 /// title/description rhythm is the reference for the other settings cards.
 pub fn row_title(theme: &Theme, title: impl Into<SharedString>) -> gpui::Div {

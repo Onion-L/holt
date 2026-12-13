@@ -865,7 +865,8 @@ impl McpPage {
             .items_center()
             .justify_end()
             .gap_2()
-            .py_2();
+            .pt(px(12.0))
+            .pb(px(4.0));
         for (slug, label, mode) in [
             (
                 "add",
@@ -930,8 +931,14 @@ impl McpPage {
         };
         // The row: name + transport summary, the enabled toggle, and three
         // quiet text actions.
-        let mut row = widgets::list_row()
-            .child(widgets::row_tile(theme, crate::icons::CUBE))
+        let mut row = widgets::card_row()
+            .child(widgets::card_tile(
+                theme,
+                crate::icons::icon(crate::icons::CUBE)
+                    .size(px(18.0))
+                    .text_color(theme.text_muted)
+                    .into_any_element(),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -1090,7 +1097,7 @@ impl McpPage {
                     .child(label),
             );
         }
-        let mut column = div().flex().flex_col().gap(px(6.0)).child(row);
+        let mut column = div().flex().flex_col().child(row);
         // Only a failure earns a line — the reason is the one thing the
         // compact slot cannot carry.
         if let Some(ProbeView::Failed { reason }) = self.probe.get(&server.name) {
@@ -1098,10 +1105,15 @@ impl McpPage {
             // re-translates a reasonless failure with everything else.
             let fallback = t!("settings_providers_usage.mcp.test_failed_default");
             let reason = reason.as_deref().unwrap_or(fallback.as_ref());
-            column = column.child(widgets::error_strip(
-                theme,
-                t!("settings_providers_usage.mcp.test_failed", reason = reason),
-            ));
+            column = column.child(widgets::card_divider(theme)).child(
+                widgets::card_details().child(
+                    widgets::error_strip(
+                        theme,
+                        t!("settings_providers_usage.mcp.test_failed", reason = reason),
+                    )
+                    .mt(px(0.0)),
+                ),
+            );
         }
         column.into_any_element()
     }
