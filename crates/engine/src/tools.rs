@@ -910,6 +910,15 @@ impl ShellJob {
             info.ActiveProcesses
         }
     }
+
+    /// Terminate every process in the job so descendants release handles
+    /// (such as temporary working directories) before cleanup.
+    pub(crate) fn terminate(&self) {
+        if let Some(job) = self.0 {
+            // SAFETY: `self.0` holds a valid job object handle until `Drop`.
+            unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(job, 1) };
+        }
+    }
 }
 
 #[cfg(windows)]

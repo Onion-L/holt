@@ -378,10 +378,13 @@ impl LiveServer {
 
     /// Cancel the service and wait for its transport to wind down — the
     /// probe path's clean disconnect.
-    async fn shutdown(self) {
+    async fn shutdown(mut self) {
         let cancel = self.service.cancellation_token();
         cancel.cancel();
         let _ = self.service.waiting().await;
+        if let Some(local) = self._local.take() {
+            local.shutdown().await;
+        }
     }
 }
 

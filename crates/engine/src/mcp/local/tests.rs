@@ -105,17 +105,16 @@ mod unix {
             done
         "#,
         );
-        let live = prepare_with(
+        let launch = prepare_with(
             &dir,
             &[("EXTRA_FLAG", "yes")],
             (20, 19),
             presets::browser_hint("chrome-devtools"),
         )
         .await
-        .unwrap()
-        .connect()
-        .await
         .unwrap();
+        let cwd = launch.cwd.path().to_owned();
+        let live = launch.connect().await.unwrap();
         let pid: i32 = fs::read_to_string(dir.path().join("pid"))
             .unwrap()
             .trim()
@@ -125,6 +124,7 @@ mod unix {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
         live.shutdown().await;
+        assert!(!cwd.exists());
         timeout(Duration::from_secs(5), async {
             while unsafe { libc::kill(pid, 0) == 0 } {
                 tokio::task::yield_now().await;
