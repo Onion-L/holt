@@ -69,11 +69,13 @@ fn default_tool_timeout_ms() -> u64 {
 /// mention a tool.
 impl McpServer {
     pub(crate) fn allows_tool(&self, tool: &str) -> bool {
-        if self.disabled_tools.iter().any(|name| name == tool) {
-            return false;
-        }
-        self.enabled_tools.is_empty() || self.enabled_tools.iter().any(|name| name == tool)
+        allows_tool(&self.enabled_tools, &self.disabled_tools, tool)
     }
+}
+
+pub(super) fn allows_tool(enabled: &[String], disabled: &[String], tool: &str) -> bool {
+    !disabled.iter().any(|name| name == tool)
+        && (enabled.is_empty() || enabled.iter().any(|name| name == tool))
 }
 
 /// The fields each transport accepts — the strictness set for the

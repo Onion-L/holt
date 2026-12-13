@@ -1428,7 +1428,7 @@ impl EngineService {
             plan_mode,
             provider_mode,
             workflow_requested,
-            include_mcp: false,
+            mcp: Default::default(),
             search_backend: self.search_backend(),
             providers: Some(self.providers.clone()),
             attribution: None,
@@ -1437,16 +1437,8 @@ impl EngineService {
             base_parts: Arc::new(std::sync::Mutex::new(Vec::new())),
             entry_id: "context-preview".into(),
         };
-        let pending = if plan_mode || provider_mode {
-            Vec::new()
-        } else {
-            self.runtime
-                .mcp
-                .definitions()
-                .into_iter()
-                .filter_map(|(name, server)| server.enabled.then_some(name))
-                .collect::<Vec<_>>()
-        };
+        let selection = self.runtime.mcp_selection(&chat, plan_mode, provider_mode);
+        let pending = selection.names();
         let (base, model) =
             Self::assemble_preview_context(chat.clone(), assembly.clone(), system_prompt.clone())
                 .await;
@@ -1468,7 +1460,7 @@ impl EngineService {
         // Only the second pass touches MCP. The basic preview above is
         // already visible while these independent server snapshots load.
         let mut full_assembly = assembly;
-        full_assembly.include_mcp = true;
+        full_assembly.mcp = selection;
         let (full, model) =
             Self::assemble_preview_context(chat.clone(), full_assembly, system_prompt).await;
         if chat.is_removed() {
@@ -1480,7 +1472,7 @@ impl EngineService {
     }
 
     /// One preview pass over the shared real-Turn assembly. Repeating it with
-    /// `include_mcp` changes no System Prompt bytes or persisted History.
+    /// MCP leaves the System Prompt and persisted History unchanged.
     async fn assemble_preview_context(
         chat: Arc<ChatRuntime>,
         assembly: crate::agent::MainContextAssembly,
@@ -1492,6 +1484,7 @@ impl EngineService {
             system_prompt,
             tools,
             mcp_bootstrap,
+            mcp_installations: _,
         } = assembled;
         let history = chat
             .history

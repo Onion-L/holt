@@ -700,7 +700,7 @@ async fn setup_chat_with(engine: &LocalEngine, chat_id: &str, pin_model: bool) {
         .await
         .unwrap();
     if pin_model {
-        pin_test_model(engine).await;
+        pin_test_model(engine, true).await;
     }
     engine
         .handle(
@@ -716,7 +716,7 @@ async fn setup_chat_with(engine: &LocalEngine, chat_id: &str, pin_model: bool) {
 /// catalog's figure for `gpt-5.4` follows models.dev (1,050K since the
 /// 2026-11 refresh), and a record replaces the catalog entry outright. The
 /// rest of the record is the catalog's own shape.
-async fn pin_test_model(engine: &LocalEngine) {
+pub async fn pin_test_model(engine: &LocalEngine, deferred: bool) {
     engine
         .handle(
             methods::SAVE_MODEL_RECORD,
@@ -757,8 +757,8 @@ async fn pin_test_model(engine: &LocalEngine) {
                     "compat": {
                         "supportsStrictMode": true,
                         "supportsOpenAIGrammarTools": true,
-                        "supportsAdditionalTools": true,
-                        "supportsToolSearch": true
+                        "supportsAdditionalTools": deferred,
+                        "supportsToolSearch": deferred
                     },
                     "contextWindow": 272_000,
                     "maxTokens": 128_000

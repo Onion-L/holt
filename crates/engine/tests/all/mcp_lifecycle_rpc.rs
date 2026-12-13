@@ -39,6 +39,58 @@ fn echo_call(id: &str, message: &str) -> ScriptedReply {
     )
 }
 
+#[tokio::test]
+async fn a_manual_name_conflict_keeps_its_own_filters_and_switch() {
+    let fixture = common::Fixture::new();
+    let dir = fixture.data_dir.path();
+    std::fs::write(
+        dir.join("mcp-presets.json"),
+        serde_json::json!({
+            "schemaVersion":1, "installations":{"deepwiki":{
+                "installationId":uuid::Uuid::new_v4(),"method":"direct",
+                "enabled":true,"disabledTools":["echo"]
+            }}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let write = |enabled| {
+        std::fs::write(
+            dir.join("mcp.json"),
+            serde_json::json!({
+                "mcpServers":{"deepwiki":fixture_server(serde_json::json!({
+                    "enabled":enabled,"enabledTools":["echo"]
+                }))}
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
+    write(true);
+    let provider = ScriptedProvider::new(vec![
+        ScriptedReply::text("first"),
+        ScriptedReply::text("second"),
+    ]);
+    let engine = fixture.engine(&provider);
+    common::setup_chat(&engine, "chat-1").await;
+    let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
+    for (enabled, prompt) in [(true, "one"), (false, "two")] {
+        write(enabled);
+        common::run_prompt(&engine, "chat-1", &fixture.cwd(), prompt).await;
+        common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+        let names = provider.requests().pop().unwrap().tool_names;
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.starts_with("mcp__"))
+                .count(),
+            usize::from(enabled)
+        );
+        assert_eq!(names.contains(&"mcp__deepwiki__echo".to_string()), enabled);
+        assert_eq!(names.contains(&"mcp_tools".to_string()), enabled);
+    }
+}
+
 /// A server that hangs its initialize handshake is skipped within its
 /// startup timeout while the Turn proceeds on the built-ins alone.
 #[tokio::test]

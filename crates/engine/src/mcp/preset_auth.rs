@@ -76,7 +76,8 @@ impl McpPool {
     ) -> Result<(Installation, Version, bool), PresetError> {
         let (installed, version, refresh) = {
             let mut state = self.state();
-            state.check_install(id, Some(expected))?;
+            let _ = state.refresh();
+            state.check_identity(id, Some(expected))?;
             let installed = state.presets.installation(id, expected)?;
             let version = state.version(expected);
             let auth = state.auth.entry(expected).or_default();
@@ -132,7 +133,8 @@ impl McpPool {
             .await;
         (*result)?;
         let mut state = self.state();
-        state.check_install(id, Some(expected))?;
+        let _ = state.refresh();
+        state.check_identity(id, Some(expected))?;
         if let Some(code) = state.auth.get(&expected).and_then(|auth| auth.error) {
             return Err(code);
         }

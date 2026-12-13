@@ -24,6 +24,12 @@ use holt_proto::{Chat, HOME_SPACE_ID, Space};
 pub use holt_proto::{EngineInfo, WorkspaceScope};
 use tokio::sync::watch;
 
+#[cfg(test)]
+extern crate self as holt_engine;
+#[cfg(test)]
+#[path = "../tests/all/common/mod.rs"]
+mod test_rpc;
+
 mod agent;
 mod background;
 mod checkpoints;

@@ -11,10 +11,11 @@ use holt_rpc::{
 use uuid::Uuid;
 
 use super::{
-    EngineError, LiveServer, McpPool, McpServer, McpStore,
+    EngineError, McpPool, McpServer, McpStore,
     preset_auth::{AuthState, Version},
     preset_store::PresetStore,
     presets::{self, Candidate},
+    runtime::Slot,
 };
 
 pub(super) struct PoolState {
@@ -22,7 +23,7 @@ pub(super) struct PoolState {
     pub(super) presets: PresetStore,
     pub(super) auth: HashMap<Uuid, AuthState>,
     tool_counts: HashMap<Uuid, usize>,
-    pub(super) connections: HashMap<String, Arc<LiveServer>>,
+    pub(super) connections: HashMap<String, Arc<Slot>>,
 }
 
 pub(crate) struct Settings {
@@ -45,25 +46,17 @@ impl PoolState {
     pub(super) fn refresh(&mut self) -> Result<(), String> {
         let previous = self.servers.refresh()?;
         let current = self.servers.get();
-        self.connections.retain(|name, _| {
-            current
+        self.connections.retain(|name, slot| match slot.version {
+            Some(_) => !current.contains_key(name),
+            None => current
                 .get(name)
-                .is_some_and(|server| server.enabled && previous.get(name) == Some(server))
+                .is_some_and(|server| server.enabled && previous.get(name) == Some(server)),
         });
         Ok(())
     }
 
-    pub(super) fn cached(&self, name: &str, server: &McpServer) -> Option<Arc<LiveServer>> {
-        if self.servers.get().get(name) != Some(server) {
-            return None;
-        }
-        self.connections.get(name).cloned()
-    }
-
-    pub(super) fn cache(&mut self, name: &str, server: &McpServer, connection: Arc<LiveServer>) {
-        if self.servers.get().get(name) == Some(server) {
-            self.connections.insert(name.into(), connection);
-        }
+    pub(super) fn definitions(&self) -> &BTreeMap<String, McpServer> {
+        self.servers.get()
     }
 
     pub(super) fn check_install(
@@ -74,6 +67,14 @@ impl PoolState {
         presets::find(id).ok_or(PresetError::InvalidParams)?;
         self.refresh()
             .map_err(|_| PresetError::ManualConfigInvalid)?;
+        self.check_identity(id, expected)
+    }
+
+    pub(super) fn check_identity(
+        &self,
+        id: &str,
+        expected: Option<Uuid>,
+    ) -> Result<(), PresetError> {
         if self.servers.get().contains_key(id) {
             return Err(PresetError::NameConflict);
         }
@@ -88,7 +89,7 @@ impl McpPool {
     pub(crate) fn settings(&self) -> Settings {
         let mut state = self.state();
         let validation_error = state.refresh().err();
-        let servers = state.servers.get().clone();
+        let servers = state.definitions().clone();
         let mut catalog = state.presets.settings_at(self.now());
         for preset in &mut catalog.presets {
             if let Some(record) = &mut preset.installation {
@@ -123,7 +124,7 @@ impl McpPool {
     ) -> Result<(), RpcError> {
         let mut state = self.state();
         state.refresh().map_err(RpcError::Failed)?;
-        let mut servers = state.servers.get().clone();
+        let mut servers = state.definitions().clone();
         if let Some(server) = server {
             if state
                 .presets
@@ -260,7 +261,7 @@ mod tests {
             pool.install_preset(id, None, direct(), 1),
             Err(PresetError::ManualConfigInvalid)
         );
-        assert!(pool.definitions().contains_key(id));
+        assert!(pool.state().definitions().contains_key(id));
         assert!(!dir.path().join("mcp-presets.json").exists());
         fs::remove_file(manual).unwrap();
         let first = pool.install_preset(id, None, direct(), 1).unwrap();

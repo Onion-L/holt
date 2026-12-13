@@ -16,6 +16,7 @@ use holt_core::agent::types::{BeforeToolCallContext, BeforeToolCallFn, BeforeToo
 use holt_doc::parts::{GateVerdict, ToolGate, ToolGateState};
 use holt_proto::{ApprovalVerdict, PermissionMode, RunOutcome};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::agent::ChatRuntime;
 
@@ -78,25 +79,31 @@ pub(crate) const STANDARD_DENIAL: &str = "The user denied this operation.";
 /// never persisted — cleared on restart. Bash grants match by word prefix
 /// on the command (extension by plain arguments only), write/edit grants by
 /// exact resolved file path, MCP grants by the exact two-level
-/// `mcp__server__tool` name, and Routine creation by the exact `schedule_routine` tool name — nothing broader
+/// `mcp__server__tool` name and installation, and Routine creation by the exact `schedule_routine` tool name — nothing broader
 /// (ADR-mcp-servers-join-as-engine-clients-behind-the-gate: no server-wide grants). Checked BEFORE the gatekeeper, so
 /// they hold across mode switches.
 #[derive(Default)]
 pub(crate) struct GateGrants {
     bash_prefixes: Vec<String>,
     file_paths: Vec<String>,
-    mcp_tools: Vec<String>,
+    mcp_tools: Vec<(String, Option<Uuid>)>,
     schedule_routine: bool,
 }
 
 impl GateGrants {
     /// Record what an always-allow verdict granted: the command's text for
-    /// bash, the resolved absolute path for write/edit, and the exact tool
-    /// name for MCP and Routine creation.
-    pub(crate) fn record(&mut self, tool: &str, arguments: &serde_json::Value, cwd: &str) {
+    /// bash, the resolved absolute path for write/edit, the tool name and
+    /// installation for MCP, and the exact tool name for Routine creation.
+    pub(crate) fn record(
+        &mut self,
+        tool: &str,
+        installation: Option<Uuid>,
+        arguments: &serde_json::Value,
+        cwd: &str,
+    ) {
         if tool.starts_with("mcp__") {
-            if !self.mcp_tools.iter().any(|name| name == tool) {
-                self.mcp_tools.push(tool.to_string());
+            if !self.passes(tool, installation, arguments, cwd) {
+                self.mcp_tools.push((tool.to_string(), installation));
             }
             return;
         }
@@ -122,11 +129,20 @@ impl GateGrants {
     }
 
     /// Does a grant pass this call through without asking?
-    pub(crate) fn passes(&self, tool: &str, arguments: &serde_json::Value, cwd: &str) -> bool {
+    pub(crate) fn passes(
+        &self,
+        tool: &str,
+        installation: Option<Uuid>,
+        arguments: &serde_json::Value,
+        cwd: &str,
+    ) -> bool {
         if tool.starts_with("mcp__") {
             // Exact two-level name — a sibling tool of the same server
             // still asks (ADR-mcp-servers-join-as-engine-clients-behind-the-gate).
-            return self.mcp_tools.iter().any(|name| name == tool);
+            return self
+                .mcp_tools
+                .iter()
+                .any(|(name, id)| name == tool && *id == installation);
         }
         match tool {
             "bash" | "spawn_background" => arg_str(arguments, "command").is_some_and(|command| {
@@ -470,6 +486,7 @@ async fn run_review_pass(
 /// snapshotted mode, the chat it gates, the reviewer model for
 /// auto-review, and the approval registry confirm-changes waits on.
 pub(crate) struct GateWiring {
+    pub(crate) mcp_installations: HashMap<String, Uuid>,
     pub(crate) mode: PermissionMode,
     pub(crate) chat: Arc<ChatRuntime>,
     pub(crate) base_parts: Arc<Mutex<Vec<holt_doc::MessagePart>>>,
@@ -488,6 +505,7 @@ pub(crate) struct GateWiring {
 /// the run's cancellation token, so no approval can outlive its Turn.
 pub(crate) fn before_tool_call_hook(wiring: GateWiring) -> BeforeToolCallFn {
     let GateWiring {
+        mcp_installations,
         mode,
         chat,
         base_parts,
@@ -499,6 +517,7 @@ pub(crate) fn before_tool_call_hook(wiring: GateWiring) -> BeforeToolCallFn {
     } = wiring;
     Arc::new(
         move |ctx: BeforeToolCallContext, signal: Option<CancellationToken>| {
+            let installation = mcp_installations.get(&ctx.tool_call.name).copied();
             let chat = chat.clone();
             let base_parts = base_parts.clone();
             let approvals = approvals.clone();
@@ -529,7 +548,7 @@ pub(crate) fn before_tool_call_hook(wiring: GateWiring) -> BeforeToolCallFn {
                         .grants
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
-                        .passes(&ctx.tool_call.name, &arguments, &cwd)
+                        .passes(&ctx.tool_call.name, installation, &arguments, &cwd)
                 {
                     stamp_gate(
                         &chat,
@@ -687,13 +706,12 @@ pub(crate) fn before_tool_call_hook(wiring: GateWiring) -> BeforeToolCallFn {
                     ApprovalVerdict::Allow | ApprovalVerdict::AlwaysAllow => {
                         // An always-allow also records the session grant —
                         // in-memory, chat-scoped, gone on restart. Forced
-                        // tools record nothing: their next call asks again
-                        // (GateGrants only knows the write/edit/bash trio).
+                        // tools record nothing: their next call asks again.
                         if matches!(verdict, ApprovalVerdict::AlwaysAllow) {
                             chat.grants
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner())
-                                .record(&ctx.tool_call.name, &arguments, &cwd);
+                                .record(&ctx.tool_call.name, installation, &arguments, &cwd);
                         }
                         stamp_gate(
                             &chat,
@@ -906,46 +924,77 @@ mod tests {
         let mut grants = GateGrants::default();
         grants.record(
             "bash",
+            None,
             &serde_json::json!({ "command": "cargo test" }),
             root,
         );
         grants.record(
             "write",
+            None,
             &serde_json::json!({ "path": "src/a.rs", "content": "x" }),
             root,
         );
         // Bash: the allowed prefix and its extensions pass; others don't.
         assert!(grants.passes(
             "bash",
+            None,
             &serde_json::json!({ "command": "cargo test -- --nocapture" }),
             root
         ));
         assert!(!grants.passes(
             "bash",
+            None,
             &serde_json::json!({ "command": "cargo build" }),
             root
         ));
         // Write/edit: the exact resolved path — reached relative or
         // absolute — passes; sibling paths don't.
-        assert!(grants.passes("write", &serde_json::json!({ "path": "src/a.rs" }), root));
         assert!(grants.passes(
             "write",
+            None,
+            &serde_json::json!({ "path": "src/a.rs" }),
+            root
+        ));
+        assert!(grants.passes(
+            "write",
+            None,
             &serde_json::json!({ "path": format!("{root}/src/a.rs") }),
             root
         ));
-        assert!(!grants.passes("edit", &serde_json::json!({ "path": "src/b.rs" }), root));
+        assert!(!grants.passes(
+            "edit",
+            None,
+            &serde_json::json!({ "path": "src/b.rs" }),
+            root
+        ));
         // Reads are never granted.
-        assert!(!grants.passes("read", &serde_json::json!({ "path": "src/a.rs" }), root));
+        assert!(!grants.passes(
+            "read",
+            None,
+            &serde_json::json!({ "path": "src/a.rs" }),
+            root
+        ));
         // A different cwd resolves the same relative path elsewhere.
         let other = if cfg!(windows) { "C:/other" } else { "/other" };
-        assert!(!grants.passes("write", &serde_json::json!({ "path": "src/a.rs" }), other));
+        assert!(!grants.passes(
+            "write",
+            None,
+            &serde_json::json!({ "path": "src/a.rs" }),
+            other
+        ));
         // Recording twice keeps one grant of each kind.
         grants.record(
             "bash",
+            None,
             &serde_json::json!({ "command": "cargo test" }),
             root,
         );
-        grants.record("write", &serde_json::json!({ "path": "src/a.rs" }), root);
+        grants.record(
+            "write",
+            None,
+            &serde_json::json!({ "path": "src/a.rs" }),
+            root,
+        );
         let GateGrants {
             bash_prefixes,
             file_paths,
@@ -961,19 +1010,22 @@ mod tests {
     #[test]
     fn routine_grants_cover_only_routine_creation() {
         let mut grants = GateGrants::default();
-        assert!(!grants.passes("schedule_routine", &serde_json::json!({}), "/repo"));
+        assert!(!grants.passes("schedule_routine", None, &serde_json::json!({}), "/repo"));
         grants.record(
             "schedule_routine",
+            None,
             &serde_json::json!({ "name": "Check issues" }),
             "/repo",
         );
         assert!(grants.passes(
             "schedule_routine",
+            None,
             &serde_json::json!({ "name": "Another routine" }),
             "/repo"
         ));
         assert!(!grants.passes(
             "write",
+            None,
             &serde_json::json!({ "path": "routine.rs" }),
             "/repo"
         ));
@@ -984,12 +1036,14 @@ mod tests {
         let mut grants = GateGrants::default();
         grants.record(
             "mcp__fixture__echo",
+            None,
             &serde_json::json!({ "message": "hi" }),
             "/repo",
         );
         // The exact tool passes — whatever its arguments.
         assert!(grants.passes(
             "mcp__fixture__echo",
+            None,
             &serde_json::json!({ "message": "other" }),
             "/repo"
         ));
@@ -997,16 +1051,17 @@ mod tests {
         // other server — the grant is the exact name, nothing broader.
         assert!(!grants.passes(
             "mcp__fixture__fail",
+            None,
             &serde_json::json!({ "message": "x" }),
             "/repo"
         ));
-        assert!(!grants.passes("mcp__other__echo", &serde_json::json!({}), "/repo"));
+        assert!(!grants.passes("mcp__other__echo", None, &serde_json::json!({}), "/repo"));
         // A lookalike prefix is not an mcp tool.
-        assert!(!grants.passes("mcp__fixture", &serde_json::json!({}), "/repo"));
+        assert!(!grants.passes("mcp__fixture", None, &serde_json::json!({}), "/repo"));
         // Recording twice keeps one grant.
-        grants.record("mcp__fixture__echo", &serde_json::json!({}), "/repo");
+        grants.record("mcp__fixture__echo", None, &serde_json::json!({}), "/repo");
         let GateGrants { mcp_tools, .. } = grants;
-        assert_eq!(mcp_tools, ["mcp__fixture__echo".to_string()]);
+        assert_eq!(mcp_tools, [("mcp__fixture__echo".to_string(), None)]);
     }
 
     #[test]
@@ -1094,6 +1149,7 @@ mod tests {
         let grants = GateGrants::default();
         assert!(!grants.passes(
             "model_apply",
+            None,
             &serde_json::json!({ "proposalId": "p" }),
             "/repo"
         ));

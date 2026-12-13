@@ -304,6 +304,50 @@ async fn a_rate_limited_turn_keeps_the_previous_occupancy() {
 }
 
 #[tokio::test]
+async fn disabled_and_expired_presets_have_no_loading_phase_or_tools() {
+    let fixture = Fixture::new();
+    std::fs::write(
+        fixture.data_dir.path().join("mcp-presets.json"),
+        json!({
+            "schemaVersion":1,"installations":{
+                "playwright":{"installationId":uuid::Uuid::new_v4(),"method":"local",
+                    "enabled":false,"disabledTools":[]},
+                "github":{"installationId":uuid::Uuid::new_v4(),"method":"device",
+                    "enabled":true,"disabledTools":[],"credential":{"type":"device",
+                    "accessToken":"PRIVATE_MARKER","scopes":["repo"],"expiresAt":1}}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let provider = ScriptedProvider::new(vec![ScriptedReply::text("done")]);
+    let engine = fixture.engine(&provider);
+    setup_chat(&engine, "chat-1").await;
+    select_model(&engine, "openai/gpt-5.4").await;
+    let mut usage = usage_watch(&engine).await;
+    next_frame(&mut usage).await;
+    let RpcReply::Value(snapshot) = engine
+        .handle(methods::PREVIEW_CHAT_CONTEXT, json!({"chatId":"chat-1"}))
+        .await
+        .unwrap()
+    else {
+        panic!("expected preview")
+    };
+    assert_eq!(next_frame(&mut usage).await["context"], snapshot);
+    assert!(snapshot["loadingMcpServers"].is_null());
+    assert!(snapshot_mcp_group(&snapshot).is_none());
+    assert!(!snapshot.to_string().contains("PRIVATE_MARKER"));
+    run_prompt(&engine, "chat-1", &fixture.cwd(), "hello").await;
+    wait_for_requests(&provider, 1).await;
+    assert!(
+        !provider.requests()[0]
+            .tool_names
+            .iter()
+            .any(|name| name.starts_with("mcp"))
+    );
+}
+
+#[tokio::test]
 async fn preview_publishes_basic_context_before_parallel_mcp_servers_finish() {
     let fixture = Fixture::new();
     let log = fixture.data_dir.path().join("list-log");

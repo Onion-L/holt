@@ -315,7 +315,7 @@ async fn subagent_runs_never_mount_mcp_tools() {
         !child
             .tool_names
             .iter()
-            .any(|name| name.starts_with("mcp__")),
+            .any(|name| name.starts_with("mcp__") || name == "mcp_tools"),
         "subagents must not mount MCP tools: {:?}",
         child.tool_names
     );

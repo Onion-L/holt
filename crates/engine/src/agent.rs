@@ -1090,6 +1090,18 @@ pub(crate) struct AgentRuntime {
 }
 
 impl AgentRuntime {
+    pub(crate) fn mcp_selection(
+        &self,
+        chat: &ChatRuntime,
+        plan_mode: bool,
+        provider_mode: bool,
+    ) -> crate::mcp::Selection {
+        if chat.child.is_some() || plan_mode || provider_mode {
+            return Default::default();
+        }
+        self.mcp.selection()
+    }
+
     pub(crate) fn shutdown(&self) {
         let _chats_store = self.chats_store.lock().unwrap_or_else(|e| e.into_inner());
         self.stopping
@@ -1955,7 +1967,7 @@ pub(crate) struct MainContextAssembly {
     pub(crate) workflow_requested: bool,
     /// Real Turns include the MCP snapshot; the first preview pass skips it
     /// so slow servers do not hold back System prompt, skills, and History.
-    pub(crate) include_mcp: bool,
+    pub(crate) mcp: crate::mcp::Selection,
     pub(crate) search_backend: Option<Arc<dyn crate::tools::SearchBackend>>,
     pub(crate) providers: Option<Arc<crate::providers::ProviderAdapter>>,
     pub(crate) attribution: Option<crate::tools::ChangeAttribution>,
@@ -1968,6 +1980,7 @@ pub(crate) struct MainContextAssembly {
 pub(crate) struct AssembledMainContext {
     pub(crate) system_prompt: String,
     pub(crate) tools: Vec<holt_core::agent::types::AgentTool>,
+    pub(crate) mcp_installations: std::collections::HashMap<String, uuid::Uuid>,
     pub(crate) mcp_bootstrap: Option<Vec<holt_core::ai::types::Message>>,
 }
 
@@ -1991,7 +2004,7 @@ pub(crate) async fn assemble_main_context(
         plan_mode,
         provider_mode,
         workflow_requested,
-        include_mcp,
+        mcp,
         search_backend,
         providers,
         attribution,
@@ -2108,18 +2121,17 @@ pub(crate) async fn assemble_main_context(
     }
     // Deferred MCP schemas ride a loader plus a synthetic bootstrap pair;
     // supporting providers keep the full declarations out of static context.
-    let mcp_bootstrap = if include_mcp && chat.child.is_none() && !provider_mode && !plan_mode {
-        let snapshot = runtime.mcp.agent_tools().await;
-        if snapshot.is_empty() {
-            None
-        } else {
-            let bootstrap = crate::mcp::bootstrap_messages(&snapshot, &model);
-            tools.push(crate::mcp::loader_tool(&snapshot));
-            tools.extend(snapshot);
-            Some(bootstrap)
-        }
-    } else {
+    let crate::mcp::MountedTools {
+        tools: snapshot,
+        installations: mcp_installations,
+    } = runtime.mcp.agent_tools(mcp).await;
+    let mcp_bootstrap = if snapshot.is_empty() {
         None
+    } else {
+        let bootstrap = crate::mcp::bootstrap_messages(&snapshot, &model);
+        tools.push(crate::mcp::loader_tool(&snapshot));
+        tools.extend(snapshot);
+        Some(bootstrap)
     };
     if plan_mode {
         // Planning adds its prompt block and structured submission channel,
@@ -2136,6 +2148,7 @@ pub(crate) async fn assemble_main_context(
         system_prompt,
         tools,
         mcp_bootstrap,
+        mcp_installations,
     }
 }
 
@@ -2488,26 +2501,6 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
         },
     );
     let overflow_model = model.clone();
-    // The permission gate (ADR-permission-modes-gate-mutations-no-os-sandbox): the before-tool-call hook that pauses
-    // every mutating call behind the Turn's snapshotted mode. The title
-    // task and compaction mount no tools and never pass through here.
-    let gate = crate::gate::before_tool_call_hook(crate::gate::GateWiring {
-        mode: permission_mode,
-        chat: chat.clone(),
-        base_parts: Arc::clone(&base_parts),
-        approvals: Arc::clone(&runtime.approvals),
-        cwd: cwd.clone(),
-        review: crate::gate::ReviewTransport {
-            model: model.clone(),
-            api_key: api_key.clone(),
-            stream_fn: stream_fn.clone(),
-        },
-        cancel: cancel.clone(),
-        routines: runtime.routines.get().cloned(),
-    });
-    // The gate is the last hook before a call runs, so the intent journal
-    // rides behind it: what it records is what executes.
-    let gate = journal_tool_intents(gate, chat.clone());
     // Card settlement is a real-Turn side effect, never part of the shared
     // read-only assembly used by the Context preview.
     crate::tools::ask_user::supersede_question_cards(&chat);
@@ -2529,7 +2522,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
             plan_mode,
             provider_mode,
             workflow_requested,
-            include_mcp: true,
+            mcp: runtime.mcp_selection(&chat, plan_mode, provider_mode),
             search_backend,
             providers,
             attribution,
@@ -2544,7 +2537,29 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
         system_prompt,
         tools,
         mcp_bootstrap,
+        mcp_installations,
     } = assembled;
+    // The permission gate (ADR-permission-modes-gate-mutations-no-os-sandbox): the before-tool-call hook that pauses
+    // every mutating call behind the Turn's snapshotted mode. The title
+    // task and compaction mount no tools and never pass through here.
+    let gate = crate::gate::before_tool_call_hook(crate::gate::GateWiring {
+        mode: permission_mode,
+        mcp_installations,
+        chat: chat.clone(),
+        base_parts: Arc::clone(&base_parts),
+        approvals: Arc::clone(&runtime.approvals),
+        cwd: cwd.clone(),
+        review: crate::gate::ReviewTransport {
+            model: model.clone(),
+            api_key: api_key.clone(),
+            stream_fn: stream_fn.clone(),
+        },
+        cancel: cancel.clone(),
+        routines: runtime.routines.get().cloned(),
+    });
+    // The gate is the last hook before a call runs, so the intent journal
+    // rides behind it: what it records is what executes.
+    let gate = journal_tool_intents(gate, chat.clone());
     let config = AgentLoopConfig {
         stream_options,
         model,
@@ -3502,7 +3517,7 @@ mod tests {
                 plan_mode,
                 provider_mode,
                 workflow_requested,
-                include_mcp: false,
+                mcp: Default::default(),
                 search_backend: None,
                 providers: None,
                 attribution: None,

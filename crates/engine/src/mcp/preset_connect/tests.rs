@@ -479,7 +479,7 @@ async fn disabled_oauth_probe_uses_the_dedicated_endpoint_without_touching_a_liv
     }).to_string()).unwrap();
     let engine = engine(dir.path(), &server);
     let pool = &engine.service.runtime.mcp;
-    let turn = pool.agent_tools().await;
+    let turn = pool.agent_tools(pool.selection()).await.tools;
     assert_eq!(turn.len(), 1);
     assert_eq!(turn[0].name, "mcp__manual__lookup");
     let live = pool.state().connections["manual"].clone();

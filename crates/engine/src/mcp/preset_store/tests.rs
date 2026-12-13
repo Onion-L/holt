@@ -62,7 +62,7 @@ fn missing_store_stays_absent_and_manual_config_is_independent() {
                     .all(|preset| preset.status == PresetStatus::Available
                         && preset.installation.is_none())
             );
-            assert_eq!(pool.definitions().contains_key("mine"), has_manual);
+            assert_eq!(pool.state().definitions().contains_key("mine"), has_manual);
             assert!(!dir.path().join(FILE_NAME).exists());
         }
     }
@@ -70,8 +70,8 @@ fn missing_store_stays_absent_and_manual_config_is_independent() {
     pool.install_preset("github", None, token("TOKEN_MARKER"), 1)
         .unwrap();
     let pool = McpPool::load(dir.path()).unwrap();
-    assert_eq!(pool.definitions().len(), 1);
-    assert!(pool.definitions().contains_key("mine"));
+    assert_eq!(pool.state().definitions().len(), 1);
+    assert!(pool.state().definitions().contains_key("mine"));
     assert_eq!(fs::read(manual).unwrap(), MANUAL);
     assert!(config::parse_file(&fs::read(dir.path().join(FILE_NAME)).unwrap()).is_err());
 }
@@ -158,7 +158,7 @@ fn damaged_future_or_unreadable_store_blocks_writes_without_leaking_or_touching_
                 pool.install_preset("github", None, token("NEW_MARKER"), 1),
                 Err(error)
             );
-            assert!(pool.definitions().contains_key("mine"));
+            assert!(pool.state().definitions().contains_key("mine"));
             assert_eq!(fs::read(&manual).unwrap(), MANUAL);
             if data.is_empty() {
                 assert!(path.is_dir());

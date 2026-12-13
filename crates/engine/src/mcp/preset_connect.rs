@@ -66,6 +66,12 @@ impl PresetHttp {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Purpose {
+    Probe,
+    Runtime,
+}
+
 enum Probe {
     Http {
         url: &'static str,
@@ -219,17 +225,59 @@ impl McpPool {
         id: &str,
         expected: Uuid,
     ) -> Result<(Version, LiveServer, Vec<Tool>), PresetError> {
+        let (version, live, tools) = self.open_installed(id, expected, Purpose::Probe).await?;
+        Ok((
+            version,
+            Arc::into_inner(live).expect("probe owns its connection"),
+            tools,
+        ))
+    }
+
+    pub(super) async fn open_installed(
+        self: &Arc<Self>,
+        id: &str,
+        expected: Uuid,
+        purpose: Purpose,
+    ) -> Result<(Version, Arc<LiveServer>, Vec<Tool>), PresetError> {
         let preset = presets::find(id).ok_or(PresetError::InvalidParams)?;
         let mut rejected = None;
         loop {
             let (installed, version, refreshed) = self.authorized(id, expected, rejected).await?;
+            let slot = if purpose == Purpose::Runtime {
+                Some(self.state().preset_slot(id, version)?)
+            } else {
+                None
+            };
+            let mut cache = if let Some(slot) = &slot {
+                let guard = slot.live.lock().await;
+                if !self.state().current(id, slot) {
+                    return Err(PresetError::StaleInstallation);
+                }
+                Some(guard)
+            } else {
+                None
+            };
             let target = preset
                 .target(installed.method)
                 .ok_or(PresetError::InvalidParams)?;
             let connect = async {
+                if let Some(live) = cache.as_deref().and_then(Option::as_ref) {
+                    match Self::listed(live).await {
+                        Ok(tools) => return Ok((live.clone(), tools)),
+                        Err(PresetError::ConnectionFailed | PresetError::DesktopUnavailable) => {}
+                        Err(code) => return Err(code),
+                    }
+                }
                 let probe = Probe::prepare(target, false).await?;
-                self.connect_listed(probe, installed.credential.as_ref())
-                    .await
+                let (mut live, tools) = self
+                    .connect_listed(probe, installed.credential.as_ref())
+                    .await?;
+                if let Some(http) = live.preset_http.as_mut()
+                    && installed.credential.is_some()
+                {
+                    http.owner = Some((Arc::downgrade(self), preset.id, version));
+                }
+                Ok((Arc::new(live), tools))
             };
             let result = if matches!(target, Target::Local { .. }) {
                 tokio::time::timeout(
@@ -237,18 +285,23 @@ impl McpPool {
                     connect,
                 )
                 .await
-                .map_err(|_| PresetError::Timeout)?
+                .unwrap_or(Err(PresetError::Timeout))
             } else {
                 connect.await
             };
+            if let Some(slot) = &slot {
+                let mut state = self.state();
+                let _ = state.refresh();
+                if !state.current(id, slot) {
+                    return Err(PresetError::StaleInstallation);
+                }
+            }
+            if let Some(cached) = cache.as_deref_mut() {
+                *cached = result.as_ref().ok().map(|(live, _)| live.clone());
+            }
             match result {
-                Ok((mut live, tools)) => {
+                Ok((live, tools)) => {
                     self.state().validate_version(id, version)?;
-                    if let Some(http) = live.preset_http.as_mut()
-                        && installed.credential.is_some()
-                    {
-                        http.owner = Some((Arc::downgrade(self), preset.id, version));
-                    }
                     return Ok((version, live, tools));
                 }
                 Err(PresetError::AuthDenied) if installed.can_refresh() && !refreshed => {
@@ -286,6 +339,11 @@ impl McpPool {
         credential: Option<&Credential>,
     ) -> Result<(LiveServer, Vec<Tool>), PresetError> {
         let live = self.connect_candidate(probe, credential).await?;
+        let tools = Self::listed(&live).await?;
+        Ok((live, tools))
+    }
+
+    async fn listed(live: &LiveServer) -> Result<Vec<Tool>, PresetError> {
         let startup = Duration::from_millis(config::DEFAULT_STARTUP_TIMEOUT_MS);
         let result = tokio::time::timeout(startup, live.list_tools()).await;
         if let Some(code) = live.preset_http.as_ref().and_then(PresetHttp::error) {
@@ -299,7 +357,7 @@ impl McpPool {
         if tools.iter().any(|tool| !tool_name_is_legal(&tool.name)) {
             return Err(PresetError::InvalidToolName);
         }
-        Ok((live, tools))
+        Ok(tools)
     }
 
     async fn connect_candidate(
