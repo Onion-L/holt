@@ -228,10 +228,16 @@ pub struct Transcript {
     /// like `folds`; the session reshuffles on restart.
     agent_identities: agent_avatar::AgentIdentities,
     /// Tracked scroll handles for the nested reading viewports (skill
-    /// invocation bodies, compaction summaries), keyed by row id: ADR-nested-scroll-containers-isolate-wheel-events
+    /// invocation bodies, compaction summaries — keyed by row id; open
+    /// thought details — keyed by chip): ADR-nested-scroll-containers-isolate-wheel-events
     /// chaining reads offset/max to forward the wheel remainder the body
     /// could not absorb to the transcript list. Render-local like `folds`.
     nested_scrolls: HashMap<SharedString, ScrollHandle>,
+    /// Open live thought viewports (keyed `"{row_id}#d{ix}"` like
+    /// `tool_details`) and whether each still follows its streaming tail;
+    /// the user's wheel over one turns the follow off for good. Settled
+    /// thoughts drop out. Render-local like `folds`.
+    thought_tail_follow: HashMap<SharedString, bool>,
     /// Provider Mode card state (ADR-provider-mode-is-a-chat-mode) keyed by row id: in-flight and
     /// error flags, and a key card's masked input. Render-local like
     /// `folds`.
@@ -520,6 +526,7 @@ impl Transcript {
             folds: HashMap::new(),
             agent_identities: agent_avatar::AgentIdentities::new(avatar_seed(), agent_data_dir),
             nested_scrolls: HashMap::new(),
+            thought_tail_follow: HashMap::new(),
             provider_cards: HashMap::new(),
             tool_details: HashMap::new(),
             veils: HashMap::new(),
@@ -792,13 +799,11 @@ impl Transcript {
         });
     }
 
-    /// Get-or-create the tracked scroll handle for a row's nested reading
-    /// viewport (skill body, compaction summary) — ADR-nested-scroll-containers-isolate-wheel-events chaining.
-    fn nested_scroll_handle(&mut self, row_id: &SharedString) -> ScrollHandle {
-        self.nested_scrolls
-            .entry(row_id.clone())
-            .or_default()
-            .clone()
+    /// Get-or-create the tracked scroll handle for a nested reading
+    /// viewport (skill body, compaction summary, a thought detail — keyed by
+    /// its chip) — ADR-nested-scroll-containers-isolate-wheel-events chaining.
+    fn nested_scroll_handle(&mut self, key: &SharedString) -> ScrollHandle {
+        self.nested_scrolls.entry(key.clone()).or_default().clone()
     }
 
     /// Wheel over an occluded nested viewport that could not absorb the full
@@ -1685,6 +1690,7 @@ impl Transcript {
             self.tree_cache.clear();
             self.folds.clear();
             self.nested_scrolls.clear();
+            self.thought_tail_follow.clear();
             self.veils.clear();
             self.render_cache.borrow_mut().clear();
             self.highlights.entries.clear();

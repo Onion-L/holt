@@ -800,11 +800,26 @@ impl Transcript {
                 // came back).
                 if open || animating {
                     if let Some(invocation) = invocation.as_deref() {
-                        card = card.child(detail_body(invocation, None, theme));
+                        card = card.child(self.detail_body(invocation, None, theme, None, cx));
                     }
                     if let Some(detail) = detail.as_deref() {
-                        card =
-                            card.child(detail_body(detail, detail_highlights[ix].clone(), theme));
+                        // A thought detail scrolls in a nested viewport;
+                        // `resolved` says whether it still streams.
+                        let thought = matches!(detail, ToolDetail::Thought { .. }).then(|| {
+                            let scroll = self.nested_scroll_handle(&key);
+                            ThoughtScroll {
+                                key: key.clone(),
+                                scroll,
+                                live: !tools[ix].resolved,
+                            }
+                        });
+                        card = card.child(self.detail_body(
+                            detail,
+                            detail_highlights[ix].clone(),
+                            theme,
+                            thought,
+                            cx,
+                        ));
                     }
                     if let Some(ChipAffordance { blob_ref, label }) = affordance {
                         let loading = matches!(
@@ -911,114 +926,209 @@ impl Transcript {
     }
 }
 
-/// The body of an expanded chip card, under the header's separator. Diffs
-/// render through the changes pane's section body — the real component, with
-/// hunk headers, dual line-number gutters, accent bars, row washes, and
-/// syntax runs — so an inline tool diff is indistinguishable from the
-/// checkout diff sidebar. Output renders as a code block: verbatim mono
-/// lines, indentation intact, counted-tail truncation.
-fn detail_body(
-    detail: &ToolDetail,
-    diff_highlights: Option<Arc<crate::changes::DiffHighlights>>,
-    theme: &Theme,
-) -> AnyElement {
-    let body = div().w_full().min_w_0().flex().flex_col().overflow_hidden();
-    match detail {
-        // No comment layer: an inline tool diff is a record of what the
-        // agent already did, not a review surface.
-        ToolDetail::Diff { file, .. } => body
-            .child(crate::changes::render_file_body_with_syntax(
-                file,
-                diff_highlights,
-                theme,
-            ))
-            .into_any_element(),
-        ToolDetail::Stats { stats } => body
-            .py(px(6.0))
-            .font_family(theme.font_mono.clone())
-            .text_size(px(11.5))
-            .children(stats.iter().map(|stat| {
-                div()
-                    .h(px(OUTPUT_LINE_HEIGHT))
-                    .w_full()
-                    .min_w_0()
-                    .px(px(12.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_color(theme.text.opacity(0.85))
-                            .child(SharedString::from(stat.path.clone())),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(theme.success)
-                            .child(SharedString::from(format!("+{}", stat.additions))),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(theme.danger)
-                            .child(SharedString::from(format!("−{}", stat.deletions))),
-                    )
-            }))
-            .into_any_element(),
-        ToolDetail::Output {
-            lines,
-            truncated_by,
-        } => body
-            .py(px(6.0))
-            .font_family(theme.font_mono.clone())
-            .text_size(px(11.5))
-            .children(lines.iter().map(|line| {
-                div()
-                    .h(px(OUTPUT_LINE_HEIGHT))
-                    .w_full()
-                    .min_w_0()
-                    .px(px(12.0))
-                    .flex()
-                    .items_center()
-                    .text_color(theme.text.opacity(0.85))
-                    .child(div().w_full().min_w_0().truncate().child(line.clone()))
-            }))
-            .when(*truncated_by > 0, |block| {
-                block.child(more_lines_row(*truncated_by, theme))
-            })
-            .into_any_element(),
-        ToolDetail::Thought {
-            lines,
-            truncated_by,
-        } => body
-            .py(px(6.0))
-            .text_size(px(12.0))
-            .children(lines.iter().map(|line| {
-                let row = div()
-                    .h(px(OUTPUT_LINE_HEIGHT))
-                    .w_full()
-                    .min_w_0()
-                    .px(px(12.0))
-                    .flex()
-                    .items_center();
-                let Some((text, runs)) = thought_line_text(line, theme) else {
-                    return row; // blank separator row
-                };
-                row.child(
+/// What a Thought detail scrolls with: the chip's nested viewport handle
+/// (ADR-nested-scroll-containers-isolate-wheel-events chaining) and whether
+/// the thought still streams.
+struct ThoughtScroll {
+    key: SharedString,
+    scroll: gpui::ScrollHandle,
+    live: bool,
+}
+
+/// Height of the fade a non-glass theme paints over a thought viewport's
+/// hidden edges (glass themes skip it — the fade cannot match a translucent
+/// backdrop; the right pane's tab strip does the same).
+const THOUGHT_VIEWPORT_FADE: f32 = 14.0;
+
+impl Transcript {
+    /// The body of an expanded chip card, under the header's separator. Diffs
+    /// render through the changes pane's section body — the real component, with
+    /// hunk headers, dual line-number gutters, accent bars, row washes, and
+    /// syntax runs — so an inline tool diff is indistinguishable from the
+    /// checkout diff sidebar. Output renders as a code block: verbatim mono
+    /// lines, indentation intact, counted-tail truncation. A thought renders as
+    /// a nested reading viewport: [`THOUGHT_VIEWPORT_HEIGHT`] tall however long
+    /// it is, the wheel scrolls it and chains its remainder to the transcript
+    /// at the edges, and while it streams the viewport follows its tail until
+    /// the user scrolls it (user request: the 24-line preview with a
+    /// "… N more lines" row left the rest of a thought unreadable).
+    fn detail_body(
+        &mut self,
+        detail: &ToolDetail,
+        diff_highlights: Option<Arc<crate::changes::DiffHighlights>>,
+        theme: &Theme,
+        thought: Option<ThoughtScroll>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let body = div().w_full().min_w_0().flex().flex_col().overflow_hidden();
+        match detail {
+            // No comment layer: an inline tool diff is a record of what the
+            // agent already did, not a review surface.
+            ToolDetail::Diff { file, .. } => body
+                .child(crate::changes::render_file_body_with_syntax(
+                    file,
+                    diff_highlights,
+                    theme,
+                ))
+                .into_any_element(),
+            ToolDetail::Stats { stats } => body
+                .py(px(6.0))
+                .font_family(theme.font_mono.clone())
+                .text_size(px(11.5))
+                .children(stats.iter().map(|stat| {
                     div()
+                        .h(px(OUTPUT_LINE_HEIGHT))
                         .w_full()
                         .min_w_0()
-                        .truncate()
-                        .child(StyledText::new(text).with_runs(runs)),
-                )
-            }))
-            .when(*truncated_by > 0, |block| {
-                block.child(more_lines_row(*truncated_by, theme))
-            })
-            .into_any_element(),
+                        .px(px(12.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_color(theme.text.opacity(0.85))
+                                .child(SharedString::from(stat.path.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(theme.success)
+                                .child(SharedString::from(format!("+{}", stat.additions))),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(theme.danger)
+                                .child(SharedString::from(format!("−{}", stat.deletions))),
+                        )
+                }))
+                .into_any_element(),
+            ToolDetail::Output {
+                lines,
+                truncated_by,
+            } => body
+                .py(px(6.0))
+                .font_family(theme.font_mono.clone())
+                .text_size(px(11.5))
+                .children(lines.iter().map(|line| {
+                    div()
+                        .h(px(OUTPUT_LINE_HEIGHT))
+                        .w_full()
+                        .min_w_0()
+                        .px(px(12.0))
+                        .flex()
+                        .items_center()
+                        .text_color(theme.text.opacity(0.85))
+                        .child(div().w_full().min_w_0().truncate().child(line.clone()))
+                }))
+                .when(*truncated_by > 0, |block| {
+                    block.child(more_lines_row(*truncated_by, theme))
+                })
+                .into_any_element(),
+            ToolDetail::Thought {
+                lines,
+                truncated_by,
+            } => {
+                let Some(ThoughtScroll { key, scroll, live }) = thought else {
+                    // Only a chip's own detail is a thought, never an invocation.
+                    return body.into_any_element();
+                };
+                let rows = lines.len() + usize::from(*truncated_by > 0);
+                let content_h = rows as f32 * OUTPUT_LINE_HEIGHT + OUTPUT_BODY_PAD;
+                let max_offset = px((content_h - THOUGHT_VIEWPORT_HEIGHT).max(0.0));
+                // While streaming the viewport follows its tail; the user's wheel
+                // (the `on_scroll` below) turns the follow off for good, and a
+                // settled thought drops out, leaving its offset where it is. The
+                // offset is exact rather than read back from the handle — the
+                // extent is analytic — so the last live frame already rests on
+                // the tail instead of trailing one layout behind.
+                if live {
+                    self.thought_tail_follow.entry(key.clone()).or_insert(true);
+                } else {
+                    self.thought_tail_follow.remove(&key);
+                }
+                if self.thought_tail_follow.get(&key) == Some(&true) {
+                    scroll.set_offset(gpui::point(px(0.0), -max_offset));
+                }
+                // Edge fades say "more inside" on the side that hides content.
+                let offset = scroll.offset();
+                let fade = !theme.is_glass();
+                let show_top = fade && offset.y < px(0.0);
+                let show_bottom = fade && max_offset > px(0.0) && offset.y > -max_offset;
+                let content = div()
+                    .py(px(6.0))
+                    .text_size(px(12.0))
+                    .children(lines.iter().map(|line| {
+                        let row = div()
+                            .h(px(OUTPUT_LINE_HEIGHT))
+                            .w_full()
+                            .min_w_0()
+                            .px(px(12.0))
+                            .flex()
+                            .items_center();
+                        let Some((text, runs)) = thought_line_text(line, theme) else {
+                            return row; // blank separator row
+                        };
+                        row.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .child(StyledText::new(text).with_runs(runs)),
+                        )
+                    }))
+                    .when(*truncated_by > 0, |block| {
+                        block.child(more_lines_row(*truncated_by, theme))
+                    });
+                // A BLOCK div capped by max_h, as the ADR's chaining test
+                // requires: a flex column here lets taffy shrink the rows into
+                // the cap and the scroll extent degenerates to zero.
+                let viewport = div()
+                    .id(SharedString::from(format!("{key}-thought")))
+                    .debug_selector({
+                        let key = key.clone();
+                        move || format!("{key}-thought-viewport")
+                    })
+                    .max_h(px(THOUGHT_VIEWPORT_HEIGHT))
+                    .overflow_y_scroll()
+                    .occlude()
+                    .track_scroll(&scroll)
+                    .on_scroll(cx.listener({
+                        let scroll = scroll.clone();
+                        let key = key.clone();
+                        move |this, _, _, cx| {
+                            if let Some(follow) = this.thought_tail_follow.get_mut(&key) {
+                                *follow = false;
+                            }
+                            this.chain_nested_scroll(&scroll, cx);
+                        }
+                    }))
+                    .child(content);
+                let fade_edge = |top: bool| {
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .h(px(THOUGHT_VIEWPORT_FADE))
+                        .when(top, |el| el.top_0())
+                        .when(!top, |el| el.bottom_0())
+                        .bg(gpui::linear_gradient(
+                            if top { 180.0 } else { 0.0 },
+                            gpui::linear_color_stop(theme.bg, 0.0),
+                            gpui::linear_color_stop(theme.bg.opacity(0.0), 1.0),
+                        ))
+                };
+                div()
+                    .relative()
+                    .child(viewport)
+                    .when(show_top, |el| el.child(fade_edge(true)))
+                    .when(show_bottom, |el| el.child(fade_edge(false)))
+                    .into_any_element()
+            }
+        }
     }
 }
 

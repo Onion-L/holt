@@ -35,8 +35,9 @@ use super::model::{
 };
 use super::question_card;
 use super::tool::{
-    BLOB_AFFORDANCE_HEIGHT, CHIP_GAP, CHIP_HEIGHT, CHIPS_TOP_PAD, ChipAffordance,
-    OUTPUT_LINE_HEIGHT, ToolDetail, chips_height, detail_height, format_kb, tool_group_summary,
+    BLOB_AFFORDANCE_HEIGHT, CHIP_GAP, CHIP_HEIGHT, CHIPS_TOP_PAD, ChipAffordance, OUTPUT_BODY_PAD,
+    OUTPUT_LINE_HEIGHT, THOUGHT_VIEWPORT_HEIGHT, ToolDetail, chips_height, detail_height,
+    format_kb, tool_group_summary,
 };
 use super::viewport::{
     SCROLL_BUTTON_THRESHOLD_PX, ViewportFinalizeToken, flavour_seed, flavour_word, format_elapsed,
@@ -2796,6 +2797,7 @@ impl Render for Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::tool::THOUGHT_VIEWPORT_HEIGHT;
     use holt_proto::view::tool_chip_content;
 
     #[gpui::test]
@@ -3067,5 +3069,187 @@ mod tests {
             query: "line one\nline two".into(),
         });
         assert_eq!(q, "line one line two");
+    }
+
+    /// A mounted transcript whose first entry is a thought of `paragraphs`
+    /// paragraphs (999-style flattened rows), followed by filler entries so
+    /// the list itself can scroll; the thought's group and chip are open.
+    fn mounted_thought(
+        cx: &mut gpui::TestAppContext,
+        streaming: bool,
+        paragraphs: usize,
+    ) -> (
+        gpui::Entity<Transcript>,
+        &mut gpui::VisualTestContext,
+        usize,
+    ) {
+        use gpui::AppContext as _;
+        cx.update(|cx| cx.set_global(crate::theme::Theme::default()));
+        let state = cx.new(|_| crate::state::AppState::new());
+        let (transcript, cx) = cx.add_window_view(|_, cx| Transcript::new(state.clone(), cx));
+        let text = (0..paragraphs)
+            .map(|i| format!("para {i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let status = if streaming {
+            holt_doc::MessageStatus::Streaming
+        } else {
+            holt_doc::MessageStatus::Complete
+        };
+        state.update(cx, |s, cx| {
+            s.selected_chat = Some("chat-1".into());
+            let mut entries = vec![holt_doc::SessionMessageEntry {
+                id: "m-1".into(),
+                role: holt_doc::MessageRole::Assistant,
+                parts: vec![holt_doc::MessagePart::Reasoning {
+                    id: "r0".into(),
+                    text,
+                }],
+                created_at: 0,
+                device_id: "dev".into(),
+                status: Some(status),
+                continuation_of: None,
+            }];
+            for i in 0..40 {
+                entries.push(holt_doc::SessionMessageEntry {
+                    id: format!("filler-{i}"),
+                    role: holt_doc::MessageRole::User,
+                    parts: vec![holt_doc::MessagePart::Text {
+                        id: format!("t{i}"),
+                        text: "filler".into(),
+                    }],
+                    created_at: 0,
+                    device_id: "dev".into(),
+                    status: Some(holt_doc::MessageStatus::Complete),
+                    continuation_of: None,
+                });
+            }
+            s.transcript = entries;
+            s.transcript_replayed = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // 80 paragraphs flatten to 2n−1 rows (a blank separator between
+        // each pair).
+        let rows = 2 * paragraphs - 1;
+        transcript.update(cx, |t, cx| {
+            t.folds.insert(
+                "m-1#g0".into(),
+                FoldState {
+                    open: Some(true),
+                    ..Default::default()
+                },
+            );
+            t.tool_details.insert(
+                "m-1#g0#d0".into(),
+                FoldState {
+                    open: Some(true),
+                    ..Default::default()
+                },
+            );
+            // The transcript pins to its bottom, where the fillers are; the
+            // thought is the first row.
+            t.pinned = false;
+            t.list.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: gpui::px(0.0),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (transcript, cx, rows)
+    }
+
+    /// The expanded Thought detail is a nested reading viewport
+    /// (ADR-nested-scroll-containers-isolate-wheel-events): 320px tall
+    /// however long the thought, the wheel over it scrolls the thought and
+    /// not the transcript, and the remainder chains to the list at its edge.
+    #[gpui::test]
+    fn thought_detail_scrolls_in_its_viewport_and_chains_at_its_edge(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (transcript, cx, rows) = mounted_thought(cx, false, 80);
+        let viewport = cx
+            .debug_bounds("m-1#g0#d0-thought-viewport")
+            .expect("the thought viewport drawn");
+        assert_eq!(viewport.size.height, gpui::px(THOUGHT_VIEWPORT_HEIGHT));
+        let content_h = rows as f32 * OUTPUT_LINE_HEIGHT + 12.0;
+        let max_offset = gpui::px(content_h - THOUGHT_VIEWPORT_HEIGHT);
+        let wheel = |delta_y: f32| gpui::ScrollEvent {
+            position: viewport.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(delta_y))),
+            ..Default::default()
+        };
+        let inner_offset = |transcript: &gpui::Entity<Transcript>,
+                            cx: &mut gpui::VisualTestContext| {
+            transcript.read_with(cx, |t, _| {
+                t.nested_scrolls
+                    .get(&SharedString::from("m-1#g0#d0"))
+                    .expect("the viewport's scroll handle")
+                    .offset()
+                    .y
+            })
+        };
+        // A settled thought opens at its top; mid-viewport the wheel is the
+        // thought's alone.
+        assert_eq!(inner_offset(&transcript, cx), gpui::px(0.0));
+        cx.simulate_event(wheel(-40.0));
+        cx.run_until_parked();
+        assert_eq!(inner_offset(&transcript, cx), gpui::px(-40.0));
+        transcript.read_with(cx, |t, _| {
+            let top = t.list.logical_scroll_top();
+            assert_eq!(top.item_ix, 0);
+            assert_eq!(top.offset_in_item, gpui::px(0.0));
+        });
+        // Past the bottom edge the thought clamps and the remainder moves
+        // the transcript.
+        cx.simulate_event(wheel(-5000.0));
+        cx.run_until_parked();
+        assert_eq!(inner_offset(&transcript, cx), -max_offset);
+        transcript.read_with(cx, |t, _| {
+            let top = t.list.logical_scroll_top();
+            assert!(
+                top.item_ix > 0 || top.offset_in_item > gpui::px(0.0),
+                "the remainder chained to the list"
+            );
+        });
+    }
+
+    /// A streaming thought's viewport follows its tail — until the user
+    /// scrolls it, which hands the viewport over for good.
+    #[gpui::test]
+    fn a_live_thought_viewport_follows_its_tail_until_scrolled(cx: &mut gpui::TestAppContext) {
+        let (transcript, cx, rows) = mounted_thought(cx, true, 80);
+        let viewport = cx
+            .debug_bounds("m-1#g0#d0-thought-viewport")
+            .expect("the thought viewport drawn");
+        let content_h = rows as f32 * OUTPUT_LINE_HEIGHT + 12.0;
+        let max_offset = gpui::px(content_h - THOUGHT_VIEWPORT_HEIGHT);
+        let offset = |transcript: &gpui::Entity<Transcript>, cx: &mut gpui::VisualTestContext| {
+            transcript.read_with(cx, |t, _| {
+                t.nested_scrolls
+                    .get(&SharedString::from("m-1#g0#d0"))
+                    .expect("the viewport's scroll handle")
+                    .offset()
+                    .y
+            })
+        };
+        assert_eq!(offset(&transcript, cx), -max_offset, "opened at the tail");
+        // The user scrolls up inside: the viewport is theirs now, and a
+        // later frame does not snap it back.
+        cx.simulate_event(gpui::ScrollEvent {
+            position: viewport.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(40.0))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(offset(&transcript, cx), -max_offset + gpui::px(40.0));
+        transcript.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(
+            offset(&transcript, cx),
+            -max_offset + gpui::px(40.0),
+            "a re-render keeps the user's position"
+        );
     }
 }

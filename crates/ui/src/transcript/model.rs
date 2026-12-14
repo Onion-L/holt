@@ -17,7 +17,7 @@ use holt_proto::view::{single_line, tool_chip_content};
 use holt_rpc::retries::TurnRetryNotice;
 
 use super::markdown::thought_lines;
-use super::tool::{OUTPUT_DETAIL_MAX_LINES, ToolDetail, call_block, tool_detail};
+use super::tool::{FULL_OUTPUT_MAX_LINES, ToolDetail, call_block, tool_detail};
 use crate::markdown::parser::BlockTree;
 use crate::markdown::render;
 use crate::theme::Theme;
@@ -201,27 +201,15 @@ pub(super) fn tool_group_collapses(tools: &[ToolItem]) -> bool {
 
 /// A reasoning part as a tool-group chip: "Thought process" header over the
 /// thought's markdown flattened into styled detail lines (analytic height —
-/// the group's fold tween needs it; see [`thought_lines`]). Capped like tool
-/// outputs, with the counted tail. `live` = the part is still streaming.
+/// the group's fold tween needs it; see [`thought_lines`]). The lines keep
+/// their HEAD live or settled, up to [`FULL_OUTPUT_MAX_LINES`] with the
+/// counted tail: the detail renders as a reading viewport that follows the
+/// streaming tail by scrolling, so the lines themselves no longer drain
+/// from the top. `live` = the part is still streaming.
 fn thought_item(tree: &BlockTree, live: bool) -> ToolItem {
     let mut lines = thought_lines(tree);
-    let truncated_by = lines.len().saturating_sub(OUTPUT_DETAIL_MAX_LINES);
-    if truncated_by > 0 {
-        // Keep the TAIL while streaming (the fresh thinking is the signal);
-        // settled thoughts keep the head like tool outputs do.
-        if live {
-            lines.drain(..truncated_by);
-            // The cut can land on a block separator — drop the orphan blank.
-            while lines
-                .first()
-                .is_some_and(|l| l.iter().all(|r| r.text.trim().is_empty()))
-            {
-                lines.remove(0);
-            }
-        } else {
-            lines.truncate(OUTPUT_DETAIL_MAX_LINES);
-        }
-    }
+    let truncated_by = lines.len().saturating_sub(FULL_OUTPUT_MAX_LINES);
+    lines.truncate(FULL_OUTPUT_MAX_LINES);
     ToolItem {
         call: ToolCall::Unknown {
             name: "Thought process".into(),
@@ -2010,6 +1998,38 @@ mod tests {
             panic!("expected a tool group");
         };
         assert!(tools[0].resolved, "a followed thought is settled");
+    }
+
+    /// A long thought keeps its HEAD, live or settled — the reading viewport
+    /// follows the tail while streaming, so the lines no longer drain from
+    /// the top — up to the fetched-output ceiling, with the counted tail
+    /// beyond.
+    #[test]
+    fn a_long_thought_keeps_its_head_and_counts_its_tail_live_or_settled() {
+        let text = (0..500)
+            .map(|i| format!("para {i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        for status in [MessageStatus::Streaming, MessageStatus::Complete] {
+            let entry = assistant("a1", status, vec![reasoning_part("r0", &text)]);
+            let rows = rows_for_entry(&entry, false, &mut parse);
+            let RowKind::ToolGroup { tools, .. } = &rows[0].kind else {
+                panic!("expected a tool group");
+            };
+            let Some(ToolDetail::Thought {
+                lines,
+                truncated_by,
+            }) = tools[0].detail.as_deref()
+            else {
+                panic!("expected a thought detail");
+            };
+            assert_eq!(lines.len(), super::super::tool::FULL_OUTPUT_MAX_LINES);
+            let first: String = lines[0].iter().map(|run| run.text.as_str()).collect();
+            assert!(first.starts_with("para 0"), "the head stays: {first:?}");
+            // 500 paragraphs flatten to 999 rows: a blank separator between
+            // each pair.
+            assert_eq!(lines.len() + truncated_by, 999);
+        }
     }
 
     fn tool_part(id: &str, command: &str) -> MessagePart {

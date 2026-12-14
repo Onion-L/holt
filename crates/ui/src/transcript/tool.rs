@@ -52,9 +52,10 @@ pub enum ToolDetail {
     },
 }
 
-/// Max verbatim lines per THOUGHT detail or invocation block before the
-/// counted tail row. Tool OUTPUT details ride higher — [`FULL_OUTPUT_MAX_LINES`]
-/// — since the doc carries the full content now.
+/// Max verbatim lines per invocation block before the counted tail row.
+/// Thought details ride [`FULL_OUTPUT_MAX_LINES`] like fetched outputs — they
+/// scroll inside [`THOUGHT_VIEWPORT_HEIGHT`] — and doc-carried tool OUTPUT
+/// details ride higher too, since the doc carries the full content now.
 pub const OUTPUT_DETAIL_MAX_LINES: usize = 24;
 
 /// Max diff lines an inline tool-diff detail renders — the detail is one
@@ -67,7 +68,13 @@ pub const DIFF_DETAIL_MAX_LINES: usize = 600;
 pub const OUTPUT_LINE_HEIGHT: f32 = 18.0;
 
 /// Vertical padding of an output detail body (py(6) × 2).
-const OUTPUT_BODY_PAD: f32 = 12.0;
+pub(super) const OUTPUT_BODY_PAD: f32 = 12.0;
+
+/// Height of a Thought detail's nested reading viewport — the body scrolls
+/// inside it instead of growing with the thought
+/// (ADR-nested-scroll-containers-isolate-wheel-events; the skill body's
+/// 320px). Also the cap of its analytic [`detail_height`].
+pub const THOUGHT_VIEWPORT_HEIGHT: f32 = 320.0;
 
 /// Build a tool part's expandable detail. A diff wins over raw output (it is
 /// the more structured record of the same action); post-strip docs carry diff
@@ -301,12 +308,14 @@ pub fn detail_height(detail: &ToolDetail) -> f32 {
             let rows = lines.len() + usize::from(*truncated_by > 0);
             rows as f32 * OUTPUT_LINE_HEIGHT + OUTPUT_BODY_PAD
         }
+        // The thought body is a reading viewport: its height is the content's
+        // up to [`THOUGHT_VIEWPORT_HEIGHT`], the rest scrolls inside it.
         ToolDetail::Thought {
             lines,
             truncated_by,
         } => {
             let rows = lines.len() + usize::from(*truncated_by > 0);
-            rows as f32 * OUTPUT_LINE_HEIGHT + OUTPUT_BODY_PAD
+            (rows as f32 * OUTPUT_LINE_HEIGHT + OUTPUT_BODY_PAD).min(THOUGHT_VIEWPORT_HEIGHT)
         }
         ToolDetail::Diff { file, .. } => crate::changes::body_height(file),
         ToolDetail::Stats { stats } => stats.len() as f32 * OUTPUT_LINE_HEIGHT + OUTPUT_BODY_PAD,
@@ -327,7 +336,9 @@ pub(super) struct ChipAffordance {
 }
 
 /// Line cap for a FETCHED full output (a defensive ceiling, not a doc cap —
-/// the provider bounds outputs at 4KiB, so this is rarely reached).
+/// the provider bounds outputs at 4KiB, so this is rarely reached) and for a
+/// thought detail: its viewport shows 17 rows at a time, so 400 lines is
+/// some twenty screens of reading before the counted tail.
 pub(super) const FULL_OUTPUT_MAX_LINES: usize = 400;
 
 /// Build the upgraded detail from a fetched sidecar blob. Diff blobs parse
@@ -649,6 +660,46 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    /// A thought longer than its reading viewport still adds only the
+    /// viewport's height to the row — the rest scrolls inside it.
+    #[test]
+    fn thought_detail_height_caps_at_the_reading_viewport() {
+        let line = || {
+            vec![crate::markdown::parser::InlineRun {
+                text: "x".into(),
+                style: Default::default(),
+            }]
+        };
+        let short = ToolDetail::Thought {
+            lines: (0..5).map(|_| line()).collect(),
+            truncated_by: 0,
+        };
+        assert_eq!(
+            detail_height(&short),
+            5.0 * OUTPUT_LINE_HEIGHT + OUTPUT_BODY_PAD
+        );
+        let long = ToolDetail::Thought {
+            lines: (0..60).map(|_| line()).collect(),
+            truncated_by: 7,
+        };
+        assert_eq!(detail_height(&long), THOUGHT_VIEWPORT_HEIGHT);
+        // Exactly the viewport's fill: 17 rows + the pad fit, the 18th would
+        // not — the cap starts one row later.
+        let fitting = ToolDetail::Thought {
+            lines: (0..17).map(|_| line()).collect(),
+            truncated_by: 0,
+        };
+        assert_eq!(
+            detail_height(&fitting),
+            17.0 * OUTPUT_LINE_HEIGHT + OUTPUT_BODY_PAD
+        );
+        let one_over = ToolDetail::Thought {
+            lines: (0..18).map(|_| line()).collect(),
+            truncated_by: 0,
+        };
+        assert_eq!(detail_height(&one_over), THOUGHT_VIEWPORT_HEIGHT);
     }
 
     #[test]
