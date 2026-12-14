@@ -254,7 +254,10 @@ impl Shell {
                         .bg(theme.accent)
                         .cursor_pointer()
                         .occlude()
-                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.update_dialog = true;
@@ -330,6 +333,22 @@ impl Shell {
     /// pattern (holt's `.drag` region): mark it a [`WindowControlArea::Drag`]
     /// (macOS app-owned titlebar), hand the drag to the compositor once the
     /// pointer moves with the button down, and double-click zooms.
+    ///
+    /// The strip is GLASS: the transcript scrolls under it, and nothing that
+    /// renders behind may feel a press meant for the drag (user report: a
+    /// window drag now and then grabbed transcript text). Two shut-outs,
+    /// one per listener shape. `block_mouse_except_scroll` (gpui
+    /// `BlockMouseExceptScroll`) keeps every hitbox-guarded listener behind
+    /// the strip — hover washes, `on_mouse_move`/`on_mouse_up`, buttons
+    /// scrolled under it — from counting as hovered, while wheel scrolling
+    /// still falls through to the list. The mouse-down's `stop_propagation`
+    /// covers the other shape: the markdown selection registers a
+    /// position-only `window.on_mouse_event` (`layout.bounds().contains`,
+    /// no hitbox), so a click on text lying under the strip — a double-click
+    /// above all, which it reads as a word selection — would begin a drag
+    /// anchor otherwise. Both shut-outs act on what is painted BEFORE the
+    /// strip only: its own children (title, trailing buttons) paint later
+    /// and keep their events.
     pub(super) fn titlebar_drag_region(
         &self,
         id: &'static str,
@@ -338,6 +357,7 @@ impl Shell {
     ) -> gpui::Stateful<gpui::Div> {
         el.id(id)
             .window_control_area(WindowControlArea::Drag)
+            .block_mouse_except_scroll()
             .on_mouse_down_out(cx.listener(|this, _, _, _| this.titlebar_should_move = false))
             .on_mouse_up(
                 MouseButton::Left,
@@ -345,7 +365,10 @@ impl Shell {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.titlebar_should_move = true),
+                cx.listener(|this, _, _, cx| {
+                    this.titlebar_should_move = true;
+                    cx.stop_propagation();
+                }),
             )
             // Hand the drag to the compositor only while the button is
             // actually held (`pressed_button` guard): on macOS
@@ -1036,9 +1059,17 @@ fn window_control_button_with(
         // removes the button's rect from the native Drag control-area
         // hit-test on Windows/Linux. The click-level stop_propagation is
         // zed's ButtonLike belt on top. Double-click on EMPTY strip space
-        // still zooms — nothing occludes it there.
+        // still zooms — nothing occludes it there. The mouse-down's own
+        // stop_propagation is for what renders BEHIND the strip: the
+        // transcript's markdown selection listens by position only (no
+        // hitbox, so `occlude` cannot reach it), and a press over a button
+        // with text scrolled under it — a double-click above all, which it
+        // reads as a word selection — would begin a selection there.
         .occlude()
-        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
         .on_click(move |event, window, cx| {
             cx.stop_propagation();
             on_click(event, window, cx)
@@ -1142,7 +1173,10 @@ fn linux_caption_button(
         .cursor_pointer()
         .hover(move |style| style.bg(hover_bg))
         .occlude()
-        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
         .on_click(move |event, window, cx| {
             cx.stop_propagation();
             on_click(event, window, cx)
@@ -1237,7 +1271,10 @@ pub(super) fn header_icon_button_with(
         // button sits inside the chat header's titlebar drag region, so its
         // rect must be carved out of the strip's drag/double-click surface.
         .occlude()
-        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
         .on_click(move |event, window, cx| {
             cx.stop_propagation();
             on_click(event, window, cx)
@@ -1248,6 +1285,147 @@ pub(super) fn header_icon_button_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The transcript scrolls UNDER the glass titlebar, so a press meant for
+    /// the drag strip lands on whatever text sits behind it (user report:
+    /// starting a window drag sometimes grabbed transcript text). Two
+    /// listener shapes live behind the strip — hitbox-guarded Interactivity
+    /// listeners and the markdown selection's position-only
+    /// `window.on_mouse_event` — and the strip must shut out both while
+    /// still arming its own drag and passing clicks to its own buttons.
+    struct DragHarness {
+        shell: Entity<Shell>,
+        behind: std::rc::Rc<std::cell::Cell<usize>>,
+        global: std::rc::Rc<std::cell::Cell<usize>>,
+        clicks: std::rc::Rc<std::cell::Cell<usize>>,
+        _observe: Subscription,
+    }
+
+    impl Render for DragHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let behind = self.behind.clone();
+            let behind_el = div()
+                .id("behind")
+                .w_full()
+                .h(px(Theme::TITLEBAR_HEIGHT))
+                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    behind.set(behind.get() + 1)
+                });
+            let global = self.global.clone();
+            let probe = gpui::canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, _, _| {
+                        if phase == gpui::DispatchPhase::Bubble
+                            && event.button == MouseButton::Left
+                            && event.position.y < px(Theme::TITLEBAR_HEIGHT)
+                        {
+                            global.set(global.get() + 1);
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_full();
+            // A real titlebar button INSIDE the strip (the trailing controls'
+            // builder): `occlude()` keeps the strip's own listeners off it,
+            // so its click is its own.
+            let clicks = self.clicks.clone();
+            let button = header_icon_button_with(
+                "strip-button",
+                icons::CLOSE_CIRCLE.into_any_element(),
+                &Theme::default(),
+                move |_, _, cx| {
+                    cx.stop_propagation();
+                    clicks.set(clicks.get() + 1);
+                },
+            )
+            .debug_selector(|| "strip-button".into());
+            let strip = self.shell.update(cx, |shell, cx| {
+                shell.titlebar_drag_region(
+                    "probe-strip",
+                    div()
+                        .h(px(Theme::TITLEBAR_HEIGHT))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .pl(px(8.0))
+                        .child(button),
+                    cx,
+                )
+            });
+            div()
+                .size_full()
+                .child(behind_el)
+                .child(probe)
+                .child(div().absolute().top_0().left_0().right_0().child(strip))
+        }
+    }
+
+    #[gpui::test]
+    fn titlebar_drag_region_shuts_out_what_renders_behind_it(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| crate::settings::init(UiSettings::default(), dir.path(), cx));
+        let state = cx.new(|_| AppState::new());
+        let shell = cx.new(|cx| {
+            Shell::new(
+                state,
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            )
+        });
+        let behind = std::rc::Rc::new(std::cell::Cell::new(0));
+        let global = std::rc::Rc::new(std::cell::Cell::new(0));
+        let clicks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            DragHarness {
+                shell: shell.clone(),
+                behind: behind.clone(),
+                global: global.clone(),
+                clicks: clicks.clone(),
+                _observe,
+            }
+        });
+        cx.run_until_parked();
+
+        // Empty strip space: a press arms the drag and nothing behind feels it.
+        let over_text = gpui::point(px(400.0), px(Theme::TITLEBAR_HEIGHT / 2.0));
+        cx.simulate_mouse_down(over_text, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            behind.get(),
+            0,
+            "a hitbox listener behind the strip sees no press"
+        );
+        assert_eq!(
+            global.get(),
+            0,
+            "a position-only listener behind the strip (the markdown selection's shape) sees no press"
+        );
+        shell.read_with(cx, |shell, _| {
+            assert!(shell.titlebar_should_move, "the press still arms the drag")
+        });
+        cx.simulate_mouse_up(over_text, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| assert!(!shell.titlebar_should_move));
+
+        // A button inside the strip keeps its click, and still nothing behind
+        // feels it.
+        let button = cx
+            .debug_bounds("strip-button")
+            .expect("the strip's button")
+            .center();
+        cx.simulate_click(button, Default::default());
+        cx.run_until_parked();
+        assert_eq!(clicks.get(), 1, "the strip's own button still clicks");
+        assert_eq!(behind.get(), 0);
+        assert_eq!(global.get(), 0);
+        shell.read_with(cx, |shell, _| assert!(!shell.titlebar_should_move));
+    }
 
     #[test]
     fn titlebar_cluster_matches_holt_window_controls() {
