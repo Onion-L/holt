@@ -664,6 +664,114 @@ async fn a_script_that_leaves_its_plan_fails_the_run() {
     );
 }
 
+/// A key the call did not pass refuses the run before any child sees the
+/// word `undefined` (a v0.11.0 run wrote its file to `undefined/undefined`
+/// and finished), and the report names the key and the keys it does have.
+#[tokio::test]
+async fn a_script_reading_a_missing_args_key_fails_the_run() {
+    let fixture = Fixture::new();
+    let provider = ScriptedProvider::new(vec![
+        launch(
+            "wf-1",
+            "scratch",
+            single(),
+            "return await agent('Write to ' + args.projectRoot + '/' + args.fileName, { step: 's' });",
+            json!({"projectRoot": "/repo"}),
+        ),
+        ScriptedReply::text("Waiting."),
+        ScriptedReply::text("It failed."),
+    ]);
+    let engine = fixture.engine(&provider);
+    common::setup_chat(&engine, "chat-1").await;
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "Run it").await;
+    common::wait_for_requests(&provider, 3).await;
+    let snapshot = wait_for(&engine, |s| {
+        parts(s)
+            .iter()
+            .any(|p| p["kind"] == "workflowResult" && p["failed"] == true)
+    })
+    .await;
+    let report = last_user_text(provider.requests().last().unwrap());
+    assert!(
+        report.contains("args.fileName is not set (this run's args has projectRoot)"),
+        "{report}"
+    );
+    assert!(
+        report.contains("an edited script or args"),
+        "the resume note offers new args: {report}"
+    );
+    assert!(
+        part(&snapshot, "wf-1#item-0").is_none(),
+        "no child saw the word"
+    );
+    assert_eq!(part(&snapshot, "wf-1").unwrap()["subagentStatus"], "failed");
+}
+
+/// A `Workflow` call with `args` as a JSON string (models double-encode
+/// object parameters) runs on the object it encodes; a scalar is refused
+/// at the call, since every key read off it would be `undefined`.
+#[tokio::test]
+async fn a_json_string_args_is_parsed_and_a_scalar_is_refused() {
+    let fixture = Fixture::new();
+    let script =
+        "return await agent('Write to ' + args.projectRoot + '/' + args.fileName, { step: 's' });";
+    let provider = ScriptedProvider::new(vec![
+        ScriptedReply::tool_call(
+            "wf-1",
+            "Workflow",
+            json!({"name": "scratch", "plan": single(), "script": script,
+                   "args": "{\"projectRoot\": \"/repo\", \"fileName\": \"notes.txt\"}"}),
+        ),
+        ScriptedReply::text("Waiting."),
+        ScriptedReply::text("Written."),
+    ])
+    .with_chat_script("Write to /repo/notes.txt", vec![ScriptedReply::text("ok")]);
+    let engine = fixture.engine(&provider);
+    common::setup_chat(&engine, "chat-1").await;
+    common::run_workflow_prompt(&engine, "chat-1", &fixture.cwd(), "Run it").await;
+    // Launch, the parent's reply, the child, then the report Turn.
+    common::wait_for_requests(&provider, 4).await;
+    wait_for(&engine, |s| {
+        parts(s)
+            .iter()
+            .any(|p| p["kind"] == "workflowResult" && p["failed"] == false)
+    })
+    .await;
+    let report = last_user_text(provider.requests().last().unwrap());
+    assert!(report.contains("\"ok\""), "{report}");
+    let dirs = workflow_dirs(&fixture);
+    assert_eq!(dirs.len(), 1);
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(dirs[0].join("args.json")).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        json!({"projectRoot": "/repo", "fileName": "notes.txt"})
+    );
+
+    let plan = json!({"name": "n", "plan": single(), "script": script});
+    let mut scalar = plan.clone();
+    scalar["args"] = json!("/repo");
+    let text = refused_launch(scalar).await;
+    assert!(
+        text.contains("args must be a JSON object, not the string \\\"/repo\\\""),
+        "{text}"
+    );
+    let mut scalar = plan.clone();
+    scalar["args"] = json!(3);
+    let number = refused_launch(scalar).await;
+    assert!(
+        number.contains("args must be a JSON object, not the number 3"),
+        "{number}"
+    );
+    let mut scalar = plan;
+    scalar["args"] = json!("not json");
+    let prose = refused_launch(scalar).await;
+    assert!(
+        prose.contains("args must be a JSON object, not the string \\\"not json\\\""),
+        "{prose}"
+    );
+}
+
 /// A rewind that cuts the Turn which launched a run stops the run
 /// (ADR-rewind-to-a-message-is-all-or-nothing): its continuation would
 /// report into a conversation that no longer contains its Turn, so the

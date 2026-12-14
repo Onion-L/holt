@@ -47,8 +47,10 @@ pub(crate) struct AgentRequest {
     pub(crate) reply: oneshot::Sender<Option<serde_json::Value>>,
 }
 
-/// The plan's refusal of an `agent()` call: the error, and a token that
-/// ends the run at once — even while the script sits awaiting other agents.
+/// The run's refusal: the plan's or the cap's refusal of an `agent()` call,
+/// or the script reading an `args` key the call did not pass ([`PRELUDE`]).
+/// The error, and a token that ends the run at once — even while the script
+/// sits awaiting other agents.
 #[derive(Clone, Default)]
 struct Refusal {
     error: Arc<Mutex<Option<String>>>,
@@ -104,9 +106,10 @@ pub(crate) fn check_syntax(script: &str) -> Result<(), String> {
 /// `events`; the returned receiver yields the script's return value, or the
 /// error that ended it. Cancelling `cancel` interrupts the script (a busy
 /// loop included) and ends the run with an error. An `agent()` the plan
-/// refuses, and one past [`MAX_AGENTS_PER_RUN`], ends the run with that
-/// reason — `parallel()` cannot turn it into a null, or a script drifting
-/// from its drawn graph, or looping past the cap, would carry on.
+/// refuses, one past [`MAX_AGENTS_PER_RUN`], and a read of an `args` key the
+/// call did not pass end the run with that reason — `parallel()` cannot
+/// turn it into a null, or a script drifting from its drawn graph, looping
+/// past the cap, or prompting every child with `undefined` would carry on.
 pub(crate) fn spawn(
     script: String,
     args: serde_json::Value,
@@ -238,10 +241,18 @@ async fn run(
                 let _ = log_events.send(ScriptEvent::Log(text));
             })
             .map_err(|e| e.to_string())?;
+            let args_refusal = refusal.clone();
+            let refuse = Function::new(ctx.clone(), move |message: String| {
+                args_refusal.refuse(message);
+            })
+            .map_err(|e| e.to_string())?;
             globals
                 .set("__holt_agent", agent)
                 .map_err(|e| e.to_string())?;
             globals.set("__holt_log", log).map_err(|e| e.to_string())?;
+            globals
+                .set("__holt_refuse", refuse)
+                .map_err(|e| e.to_string())?;
             globals
                 .set("__holt_args", args)
                 .map_err(|e| e.to_string())?;
@@ -508,6 +519,76 @@ mod tests {
         let error = result.unwrap_err();
         assert!(error.contains("no option \"output_schema\""), "{error}");
         assert!(error.contains("did you mean schema?"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn reading_an_args_key_the_call_did_not_pass_fails_the_run() {
+        // A key read as `undefined` once reached every child's prompt and
+        // the run finished as if it had worked: a worker wrote its file to
+        // `undefined/undefined`.
+        let (result, requests, _) = drive(
+            "return await agent('Write to ' + args.projectRoot + '/' + args.fileName, { step: 's' });",
+            serde_json::json!({"projectRoot": "/repo"}),
+            echo,
+        )
+        .await;
+        assert!(requests.is_empty(), "no child sees the word");
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("args.fileName is not set (this run's args has projectRoot)"),
+            "{error}"
+        );
+        assert!(error.contains("\"fileName\" in args"), "{error}");
+
+        let (result, _, _) = drive("return args.fileName;", serde_json::Value::Null, echo).await;
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("args.fileName is not set (this call passed no args)"),
+            "{error}"
+        );
+
+        let (result, _, _) = drive("return args[2];", serde_json::json!(["a"]), echo).await;
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("args.2 is not set (this run's args has 0)"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_args_key_fails_the_run_even_inside_parallel() {
+        // parallel() nulls the throw; the refusal ends the run all the same.
+        let (result, _, logs) = drive(
+            "return await parallel([() => agent('a', { step: 's' }), () => agent(args.projectRoot, { step: 's' })]);",
+            serde_json::Value::Null,
+            echo,
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(error.contains("args.projectRoot is not set"), "{error}");
+        assert!(
+            logs.iter()
+                .any(|line| line.starts_with("step failed: args.projectRoot is not set")),
+            "{logs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn args_presence_checks_stay_plain() {
+        // `in`, Object.keys, JSON.stringify's `toJSON` probe, and await's
+        // `then` probe never read a key: only a bare property read does.
+        let (result, _, logs) = drive(
+            "const checked = !('fileName' in args) && Object.keys(args).length === 1 \
+             && JSON.stringify(args) === '{\"projectRoot\":\"/repo\"}' \
+             && args.hasOwnProperty('projectRoot'); \
+             await Promise.resolve(args); \
+             return [checked, args.projectRoot];",
+            serde_json::json!({"projectRoot": "/repo"}),
+            echo,
+        )
+        .await;
+        assert_eq!(result.unwrap(), serde_json::json!([true, "/repo"]));
+        assert!(logs.is_empty(), "{logs:?}");
     }
 
     #[tokio::test]

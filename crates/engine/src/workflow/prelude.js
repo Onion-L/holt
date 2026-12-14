@@ -1,6 +1,7 @@
-// The workflow script API, layered on three host bindings:
+// The workflow script API, layered on four host bindings:
 // `__holt_agent(prompt, optsJson) -> Promise<resultJson>`, `__holt_log(text)`,
-// and the run's `__holt_args` JSON. Everything orchestration-shaped
+// `__holt_refuse(message)` (ends the run with `message`), and the run's
+// `__holt_args` JSON. Everything orchestration-shaped
 // (`parallel`, `pipeline`, phases) is plain JS here, so the host stays a
 // single "run one child" primitive.
 "use strict";
@@ -26,7 +27,34 @@
   g.Date = WorkflowDate;
   Math.random = deny("Math.random()");
 
-  g.args = JSON.parse(g.__holt_args);
+  // A key the call did not pass must not read as `undefined`: a script
+  // interpolating it prompts every child with the word, and the run
+  // finishes as if it had worked (a worker once wrote its file to
+  // `undefined/undefined`). The read refuses the run the way a plan
+  // violation does, so `parallel()` cannot null it. Presence tests (`in`,
+  // Object.keys) and the runtime's own probes (JSON.stringify's `toJSON`,
+  // await's `then`) never read a key and stay plain.
+  const PROBED = new Set(["toJSON", "then"]);
+  const guardArgs = (value) => {
+    const target = value === null ? {} : value;
+    if (typeof target !== "object") return target;
+    const keys = Object.keys(target);
+    return new Proxy(target, {
+      get(obj, prop, receiver) {
+        if (typeof prop !== "string" || prop in obj || PROBED.has(prop)) {
+          return Reflect.get(obj, prop, receiver);
+        }
+        const has = keys.length
+          ? `this run's args has ${keys.slice(0, 20).join(", ")}`
+          : "this call passed no args";
+        const message = `args.${prop} is not set (${has}); pass it in Workflow { args: { ${prop}: ... } }, or guard the read with "${prop}" in args`;
+        g.__holt_refuse(message);
+        throw new Error(message);
+      },
+    });
+  };
+
+  g.args = guardArgs(JSON.parse(g.__holt_args));
 
   g.phase = () => {
     throw new Error("phase() is gone: declare steps in the Workflow plan and pass agent(prompt, { step })");

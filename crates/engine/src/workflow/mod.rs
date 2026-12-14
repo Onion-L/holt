@@ -259,7 +259,7 @@ API. The script is an async function body with top-level `await`. Return the fin
 - `agent(prompt, {step, label?, role?, schema?})` accepts only these option keys. `role` is `explorer` (default) or `worker`. Omit `schema` for plain text. For structured output, `schema` must have root `type: 'object'`. A failed child returns `null`. The separate `Agent` tool uses `output_schema`.
 - `parallel([() => agent(...), ...])` runs thunks concurrently. A failed thunk yields `null`.
 - `pipeline(items, ...stages)` runs each item independently through `stage(previous, item, index)`. The first stage receives the item as `previous`. `null` stops that item.
-- `args` holds the call's input and `log(...)` records progress. The script has no filesystem, shell, or imports. `Date.now()`, `new Date()` without arguments, and `Math.random()` throw. Holt runs eight agents concurrently across chats and allows up to 1000 per workflow.
+- `args` holds the call's `args` object. Reading a key the call did not pass fails the run rather than yielding `undefined`, so pass every value the script reads. `log(...)` records progress. The script has no filesystem, shell, or imports. `Date.now()`, `new Date()` without arguments, and `Math.random()` throw. Holt runs eight agents concurrently across chats and allows up to 1000 per workflow.
 
 Design. Split work by responsibility. Children start with fresh context. Put earlier results and sources directly in the downstream `prompt`, using `JSON.stringify` for objects. Assign workers disjoint files. For research, audits, and fixes, have a different agent re-check each batch against its sources and use only confirmed findings. Have an independent reviewer check deliverables against the original request. Revise and review again within the declared loop limit.
 
@@ -301,7 +301,7 @@ pub(crate) fn tool(delegation: Delegation) -> AgentTool {
                     "required": ["steps"], "additionalProperties": false
                 },
                 "script": {"type": "string", "description": "The workflow body. Optional with `resume` (the saved script reruns)."},
-                "args": {"description": "Any JSON value, readable in the script as `args`."},
+                "args": {"description": "Input for the script, read as `args`: a JSON object with a key for every value the script reads. Reading a key it does not have fails the run."},
                 "resume": {"type": "string", "description": "A previous run id from this chat to relaunch with its saved results."}
             }, "required": ["name"], "additionalProperties": false
         }),
@@ -319,6 +319,35 @@ pub(crate) fn tool(delegation: Delegation) -> AgentTool {
 
 fn workflows_dir(d: &Delegation) -> PathBuf {
     subagents::directory(&d.runtime.data_dir, &d.parent.chat_id).join("workflows")
+}
+
+/// The script's `args`: the object or array the call passed, or `null` when
+/// it passed none. A string is the JSON it encodes when that parses —
+/// models double-encode object parameters (the leniency
+/// `prepare_edit_arguments` gives `edits`), so the tool schema leaves
+/// `args` untyped on purpose: a `type: object` would have the harness's
+/// validation refuse the string before this ran. Anything else is refused
+/// here, before a run starts: every key read off a scalar is `undefined`,
+/// and a script interpolating one prompts every child with the word.
+fn script_args(value: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let parsed = value
+        .as_str()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    let value = parsed.as_ref().unwrap_or(value);
+    match value {
+        serde_json::Value::Object(_) | serde_json::Value::Array(_) => Ok(value.clone()),
+        serde_json::Value::Null => Ok(serde_json::Value::Null),
+        serde_json::Value::String(text) => Err(format!(
+            "args must be a JSON object, not the string \"{}\"",
+            clip(text, 120)
+        )),
+        serde_json::Value::Number(number) => Err(format!(
+            "args must be a JSON object, not the number {number}"
+        )),
+        serde_json::Value::Bool(bool) => Err(format!(
+            "args must be a JSON object, not the boolean {bool}"
+        )),
+    }
 }
 
 fn launch(
@@ -372,7 +401,7 @@ fn launch(
     };
     plan::validate(&plan)?;
     let run_args = match args.get("args") {
-        Some(value) => value.clone(),
+        Some(value) => script_args(value)?,
         None => previous
             .as_ref()
             .and_then(|dir| std::fs::read_to_string(dir.join("args.json")).ok())
@@ -648,7 +677,7 @@ Explain the failure in the user's language and show this recovery command with t
 /workflow Resume run {}\n\
 Do not claim that the run was retried or resumed. A new explicitly authorized /workflow Turn\n\
 can reuse the saved plan, script, and journal with Workflow {resume_args}\n\
-and an edited script if needed; agents that already finished return their saved results.",
+and an edited script or args if needed; agents that already finished return their saved results.",
                 run.name, run.run_id, run.run_id
             )
         }
