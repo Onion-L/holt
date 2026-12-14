@@ -16,6 +16,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use gpui::base::SelectableText;
 use gpui::{
     AnyElement, Context, Div, Entity, Hsla, IntoElement, PathBuilder, Render, ScrollHandle,
     SharedString, Subscription, Task, Window, canvas, div, point, prelude::*, px,
@@ -1480,7 +1481,28 @@ impl ContextUsagePanel {
             )
     }
 
-    fn render_item(&self, item: &ReportItem, theme: &Theme, cx: &mut Context<Self>) -> Div {
+    /// Report body text as a run of the window's text selection (GPUI Kit's
+    /// [`SelectableText`]), laid out in the ambient text style. The id sits
+    /// under the row's path — rows carry no element ids of their own, so two
+    /// entries given the same id would otherwise share retained state — and
+    /// the reading-order number is the order a selection spanning rows
+    /// copies in.
+    fn selectable_text(id: String, text: &str, order: &mut u64, theme: &Theme) -> SelectableText {
+        let document_order = *order;
+        *order += 1;
+        SelectableText::new(id, text.to_owned())
+            .document_order(document_order)
+            .selection_color(theme.selection)
+    }
+
+    fn render_item(
+        &self,
+        item: &ReportItem,
+        parent: &str,
+        order: &mut u64,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let expanded = self.expanded.contains(&item.id);
         let tokens = format!("~{}", compact_tokens(item.estimated_tokens));
         let header = Self::context_row_header(
@@ -1499,6 +1521,7 @@ impl ContextUsagePanel {
             theme,
             cx,
         );
+        let path = format!("{parent}/{}", item.id);
         let mut row = div().w_full().flex().flex_col().child(header);
         if expanded && !item.content.is_empty() {
             let content_id = item.id.clone();
@@ -1518,7 +1541,12 @@ impl ContextUsagePanel {
                     .text_size(crate::typography::ui_rems(12.0))
                     .line_height(gpui::relative(1.45))
                     .text_color(theme.text_muted)
-                    .child(SharedString::from(item.content.clone())),
+                    .child(Self::selectable_text(
+                        format!("{path}-content"),
+                        &item.content,
+                        order,
+                        theme,
+                    )),
             );
         }
         if expanded && !item.children.is_empty() {
@@ -1533,7 +1561,7 @@ impl ContextUsagePanel {
                     .children(
                         item.children
                             .iter()
-                            .map(|child| self.render_item(child, theme, cx)),
+                            .map(|child| self.render_item(child, &path, order, theme, cx)),
                     ),
             );
         }
@@ -1543,6 +1571,7 @@ impl ContextUsagePanel {
     fn render_section(
         &self,
         section: &ReportSection,
+        order: &mut u64,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1576,7 +1605,12 @@ impl ContextUsagePanel {
                 .text_size(crate::typography::ui_rems(14.0))
                 .line_height(gpui::relative(1.45))
                 .text_color(theme.text_muted)
-                .child(SharedString::from(section.description.clone()));
+                .child(Self::selectable_text(
+                    format!("{}-desc", section.id),
+                    &section.description,
+                    order,
+                    theme,
+                ));
             if !has_content && let Some(selector) = section.content_selector.clone() {
                 desc = desc.debug_selector(move || selector.clone());
             }
@@ -1596,7 +1630,12 @@ impl ContextUsagePanel {
                     .text_size(crate::typography::ui_rems(14.0))
                     .line_height(gpui::relative(1.45))
                     .text_color(theme.text)
-                    .child(SharedString::from(section.content.clone()));
+                    .child(Self::selectable_text(
+                        format!("{}-content", section.id),
+                        &section.content,
+                        order,
+                        theme,
+                    ));
                 if let Some(selector) = selector {
                     body = body.debug_selector(move || selector);
                 }
@@ -1614,7 +1653,7 @@ impl ContextUsagePanel {
                             section
                                 .children
                                 .iter()
-                                .map(|item| self.render_item(item, theme, cx)),
+                                .map(|item| self.render_item(item, &section.id, order, theme, cx)),
                         ),
                 );
             }
@@ -1819,6 +1858,7 @@ impl Render for ContextUsagePanel {
                     })),
             );
 
+        let mut reading_order = 0u64;
         div()
             .id("context-usage-report")
             .size_full()
@@ -1841,11 +1881,9 @@ impl Render for ContextUsagePanel {
                     .gap(px(6.0))
                     .text_size(crate::typography::ui_rems(14.0))
                     .child(self.render_summary(snapshot, &theme))
-                    .children(
-                        sections
-                            .iter()
-                            .map(|section| self.render_section(section, &theme, cx)),
-                    ),
+                    .children(sections.iter().map(|section| {
+                        self.render_section(section, &mut reading_order, &theme, cx)
+                    })),
             )
     }
 }
@@ -3443,5 +3481,107 @@ mod tests {
             assert!(!snapshot.preview);
             assert!(!has_workflow(&snapshot));
         });
+    }
+    /// The window root as the shell mounts it for selection: GPUI Kit's
+    /// selection layer first, then the report.
+    struct ReportHost {
+        panel: Entity<ContextUsagePanel>,
+    }
+
+    impl Render for ReportHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(gpui::base::TextSelectionLayer)
+                .child(self.panel.clone())
+        }
+    }
+
+    fn report_entry(
+        id: &str,
+        kind: holt_proto::ChatContextEntryKind,
+        content: &str,
+    ) -> holt_proto::ChatContextEntry {
+        holt_proto::ChatContextEntry {
+            id: id.into(),
+            kind,
+            name: None,
+            content: content.into(),
+            estimated_tokens: 1,
+            children: Vec::new(),
+            tool_loading_state: None,
+        }
+    }
+
+    #[gpui::test]
+    fn report_text_joins_the_window_selection_in_reading_order(cx: &mut TestAppContext) {
+        use holt_proto::ChatContextEntryKind as Kind;
+        let _locale = crate::i18n::tests::locale_lock();
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        state.update(cx, |state, cx| {
+            state.chat_usage = Some(ChatUsage {
+                context: Some(Arc::new(holt_proto::ChatContextSnapshot {
+                    model: "gpt-test".into(),
+                    cwd: None,
+                    preview: false,
+                    loading_mcp_servers: Vec::new(),
+                    entries: vec![
+                        report_entry(
+                            "system",
+                            Kind::SystemPrompt,
+                            "system line one\nsystem line two",
+                        ),
+                        holt_proto::ChatContextEntry {
+                            children: vec![report_entry("tool-0", Kind::Tool, "tool schema")],
+                            ..report_entry("tools", Kind::ToolDefinitions, "")
+                        },
+                    ],
+                })),
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        let window = cx.add_window({
+            let state = state.clone();
+            move |_, cx| ReportHost {
+                panel: cx.new(|cx| ContextUsagePanel::new(state, cx)),
+            }
+        });
+        let mut visual = gpui::VisualTestContext::from_window(*window, cx);
+        visual.simulate_resize(gpui::size(px(1920.0), px(1600.0)));
+
+        let system = visual.debug_bounds("context-content-system").unwrap();
+        let tool_row = visual.debug_bounds("context-entry-tool-0").unwrap();
+        visual.simulate_click(tool_row.center(), Default::default());
+        let tool = visual.debug_bounds("context-content-tool-0").unwrap();
+
+        // From the start of the system prompt's first line to the end of the
+        // tool schema's: every run between joins in reading order — the tools
+        // description lies in the band. A content box pads its text 12px in
+        // and 10px down; the first line's middle sits 20px below the top.
+        let start = point(system.left() + px(14.0), system.top() + px(20.0));
+        let end = point(tool.right() - px(14.0), tool.top() + px(20.0));
+        visual.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(end, gpui::MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
+        let selected = |visual: &mut gpui::VisualTestContext| {
+            // A run projects the selection onto its text as it paints.
+            visual.update(|window, cx| {
+                let _ = window.draw(cx);
+                gpui::base::TextSelection::selected_text(window, cx)
+            })
+        };
+        assert_eq!(
+            selected(&mut visual),
+            format!(
+                "system line one\nsystem line two\n{}\ntool schema",
+                t!("conversation_transcript.usage.report.desc.tool_definitions")
+            )
+        );
+
+        // A press elsewhere in the window clears it.
+        visual.simulate_click(point(px(4.0), px(4.0)), Default::default());
+        assert_eq!(selected(&mut visual), "");
     }
 }

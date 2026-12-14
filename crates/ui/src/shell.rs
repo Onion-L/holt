@@ -2805,6 +2805,11 @@ impl Render for Shell {
             .text_color(text)
             .font_family(font)
             .text_size(crate::typography::ui_rems(14.0))
+            // GPUI Kit's window text selection listens from this zero-size
+            // layer. First child, so it is ahead of every `SelectableText`
+            // that reports its geometry; plain-text surfaces opt in from
+            // there (the Context Usage report today).
+            .child(gpui::base::TextSelectionLayer)
             .on_drag_move(cx.listener(Self::on_sidebar_drag))
             .on_drag_move(cx.listener(Self::on_right_pane_drag))
             .on_drag_move(cx.listener(Self::on_file_tree_drag))

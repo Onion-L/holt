@@ -1,14 +1,19 @@
 //! Text selection for rendered markdown (round 18).
 //!
-//! gpui has no built-in selection for plain text elements. Zed's markdown
-//! selects continuously because its whole document is ONE element over one
-//! text model; holt renders a TREE of text elements inside a virtualized
-//! list, so this module rebuilds that continuity: every frame the renderer
-//! registers each painted text element in paint order (= document order),
-//! and a drag anchored in one element resolves against that registry into
-//! per-element SPANS — partial in the anchor/head elements, whole for every
-//! element between. The wash paints per element from its span; copy joins
-//! the spans in order.
+//! Upstream gpui has no built-in selection for plain text elements. Zed's
+//! markdown selects continuously because its whole document is ONE element
+//! over one text model; holt renders a TREE of text elements inside a
+//! virtualized list, so this module rebuilds that continuity: every frame the
+//! renderer registers each painted text element in paint order (= document
+//! order), and a drag anchored in one element resolves against that registry
+//! into per-element SPANS — partial in the anchor/head elements, whole for
+//! every element between. The wash paints per element from its span; copy
+//! joins the spans in order.
+//!
+//! GPUI Kit ships a window-scoped selection of its own (`TextSelection`,
+//! `SelectableText`), written against upstream's same gap. Plain-text
+//! surfaces join it (ADR-text-selection-rides-gpui-kits-window-layer); this
+//! module stays for the transcript and the diff until they migrate.
 //!
 //! This module is the pure state half (gpui-free, unit-tested); the
 //! registry, geometry and mouse listeners live in `render.rs`.
@@ -349,6 +354,16 @@ pub fn attach_copy_maps(maps: &std::collections::HashMap<String, CopyMap>) {
     }
 }
 
+/// Serializes the tests that drive the process-global selection state —
+/// mouse drags included — or the parallel test runner interleaves their
+/// begin/end calls (a long-standing flake).
+#[cfg(test)]
+pub(crate) fn state_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Word range around `ix` for double-click selection: an alphanumeric/`_`
 /// run, or the single non-space char under the cursor, or empty at spaces.
 pub fn word_range(text: &str, ix: usize) -> Range<usize> {
@@ -415,15 +430,6 @@ mod tests {
         assert_eq!(&spans[2].text[spans[2].range.clone()], "third");
         // Reversed drag (bottom-up) resolves identically.
         assert_eq!(resolve_spans(&elems(), (2, 5), (0, 6)), spans);
-    }
-
-    /// The drag tests below mutate the process-global selection state —
-    /// serialize them, or the parallel test runner interleaves their
-    /// begin/end_drag calls (long-standing flake).
-    fn state_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     #[test]

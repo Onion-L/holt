@@ -1326,14 +1326,23 @@ impl ComposerInput {
         self.delete_to(end, window, cx);
     }
 
-    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+    fn copy(&mut self, _: &Copy, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
-        } else if let Some(text) = crate::markdown::selection::selected_text() {
-            // The composer keeps focus while the user reads the transcript —
-            // Cmd+C with no input selection copies the markdown selection.
+            return;
+        }
+        // The composer keeps focus while the user reads the transcript or a
+        // report — Cmd+C with no input selection copies the text the pointer
+        // selected. The window selection (plain-text surfaces) and the
+        // transcript's markdown selection clear each other on the next press,
+        // so at most one of them holds text.
+        let window_selection = gpui::base::TextSelection::selected_text(window, cx);
+        let selected = (!window_selection.is_empty())
+            .then_some(window_selection)
+            .or_else(crate::markdown::selection::selected_text);
+        if let Some(text) = selected {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
@@ -2691,6 +2700,55 @@ mod tests {
         probe.update(cx, |probe, cx| {
             assert_eq!(probe.input.read(cx).text(), "now");
             assert!(probe.submitted_now.get());
+        });
+    }
+
+    /// A window laid out as the shell mounts GPUI Kit's text selection: the
+    /// layer first, then plain selectable text.
+    struct SelectableHost;
+
+    impl Render for SelectableHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(gpui::base::TextSelectionLayer)
+                .child(
+                    div()
+                        .debug_selector(|| "selectable-host-text".into())
+                        .w(px(400.0))
+                        .text_size(px(14.0))
+                        .child(
+                            gpui::base::SelectableText::new("host-run", "alpha beta")
+                                .selection_color(Theme::default().selection),
+                        ),
+                )
+        }
+    }
+
+    /// The composer keeps focus while the user reads a report: with no
+    /// selection of its own, Cmd+C copies the text the pointer selected there.
+    #[gpui::test]
+    fn copy_without_an_input_selection_copies_the_window_selection(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let window = cx.add_window(|_, _| SelectableHost);
+        let mut visual = gpui::VisualTestContext::from_window(*window, cx);
+        let text = visual.debug_bounds("selectable-host-text").unwrap();
+        let start = point(text.left() + px(2.0), text.top() + px(8.0));
+        let end = point(text.right() - px(2.0), text.top() + px(8.0));
+        visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        visual.update(|window, cx| {
+            // A run projects the selection onto its text as it paints.
+            let _ = window.draw(cx);
+            let input = cx.new(|cx| ComposerInput::new("say", cx));
+            input.update(cx, |input, cx| input.copy(&Copy, window, cx));
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("alpha beta")
+            );
         });
     }
 }

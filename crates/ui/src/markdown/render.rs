@@ -970,11 +970,17 @@ fn register_selection_listeners(
     {
         let (key, text, layout) = (key.clone(), text.clone(), layout.clone());
         let copy = copy.cloned();
-        window.on_mouse_event(move |e: &MouseDownEvent, phase, window, _cx| {
+        window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || e.button != MouseButton::Left {
                 return;
             }
             if layout.bounds().contains(&e.position) {
+                // This press is the transcript's own selection drag. The Kit's
+                // window selection stays out of it — its listener for this
+                // press runs later in the bubble — or a drag that overshoots
+                // into a plain-text pane would select text there
+                // (ADR-text-selection-rides-gpui-kits-window-layer).
+                gpui::base::GlobalState::suppress_text_selection(cx);
                 let ix = match layout.index_for_position(e.position) {
                     Ok(ix) | Err(ix) => ix,
                 };
@@ -2029,5 +2035,80 @@ mod tests {
         // A real horizontal delta pans the code.
         cx.simulate_event(wheel(-60.0, 0.0));
         assert_eq!(scroll.offset().x, px(-60.0));
+    }
+
+    /// A markdown row beside a plain-text pane, under the shell's selection
+    /// layer.
+    struct RowBesidePane;
+
+    impl gpui::Render for RowBesidePane {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let theme = Theme::default();
+            let opts = RenderOptions::settled("row".into());
+            let tree = crate::markdown::parse_full("transcript line");
+            div()
+                .size_full()
+                .child(gpui::base::TextSelectionLayer)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .child(
+                            div()
+                                .id("md-row")
+                                .debug_selector(|| "md-row".into())
+                                .w(px(300.0))
+                                .flex_none()
+                                .child(selection_frame_reset())
+                                .child(render_tree(
+                                    &tree,
+                                    &opts,
+                                    &theme,
+                                    window,
+                                    &|_| None,
+                                    &|_, _| None,
+                                )),
+                        )
+                        .child(
+                            div().debug_selector(|| "pane-text".into()).flex_1().child(
+                                gpui::base::SelectableText::new("pane-run", "alpha beta")
+                                    .selection_color(theme.selection),
+                            ),
+                        ),
+                )
+        }
+    }
+
+    /// The transcript's press owns its drag: one that starts on markdown text
+    /// and overshoots into a plain-text pane selects nothing there.
+    #[gpui::test]
+    fn a_markdown_press_keeps_the_window_selection_out_of_its_drag(cx: &mut gpui::TestAppContext) {
+        let _state = crate::markdown::selection::state_lock();
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let window = cx.add_window(|_, _| RowBesidePane);
+        let mut visual = gpui::VisualTestContext::from_window(*window, cx);
+        let row = visual.debug_bounds("md-row").unwrap();
+        let pane = visual.debug_bounds("pane-text").unwrap();
+
+        let start = point(row.left() + px(2.0), row.top() + px(11.0));
+        let end = point(pane.left() + px(8.0), row.top() + px(11.0));
+        visual.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(end, gpui::MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
+        visual.update(|window, cx| {
+            // A run projects the selection onto its text as it paints.
+            let _ = window.draw(cx);
+            assert_eq!(gpui::base::TextSelection::selected_text(window, cx), "");
+        });
+
+        // The drag itself was the transcript's own.
+        assert_eq!(
+            crate::markdown::selection::selected_text().as_deref(),
+            Some("transcript line")
+        );
     }
 }
