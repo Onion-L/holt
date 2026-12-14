@@ -19510,7 +19510,7 @@
 					"cacheWrite": 0
 				},
 				"contextWindow": 262144,
-				"maxTokens": 256000,
+				"maxTokens": 235929,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -32248,8 +32248,8 @@
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
 				},
-				"contextWindow": 1048576,
-				"maxTokens": 262144
+				"contextWindow": 262144,
+				"maxTokens": 235929
 			},
 			"stealth/tinsel-alpha": {
 				"id": "stealth/tinsel-alpha",
