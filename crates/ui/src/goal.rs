@@ -65,6 +65,7 @@ pub(crate) fn confirm_clear(
     async move { matches!(answer.await, Ok(1)) }
 }
 
+#[derive(Clone)]
 pub(crate) struct GoalTarget {
     pub(crate) chat_id: String,
     pub(crate) generation: Option<String>,

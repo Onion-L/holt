@@ -210,6 +210,8 @@ sidebar_spaces:
       zh-CN: 停止目标失败：%{error}
     resume_tooltip:
       zh-CN: 恢复目标（/goal resume）
+    resume_confirm_tooltip:
+      zh-CN: 再次点击恢复目标——会按当前 Todo 开始新一轮
     pause_tooltip:
       zh-CN: 暂停目标（/goal pause）
     clear_tooltip:

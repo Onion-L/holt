@@ -405,6 +405,12 @@ pub struct Shell {
     /// run leaves the list, leaving the arm nothing to act on. Mirrors the
     /// transcript row's own arm — stopping a run is irreversible.
     workflow_stop_arm: Option<chat_controls::WorkflowStopArm>,
+    /// Armed Resume confirmation from Chat Controls' Goal section, between
+    /// the first click and its lapse — see [`chat_controls::GoalResumeArm`]
+    /// for what it is keyed on. A chat switch clears it during render, the
+    /// 2.5 s timer retires its own arm, and a goal that is no longer paused
+    /// leaves it nothing to confirm.
+    goal_resume_arm: Option<chat_controls::GoalResumeArm>,
     /// Embedded terminal host for right-pane Terminal surfaces — a SEPARATE
     /// entity from the bottom drawer's (own PTYs, own grid geometry; one
     /// panel can only size one visible grid at a time).
@@ -900,6 +906,7 @@ impl Shell {
             window_title: None,
             terminal: None,
             workflow_stop_arm: None,
+            goal_resume_arm: None,
             right_terminal: None,
             context_usage: None,
             right_plus: popover::Popup::default(),

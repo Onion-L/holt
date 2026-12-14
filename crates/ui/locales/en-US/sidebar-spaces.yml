@@ -210,6 +210,8 @@ sidebar_spaces:
       en-US: "Stopping the goal failed: %{error}"
     resume_tooltip:
       en-US: Resume the goal (/goal resume)
+    resume_confirm_tooltip:
+      en-US: Click again to resume the goal — it starts a new round from the current Todo
     pause_tooltip:
       en-US: Pause the goal (/goal pause)
     clear_tooltip:

@@ -413,6 +413,30 @@ impl WorkflowStopArm {
     }
 }
 
+/// The Goal section's armed Resume (v0.11.0 feedback): Resume takes the
+/// very slot Pause held, so a click landing as the status flipped used to
+/// resume at once — and a resumed goal starts its round from whatever
+/// Todo stands. The first click arms; only a second inside the window
+/// resumes. Keyed like the `SetGoalPaused` call it guards — the chat and
+/// the `expectedGeneration` — so a chat switch or a new generation (a
+/// resume always opens one) never inherits it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GoalResumeArm {
+    chat_id: String,
+    generation: Option<String>,
+    at: std::time::Instant,
+}
+
+impl GoalResumeArm {
+    /// Whether this arm still confirms a Resume of `generation` in `chat_id`,
+    /// `window` being how long it waits for the confirming click.
+    fn armed_for(&self, chat_id: &str, generation: Option<&str>, window: Duration) -> bool {
+        self.chat_id == chat_id
+            && self.generation.as_deref() == generation
+            && self.at.elapsed() <= window
+    }
+}
+
 impl Shell {
     /// The conversation column between the panel's gutters.
     fn chat_controls_width(&self, viewport_width: f32, cx: &App) -> f32 {
@@ -536,6 +560,19 @@ impl Shell {
         viewport: gpui::Size<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        // A chat switch must not leave the Goal Resume arm able to confirm on
+        // a return to its chat: the Goal section only renders under a goal,
+        // so the check lives here, where every frame passes. Written during
+        // render WITHOUT `cx.notify()` — the frame being built already
+        // reflects it, and the arm's timer still runs.
+        let selected = self.state.read(cx).selected_chat.clone();
+        if self
+            .goal_resume_arm
+            .as_ref()
+            .is_some_and(|arm| Some(arm.chat_id.as_str()) != selected.as_deref())
+        {
+            self.goal_resume_arm = None;
+        }
         if !matches!(self.route, Route::Chat) {
             self.stop_chat_controls_watch();
             return None;
@@ -755,8 +792,21 @@ impl Shell {
         } else {
             !winding_down
         };
+        let target = crate::goal::GoalTarget::selected(self.state.read(cx));
+        let window = Duration::from_millis(Self::GOAL_RESUME_ARM_MS);
+        let resume_armed = stopped
+            && pause_available
+            && target.as_ref().is_some_and(|target| {
+                self.goal_resume_arm.as_ref().is_some_and(|arm| {
+                    arm.armed_for(&target.chat_id, target.generation.as_deref(), window)
+                })
+            });
         let pause_tooltip = if stopped {
-            t!("sidebar_spaces.state_card.resume_tooltip")
+            t!(if resume_armed {
+                "sidebar_spaces.state_card.resume_confirm_tooltip"
+            } else {
+                "sidebar_spaces.state_card.resume_tooltip"
+            })
         } else {
             t!("sidebar_spaces.state_card.pause_tooltip")
         };
@@ -805,10 +855,27 @@ impl Shell {
                                 el.cursor_pointer()
                                     .hover(|el| el.bg(crate::theme::ink(0.06)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_goal_paused_from_controls(!stopped, cx);
+                                        let Some(target) = target.as_ref() else {
+                                            return;
+                                        };
+                                        if !stopped {
+                                            this.set_goal_paused_from_controls(true, cx);
+                                        } else if this.goal_resume_arm.as_ref().is_some_and(|arm| {
+                                            arm.armed_for(
+                                                &target.chat_id,
+                                                target.generation.as_deref(),
+                                                window,
+                                            )
+                                        }) {
+                                            this.goal_resume_arm = None;
+                                            this.set_goal_paused_from_controls(false, cx);
+                                        } else {
+                                            this.arm_goal_resume(target.clone(), cx);
+                                        }
                                     }))
                             })
                             .when(!pause_available, |el| el.opacity(0.45))
+                            .when(resume_armed, |el| el.bg(theme.accent.opacity(0.12)))
                             .tooltip(move |_, cx| {
                                 cx.new(|_| {
                                     crate::popover::TextTooltip(pause_tooltip.clone().into())
@@ -822,7 +889,11 @@ impl Shell {
                                     crate::icons::PAUSE
                                 })
                                 .size(px(13.0))
-                                .text_color(theme.text_muted),
+                                .text_color(if resume_armed {
+                                    theme.accent
+                                } else {
+                                    theme.text_muted
+                                }),
                             ),
                     )
                     .child(
@@ -1236,6 +1307,10 @@ impl Shell {
     /// click — the same window the transcript row's arm uses.
     const WORKFLOW_STOP_ARM_MS: u64 = 2500;
 
+    /// How long an armed Goal Resume waits for the confirming click — the
+    /// same window as the other arms.
+    const GOAL_RESUME_ARM_MS: u64 = 2500;
+
     /// The Background section: the selected chat's processes and live
     /// workflow runs, one single line each, read straight off the standing
     /// `WatchBackgroundProcesses` frames
@@ -1344,6 +1419,33 @@ impl Shell {
                 // Generation guard: the timer only retires its own arm.
                 if this.workflow_stop_arm.as_ref() == Some(&arm) {
                     this.workflow_stop_arm = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Arm the Goal section's Resume: the slot's button stays accent-dressed
+    /// until the confirming click or this timer's lapse — see
+    /// [`GoalResumeArm`].
+    fn arm_goal_resume(&mut self, target: crate::goal::GoalTarget, cx: &mut Context<Self>) {
+        let arm = GoalResumeArm {
+            chat_id: target.chat_id,
+            generation: target.generation,
+            at: std::time::Instant::now(),
+        };
+        self.goal_resume_arm = Some(arm.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(Self::GOAL_RESUME_ARM_MS))
+                .await;
+            this.update(cx, |this, cx| {
+                // Generation guard: the timer only retires its own arm.
+                if this.goal_resume_arm.as_ref() == Some(&arm) {
+                    this.goal_resume_arm = None;
                     cx.notify();
                 }
             })
@@ -2621,7 +2723,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn chat_controls_goal_has_no_form_and_pause_resume_confirmed_stop_use_engine(
+    fn chat_controls_goal_has_no_form_pause_immediate_resume_armed_stop_confirmed(
         cx: &mut gpui::TestAppContext,
     ) {
         let _locale = crate::i18n::tests::locale_lock();
@@ -2708,8 +2810,33 @@ mod tests {
         let resume = visual
             .debug_bounds("chat-controls-goal-pause")
             .expect("Resume");
+        // Resume sits where Pause just was: the first click only arms, so a
+        // click landing as the status flips cannot start a round at once
+        // (v0.11.0 feedback: it resumed from a stale Todo).
         visual.simulate_click(resume.center(), Default::default());
         pump(visual, &runtime);
+        assert_eq!(
+            engine.calls.lock().expect("RPC lock").len(),
+            1,
+            "the arm sends nothing"
+        );
+        shell.read_with(visual, |shell, _| {
+            assert!(
+                shell
+                    .goal_resume_arm
+                    .as_ref()
+                    .is_some_and(|arm| arm.armed_for("goal-chat", Some("paused-goal"), ARM)),
+                "armed on the paused generation"
+            );
+        });
+        visual.simulate_click(resume.center(), Default::default());
+        pump(visual, &runtime);
+        shell.read_with(visual, |shell, _| assert!(shell.goal_resume_arm.is_none()));
+        assert_eq!(
+            engine.calls.lock().expect("RPC lock").len(),
+            2,
+            "the confirming click resumes"
+        );
 
         let stop = visual
             .debug_bounds("chat-controls-goal-stop")
@@ -2752,6 +2879,99 @@ mod tests {
         visual.run_until_parked();
         assert!(visual.debug_bounds("chat-controls-goal-section").is_none());
         assert!(visual.debug_bounds("chat-controls-goal-pause").is_none());
+    }
+
+    #[gpui::test]
+    fn chat_controls_goal_resume_arm_lapses_and_clears_on_a_chat_switch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _locale = crate::i18n::tests::locale_lock();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let engine = Arc::new(RecordingEngine::default());
+        let mut chat = plain_chat("goal-chat");
+        chat.goal = Some(goal(GoalStatus::Paused, "paused-goal"));
+        let (shell, state) = make_shell(cx, vec![chat, plain_chat("other-chat")], Vec::new(), true);
+        let client = {
+            let _guard = runtime.enter();
+            holt_rpc::memory_client(engine.clone())
+        };
+        state.update(cx, |state, cx| state.attach_test_engine(client, cx));
+        let (_view, visual) = cx.add_window_view(|_, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            ControlsView {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        pump(visual, &runtime);
+        let calls = |engine: &Arc<RecordingEngine>| engine.calls.lock().expect("RPC lock").len();
+        // Resume is offered only once the Paused phase is on screen; the
+        // engine's opening frames carry none, so the test puts it back
+        // whenever it needs the button live.
+        let show_paused = |visual: &mut gpui::VisualTestContext, state: &gpui::Entity<AppState>| {
+            state.update(visual, |state, cx| {
+                set_phase(state, "paused-goal", LoopPhase::Paused);
+                cx.notify();
+            });
+            pump(visual, &runtime);
+        };
+        let resume_slot = |visual: &mut gpui::VisualTestContext| {
+            visual
+                .debug_bounds("chat-controls-goal-pause")
+                .expect("Resume")
+        };
+        show_paused(visual, &state);
+
+        // Arm; past the window the timer retires it, and a press re-arms
+        // instead of resuming.
+        let resume = resume_slot(visual);
+        visual.simulate_click(resume.center(), Default::default());
+        visual.run_until_parked();
+        shell.read_with(visual, |shell, _| assert!(shell.goal_resume_arm.is_some()));
+        visual
+            .executor()
+            .advance_clock(Duration::from_millis(Shell::GOAL_RESUME_ARM_MS));
+        visual.run_until_parked();
+        shell.read_with(visual, |shell, _| {
+            assert!(shell.goal_resume_arm.is_none(), "lapsed")
+        });
+        let resume = resume_slot(visual);
+        visual.simulate_click(resume.center(), Default::default());
+        visual.run_until_parked();
+        shell.read_with(visual, |shell, _| {
+            assert!(shell.goal_resume_arm.is_some(), "re-armed")
+        });
+        assert_eq!(calls(&engine), 0, "still nothing sent");
+
+        // Switching chats retires the arm: back here, one press arms afresh
+        // and only the next resumes, with the current generation.
+        state.update(visual, |state, cx| {
+            state.select_chat(Some("other-chat".into()), cx)
+        });
+        pump(visual, &runtime);
+        shell.read_with(visual, |shell, _| {
+            assert!(shell.goal_resume_arm.is_none(), "the switch cleared it")
+        });
+        state.update(visual, |state, cx| {
+            state.select_chat(Some("goal-chat".into()), cx)
+        });
+        pump(visual, &runtime);
+        show_paused(visual, &state);
+        let resume = resume_slot(visual);
+        visual.simulate_click(resume.center(), Default::default());
+        visual.run_until_parked();
+        assert_eq!(calls(&engine), 0, "one press only re-arms");
+        let resume = resume_slot(visual);
+        visual.simulate_click(resume.center(), Default::default());
+        pump(visual, &runtime);
+        assert_eq!(calls(&engine), 1);
+        let calls = engine.calls.lock().expect("RPC lock");
+        assert_eq!(calls[0].0, methods::SET_GOAL_PAUSED);
+        assert_eq!(calls[0].1["paused"], false);
+        assert_eq!(calls[0].1["expectedGeneration"], "paused-goal");
     }
 
     #[test]
@@ -5465,6 +5685,9 @@ mod tests {
             "the failure phase sent no workflow stop"
         );
     }
+
+    /// The Goal Resume arm's window, as the tests hand it to `armed_for`.
+    const ARM: Duration = Duration::from_millis(Shell::GOAL_RESUME_ARM_MS);
 
     /// The armed run's `(chat_id, call_id)`.
     fn armed_run(shell: &Shell) -> Option<(&str, &str)> {
