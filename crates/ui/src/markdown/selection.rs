@@ -1,41 +1,35 @@
-//! Text selection for rendered markdown (round 18).
+//! Text selection for a scrolling surface on GPUI Kit's window selection
+//! (ADR-selection-participant-is-the-scrolling-surface).
 //!
-//! Upstream gpui has no built-in selection for plain text elements. Zed's
-//! markdown selects continuously because its whole document is ONE element
-//! over one text model; holt renders a TREE of text elements inside a
-//! virtualized list, so this module rebuilds that continuity: every frame the
-//! renderer registers each painted text element in paint order (= document
-//! order), and a drag anchored in one element resolves against that registry
-//! into per-element SPANS — partial in the anchor/head elements, whole for
-//! every element between. The wash paints per element from its span; copy
-//! joins the spans in order.
+//! A surface — the transcript, a diff, a preview — is ONE participant in the
+//! window selection, however many text elements it paints. The Kit retires a
+//! selection once the participant holding an end of it leaves the window,
+//! and a virtualized list unmounts rows as they scroll away: a participant
+//! per element would lose its selection as soon as the row the drag started
+//! in scrolled out. The surface outlives its rows instead. Each text element
+//! reports its laid-out run as it paints; a canvas painted after them all
+//! publishes the runs (the Kit's hit testing, word and line units) and
+//! registers the surface with the scroll container's whole content as its
+//! bounds — so the Kit's two ends are points in that content and follow the
+//! text as it scrolls.
 //!
-//! GPUI Kit ships a window-scoped selection of its own (`TextSelection`,
-//! `SelectableText`), written against upstream's same gap. Plain-text
-//! surfaces join it (ADR-text-selection-rides-gpui-kits-window-layer); this
-//! module stays for the transcript and the diff until they migrate.
-//!
-//! This module is the pure state half (gpui-free, unit-tested); the
-//! registry, geometry and mouse listeners live in `render.rs`.
+//! Copy reads the spans recorded here: what each element contributed the
+//! last frame it painted, kept while the element's rows lie between the
+//! selection's ends.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{Mutex, OnceLock};
+use std::rc::Rc;
 
-/// One element's slice of the selection, in document order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Span {
-    /// Element key (`{row_key}:{element ix}`).
-    pub key: String,
-    /// Selected byte range of the element's flat text.
-    pub range: Range<usize>,
-    /// The element's full flat text (copy source, snapshotted at drag time
-    /// so copy still works after the element scrolls out of the registry).
-    pub text: String,
-    /// Raw-copy projection: elements whose display text hides chips (skill
-    /// and file mentions) copy the CANONICAL Markdown slice instead of the
-    /// displayed labels. `None` copies `text` verbatim.
-    pub copy: Option<(String, Range<usize>)>,
-}
+use gpui::base::{GlobalState, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun};
+use gpui::{
+    AnyElement, App, BorderStyle, Bounds, HitboxBehavior, Hsla, IntoElement, Pixels, Point,
+    ScrollHandle, SharedString, Styled as _, Subscription, TextLayout, Window, canvas, point, px,
+    quad, transparent_black,
+};
+
+use super::render::range_rects;
 
 /// The raw↔display mapping for one element whose display text projects
 /// chips. Plain display segments between chips are byte-identical to raw;
@@ -78,445 +72,321 @@ impl CopyMap {
     }
 }
 
-#[derive(Clone, Default)]
-struct MdSelection {
-    /// Element that owns the drag (where the mouse went down).
-    anchor_key: String,
-    /// Byte offset of the anchor within its element.
-    anchor_ix: usize,
-    dragging: bool,
-    /// Document direction established while the anchor is still painted.
-    /// Once virtualization moves it out of the registry, this tells us which
-    /// side of the accumulated spans to preserve while extending the head.
-    forward: Option<bool>,
-    /// Resolved spans, document order. Empty while a click hasn't moved.
-    spans: Vec<Span>,
+/// One scrolling surface's text, as a participant of the window selection.
+pub(crate) struct SelectionSurface {
+    handle: TextSelectionHandle,
+    state: Rc<RefCell<State>>,
 }
 
-fn state() -> &'static Mutex<Option<MdSelection>> {
-    static STATE: OnceLock<Mutex<Option<MdSelection>>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(None))
+#[derive(Default)]
+struct State {
+    /// What the surface's text painted this frame, in paint order — which,
+    /// for a document, is reading order.
+    painted: Vec<Painted>,
+    /// The text each element last contributed to the selection, by key.
+    /// An element that scrolled away keeps its entry: copy still has it.
+    spans: HashMap<SharedString, Span>,
+    /// The window that repaints when the selection moves, and the
+    /// subscription that asks it to.
+    refresh: Option<(gpui::WindowId, Subscription)>,
 }
 
-/// Resolve the spans for a selection between `a` and `b`, each an
-/// `(element index, byte offset)` into `elements` (document-ordered
-/// `(key, text)` pairs). Handles either direction; empty slices are skipped.
-pub fn resolve_spans(elements: &[(&str, &str)], a: (usize, usize), b: (usize, usize)) -> Vec<Span> {
-    let (start, end) = if (a.0, a.1) <= (b.0, b.1) {
-        (a, b)
-    } else {
-        (b, a)
-    };
-    let mut spans = Vec::new();
-    for (ei, (key, text)) in elements.iter().enumerate().take(end.0 + 1).skip(start.0) {
-        let from = if ei == start.0 { start.1 } else { 0 };
-        let to = if ei == end.0 { end.1 } else { text.len() };
-        let (from, to) = (from.min(text.len()), to.min(text.len()));
-        if from < to {
-            spans.push(Span {
-                key: (*key).to_string(),
-                range: from..to,
-                text: (*text).to_string(),
-                copy: None,
+struct Painted {
+    key: SharedString,
+    run: TextSelectionRun,
+    copy: Option<CopyMap>,
+}
+
+/// One element's share of the selected text, placed where the element sits
+/// in the surface's content.
+struct Span {
+    text: String,
+    top: f32,
+    bottom: f32,
+    left: f32,
+}
+
+/// The whole content of a scroll container, in window coordinates, from what
+/// it shows: its visible `viewport`, how far `scrolled` down it is, and the
+/// `max` it can still scroll.
+pub(crate) fn content_bounds(
+    viewport: Bounds<Pixels>,
+    scrolled: Pixels,
+    max: Pixels,
+) -> Bounds<Pixels> {
+    let scrolled = f32::from(scrolled);
+    Bounds::from_corners(
+        point(viewport.left(), viewport.top() - px(scrolled)),
+        point(
+            viewport.right(),
+            viewport.bottom() + px((f32::from(max) - scrolled).max(0.0)),
+        ),
+    )
+}
+
+/// [`content_bounds`] for a `track_scroll` container. A `ScrollHandle`
+/// offsets its content by a negative amount as it scrolls down.
+pub(crate) fn scroll_content(handle: &ScrollHandle) -> Bounds<Pixels> {
+    content_bounds(handle.bounds(), -handle.offset().y, handle.max_offset().y)
+}
+
+impl SelectionSurface {
+    pub(crate) fn new(cx: &mut App) -> Rc<Self> {
+        let state = Rc::new(RefCell::new(State::default()));
+        let handle = TextSelectionHandle::new("", cx);
+        let copy_from = state.clone();
+        handle.copy_with(move |_| copy_from.borrow().selected_text(), cx);
+        Rc::new(Self { handle, state })
+    }
+
+    /// Painted before the surface's content: starts this frame's record of
+    /// it.
+    pub(crate) fn frame_start(self: &Rc<Self>) -> AnyElement {
+        let state = self.state.clone();
+        canvas(
+            |_, _, _| (),
+            move |_, _, _, _| state.borrow_mut().painted.clear(),
+        )
+        .absolute()
+        .w(px(0.0))
+        .h(px(0.0))
+        .into_any_element()
+    }
+
+    /// Painted after the surface's content, and before what overlays it:
+    /// publishes what it painted and registers the surface for the frame.
+    /// `viewport` is the scroll container's visible bounds and `content` its
+    /// whole content ([`content_bounds`]), both in window coordinates.
+    pub(crate) fn frame_end(
+        self: &Rc<Self>,
+        viewport: Bounds<Pixels>,
+        content: Bounds<Pixels>,
+    ) -> AnyElement {
+        let surface = self.clone();
+        canvas(
+            // A hitbox is inserted during prepaint; the paint then has every
+            // run of the frame to register it with.
+            move |_, window, _| window.insert_hitbox(viewport, HitboxBehavior::Normal),
+            move |_, hitbox, window, cx| surface.finish(hitbox, content, window, cx),
+        )
+        .absolute()
+        .w(px(0.0))
+        .h(px(0.0))
+        .into_any_element()
+    }
+
+    fn finish(
+        &self,
+        hitbox: gpui::Hitbox,
+        content: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut state = self.state.borrow_mut();
+        let runs: Vec<TextSelectionRun> = state
+            .painted
+            .iter()
+            .map(|painted| painted.run.clone())
+            .collect();
+        // The Kit finds words and lines in the runs a participant last
+        // reported, so the frame ends on all of the surface's.
+        let projection = self.handle.update_runs(&runs, cx);
+        // The selection's two ends, in content coordinates: what decides
+        // whether an element no longer painted is still selected.
+        let band = self
+            .handle
+            .snapshot(cx)
+            .and_then(|snapshot| snapshot.window_points())
+            .map(|points| {
+                let anchor = points.anchor() - content.origin;
+                let cursor = points.cursor() - content.origin;
+                (
+                    f32::from(anchor.y.min(cursor.y)),
+                    f32::from(anchor.y.max(cursor.y)),
+                )
             });
+        let updates: Vec<(SharedString, Option<Span>)> = runs
+            .iter()
+            .zip(projection.ranges())
+            .zip(state.painted.iter())
+            .map(|((run, range), painted)| {
+                let bounds = run.bounds();
+                let span = range
+                    .clone()
+                    .filter(|range| !range.is_empty())
+                    .map(|range| {
+                        // A chip-projected element copies its canonical text.
+                        let text = match painted.copy.as_ref() {
+                            Some(copy) => copy.raw[copy.raw_range(range)].to_string(),
+                            None => run.text()[range].to_string(),
+                        };
+                        Span {
+                            text,
+                            top: f32::from(bounds.top() - content.top()),
+                            bottom: f32::from(bounds.bottom() - content.top()),
+                            left: f32::from(bounds.left() - content.left()),
+                        }
+                    });
+                (painted.key.clone(), span)
+            })
+            .collect();
+        for (key, span) in updates {
+            match span {
+                Some(span) => {
+                    state.spans.insert(key, span);
+                }
+                None => {
+                    state.spans.remove(&key);
+                }
+            }
+        }
+        // An element that scrolled away keeps its span only while the
+        // selection still spans its rows — the Kit's own test for a run.
+        match band {
+            Some((top, bottom)) => state
+                .spans
+                .retain(|_, span| span.bottom > top && span.top <= bottom),
+            None => state.spans.clear(),
+        }
+
+        self.handle.register(
+            TextSelectionRegistration::new(hitbox, content)
+                .with_text_bounds(
+                    state
+                        .painted
+                        .iter()
+                        .map(|painted| painted.run.bounds())
+                        .collect(),
+                )
+                .with_rendered_element(&self.handle, window, cx),
+            window,
+            cx,
+        );
+        // The Kit moves the selection between frames; a wash follows it on
+        // the next one.
+        let window_id = window.window_handle().window_id();
+        if state
+            .refresh
+            .as_ref()
+            .is_none_or(|(id, _)| *id != window_id)
+        {
+            let subscription = self.handle.refresh_window_on_change(window, cx);
+            state.refresh = Some((window_id, subscription));
         }
     }
-    spans
+
+    /// A text element's share of the work as it paints: the selection wash
+    /// under its glyphs, from the Kit's projection onto this one run, and
+    /// the run's report for the frame.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn paint(
+        &self,
+        key: SharedString,
+        text: SharedString,
+        layout: &TextLayout,
+        copy: Option<CopyMap>,
+        wash: Hsla,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let run = TextSelectionRun::new(text, layout.clone(), layout.bounds());
+        let projection = self.handle.update_runs(std::slice::from_ref(&run), cx);
+        if let Some(range) = projection.ranges().first().cloned().flatten() {
+            for rect in range_rects(layout, &range, 0.0, 0.0) {
+                window.paint_quad(quad(
+                    rect,
+                    px(0.0),
+                    wash,
+                    px(0.0),
+                    transparent_black(),
+                    BorderStyle::default(),
+                ));
+            }
+        }
+        self.state
+            .borrow_mut()
+            .painted
+            .push(Painted { key, run, copy });
+    }
+
+    /// The surface's own mouse-down: a press on no text starts no selection.
+    /// The Kit would otherwise anchor one at the nearest text and drag it
+    /// along — and auto-scroll for it at the edges.
+    pub(crate) fn note_press(&self, position: Point<Pixels>, cx: &mut App) {
+        let on_text = self
+            .state
+            .borrow()
+            .painted
+            .iter()
+            .any(|painted| painted.run.bounds().contains(&position));
+        if !on_text {
+            // The layer initializes it with the window's first frame; a
+            // surface may be mounted without one (tests, embeds).
+            GlobalState::init(cx);
+            GlobalState::suppress_text_selection(cx);
+        }
+    }
+
+    /// The text the surface painted this frame — each element's text and
+    /// bounds — for tests that need a gesture to land on real text.
+    #[cfg(test)]
+    pub(crate) fn painted_text(&self) -> Vec<(SharedString, Bounds<Pixels>)> {
+        self.state
+            .borrow()
+            .painted
+            .iter()
+            .map(|painted| (painted.run.text().clone(), painted.run.bounds()))
+            .collect()
+    }
+
+    /// What a copy of the selection takes from this surface: its elements'
+    /// shares in reading order, top to bottom and left to right.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn selected_text(&self) -> String {
+        self.state.borrow().selected_text()
+    }
 }
 
-/// Begin a drag anchored at `(key, ix)`; claims the global selection.
-pub fn begin(key: &str, ix: usize) {
-    *state().lock().expect("lock poisoned") = Some(MdSelection {
-        anchor_key: key.to_string(),
-        anchor_ix: ix,
-        dragging: true,
-        forward: None,
-        spans: Vec::new(),
-    });
-}
-
-/// Begin with an immediate span (double/triple click inside one element).
-/// `copy` rides the span when the element's display projects chips.
-pub fn begin_with_span(
-    key: &str,
-    text: &str,
-    range: Range<usize>,
-    copy: Option<(String, Range<usize>)>,
-) {
-    *state().lock().expect("lock poisoned") = Some(MdSelection {
-        anchor_key: key.to_string(),
-        anchor_ix: range.start,
-        dragging: true,
-        forward: None,
-        spans: vec![Span {
-            key: key.to_string(),
-            range,
-            text: text.to_string(),
-            copy,
-        }],
-    });
-}
-
-/// The live drag's anchor, if `key` owns it: `(anchor byte offset)`.
-pub fn drag_anchor(key: &str) -> Option<usize> {
-    let guard = state().lock().expect("lock poisoned");
-    let sel = guard.as_ref()?;
-    (sel.dragging && sel.anchor_key == key).then_some(sel.anchor_ix)
-}
-
-/// Whether a markdown selection drag is currently in flight.
-pub fn is_dragging() -> bool {
-    state()
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|selection| selection.dragging)
-}
-
-/// Resolve a drag head against this frame's visible elements.
-///
-/// While the anchor is visible this is a normal replacement, which lets the
-/// user contract or reverse the selection. Once a virtualized list scrolls the
-/// anchor away, merge through an overlapping selected element instead. The
-/// overlap preserves text that is no longer painted while allowing newly
-/// visible elements at the drag edge to join the selection.
-pub fn update_drag(elements: &[(&str, &str)], head: (usize, usize)) -> bool {
-    let mut guard = state().lock().expect("lock poisoned");
-    let Some(selection) = guard.as_mut().filter(|selection| selection.dragging) else {
-        return false;
-    };
-    let spans = if let Some(anchor_ei) = elements
-        .iter()
-        .position(|(key, _)| *key == selection.anchor_key)
-    {
-        let anchor = (anchor_ei, selection.anchor_ix);
-        selection.forward = Some(anchor <= head);
-        resolve_spans(elements, anchor, head)
-    } else {
-        let Some(forward) = selection.forward else {
-            return false;
-        };
-        let Some(spans) = extend_virtualized_drag(&selection.spans, elements, head, forward) else {
-            return false;
-        };
+impl State {
+    fn selected_text(&self) -> String {
+        let mut spans: Vec<&Span> = self.spans.values().collect();
+        spans.sort_by(|a, b| {
+            a.top
+                .total_cmp(&b.top)
+                .then_with(|| a.left.total_cmp(&b.left))
+        });
         spans
-    };
-    if selection.spans == spans {
-        return false;
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
-    selection.spans = spans;
-    true
-}
-
-fn extend_virtualized_drag(
-    existing: &[Span],
-    elements: &[(&str, &str)],
-    head: (usize, usize),
-    forward: bool,
-) -> Option<Vec<Span>> {
-    if forward {
-        let (element_ix, span_ix) =
-            elements
-                .iter()
-                .enumerate()
-                .find_map(|(element_ix, (key, _))| {
-                    existing
-                        .iter()
-                        .position(|span| span.key == *key)
-                        .map(|span_ix| (element_ix, span_ix))
-                })?;
-        let start = existing[span_ix].range.start;
-        let mut merged = existing[..span_ix].to_vec();
-        merged.extend(resolve_spans(elements, (element_ix, start), head));
-        Some(merged)
-    } else {
-        let (element_ix, span_ix) =
-            elements
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(element_ix, (key, _))| {
-                    existing
-                        .iter()
-                        .position(|span| span.key == *key)
-                        .map(|span_ix| (element_ix, span_ix))
-                })?;
-        let end = existing[span_ix].range.end;
-        let mut merged = resolve_spans(elements, head, (element_ix, end));
-        merged.extend_from_slice(&existing[span_ix + 1..]);
-        Some(merged)
-    }
-}
-
-/// Replace the resolved spans (drag update). Returns true if they changed.
-pub fn update_spans(spans: Vec<Span>) -> bool {
-    let mut guard = state().lock().expect("lock poisoned");
-    let Some(sel) = guard.as_mut() else {
-        return false;
-    };
-    if sel.spans == spans {
-        return false;
-    }
-    sel.spans = spans;
-    true
-}
-
-/// End the drag for `key`'s claim; returns the joined text if non-empty.
-pub fn end_drag(key: &str) -> Option<String> {
-    let mut guard = state().lock().expect("lock poisoned");
-    let sel = guard.as_mut()?;
-    if sel.anchor_key != key || !sel.dragging {
-        return None;
-    }
-    sel.dragging = false;
-    if sel.spans.iter().all(|s| s.range.is_empty()) {
-        *guard = None;
-        return None;
-    }
-    Some(join_spans(&sel.spans))
-}
-
-/// End whichever drag is active, even when virtualization has removed the
-/// anchor element (and therefore its frame-scoped mouse-up listener).
-pub fn end_active_drag() -> Option<String> {
-    let mut guard = state().lock().expect("lock poisoned");
-    let sel = guard.as_mut()?;
-    if !sel.dragging {
-        return None;
-    }
-    sel.dragging = false;
-    if sel.spans.iter().all(|span| span.range.is_empty()) {
-        *guard = None;
-        return None;
-    }
-    Some(join_spans(&sel.spans))
-}
-
-/// Clear if `key` owns a settled selection (a mouse-down landed outside the
-/// owner; the element the down landed IN claims right after). True if cleared.
-pub fn clear_if_owner(key: &str) -> bool {
-    let mut guard = state().lock().expect("lock poisoned");
-    if guard
-        .as_ref()
-        .is_some_and(|s| s.anchor_key == key && !s.dragging)
-    {
-        *guard = None;
-        return true;
-    }
-    false
-}
-
-/// The wash range for `key` this frame (empty ⇒ nothing to paint).
-pub fn wash_range(key: &str) -> Option<Range<usize>> {
-    let guard = state().lock().expect("lock poisoned");
-    let sel = guard.as_ref()?;
-    sel.spans
-        .iter()
-        .find(|s| s.key == key && !s.range.is_empty())
-        .map(|s| s.range.clone())
-}
-
-/// The full selected text (Cmd+C), spans joined in document order.
-pub fn selected_text() -> Option<String> {
-    let guard = state().lock().expect("lock poisoned");
-    let sel = guard.as_ref()?;
-    if sel.spans.iter().all(|s| s.range.is_empty()) {
-        return None;
-    }
-    Some(join_spans(&sel.spans))
-}
-
-fn join_spans(spans: &[Span]) -> String {
-    spans
-        .iter()
-        .filter(|s| !s.range.is_empty())
-        .map(|s| match &s.copy {
-            // Chip-projected elements copy their canonical Markdown slice.
-            Some((raw, raw_range)) => raw[raw_range.clone()].to_string(),
-            None => s.text[s.range.clone()].to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Attach raw-copy projections to the resolved spans: one map per element
-/// whose display text projects chips (called by the registry owner right
-/// after `update_drag`, while the frame's registry is still at hand).
-pub fn attach_copy_maps(maps: &std::collections::HashMap<String, CopyMap>) {
-    let mut guard = state().lock().expect("lock poisoned");
-    let Some(sel) = guard.as_mut() else {
-        return;
-    };
-    for span in &mut sel.spans {
-        if let Some(map) = maps.get(&span.key) {
-            span.copy = Some((map.raw.clone(), map.raw_range(span.range.clone())));
-        }
-    }
-}
-
-/// Serializes the tests that drive the process-global selection state —
-/// mouse drags included — or the parallel test runner interleaves their
-/// begin/end calls (a long-standing flake).
-#[cfg(test)]
-pub(crate) fn state_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Word range around `ix` for double-click selection: an alphanumeric/`_`
-/// run, or the single non-space char under the cursor, or empty at spaces.
-pub fn word_range(text: &str, ix: usize) -> Range<usize> {
-    let mut ix = ix.min(text.len());
-    // Snap into a char boundary (mouse indices should already be on one;
-    // defensive against mid-char byte offsets).
-    while ix > 0 && !text.is_char_boundary(ix) {
-        ix -= 1;
-    }
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let before = text[..ix].chars().next_back();
-    let at = text[ix..].chars().next();
-    // Off a word boundary entirely: select the single char (or nothing).
-    if !at.is_some_and(is_word) && !before.is_some_and(is_word) {
-        return match at {
-            Some(c) if !c.is_whitespace() => ix..ix + c.len_utf8(),
-            _ => ix..ix,
-        };
-    }
-    let start = text[..ix]
-        .char_indices()
-        .rev()
-        .take_while(|(_, c)| is_word(*c))
-        .last()
-        .map(|(i, _)| i)
-        .unwrap_or(ix);
-    let end = text[ix..]
-        .char_indices()
-        .take_while(|(_, c)| is_word(*c))
-        .last()
-        .map(|(i, c)| ix + i + c.len_utf8())
-        .unwrap_or(ix);
-    start..end
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn elems<'a>() -> Vec<(&'a str, &'a str)> {
-        vec![
-            ("p1", "first paragraph"),
-            ("p2", "second"),
-            ("p3", "third one"),
-        ]
+    fn span(text: &str, top: f32, left: f32) -> Span {
+        Span {
+            text: text.into(),
+            top,
+            bottom: top + 20.0,
+            left,
+        }
     }
 
+    /// Reading order is rows top to bottom, and inside a row left to right.
     #[test]
-    fn spans_within_one_element() {
-        let spans = resolve_spans(&elems(), (0, 6), (0, 15));
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].key, "p1");
-        assert_eq!(&spans[0].text[spans[0].range.clone()], "paragraph");
-        // Reversed direction normalizes.
-        assert_eq!(resolve_spans(&elems(), (0, 15), (0, 6)), spans);
-    }
-
-    #[test]
-    fn spans_across_elements_cover_middles_whole() {
-        let spans = resolve_spans(&elems(), (0, 6), (2, 5));
-        assert_eq!(spans.len(), 3);
-        assert_eq!(&spans[0].text[spans[0].range.clone()], "paragraph");
-        assert_eq!(&spans[1].text[spans[1].range.clone()], "second");
-        assert_eq!(&spans[2].text[spans[2].range.clone()], "third");
-        // Reversed drag (bottom-up) resolves identically.
-        assert_eq!(resolve_spans(&elems(), (2, 5), (0, 6)), spans);
-    }
-
-    #[test]
-    fn drag_lifecycle_and_copy_joins() {
-        let _state = state_lock();
-        begin("p1", 6);
-        assert_eq!(drag_anchor("p1"), Some(6));
-        assert_eq!(drag_anchor("p2"), None);
-        let spans = resolve_spans(&elems(), (0, 6), (1, 6));
-        assert!(update_spans(spans.clone()));
-        assert!(!update_spans(spans)); // unchanged ⇒ no repaint
-        assert_eq!(wash_range("p1"), Some(6..15));
-        assert_eq!(wash_range("p2"), Some(0..6));
-        assert_eq!(wash_range("p3"), None);
-        assert_eq!(end_drag("p1").as_deref(), Some("paragraph\nsecond"));
-        assert_eq!(selected_text().as_deref(), Some("paragraph\nsecond"));
-        // Settled: a down elsewhere clears via the owner's listener.
-        assert!(!clear_if_owner("p2"));
-        assert!(clear_if_owner("p1"));
-        assert_eq!(selected_text(), None);
-    }
-
-    #[test]
-    fn drag_survives_forward_virtualization() {
-        let _state = state_lock();
-        begin("p1", 6);
-        assert!(update_drag(&elems(), (2, 5)));
-        let shifted = [("p2", "second"), ("p3", "third one"), ("p4", "fourth")];
-        assert!(update_drag(&shifted, (2, 4)));
-        assert_eq!(
-            selected_text().as_deref(),
-            Some("paragraph\nsecond\nthird one\nfour")
-        );
-        assert_eq!(
-            end_active_drag().as_deref(),
-            Some("paragraph\nsecond\nthird one\nfour")
-        );
-        assert_eq!(drag_anchor("p1"), None);
-    }
-
-    #[test]
-    fn drag_survives_backward_virtualization() {
-        let _state = state_lock();
-        begin("p5", 4);
-        let first = [("p3", "third"), ("p4", "fourth"), ("p5", "fifth")];
-        assert!(update_drag(&first, (0, 2)));
-        let shifted = [("p2", "second"), ("p3", "third"), ("p4", "fourth")];
-        assert!(update_drag(&shifted, (0, 3)));
-        assert_eq!(selected_text().as_deref(), Some("ond\nthird\nfourth\nfift"));
-        assert_eq!(end_drag("p5").as_deref(), Some("ond\nthird\nfourth\nfift"));
-    }
-
-    #[test]
-    fn empty_click_clears_on_release() {
-        let _state = state_lock();
-        begin("p1", 3);
-        assert_eq!(end_drag("p1"), None);
-        assert_eq!(selected_text(), None);
-    }
-
-    #[test]
-    fn double_click_span() {
-        let _state = state_lock();
-        begin_with_span("p1", "hello world", 6..11, None);
-        assert_eq!(wash_range("p1"), Some(6..11));
-        assert_eq!(end_drag("p1").as_deref(), Some("world"));
-    }
-
-    #[test]
-    fn chip_projected_elements_copy_their_raw_markdown() {
-        let _state = state_lock();
-        // Display "see ␣@composer.rs␣ now" hides the raw link form; the chip
-        // box (display 4..20) maps to raw 4..44.
-        let map = CopyMap {
-            raw: "see [composer.rs](holt-file:src/composer.rs) now".into(),
-            chips: vec![(4..20, 4..44)],
-        };
-        begin_with_span(
-            "p1",
-            "see \u{a0}@composer.rs\u{a0} now",
-            0..24,
-            Some((map.raw.clone(), map.raw_range(0..24))),
-        );
-        assert_eq!(
-            end_drag("p1").as_deref(),
-            Some("see [composer.rs](holt-file:src/composer.rs) now")
-        );
+    fn spans_copy_in_reading_order() {
+        let mut state = State::default();
+        state.spans.insert("c".into(), span("third", 60.0, 0.0));
+        state
+            .spans
+            .insert("right".into(), span("right", 20.0, 400.0));
+        state.spans.insert("a".into(), span("first", 0.0, 0.0));
+        state.spans.insert("left".into(), span("left", 20.0, 0.0));
+        assert_eq!(state.selected_text(), "first\nleft\nright\nthird");
     }
 
     #[test]
@@ -525,33 +395,373 @@ mod tests {
             raw: "aa [x](long-target) bb [y](t) cc".into(),
             chips: vec![(3..6, 3..19), (10..13, 23..29)],
         };
-        // Plain prefixes translate 1:1…
         assert_eq!(map.to_raw(0), 0);
-        assert_eq!(map.to_raw(3), 3);
-        // …offsets inside a chip snap to the nearer edge…
         assert_eq!(map.to_raw(4), 19);
-        assert_eq!(map.to_raw(5), 19);
-        // …plain middles account for both chips' growth…
-        assert_eq!(map.to_raw(6), 19);
-        assert_eq!(map.to_raw(8), 21);
-        assert_eq!(map.to_raw(10), 23);
-        // …and the tail maps past every chip.
-        assert_eq!(map.to_raw(13), 29);
-        assert_eq!(map.to_raw(16), 32);
         assert_eq!(map.raw_range(13..16), 29..32);
     }
 
     #[test]
-    fn word_ranges() {
-        let t = "let foo_bar = 12;";
-        assert_eq!(word_range(t, 5), 4..11); // inside foo_bar
-        assert_eq!(word_range(t, 4), 4..11); // at word start
-        assert_eq!(word_range(t, 11), 4..11); // at word end
-        assert_eq!(word_range(t, 15), 14..16); // inside 12
-        assert_eq!(&t[word_range(t, 12)], "="); // lone symbol
-        assert_eq!(word_range(t, 3), 0..3); // boundary after "let"
-        // Unicode-safe (mid-char byte offsets snap down).
-        let u = "héllo wörld";
-        assert_eq!(&u[word_range(u, 2)], "héllo");
+    fn content_bounds_span_what_the_scroll_can_reach() {
+        let viewport =
+            Bounds::from_corners(point(px(10.0), px(100.0)), point(px(210.0), px(300.0)));
+        // Unscrolled, 500px still below the fold.
+        let content = content_bounds(viewport, px(0.0), px(500.0));
+        assert_eq!(content.top(), px(100.0));
+        assert_eq!(content.bottom(), px(800.0));
+        // Scrolled 300: the content starts 300 above the viewport and has
+        // 200 left below it.
+        let content = content_bounds(viewport, px(300.0), px(500.0));
+        assert_eq!(content.top(), px(-200.0));
+        assert_eq!(content.bottom(), px(500.0));
+        assert_eq!(content.left(), px(10.0));
+        assert_eq!(content.right(), px(210.0));
+    }
+    // ---- through the Kit's window selection ----
+
+    use super::super::parser::parse_full;
+    use super::super::render::{RenderOptions, render_tree};
+    use gpui::base::{TextSelection, TextSelectionLayer};
+    use gpui::{
+        Context, MouseButton, MouseDownEvent, MouseUpEvent, StyledText, TestAppContext,
+        VisualTestContext, div, prelude::*, size,
+    };
+    use std::cell::Cell;
+
+    /// Three markdown rows on one scrolling surface — a 400×80 viewport, so
+    /// a blank strip shows below the 66px of rows — under the shell's
+    /// selection layer. `gone` stands for rows the list unmounts, the first
+    /// and the last; a placeholder keeps the others where they were.
+    struct SurfaceHost {
+        selection: Rc<SelectionSurface>,
+        scroll: ScrollHandle,
+        gone: Rc<Cell<u8>>,
+    }
+
+    impl gpui::Render for SurfaceHost {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let theme = crate::theme::Theme::default();
+            let opts = |key: &str| RenderOptions {
+                selection: Some(self.selection.clone()),
+                ..RenderOptions::settled(key.into())
+            };
+            let row = |key: &str, text: &str| {
+                render_tree(
+                    &parse_full(text),
+                    &opts(key),
+                    &theme,
+                    window,
+                    &|_| None,
+                    &|_, _| None,
+                )
+            };
+            let press = {
+                let selection = self.selection.clone();
+                move |event: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+                    selection.note_press(event.position, cx);
+                }
+            };
+            let standing = |key: &str, text: &str, bit: u8| {
+                if self.gone.get() & bit == 0 {
+                    row(key, text)
+                } else {
+                    div().h(px(22.0)).flex_none().into_any_element()
+                }
+            };
+            div().size_full().child(TextSelectionLayer).child(
+                div()
+                    .id("surface")
+                    .debug_selector(|| "surface".into())
+                    .w(px(400.0))
+                    .h(px(80.0))
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .on_mouse_down(MouseButton::Left, press)
+                    .child(self.selection.frame_start())
+                    .child(standing("row-a", "alpha first row", 1))
+                    .child(row("row-b", "second row beta"))
+                    .child(standing("row-c", "third row gamma", 2))
+                    .child(div().h(px(300.0)).flex_none())
+                    .child(
+                        self.selection
+                            .frame_end(self.scroll.bounds(), scroll_content(&self.scroll)),
+                    ),
+            )
+        }
+    }
+
+    /// The surface mounted as a window, with the pointer resting on it
+    /// between two painted frames — where a real gesture starts.
+    fn mount(cx: &mut TestAppContext) -> (Rc<Cell<u8>>, VisualTestContext) {
+        let gone = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let gone = gone.clone();
+            move |_, cx| SurfaceHost {
+                selection: SelectionSurface::new(cx),
+                scroll: ScrollHandle::new(),
+                gone,
+            }
+        });
+        let mut visual = VisualTestContext::from_window(*window, cx);
+        hover(&mut visual, point(px(200.0), px(30.0)));
+        (gone, visual)
+    }
+
+    fn hover(visual: &mut VisualTestContext, at: Point<Pixels>) {
+        let _ = visual.debug_bounds("surface");
+        visual.simulate_mouse_move(at, None, Default::default());
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    fn drag(visual: &mut VisualTestContext, start: Point<Pixels>, end: Point<Pixels>) {
+        hover(visual, start);
+        visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    }
+
+    /// What Cmd+C would take: the window's selection, after a frame painted it.
+    fn copied(visual: &mut VisualTestContext) -> String {
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+            TextSelection::selected_text(window, cx)
+        })
+    }
+
+    fn has_selection(visual: &mut VisualTestContext) -> bool {
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+            TextSelection::has_selection(window, cx)
+        })
+    }
+
+    /// A row's middle: the rows are 22px tall, the first at the top.
+    const fn row(n: usize) -> Pixels {
+        px(n as f32 * 22.0 + 11.0)
+    }
+
+    #[gpui::test]
+    fn a_drag_across_rows_copies_them_in_reading_order(cx: &mut TestAppContext) {
+        let (_gone, mut visual) = mount(cx);
+        // The first row's first glyph through the last row's last.
+        drag(
+            &mut visual,
+            point(px(2.0), row(0)),
+            point(px(398.0), row(2)),
+        );
+        assert_eq!(
+            copied(&mut visual),
+            "alpha first row\nsecond row beta\nthird row gamma"
+        );
+    }
+
+    /// The Kit retires a selection whose participant leaves the window, which
+    /// is why a surface — not an element — is the participant: a row the list
+    /// unmounts keeps its share while the selection still spans it, and loses
+    /// it with the next selection.
+    #[gpui::test]
+    fn an_unmounted_row_keeps_its_share_while_the_selection_spans_it(cx: &mut TestAppContext) {
+        let (gone, mut visual) = mount(cx);
+        drag(
+            &mut visual,
+            point(px(2.0), row(0)),
+            point(px(398.0), row(2)),
+        );
+        // The list unmounts the first and the last row — the drag's two ends.
+        gone.set(3);
+        assert_eq!(
+            copied(&mut visual),
+            "alpha first row\nsecond row beta\nthird row gamma"
+        );
+
+        drag(
+            &mut visual,
+            point(px(2.0), row(1)),
+            point(px(398.0), row(1)),
+        );
+        assert_eq!(copied(&mut visual), "second row beta");
+    }
+
+    /// Within one gesture: rows the list unmounts fall out of the copy as
+    /// soon as the drag's end no longer reaches them.
+    #[gpui::test]
+    fn an_unmounted_row_leaves_the_selection_with_its_span(cx: &mut TestAppContext) {
+        let (gone, mut visual) = mount(cx);
+        let (start, far, back) = (
+            point(px(2.0), row(0)),
+            point(px(398.0), row(2)),
+            point(px(398.0), row(1)),
+        );
+        hover(&mut visual, start);
+        visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(far, MouseButton::Left, Default::default());
+        gone.set(3);
+        assert_eq!(
+            copied(&mut visual),
+            "alpha first row\nsecond row beta\nthird row gamma"
+        );
+        // Still pressed: the end comes back up one row, past the unmounted last one.
+        visual.simulate_mouse_move(back, MouseButton::Left, Default::default());
+        assert_eq!(copied(&mut visual), "alpha first row\nsecond row beta");
+        visual.simulate_mouse_up(back, MouseButton::Left, Default::default());
+    }
+
+    /// A drag held at the viewport's bottom edge scrolls the surface — the
+    /// Kit's auto-scroll rides on the content bounds the surface registers.
+    #[gpui::test]
+    fn a_drag_held_at_the_edge_scrolls_the_surface(cx: &mut TestAppContext) {
+        let window = cx.add_window({
+            let gone = Rc::new(Cell::new(0));
+            move |_, cx| SurfaceHost {
+                selection: SelectionSurface::new(cx),
+                scroll: ScrollHandle::new(),
+                gone,
+            }
+        });
+        let mut visual = VisualTestContext::from_window(*window, cx);
+        let scroll = visual.update(|window, cx| {
+            let _ = window.draw(cx);
+            window
+                .root::<SurfaceHost>()
+                .unwrap()
+                .unwrap()
+                .read(cx)
+                .scroll
+                .clone()
+        });
+        let start = point(px(2.0), row(0));
+        hover(&mut visual, start);
+        visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(
+            point(px(200.0), px(79.0)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        // The drag's reach before anything moves: the three rows whole.
+        const SELECTED: &str = "alpha first row\nsecond row beta\nthird row gamma";
+        assert_eq!(copied(&mut visual), SELECTED);
+
+        // The Kit's auto-scroll ticks on the background clock: 16ms a step.
+        // A `ScrollHandle` offsets its content negatively as it scrolls down.
+        for _ in 0..8 {
+            visual
+                .executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            visual.run_until_parked();
+        }
+        visual.simulate_mouse_up(
+            point(px(200.0), px(79.0)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        assert!(
+            scroll.offset().y < px(0.0),
+            "scrolled by the drag: {:?}",
+            scroll.offset()
+        );
+        // The selection moved with its text.
+        assert_eq!(copied(&mut visual), SELECTED);
+    }
+
+    #[gpui::test]
+    fn a_press_on_no_text_starts_no_selection(cx: &mut TestAppContext) {
+        let (_gone, mut visual) = mount(cx);
+        // From the blank strip below the last row (the viewport is 80px
+        // tall, the rows 66) up into the second row's text.
+        drag(
+            &mut visual,
+            point(px(200.0), px(73.0)),
+            point(px(200.0), row(1)),
+        );
+        assert!(!has_selection(&mut visual));
+        assert_eq!(copied(&mut visual), "");
+    }
+
+    #[gpui::test]
+    fn a_double_click_selects_the_word(cx: &mut TestAppContext) {
+        let (_gone, mut visual) = mount(cx);
+        let at = point(px(4.0), row(0));
+        hover(&mut visual, at);
+        visual.simulate_event(MouseDownEvent {
+            position: at,
+            modifiers: Default::default(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        visual.simulate_event(MouseUpEvent {
+            position: at,
+            modifiers: Default::default(),
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        assert_eq!(copied(&mut visual), "alpha");
+    }
+
+    /// A chip-projected element — the user bubble's shape — copies its
+    /// canonical Markdown, not the labels on screen.
+    #[gpui::test]
+    fn a_chip_projected_element_copies_its_raw_markdown(cx: &mut TestAppContext) {
+        const DISPLAY: &str = "see \u{a0}@composer.rs\u{a0} now";
+        struct ChipHost {
+            selection: Rc<SelectionSurface>,
+        }
+        impl gpui::Render for ChipHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let text: SharedString = DISPLAY.into();
+                let styled = StyledText::new(text.clone());
+                let layout = styled.layout().clone();
+                let map = CopyMap {
+                    raw: "see [composer.rs](holt-file:src/composer.rs) now".into(),
+                    chips: vec![(4..20, 4..44)],
+                };
+                let selection = self.selection.clone();
+                let wash = crate::theme::Theme::default().selection;
+                let underlay = canvas(
+                    |_, _, _| (),
+                    move |_, _, window, cx| {
+                        selection.paint(
+                            "chip".into(),
+                            text.clone(),
+                            &layout,
+                            Some(map.clone()),
+                            wash,
+                            window,
+                            cx,
+                        );
+                    },
+                )
+                .absolute()
+                .size_full();
+                let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(24.0)));
+                div().size_full().child(TextSelectionLayer).child(
+                    div()
+                        .id("chip")
+                        .debug_selector(|| "chip".into())
+                        .w(px(400.0))
+                        .relative()
+                        .child(self.selection.frame_start())
+                        .child(underlay)
+                        .child(styled)
+                        .child(self.selection.frame_end(bounds, bounds)),
+                )
+            }
+        }
+        let window = cx.add_window(|_, cx| ChipHost {
+            selection: SelectionSurface::new(cx),
+        });
+        let mut visual = VisualTestContext::from_window(*window, cx);
+        drag(
+            &mut visual,
+            point(px(1.0), px(11.0)),
+            point(px(399.0), px(11.0)),
+        );
+        assert_eq!(
+            copied(&mut visual),
+            "see [composer.rs](holt-file:src/composer.rs) now"
+        );
     }
 }

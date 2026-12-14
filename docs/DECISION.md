@@ -37,7 +37,7 @@ in the same commit.
 | [workspace-git](subsystems/workspace-git.md) | [git2-as-the-git-backend](#git2-as-the-git-backend) · [git-hangs-off-spaces-no-repo-registry](#git-hangs-off-spaces-no-repo-registry) · [branch-is-live-working-tree-state](#branch-is-live-working-tree-state) · [ui-driven-git-writes-agent-surface-stays-read-only](#ui-driven-git-writes-agent-surface-stays-read-only) · [turn-diff-net-change-baseline](#turn-diff-net-change-baseline) · [turn-change-sets-and-review](#turn-change-sets-and-review) · [turn-restore-from-change-records](#turn-restore-from-change-records) · [session-worktrees-are-chat-owned-isolation](#session-worktrees-are-chat-owned-isolation) · [session-worktree-branches-use-readable-stable-names](#session-worktree-branches-use-readable-stable-names) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [step-checkpoints-are-bounded-per-chat](#step-checkpoints-are-bounded-per-chat) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [checkout-diff-carries-head-identity](#checkout-diff-carries-head-identity) · [checkout-diff-watch-gates-on-head-identity-too](#checkout-diff-watch-gates-on-head-identity-too) · [checkout-diff-watch-gates-on-the-summaries-too](#checkout-diff-watch-gates-on-the-summaries-too) · [checkout-diff-watch-retires-an-unreadable-checkout](#checkout-diff-watch-retires-an-unreadable-checkout) · [one-checkout-identity-for-frames-spaces-and-chats](#one-checkout-identity-for-frames-spaces-and-chats) · [checkout-diff-watch-probes-root-presence](#checkout-diff-watch-probes-root-presence) · [checkout-diff-watch-opens-on-one-read](#checkout-diff-watch-opens-on-one-read) · [checkout-diff-watch-takes-its-watch-on-one-directory](#checkout-diff-watch-takes-its-watch-on-one-directory) |
 | [workspace-files](subsystems/workspace-files.md) | [file-editing-state-belongs-to-spaces](#file-editing-state-belongs-to-spaces) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
 | [shell-registry](subsystems/shell-registry.md) | [home-space-for-project-less-chats](#home-space-for-project-less-chats) · [self-update-trust-is-per-platform](#self-update-trust-is-per-platform) · [self-update-swaps-the-install-in-place-from-a-release-manifest](#self-update-swaps-the-install-in-place-from-a-release-manifest) · [chat-controls-changes-reuse-one-canonical-working-tree-tab](#chat-controls-changes-reuse-one-canonical-working-tree-tab) · [stream-receiver-drop-cancels-server-side-at-once](#stream-receiver-drop-cancels-server-side-at-once) |
-| UI, no page | [gpui-kit-owns-the-gpui-stack](#gpui-kit-owns-the-gpui-stack) · [own-send-holds-in-place-when-there-is-reply-room](#own-send-holds-in-place-when-there-is-reply-room) · [main-transcript-is-top-anchored](#main-transcript-is-top-anchored) · [nested-scroll-containers-isolate-wheel-events](#nested-scroll-containers-isolate-wheel-events) · [urls-wrap-after-slashes-never-before](#urls-wrap-after-slashes-never-before) · [ui-strings-live-in-a-compile-time-catalog](#ui-strings-live-in-a-compile-time-catalog) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [background-processes-carry-a-model-given-name-and-a-read-only-log](#background-processes-carry-a-model-given-name-and-a-read-only-log) · [main-window-opens-asynchronously](#main-window-opens-asynchronously) · [text-selection-rides-gpui-kits-window-layer](#text-selection-rides-gpui-kits-window-layer) |
+| UI, no page | [gpui-kit-owns-the-gpui-stack](#gpui-kit-owns-the-gpui-stack) · [own-send-holds-in-place-when-there-is-reply-room](#own-send-holds-in-place-when-there-is-reply-room) · [main-transcript-is-top-anchored](#main-transcript-is-top-anchored) · [nested-scroll-containers-isolate-wheel-events](#nested-scroll-containers-isolate-wheel-events) · [urls-wrap-after-slashes-never-before](#urls-wrap-after-slashes-never-before) · [ui-strings-live-in-a-compile-time-catalog](#ui-strings-live-in-a-compile-time-catalog) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [background-processes-carry-a-model-given-name-and-a-read-only-log](#background-processes-carry-a-model-given-name-and-a-read-only-log) · [main-window-opens-asynchronously](#main-window-opens-asynchronously) · [text-selection-rides-gpui-kits-window-layer](#text-selection-rides-gpui-kits-window-layer) · [selection-participant-is-the-scrolling-surface](#selection-participant-is-the-scrolling-surface) |
 
 ---
 
@@ -2136,4 +2136,24 @@ units, shift-click, select-all and edge auto-scroll the Kit already ships,
 around a process-global registry each surface resets for all the others; and
 moving the UI to another framework to gain selection, since nsh's desktop
 selection is its own model over the same kind of text engine — the gap was
-wiring, not the framework.
+wiring, not the framework. The move it left pending landed as
+[selection-participant-is-the-scrolling-surface](#selection-participant-is-the-scrolling-surface):
+no hand-written registry remains.
+
+## selection-participant-is-the-scrolling-surface
+
+The transcript, every diff and every markdown preview join the Kit's window
+selection as ONE participant per scroll container
+(`markdown/selection.rs`, `SelectionSurface`), registered with the
+container's whole content as its bounds. Its text elements report their
+laid-out runs as they paint, and copy reads the shares they recorded.
+Rejected: a participant per text element — the Kit retires a selection once
+the participant holding either end leaves the window, and a virtualized list
+unmounts rows as they scroll away, so a selection would die as soon as the
+row it began in scrolled out, or lose that row's text on copy. Also rejected:
+keeping the hand-written registry beside the Kit — two selection systems in
+one window, the older re-implementing hit testing, word and line units,
+shift-click and edge auto-scroll the Kit ships, around a process-global
+registry every surface reset for the others. What stays Holt's own: a press
+on no text starts no selection, the share an unmounted row lends to copy, and
+the chip-to-Markdown copy projection.

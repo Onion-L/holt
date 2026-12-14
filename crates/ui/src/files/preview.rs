@@ -17,13 +17,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, Render, RenderImage, SharedString, Task, Window, div, prelude::*, px,
+    AnyElement, Context, MouseButton, Render, RenderImage, ScrollHandle, SharedString, Task,
+    Window, div, prelude::*, px,
 };
 
 use crate::i18n::t;
 use crate::markdown::mermaid::{MermaidHost, MermaidStore, is_mermaid, supported_diagram};
 use crate::markdown::parser::{Block, BlockTree, parse_full};
 use crate::markdown::render::{RenderCache, RenderOptions};
+use crate::markdown::selection::{SelectionSurface, scroll_content};
 use crate::theme::Theme;
 
 /// Which paths offer a preview mode — the extensions the sidebar treats as
@@ -54,6 +56,9 @@ pub struct MarkdownPreview {
     render_cache: Rc<RefCell<RenderCache>>,
     mermaids: MermaidStore,
     row_key: SharedString,
+    scroll: ScrollHandle,
+    /// The preview's text as one participant of the window selection.
+    selection: Rc<SelectionSurface>,
 }
 
 impl MarkdownPreview {
@@ -65,6 +70,8 @@ impl MarkdownPreview {
             render_cache: Rc::new(RefCell::new(RenderCache::default())),
             mermaids: MermaidStore::default(),
             row_key,
+            scroll: ScrollHandle::new(),
+            selection: SelectionSurface::new(cx),
         };
         preview.set_text(String::new(), cx);
         preview
@@ -133,6 +140,7 @@ impl MarkdownPreview {
             now: std::time::Instant::now(),
             copy: None,
             mermaid_ui: None,
+            selection: Some(self.selection.clone()),
         };
         div()
             .flex()
@@ -223,15 +231,29 @@ impl Render for MarkdownPreview {
                 .into_any_element(),
             PreviewState::Ready(tree) => self.render_tree(tree, &theme, window, &mermaid),
         };
+        // The scroller's whole content, for the selection surface's bounds.
+        let content = scroll_content(&self.scroll);
+        let press = {
+            let selection = self.selection.clone();
+            move |event: &gpui::MouseDownEvent, _: &mut Window, cx: &mut gpui::App| {
+                selection.note_press(event.position, cx);
+            }
+        };
         div()
             .id("file-md-preview")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .on_mouse_down(MouseButton::Left, press)
             .px(px(20.0))
             .py(px(16.0))
             .text_size(px(crate::markdown::render::MD_TEXT_SIZE))
             .line_height(px(crate::markdown::render::MD_LINE_HEIGHT))
+            // FIRST child ⇒ paints first: starts the selection surface's
+            // record of the frame before the body's text reports to it.
+            .child(self.selection.frame_start())
             .child(body)
+            .child(self.selection.frame_end(self.scroll.bounds(), content))
     }
 }
 
@@ -296,5 +318,94 @@ mod tests {
         preview.read_with(cx, |preview, _| {
             assert_eq!(preview.first_paragraph(), None);
         });
+    }
+    /// The preview's text selects through GPUI Kit's window selection, and a
+    /// settled selection follows its text when the preview scrolls — the
+    /// surface is registered with the scroller's content, not its viewport.
+    #[gpui::test]
+    fn preview_text_selects_and_follows_its_scroll(cx: &mut gpui::TestAppContext) {
+        use gpui::{
+            Context, Entity, MouseButton, Render, VisualTestContext, point, prelude::*, px,
+        };
+
+        /// The shell mounts the selection layer above the surface.
+        struct Host {
+            preview: Entity<MarkdownPreview>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(gpui::base::TextSelectionLayer)
+                    .child(self.preview.clone())
+            }
+        }
+
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let window = cx.add_window(|_, cx| Host {
+            preview: cx.new(|cx| MarkdownPreview::new("preview-1".into(), cx)),
+        });
+        let mut visual = VisualTestContext::from_window(*window, cx);
+        // Short enough to scroll five paragraphs.
+        visual.simulate_resize(gpui::size(px(600.0), px(140.0)));
+        let preview = visual.update(|window, cx| {
+            window
+                .root::<Host>()
+                .unwrap()
+                .unwrap()
+                .read(cx)
+                .preview
+                .clone()
+        });
+        preview.update(&mut visual, |preview, cx| {
+            preview.set_text(
+                "first paragraph\n\nsecond paragraph\n\nthird paragraph\n\nfourth paragraph".into(),
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        let draw = |visual: &mut VisualTestContext| {
+            visual.update(|window, cx| {
+                let _ = window.draw(cx);
+            })
+        };
+        draw(&mut visual);
+        let paragraphs = preview.read_with(&visual, |preview, _| preview.selection.painted_text());
+        let bounds = |text: &str| {
+            paragraphs
+                .iter()
+                .find(|(painted, _)| painted.as_ref() == text)
+                .map(|(_, bounds)| *bounds)
+                .unwrap_or_else(|| panic!("{text} is painted"))
+        };
+        let (first, second) = (bounds("first paragraph"), bounds("second paragraph"));
+        let (start, end) = (
+            point(first.left() + px(2.0), first.top() + px(11.0)),
+            point(second.right() - px(2.0), second.top() + px(11.0)),
+        );
+        visual.simulate_mouse_move(start, None, Default::default());
+        draw(&mut visual);
+        visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        let copied = |visual: &mut VisualTestContext| {
+            visual.update(|window, cx| {
+                let _ = window.draw(cx);
+                gpui::base::TextSelection::selected_text(window, cx)
+            })
+        };
+        assert_eq!(copied(&mut visual), "first paragraph\nsecond paragraph");
+
+        // Down 12px — most of what four paragraphs can scroll in this viewport;
+        // both paragraphs stay in view and stay selected.
+        preview.read_with(&visual, |preview, _| {
+            preview.scroll.set_offset(point(px(0.0), px(-12.0)));
+        });
+        draw(&mut visual);
+        assert!(
+            preview.read_with(&visual, |preview, _| preview.scroll.offset().y) < px(0.0),
+            "the preview scrolled"
+        );
+        assert_eq!(copied(&mut visual), "first paragraph\nsecond paragraph");
     }
 }

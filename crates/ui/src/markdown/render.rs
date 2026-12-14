@@ -89,6 +89,9 @@ pub struct RenderOptions {
     /// Mermaid wheel-zoom plumbing: `None` renders diagrams at natural fit
     /// with no zoom control (previews outside the transcript).
     pub mermaid_ui: Option<MermaidUi>,
+    /// The surface this row's text selects with; `None` leaves it
+    /// unselectable.
+    pub(crate) selection: Option<Rc<super::selection::SelectionSurface>>,
 }
 
 /// Copy-button click handler for one row's code blocks.
@@ -137,6 +140,7 @@ impl RenderOptions {
             now: Instant::now(),
             copy: None,
             mermaid_ui: None,
+            selection: None,
         }
     }
 }
@@ -763,16 +767,17 @@ fn flat_text_element(
     // Underlay canvas: inline-code washes + the selection wash, painted
     // BEFORE the text (earlier sibling ⇒ underneath), reading glyph geometry
     // from the text's own layout handle. Pure paint — never in layout. The
-    // same paint pass re-registers the frame-scoped window mouse listeners
-    // that drive text selection (round 18; see markdown/selection.rs).
-    let sel_key: std::sync::Arc<str> = format!("{}:{ix}", opts.row_key).into();
+    // same pass reports the run to the row's selection surface.
+    let sel_key: SharedString = format!("{}:{ix}", opts.row_key).into();
     let code_ranges = flat.code_ranges.clone();
     let flat_text = flat.text.clone();
     let wash = inline_code_wash(theme);
     let sel_wash = selection_wash(theme);
+    let selection = opts.selection.clone();
+    let selectable = selection.is_some();
     let underlay = canvas(
         |_, _, _| (),
-        move |_, _, window, _| {
+        move |_, _, window, cx| {
             for range in &code_ranges {
                 for rect in range_rects(&layout, range, INLINE_CODE_PAD_X, INLINE_CODE_INSET_Y) {
                     window.paint_quad(quad(
@@ -785,30 +790,17 @@ fn flat_text_element(
                     ));
                 }
             }
-            if let Some(range) = super::selection::wash_range(&sel_key) {
-                for rect in range_rects(&layout, &range, 0.0, 0.0) {
-                    window.paint_quad(quad(
-                        rect,
-                        px(0.0),
-                        sel_wash,
-                        px(0.0),
-                        gpui::transparent_black(),
-                        BorderStyle::default(),
-                    ));
-                }
+            if let Some(surface) = &selection {
+                surface.paint(
+                    sel_key.clone(),
+                    flat_text.clone(),
+                    &layout,
+                    None,
+                    sel_wash,
+                    window,
+                    cx,
+                );
             }
-            // Register this element into the frame's document-ordered
-            // registry (paint order IS document order), then the frame's
-            // mouse listeners.
-            REGISTRY.with(|r| {
-                r.borrow_mut().push(RegEntry {
-                    key: sel_key.clone(),
-                    text: flat_text.clone(),
-                    layout: layout.clone(),
-                    copy: None,
-                })
-            });
-            register_selection_listeners(window, &sel_key, &flat_text, &layout, None);
         },
     )
     .absolute()
@@ -817,7 +809,7 @@ fn flat_text_element(
         .relative()
         // Selectable text reads as such on hover (links override with their
         // own pointing hand inside InteractiveText).
-        .cursor(CursorStyle::IBeam)
+        .when(selectable, |el| el.cursor(CursorStyle::IBeam))
         .child(underlay)
         .child(text_el)
         .into_any_element()
@@ -826,214 +818,6 @@ fn flat_text_element(
 /// Selection tint shared with native inputs and the composer.
 fn selection_wash(theme: &Theme) -> Hsla {
     theme.selection
-}
-
-/// Selection support for a plain (non-markdown) text element — the user
-/// bubble. Paints the selection wash under the glyphs, registers the element
-/// into the frame's document-ordered registry (so drags span into adjacent
-/// markdown rows and Cmd+C joins in order), and re-registers the mouse
-/// listeners. Call from a paint-phase canvas that sits UNDER the text.
-pub(crate) fn paint_text_selection(
-    window: &mut Window,
-    key: &std::sync::Arc<str>,
-    text: &SharedString,
-    layout: &gpui::TextLayout,
-    theme: &Theme,
-    copy: Option<&super::selection::CopyMap>,
-) {
-    if let Some(range) = super::selection::wash_range(key) {
-        for rect in range_rects(layout, &range, 0.0, 0.0) {
-            window.paint_quad(quad(
-                rect,
-                px(0.0),
-                selection_wash(theme),
-                px(0.0),
-                gpui::transparent_black(),
-                BorderStyle::default(),
-            ));
-        }
-    }
-    REGISTRY.with(|r| {
-        r.borrow_mut().push(RegEntry {
-            key: key.clone(),
-            text: text.clone(),
-            layout: layout.clone(),
-            copy: copy.cloned(),
-        })
-    });
-    register_selection_listeners(window, key, text, layout, copy);
-}
-
-/// One painted text element, registered per frame in document order — the
-/// continuity model that lets a drag span paragraphs/list items (Zed gets
-/// this for free from its single-element markdown; our tree rebuilds it).
-struct RegEntry {
-    key: std::sync::Arc<str>,
-    text: SharedString,
-    layout: gpui::TextLayout,
-    /// Raw-copy projection for chip-projected elements (mentions); `None`
-    /// copies the flat display text.
-    copy: Option<super::selection::CopyMap>,
-}
-
-thread_local! {
-    static REGISTRY: RefCell<Vec<RegEntry>> = const { RefCell::new(Vec::new()) };
-}
-
-/// A zero-size canvas that clears the selection registry — paint it FIRST in
-/// the transcript root (before any markdown), so each frame's registry holds
-/// exactly that frame's visible text elements in paint order.
-pub fn selection_frame_reset() -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        |_, _, _, _| REGISTRY.with(|r| r.borrow_mut().clear()),
-    )
-    .absolute()
-    .w(px(0.0))
-    .h(px(0.0))
-}
-
-/// `(element index, byte offset)` for a window position: the registered
-/// element whose vertical band contains it, else the nearest by vertical
-/// distance (a drag past the gutter or between blocks clamps sensibly).
-fn registry_point(position: gpui::Point<gpui::Pixels>) -> Option<(usize, usize)> {
-    REGISTRY.with(|r| {
-        let reg = r.borrow();
-        let mut best: Option<(usize, f32)> = None;
-        for (ei, entry) in reg.iter().enumerate() {
-            let b = entry.layout.bounds();
-            let dy = if position.y < b.top() {
-                f32::from(b.top() - position.y)
-            } else if position.y > b.bottom() {
-                f32::from(position.y - b.bottom())
-            } else {
-                0.0
-            };
-            if best.is_none_or(|(_, d)| dy < d) {
-                best = Some((ei, dy));
-            }
-            if dy == 0.0 {
-                break;
-            }
-        }
-        let (ei, _) = best?;
-        let ix = match reg[ei].layout.index_for_position(position) {
-            Ok(ix) | Err(ix) => ix,
-        };
-        Some((ei, ix))
-    })
-}
-
-/// Resolve the drag head into document-ordered spans over the frame's registry
-/// and store them; true if the selection changed. The selection model retains
-/// spans across overlapping virtualized frames once its anchor scrolls away.
-fn resolve_drag(head: (usize, usize)) -> bool {
-    REGISTRY.with(|r| {
-        let reg = r.borrow();
-        let elements: Vec<(&str, &str)> = reg
-            .iter()
-            .map(|e| (e.key.as_ref(), e.text.as_ref()))
-            .collect();
-        let changed = super::selection::update_drag(&elements, head);
-        // Chip-projected elements carry their raw-copy maps into the
-        // resolved spans, so copy yields canonical Markdown.
-        let maps: std::collections::HashMap<String, super::selection::CopyMap> = reg
-            .iter()
-            .filter_map(|e| e.copy.clone().map(|copy| (e.key.to_string(), copy)))
-            .collect();
-        super::selection::attach_copy_maps(&maps);
-        changed
-    })
-}
-
-/// Continue the active drag at a window position. The transcript's edge-scroll
-/// driver calls this between scroll steps, so a stationary pointer keeps
-/// extending through newly painted rows.
-pub(crate) fn update_drag_at(position: gpui::Point<gpui::Pixels>) -> bool {
-    let Some(head) = registry_point(position) else {
-        return false;
-    };
-    resolve_drag(head)
-}
-
-/// Register this frame's window-level mouse listeners for one text element's
-/// selection (Zed-markdown mechanics: window-level so a drag keeps tracking
-/// outside the element's bounds; frame-scoped, so paint re-registers).
-fn register_selection_listeners(
-    window: &mut Window,
-    key: &std::sync::Arc<str>,
-    text: &SharedString,
-    layout: &gpui::TextLayout,
-    copy: Option<&super::selection::CopyMap>,
-) {
-    use gpui::{DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
-    {
-        let (key, text, layout) = (key.clone(), text.clone(), layout.clone());
-        let copy = copy.cloned();
-        window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble || e.button != MouseButton::Left {
-                return;
-            }
-            if layout.bounds().contains(&e.position) {
-                // This press is the transcript's own selection drag. The Kit's
-                // window selection stays out of it — its listener for this
-                // press runs later in the bubble — or a drag that overshoots
-                // into a plain-text pane would select text there
-                // (ADR-text-selection-rides-gpui-kits-window-layer).
-                gpui::base::GlobalState::suppress_text_selection(cx);
-                let ix = match layout.index_for_position(e.position) {
-                    Ok(ix) | Err(ix) => ix,
-                };
-                match e.click_count {
-                    2 => {
-                        let range = super::selection::word_range(&text, ix);
-                        let raw = copy
-                            .as_ref()
-                            .map(|map| (map.raw.clone(), map.raw_range(range.clone())));
-                        super::selection::begin_with_span(&key, &text, range, raw);
-                    }
-                    n if n >= 3 => {
-                        let raw = copy
-                            .as_ref()
-                            .map(|map| (map.raw.clone(), map.raw_range(0..text.len())));
-                        super::selection::begin_with_span(&key, &text, 0..text.len(), raw);
-                    }
-                    _ => super::selection::begin(&key, ix),
-                }
-                window.refresh();
-            } else if super::selection::clear_if_owner(&key) {
-                window.refresh();
-            }
-        });
-    }
-    {
-        let key = key.clone();
-        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, _cx| {
-            if phase != DispatchPhase::Bubble || !e.dragging() {
-                return;
-            }
-            // Only the anchor element's listener drives the drag.
-            if super::selection::drag_anchor(&key).is_none() {
-                return;
-            }
-            if update_drag_at(e.position) {
-                window.refresh();
-            }
-        });
-    }
-    {
-        let key = key.clone();
-        window.on_mouse_event(move |_: &MouseUpEvent, phase, _window, _cx| {
-            if phase != DispatchPhase::Bubble {
-                return;
-            }
-            if let Some(_text) = super::selection::end_drag(&key) {
-                // X11 middle-click paste parity (Zed does the same).
-                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-                _cx.write_to_primary(gpui::ClipboardItem::new_string(_text));
-            }
-        });
-    }
 }
 
 /// The wash boxes for one byte range: one box per visual line the range
@@ -1844,6 +1628,7 @@ mod tests {
                 now: Instant::now(),
                 copy: None,
                 mermaid_ui: None,
+                selection: None,
             };
             let key = || -> (SharedString, usize, usize) { ("row".into(), 0, 0) };
 
@@ -2035,80 +1820,5 @@ mod tests {
         // A real horizontal delta pans the code.
         cx.simulate_event(wheel(-60.0, 0.0));
         assert_eq!(scroll.offset().x, px(-60.0));
-    }
-
-    /// A markdown row beside a plain-text pane, under the shell's selection
-    /// layer.
-    struct RowBesidePane;
-
-    impl gpui::Render for RowBesidePane {
-        fn render(
-            &mut self,
-            window: &mut gpui::Window,
-            _: &mut gpui::Context<Self>,
-        ) -> impl gpui::IntoElement {
-            let theme = Theme::default();
-            let opts = RenderOptions::settled("row".into());
-            let tree = crate::markdown::parse_full("transcript line");
-            div()
-                .size_full()
-                .child(gpui::base::TextSelectionLayer)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .child(
-                            div()
-                                .id("md-row")
-                                .debug_selector(|| "md-row".into())
-                                .w(px(300.0))
-                                .flex_none()
-                                .child(selection_frame_reset())
-                                .child(render_tree(
-                                    &tree,
-                                    &opts,
-                                    &theme,
-                                    window,
-                                    &|_| None,
-                                    &|_, _| None,
-                                )),
-                        )
-                        .child(
-                            div().debug_selector(|| "pane-text".into()).flex_1().child(
-                                gpui::base::SelectableText::new("pane-run", "alpha beta")
-                                    .selection_color(theme.selection),
-                            ),
-                        ),
-                )
-        }
-    }
-
-    /// The transcript's press owns its drag: one that starts on markdown text
-    /// and overshoots into a plain-text pane selects nothing there.
-    #[gpui::test]
-    fn a_markdown_press_keeps_the_window_selection_out_of_its_drag(cx: &mut gpui::TestAppContext) {
-        let _state = crate::markdown::selection::state_lock();
-        cx.update(|cx| cx.set_global(Theme::default()));
-        let window = cx.add_window(|_, _| RowBesidePane);
-        let mut visual = gpui::VisualTestContext::from_window(*window, cx);
-        let row = visual.debug_bounds("md-row").unwrap();
-        let pane = visual.debug_bounds("pane-text").unwrap();
-
-        let start = point(row.left() + px(2.0), row.top() + px(11.0));
-        let end = point(pane.left() + px(8.0), row.top() + px(11.0));
-        visual.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
-        visual.simulate_mouse_move(end, gpui::MouseButton::Left, Default::default());
-        visual.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
-        visual.update(|window, cx| {
-            // A run projects the selection onto its text as it paints.
-            let _ = window.draw(cx);
-            assert_eq!(gpui::base::TextSelection::selected_text(window, cx), "");
-        });
-
-        // The drag itself was the transcript's own.
-        assert_eq!(
-            crate::markdown::selection::selected_text().as_deref(),
-            Some("transcript line")
-        );
     }
 }

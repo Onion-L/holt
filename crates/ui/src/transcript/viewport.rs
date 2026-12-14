@@ -1,7 +1,7 @@
 //! Pure viewport state for the transcript: the stick-to-bottom spring,
-//! selection edge-scrolling, own-send anchoring, saved/restore viewport
-//! bookkeeping, and the working-indicator flavour vocabulary. No GPUI
-//! rendering lives here — heights and offsets only.
+//! edge-scrolling, own-send anchoring, saved/restore viewport bookkeeping,
+//! and the working-indicator flavour vocabulary. No GPUI rendering lives
+//! here — heights and offsets only.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -17,9 +17,9 @@ pub const OVERDRAW_PX: f32 = 320.0;
 pub const SCROLL_BUTTON_THRESHOLD_PX: f32 = 320.0;
 /// Bound session-local viewport memory independently of total chat history.
 const MAX_SAVED_VIEWPORTS: usize = 256;
-/// Text-selection edge scrolling runs only during a drag. A 24 ms cadence is
-/// smooth enough to track text while avoiding a permanent animation-frame loop
-/// on low-end devices.
+/// Edge scrolling while a drag hovers at a viewport's edge (the sidebar's
+/// chat drag). A 24 ms cadence is smooth enough to track the content while
+/// avoiding a permanent animation-frame loop on low-end devices.
 pub(crate) const SELECTION_SCROLL_TICK_MS: u64 = 24;
 const SELECTION_SCROLL_EDGE_PX: f32 = 36.0;
 const SELECTION_SCROLL_MAX_STEP_PX: f32 = 24.0;

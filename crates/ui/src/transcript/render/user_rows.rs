@@ -427,6 +427,7 @@ impl Transcript {
                 now: Instant::now(),
                 copy: Some(self.copy_ui_for(row_id, cx)),
                 mermaid_ui: Some(self.mermaid_ui_for(row_id, summary, cx)),
+                selection: Some(self.selection.clone()),
             };
             let highlight = self.code_highlight_for(row_id, summary, None, cx);
             let mermaid = self.mermaid_for(row_id, summary, None, cx);

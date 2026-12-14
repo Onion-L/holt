@@ -45,15 +45,15 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     ClipboardItem, Context, Entity, ListAlignment, ListOffset, ListScrollEvent, ListState,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, SharedString, Subscription, Task,
-    Window, px,
+    MouseDownEvent, MouseUpEvent, ScrollHandle, SharedString, Subscription, Task, Window, px,
 };
 
 use holt_doc::{MessageStatus, SessionMessageEntry};
 
 use crate::markdown::mermaid::{MermaidHost, MermaidStore};
 use crate::markdown::parser::{BlockTree, IncrementalParser};
-use crate::markdown::render::{RenderCache, update_drag_at};
+use crate::markdown::render::RenderCache;
+use crate::markdown::selection::SelectionSurface;
 use crate::markdown::veil::RowVeil;
 use crate::motion::{self};
 use crate::state::AppState;
@@ -313,11 +313,8 @@ pub struct Transcript {
     /// One `on_next_frame` callback in flight at most.
     spring_scheduled: bool,
     scroll_anim: Option<Task<()>>,
-    /// Last pointer sample while markdown selection owns a left-button drag.
-    selection_drag_position: Option<Point<Pixels>>,
-    /// One-shot timer rescheduled only while the pointer remains in an edge
-    /// zone. Dropping it on mouse-up stops all selection scroll work.
-    selection_scroll_task: Option<Task<()>>,
+    /// The transcript's text as one participant of the window selection.
+    selection: Rc<SelectionSurface>,
     /// MessageRail width gate (set by the shell from the container width).
     rail_enabled: bool,
     /// Whether the last row carried the goal-check trailer (ADR-goal-mode-verified-loop-at-turn-settle) at the
@@ -554,8 +551,7 @@ impl Transcript {
             spring_kick: false,
             spring_scheduled: false,
             scroll_anim: None,
-            selection_drag_position: None,
-            selection_scroll_task: None,
+            selection: SelectionSurface::new(cx),
             rail_enabled,
             goal_checking: false,
             bottom_clearance: 0.0,
@@ -916,92 +912,33 @@ impl Transcript {
         cx.notify();
     }
 
-    fn on_selection_mouse_move(
+    /// The transcript's own text selection: a press on no text starts none
+    /// (see [`SelectionSurface::note_press`]).
+    fn on_selection_mouse_down(
         &mut self,
-        event: &MouseMoveEvent,
+        event: &MouseDownEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !event.dragging() || !crate::markdown::selection::is_dragging() {
-            self.stop_selection_scroll();
-            return;
-        }
-        self.selection_drag_position = Some(event.position);
-        if update_drag_at(event.position) {
-            cx.notify();
-        }
-        self.schedule_selection_scroll(cx);
+        self.selection.note_press(event.position, cx);
     }
 
     fn on_selection_mouse_up(
         &mut self,
         _event: &MouseUpEvent,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        self.stop_selection_scroll();
-        if let Some(_text) = crate::markdown::selection::end_active_drag() {
-            // X11 middle-click paste parity, including the case where the
-            // anchor row has virtualized away and cannot receive mouse-up.
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            _cx.write_to_primary(gpui::ClipboardItem::new_string(_text));
+        // X11 middle-click paste parity (Zed does the same).
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            let text = self.selection.selected_text();
+            if !text.is_empty() {
+                cx.write_to_primary(ClipboardItem::new_string(text));
+            }
         }
-    }
-
-    fn stop_selection_scroll(&mut self) {
-        self.selection_drag_position = None;
-        self.selection_scroll_task = None;
-    }
-
-    fn schedule_selection_scroll(&mut self, cx: &mut Context<Self>) {
-        if self.selection_scroll_task.is_some() || !crate::markdown::selection::is_dragging() {
-            return;
-        }
-        let Some(position) = self.selection_drag_position else {
-            return;
-        };
-        if selection_scroll_step(self.list.viewport_bounds(), position) == 0.0 {
-            return;
-        }
-        self.selection_scroll_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(SELECTION_SCROLL_TICK_MS))
-                .await;
-            let _ = this.update(cx, |transcript, cx| {
-                transcript.selection_scroll_task = None;
-                transcript.step_selection_scroll(cx);
-            });
-        }));
-    }
-
-    fn step_selection_scroll(&mut self, cx: &mut Context<Self>) {
-        if !crate::markdown::selection::is_dragging() {
-            self.stop_selection_scroll();
-            return;
-        }
-        let Some(position) = self.selection_drag_position else {
-            return;
-        };
-        let step = selection_scroll_step(self.list.viewport_bounds(), position);
-        if step == 0.0 {
-            return;
-        }
-
-        // Resolve against the registry painted after the previous step before
-        // moving it again. This is what lets a stationary edge pointer consume
-        // successive virtualized rows.
-        update_drag_at(position);
-        self.scroll_anim = None;
-        self.discard_pending_viewport();
-        self.release_own_turn_hold();
-        self.pinned = false;
-        self.spring.reset();
-        self.spring_last_tick = None;
-        self.list.scroll_by(px(step));
-        self.last_scroll_distance = self.distance_from_bottom();
-        self.show_jump_button = self.last_scroll_distance > SCROLL_BUTTON_THRESHOLD_PX;
-        cx.notify();
-        self.schedule_selection_scroll(cx);
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let _ = cx;
     }
 
     /// Reserve the reply's space below a locally-sent prompt — EVERY send,
@@ -1735,7 +1672,6 @@ impl Transcript {
             self.spring_settled_at = None;
             self.spring_kick = false;
             self.scroll_anim = None;
-            self.stop_selection_scroll();
         }
 
         let mut new_rows: Vec<Row> = Vec::new();
@@ -3191,5 +3127,138 @@ mod tests {
         transcript.update(cx, |this, _| {
             assert_eq!(this.folds["a-fanout#g0#agents-fanout"].open, Some(false));
         });
+    }
+    /// A drag across two paragraphs of a reply the list has scrolled past
+    /// copies both: the transcript's text selects on GPUI Kit's window
+    /// selection, with the list's content — not the viewport — as its frame
+    /// of reference (markdown/selection.rs).
+    #[gpui::test]
+    fn a_drag_across_scrolled_paragraphs_copies_them(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, Render, VisualTestContext, div, point, prelude::*, px};
+
+        /// The shell mounts the selection layer above the transcript.
+        struct Host {
+            transcript: Entity<Transcript>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(gpui::base::TextSelectionLayer)
+                    .child(self.transcript.clone())
+            }
+        }
+
+        cx.update(|cx| cx.set_global(crate::theme::Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        const PARAGRAPHS: usize = 80;
+        state.update(cx, |s, cx| {
+            s.selected_chat = Some("chat-1".into());
+            s.transcript = vec![SessionMessageEntry {
+                id: "a-1".into(),
+                role: holt_doc::MessageRole::Assistant,
+                parts: (0..PARAGRAPHS)
+                    .map(|ix| holt_doc::MessagePart::Text {
+                        id: format!("t{ix}"),
+                        text: format!("paragraph number {ix} of a long reply"),
+                    })
+                    .collect(),
+                created_at: 0,
+                device_id: "dev".into(),
+                status: Some(holt_doc::MessageStatus::Complete),
+                continuation_of: None,
+            }];
+            s.transcript_replayed = true;
+            cx.notify();
+        });
+        let window = cx.add_window({
+            let state = state.clone();
+            move |_, cx| Host {
+                transcript: cx.new(|cx| Transcript::new(state.clone(), cx)),
+            }
+        });
+        let mut visual = VisualTestContext::from_window(*window, cx);
+        visual.simulate_resize(gpui::size(px(900.0), px(600.0)));
+        visual.run_until_parked();
+        let transcript = visual.update(|window, cx| {
+            let _ = window.draw(cx);
+            window
+                .root::<Host>()
+                .unwrap()
+                .unwrap()
+                .read(cx)
+                .transcript
+                .clone()
+        });
+        // Off the top: the list starts somewhere inside the reply.
+        transcript.update(&mut visual, |transcript, cx| {
+            transcript.list.scroll_by(px(600.0));
+            cx.notify();
+        });
+        visual.run_until_parked();
+        let painted = visual.update(|window, cx| {
+            let _ = window.draw(cx);
+            let (scrolled, viewport, painted) = transcript.read_with(cx, |transcript, _| {
+                (
+                    -transcript.list.scroll_px_offset_for_scrollbar().y,
+                    transcript.list.viewport_bounds(),
+                    transcript.selection.painted_text(),
+                )
+            });
+            assert!(scrolled > px(0.0), "the list is scrolled: {scrolled:?}");
+            // Two whole paragraphs in view, the second below the first.
+            let visible: Vec<_> = painted
+                .into_iter()
+                .filter(|(_, bounds)| {
+                    bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom()
+                })
+                .collect();
+            let (first, last) = (visible[0].clone(), visible[1].clone());
+            assert!(first.1.top() < last.1.top());
+            (first, last)
+        });
+        let (first, last) = painted;
+        let (start, end) = (
+            point(first.1.left() + px(2.0), first.1.top() + px(11.0)),
+            point(last.1.right() - px(2.0), last.1.top() + px(11.0)),
+        );
+        visual.simulate_mouse_move(start, None, Default::default());
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        visual.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(end, gpui::MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
+        let copied = visual.update(|window, cx| {
+            let _ = window.draw(cx);
+            gpui::base::TextSelection::selected_text(window, cx)
+        });
+        // Two consecutive paragraphs of the reply, whole, in reading order.
+        let number = |text: &SharedString| -> usize {
+            text.split_whitespace().nth(2).unwrap().parse().unwrap()
+        };
+        assert_eq!(number(&last.0), number(&first.0) + 1);
+        assert_eq!(copied, format!("{}\n{}", first.0, last.0));
+
+        // The two ends are points in the list's content: scrolling the reply
+        // under a settled selection moves the selection with its text.
+        let scrolled_before = transcript.read_with(&visual, |transcript, _| {
+            transcript.list.scroll_px_offset_for_scrollbar().y
+        });
+        // Up: the list rests at its end, and the paragraphs must stay in view.
+        transcript.update(&mut visual, |transcript, cx| {
+            transcript.list.scroll_by(px(-44.0));
+            cx.notify();
+        });
+        visual.run_until_parked();
+        let after_scroll = visual.update(|window, cx| {
+            let _ = window.draw(cx);
+            let scrolled_after = transcript.read_with(cx, |transcript, _| {
+                transcript.list.scroll_px_offset_for_scrollbar().y
+            });
+            assert_ne!(scrolled_after, scrolled_before, "the list scrolled");
+            gpui::base::TextSelection::selected_text(window, cx)
+        });
+        assert_eq!(after_scroll, copied);
     }
 }

@@ -7,8 +7,9 @@
 //! in the engine; no accept/stage/commit.
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
-use gpui::{AnyElement, Context, Render, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, Render, ScrollHandle, SharedString, div, prelude::*, px};
 use holt_proto::{TurnFileChange, TurnFileChangeStatus};
 
 use crate::changes::{
@@ -16,6 +17,7 @@ use crate::changes::{
     render_file_body_with_syntax,
 };
 use crate::i18n::t;
+use crate::markdown::selection::{SelectionSurface, scroll_content};
 use crate::state::{AppState, TurnRestoreMark};
 use crate::theme::Theme;
 
@@ -77,6 +79,10 @@ pub struct TurnReview {
     content_width: Option<gpui::Pixels>,
     generation: u64,
     fetch: Option<gpui::Task<()>>,
+    scroll: ScrollHandle,
+    /// The diff's text as one participant of the window selection; made at
+    /// the first render, which has the context for it.
+    selection: Option<Rc<SelectionSurface>>,
 }
 
 impl TurnReview {
@@ -92,6 +98,8 @@ impl TurnReview {
             content_width: None,
             generation: 0,
             fetch: None,
+            scroll: ScrollHandle::new(),
+            selection: None,
         }
     }
 
@@ -566,6 +574,10 @@ fn body_content_width(file: &FileDiff, theme: &Theme, window: &gpui::Window) -> 
 impl Render for TurnReview {
     fn render(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
+        let selection = self
+            .selection
+            .get_or_insert_with(|| SelectionSurface::new(cx))
+            .clone();
         // Measure the loaded body once (the text system is window-scoped) so
         // the scroll content can widen past the pane for long lines.
         let content_width = if let ReviewLoad::Loaded { file, .. } = &self.load {
@@ -731,12 +743,33 @@ impl Render for TurnReview {
                         .flex_1()
                         .min_h_0()
                         .overflow_scroll()
+                        .track_scroll(&self.scroll)
+                        .on_mouse_down(gpui::MouseButton::Left, {
+                            let selection = selection.clone();
+                            move |event: &gpui::MouseDownEvent,
+                                  _: &mut gpui::Window,
+                                  cx: &mut gpui::App| {
+                                selection.note_press(event.position, cx);
+                            }
+                        })
                         .py(px(8.0))
+                        // FIRST child ⇒ paints first: starts the selection
+                        // surface's record of the frame before the diff's
+                        // text reports to it.
+                        .child(selection.frame_start())
                         .child(
                             div()
                                 .debug_selector(|| "turn-review-content".into())
                                 .min_w(content_width.unwrap_or_default())
-                                .child(render_file_body_with_syntax(file, None, &theme)),
+                                .child(render_file_body_with_syntax(
+                                    file,
+                                    None,
+                                    &theme,
+                                    Some(&selection),
+                                )),
+                        )
+                        .child(
+                            selection.frame_end(self.scroll.bounds(), scroll_content(&self.scroll)),
                         ),
                 )
                 .into_any_element(),

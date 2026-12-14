@@ -1335,15 +1335,10 @@ impl ComposerInput {
         }
         // The composer keeps focus while the user reads the transcript or a
         // report — Cmd+C with no input selection copies the text the pointer
-        // selected. The window selection (plain-text surfaces) and the
-        // transcript's markdown selection clear each other on the next press,
-        // so at most one of them holds text.
-        let window_selection = gpui::base::TextSelection::selected_text(window, cx);
-        let selected = (!window_selection.is_empty())
-            .then_some(window_selection)
-            .or_else(crate::markdown::selection::selected_text);
-        if let Some(text) = selected {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        // selected (GPUI Kit's window selection).
+        let selected = gpui::base::TextSelection::selected_text(window, cx);
+        if !selected.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected));
         }
     }
 

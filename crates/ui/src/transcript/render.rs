@@ -47,6 +47,7 @@ use super::{BlobFetch, FOLD_TWEEN_WINDOW, FoldState, Transcript, TranscriptEvent
 use crate::i18n::t;
 use crate::markdown::parser::{Block, BlockTree, InlineRun};
 use crate::markdown::render::{self, RenderOptions};
+use crate::markdown::selection::content_bounds;
 use crate::markdown::veil::RowVeil;
 use crate::motion::{self, AnimationExt as _, RESIZE};
 use crate::syntax_cache::{DocumentHighlightKey, SyntaxHighlightCache};
@@ -304,6 +305,7 @@ impl Transcript {
                         image_open: Some(image_open),
                         skill_open: Some(skill_open),
                         copy_map,
+                        selection: self.selection.clone(),
                     };
                     let bubble_child = match (skill, directive_chip) {
                         (Some(skill), _) => self
@@ -354,6 +356,7 @@ impl Transcript {
                     now: Instant::now(),
                     copy: Some(self.copy_ui_for(&row.id, cx)),
                     mermaid_ui: Some(self.mermaid_ui_for(&row.id, tree, cx)),
+                    selection: Some(self.selection.clone()),
                 };
                 let highlight = self.code_highlight_for(&row.id, tree, Some(*block_ix), cx);
                 let mermaid = self.mermaid_for(&row.id, tree, Some(*block_ix), cx);
@@ -399,6 +402,7 @@ impl Transcript {
                     now: Instant::now(),
                     copy: Some(self.copy_ui_for(&row.id, cx)),
                     mermaid_ui: Some(self.mermaid_ui_for(&row.id, tree, cx)),
+                    selection: Some(self.selection.clone()),
                 };
                 let highlight = self.code_highlight_for(&row.id, tree, Some(*block_ix), cx);
                 let mermaid = self.mermaid_for(&row.id, tree, Some(*block_ix), cx);
@@ -996,6 +1000,7 @@ struct BubbleClicks {
     image_open: Option<ImageOpen>,
     skill_open: Option<SkillOpen>,
     copy_map: Option<crate::markdown::selection::CopyMap>,
+    selection: Rc<crate::markdown::selection::SelectionSurface>,
 }
 
 fn user_bubble_text_with_chip(
@@ -1121,7 +1126,7 @@ fn user_bubble_text_with_chip(
     // The directive chip's neutral fill — white ink, never the skill's
     // accent (the composer's `element_hover`).
     let directive_wash = theme.element_hover;
-    let sel_key: std::sync::Arc<str> = format!("{row_id}:u").into();
+    let sel_key: SharedString = format!("{row_id}:u").into();
     let sel_theme = theme.clone();
     let underlay = canvas(
         |_, _, _| (),
@@ -1206,13 +1211,14 @@ fn user_bubble_text_with_chip(
                     );
                 }
             }
-            render::paint_text_selection(
-                window,
-                &sel_key,
-                &text,
+            clicks.selection.paint(
+                sel_key.clone(),
+                text.clone(),
                 &layout,
-                &sel_theme,
-                clicks.copy_map.as_ref(),
+                clicks.copy_map.clone(),
+                sel_theme.selection,
+                window,
+                cx,
             );
         },
     )
@@ -2773,18 +2779,32 @@ impl Render for Transcript {
             .size_full()
             .with_sizing_behavior(gpui::ListSizingBehavior::Auto);
         let content = list_el.into_any_element();
+        // The list's whole content, for the selection surface's bounds: what
+        // it shows, how far down it is scrolled, and how far it can still go.
+        let viewport = self.list.viewport_bounds();
+        let content_bounds = content_bounds(
+            viewport,
+            -self.list.scroll_px_offset_for_scrollbar().y,
+            self.list.max_offset_for_scrollbar().y,
+        );
         let root = div()
             .relative()
             .size_full()
             .min_h_0()
-            .on_mouse_move(cx.listener(Self::on_selection_mouse_move))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(Self::on_selection_mouse_down),
+            )
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_selection_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_selection_mouse_up))
-            // FIRST child ⇒ paints first: clears the frame's markdown text-
-            // selection registry before any row's text elements re-register
-            // (document paint order = selection order; see markdown/render.rs).
-            .child(crate::markdown::render::selection_frame_reset())
+            // FIRST child ⇒ paints first: starts the selection surface's
+            // record of the frame before any row's text reports to it.
+            .child(self.selection.frame_start())
             .child(content)
+            // After every row and before what overlays them: publishes the
+            // frame's text and registers the transcript
+            // (markdown/selection.rs).
+            .child(self.selection.frame_end(viewport, content_bounds))
             .child(rail)
             .children(self.render_expanded_workflow(cx));
         if let Some(preview) = self.attachment_preview.clone() {

@@ -969,6 +969,7 @@ impl Transcript {
                     file,
                     diff_highlights,
                     theme,
+                    Some(&self.selection),
                 ))
                 .into_any_element(),
             ToolDetail::Stats { stats } => body

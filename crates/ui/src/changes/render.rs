@@ -5,6 +5,7 @@
 //! module only reads and transitions them.
 
 use std::borrow::Cow;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
@@ -18,6 +19,7 @@ use crate::comments::{self, CommentSide, DiffComment};
 use crate::composer::{ComposerInput, ComposerInputEvent};
 use crate::i18n::t;
 use crate::markdown::render;
+use crate::markdown::selection::SelectionSurface;
 use crate::motion::{self, AnimationExt as _, CHEVRON, COLLAPSE};
 use crate::popover;
 use crate::theme::Theme;
@@ -339,6 +341,7 @@ impl Changes {
                     &theme,
                     gutter_px,
                     &format!("{parsed_key}:{flat}"),
+                    Some(&self.selection),
                 );
                 let Some((side, line_no)) = line_anchor(line) else {
                     return row;
@@ -422,6 +425,7 @@ impl Changes {
                             &theme,
                             gutter_px,
                             &split_sel_key(&parsed_key, hunk as usize, slot, old),
+                            Some(&self.selection),
                         )
                     })
                 };
@@ -506,7 +510,14 @@ impl Changes {
                 // Only the revealable slice is built — the tween never pays
                 // for lines it cannot show.
                 let cap = from.max(to).min(FOLD_TWEEN_MAX_PX);
-                let body = render_file_body_upto(file_diff, highlight, &theme, cap, self.mode);
+                let body = render_file_body_upto(
+                    file_diff,
+                    highlight,
+                    &theme,
+                    cap,
+                    self.mode,
+                    Some(&self.selection),
+                );
                 let clipped = div().w_full().overflow_hidden().child(body);
                 if fold.animating() {
                     clipped
@@ -1273,6 +1284,33 @@ fn hunk_header_row(header: &str, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
+/// A diff line's selection wash, painted under its glyphs by the surface the
+/// line reports to as it paints; `None` leaves the line unselectable.
+fn line_selection_underlay(
+    selection: Option<Rc<SelectionSurface>>,
+    line: &DiffLine,
+    layout: &gpui::TextLayout,
+    sel_key: &str,
+    theme: &Theme,
+) -> AnyElement {
+    let Some(selection) = selection else {
+        return gpui::Empty.into_any_element();
+    };
+    let key: SharedString = sel_key.to_string().into();
+    let text: SharedString = line.text.clone().into();
+    let layout = layout.clone();
+    let wash = theme.selection;
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, _, window, cx| {
+            selection.paint(key.clone(), text.clone(), &layout, None, wash, window, cx);
+        },
+    )
+    .absolute()
+    .size_full()
+    .into_any_element()
+}
+
 /// One +/−/context/meta diff line: coloured accent bar, dual line-number
 /// gutters (`gutter_px` wide — see [`gutter_width`]), marker column, and
 /// paint-only syntax runs.
@@ -1282,6 +1320,7 @@ fn diff_line_row(
     theme: &Theme,
     gutter_px: f32,
     sel_key: &str,
+    selection: Option<&Rc<SelectionSurface>>,
 ) -> AnyElement {
     if line.kind == LineKind::Meta {
         return meta_line_row(
@@ -1349,17 +1388,7 @@ fn diff_line_row(
     // in window coordinates.
     let styled = gpui::StyledText::new(line.text.clone()).with_runs(runs);
     let layout = styled.layout().clone();
-    let sel_key: Arc<str> = sel_key.into();
-    let sel_text: SharedString = line.text.clone().into();
-    let sel_theme = theme.clone();
-    let underlay = gpui::canvas(
-        |_, _, _| (),
-        move |_, _, window, _| {
-            render::paint_text_selection(window, &sel_key, &sel_text, &layout, &sel_theme, None);
-        },
-    )
-    .absolute()
-    .size_full();
+    let underlay = line_selection_underlay(selection.cloned(), line, &layout, sel_key, theme);
     div()
         .h(px(DIFF_LINE_HEIGHT))
         .w_full()
@@ -1413,7 +1442,7 @@ fn diff_line_row(
                 .font_family(theme.font_mono.clone())
                 .text_size(px(DIFF_TEXT_SIZE))
                 .whitespace_nowrap()
-                .cursor(CursorStyle::IBeam)
+                .when(selection.is_some(), |el| el.cursor(CursorStyle::IBeam))
                 .relative()
                 .child(underlay)
                 .child(styled),
@@ -1471,7 +1500,7 @@ fn split_sel_key(prefix: &str, hunk: usize, slot: u32, old: bool) -> String {
 /// only its own side. Takes prebuilt `runs` so a mirrored row can share one
 /// set across both columns.
 ///
-/// `sel_key` keys the half into the text-selection registry; see
+/// `sel_key` keys the half for its selection surface; see
 /// [`split_sel_key`].
 fn split_line_cell(
     line: &DiffLine,
@@ -1480,21 +1509,12 @@ fn split_line_cell(
     theme: &Theme,
     gutter_px: f32,
     sel_key: &str,
+    selection: Option<&Rc<SelectionSurface>>,
 ) -> gpui::Div {
     // Selectable text (user-bubble pattern) — see `diff_line_row`.
     let styled = gpui::StyledText::new(line.text.clone()).with_runs(runs);
     let layout = styled.layout().clone();
-    let sel_key: Arc<str> = sel_key.into();
-    let sel_text: SharedString = line.text.clone().into();
-    let sel_theme = theme.clone();
-    let underlay = gpui::canvas(
-        |_, _, _| (),
-        move |_, _, window, _| {
-            render::paint_text_selection(window, &sel_key, &sel_text, &layout, &sel_theme, None);
-        },
-    )
-    .absolute()
-    .size_full();
+    let underlay = line_selection_underlay(selection.cloned(), line, &layout, sel_key, theme);
     let mut add_bg = add_color(theme);
     add_bg.a = 0.055;
     let mut del_bg = del_color(theme);
@@ -1572,7 +1592,7 @@ fn split_line_cell(
                 .font_family(theme.font_mono.clone())
                 .text_size(px(DIFF_TEXT_SIZE))
                 .whitespace_nowrap()
-                .cursor(CursorStyle::IBeam)
+                .when(selection.is_some(), |el| el.cursor(CursorStyle::IBeam))
                 .relative()
                 .child(underlay)
                 .child(styled),
@@ -1891,11 +1911,13 @@ fn comment_action(
 /// renders a checkout diff section and an inline ACP tool diff. (The changes
 /// pane itself virtualizes these rows individually; this stacked form serves
 /// the transcript and the fold tween's clipped stand-in.)
-/// Full-document old/new highlighting for tool and checkout diffs.
+/// Full-document old/new highlighting for tool and checkout diffs. The lines
+/// select with `selection`, when the caller's surface has one.
 pub(crate) fn render_file_body_with_syntax(
     file: &FileDiff,
     highlights: Option<Arc<DiffHighlights>>,
     theme: &Theme,
+    selection: Option<&Rc<SelectionSurface>>,
 ) -> AnyElement {
     let mut children: Vec<AnyElement> = Vec::new();
     let gutter_px = gutter_width(file);
@@ -1921,6 +1943,7 @@ pub(crate) fn render_file_body_with_syntax(
                 theme,
                 gutter_px,
                 &format!("{sel_prefix}:{line_ix}"),
+                selection,
             ));
             line_ix += 1;
         }
@@ -1941,6 +1964,7 @@ fn render_file_body_upto(
     theme: &Theme,
     max_px: f32,
     mode: DiffMode,
+    selection: Option<&Rc<SelectionSurface>>,
 ) -> AnyElement {
     let mut children: Vec<AnyElement> = Vec::new();
     let mut y = 0.0f32;
@@ -1984,6 +2008,7 @@ fn render_file_body_upto(
                             theme,
                             gutter_px,
                             &format!("{sel_prefix}:{line_ix}"),
+                            selection,
                         ));
                         line_ix += 1;
                         y += DIFF_LINE_HEIGHT;
@@ -2011,6 +2036,7 @@ fn render_file_body_upto(
                                 theme,
                                 gutter_px,
                                 &split_sel_key(&sel_prefix, hunk_ix, slot, old),
+                                selection,
                             )
                             .into_any_element(),
                             None => split_filler().into_any_element(),
@@ -2136,6 +2162,16 @@ impl Render for Changes {
                     .child(SharedString::from(clean_message(scope, base.as_deref())))
                     .into_any_element(),
                 DiffPhase::List => {
+                    // The list's whole content, for the selection surface's
+                    // bounds: what it shows, how far down it is scrolled,
+                    // and how far it can still go.
+                    let selection = self.selection.clone();
+                    let viewport = self.list.viewport_bounds();
+                    let content = crate::markdown::selection::content_bounds(
+                        viewport,
+                        -self.list.scroll_px_offset_for_scrollbar().y,
+                        self.list.max_offset_for_scrollbar().y,
+                    );
                     if self.parsed.is_some() {
                         let sticky_header = self.render_sticky_file_header(&theme, cx);
                         div()
@@ -2155,6 +2191,11 @@ impl Render for Changes {
                                             .size_full()
                                             .with_sizing_behavior(gpui::ListSizingBehavior::Auto),
                                     )
+                                    // After every row and before the sticky
+                                    // header: publishes the frame's text and
+                                    // registers the diff
+                                    // (markdown/selection.rs).
+                                    .child(selection.frame_end(viewport, content))
                                     .when_some(sticky_header, |el, header| el.child(header)),
                             )
                             .into_any_element()
@@ -2185,7 +2226,10 @@ impl Render for Changes {
             // Changes is a code-adjacent surface: chrome stays Geist while
             // paths, hunks, gutters, and source runs keep their mono overrides.
             .font_family(theme.font_sans_fixed.clone())
-            .on_mouse_move(cx.listener(Self::on_selection_mouse_move))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(Self::on_selection_mouse_down),
+            )
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(Self::on_selection_mouse_up),
@@ -2194,10 +2238,9 @@ impl Render for Changes {
                 gpui::MouseButton::Left,
                 cx.listener(Self::on_selection_mouse_up),
             )
-            // FIRST child ⇒ paints first: clears the frame's markdown text-
-            // selection registry before any row's text elements re-register
-            // (document paint order = selection order; see markdown/render.rs).
-            .child(crate::markdown::render::selection_frame_reset())
+            // FIRST child ⇒ paints first: starts the selection surface's
+            // record of the frame before any line's text reports to it.
+            .child(self.selection.frame_start())
             .when_some(error, |el, message| {
                 el.child(
                     div()
@@ -2213,5 +2256,113 @@ impl Render for Changes {
             })
             .child(content)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::selection::SelectionSurface;
+    use gpui::base::{TextSelection, TextSelectionLayer};
+    use gpui::{
+        Bounds, Context, MouseButton, Render, TestAppContext, VisualTestContext, point, px, size,
+    };
+    use std::rc::Rc;
+
+    /// A file's diff on its own selection surface — unified, or the split
+    /// rows a fold's stand-in builds.
+    struct DiffHost {
+        selection: Rc<SelectionSurface>,
+        split: bool,
+    }
+
+    impl Render for DiffHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let theme = Theme::default();
+            let file = super::super::file_diff_from_text(
+                "src/a.rs",
+                None,
+                super::super::FileStatus::Modified,
+                "old one\nsame\n",
+                "new one\nsame\n",
+            );
+            let body = if self.split {
+                render_file_body_upto(
+                    &file,
+                    None,
+                    &theme,
+                    4000.0,
+                    DiffMode::Split,
+                    Some(&self.selection),
+                )
+            } else {
+                render_file_body_with_syntax(&file, None, &theme, Some(&self.selection))
+            };
+            let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(500.0), px(120.0)));
+            div().size_full().child(TextSelectionLayer).child(
+                div()
+                    .id("diff")
+                    .debug_selector(|| "diff".into())
+                    .w(px(500.0))
+                    .relative()
+                    .child(self.selection.frame_start())
+                    .child(body)
+                    .child(self.selection.frame_end(bounds, bounds)),
+            )
+        }
+    }
+
+    /// A drag from the removed line to the added one copies both, in reading
+    /// order — in the unified body, and across the two cells of a split row.
+    #[gpui::test]
+    fn diff_lines_copy_in_reading_order(cx: &mut TestAppContext) {
+        for split in [false, true] {
+            let window = cx.add_window(|_, cx| DiffHost {
+                selection: SelectionSurface::new(cx),
+                split,
+            });
+            let mut visual = VisualTestContext::from_window(*window, cx);
+            let mut line = |text: &str| {
+                visual.update(|window, cx| {
+                    let _ = window.draw(cx);
+                    let host = window.root::<DiffHost>().unwrap().unwrap();
+                    host.read(cx)
+                        .selection
+                        .painted_text()
+                        .into_iter()
+                        .find(|(painted, _)| painted.as_ref() == text)
+                        .map(|(_, bounds)| bounds)
+                        .unwrap_or_else(|| panic!("{text} is painted"))
+                })
+            };
+            let (removed, added) = (line("old one"), line("new one"));
+            if split {
+                assert_eq!(removed.top(), added.top(), "the cells share a row");
+            } else {
+                assert!(removed.top() < added.top(), "unified rows stack");
+            }
+            let (start, end) = (
+                point(
+                    removed.left() + px(2.0),
+                    removed.top() + px(DIFF_LINE_HEIGHT / 2.0),
+                ),
+                point(
+                    added.right() - px(2.0),
+                    added.top() + px(DIFF_LINE_HEIGHT / 2.0),
+                ),
+            );
+            visual.simulate_mouse_move(start, None, Default::default());
+            visual.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+            visual.simulate_mouse_move(end, MouseButton::Left, Default::default());
+            visual.simulate_mouse_up(end, MouseButton::Left, Default::default());
+            let copied = visual.update(|window, cx| {
+                let _ = window.draw(cx);
+                TextSelection::selected_text(window, cx)
+            });
+            assert_eq!(copied, "old one\nnew one", "split = {split}");
+        }
     }
 }

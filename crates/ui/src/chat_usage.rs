@@ -1858,7 +1858,10 @@ impl Render for ContextUsagePanel {
                     })),
             );
 
-        let mut reading_order = 0u64;
+        // After the scroll-container surfaces (transcript, diffs), which paint
+        // before the right pane and register at order 0: a drag that spans
+        // both copies the transcript first.
+        let mut reading_order = 1u64;
         div()
             .id("context-usage-report")
             .size_full()

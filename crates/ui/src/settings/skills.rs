@@ -12,6 +12,7 @@
 //! manual-only set persists engine-side through the same record.
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, Context, Entity, IntoElement, Render, SharedString, Subscription, Task, Window,
@@ -230,6 +231,9 @@ pub struct SkillsPage {
     selected: Option<String>,
     /// The list's scroll position, so a reload or a detail switch keeps it.
     list_scroll: gpui::ScrollHandle,
+    /// The detail pane's scroll position and its text selection surface.
+    detail_scroll: gpui::ScrollHandle,
+    detail_selection: Rc<crate::markdown::selection::SelectionSurface>,
 }
 
 /// Rows matching the filter query, name/description/file searched
@@ -275,6 +279,8 @@ impl SkillsPage {
             query: String::new(),
             selected: None,
             list_scroll: gpui::ScrollHandle::new(),
+            detail_scroll: gpui::ScrollHandle::new(),
+            detail_selection: crate::markdown::selection::SelectionSurface::new(cx),
         };
         page.load(cx);
         page
@@ -806,9 +812,10 @@ impl SkillsPage {
                 );
                 if !skill.content.trim().is_empty() {
                     let tree = crate::markdown::parse_full(&skill.content);
-                    let opts = crate::markdown::render::RenderOptions::settled(SharedString::from(
-                        format!("skill-detail-{file}"),
-                    ));
+                    let mut opts = crate::markdown::render::RenderOptions::settled(
+                        SharedString::from(format!("skill-detail-{file}")),
+                    );
+                    opts.selection = Some(self.detail_selection.clone());
                     pane = pane.child(
                         div()
                             .debug_selector(|| "skill-detail-content".into())
@@ -1087,6 +1094,19 @@ impl Render for SkillsPage {
                                             .id("skills-detail")
                                             .size_full()
                                             .overflow_y_scroll()
+                                            .track_scroll(&self.detail_scroll)
+                                            .on_mouse_down(gpui::MouseButton::Left, {
+                                                let selection = self.detail_selection.clone();
+                                                move |event: &gpui::MouseDownEvent,
+                                                      _: &mut Window,
+                                                      cx: &mut gpui::App| {
+                                                    selection.note_press(event.position, cx);
+                                                }
+                                            })
+                                            // FIRST child ⇒ paints first: starts the
+                                            // selection surface's record of the frame
+                                            // before the detail's text reports to it.
+                                            .child(self.detail_selection.frame_start())
                                             .child(
                                                 div()
                                                     .px(px(28.0))
@@ -1115,7 +1135,17 @@ impl Render for SkillsPage {
                                                                 .left(px(8.0 * (1.0 - t)))
                                                         },
                                                     ),
-                                            ),
+                                            )
+                                            // After the detail's text:
+                                            // publishes the frame's runs and
+                                            // registers the pane
+                                            // (markdown/selection.rs).
+                                            .child(self.detail_selection.frame_end(
+                                                self.detail_scroll.bounds(),
+                                                crate::markdown::selection::scroll_content(
+                                                    &self.detail_scroll,
+                                                ),
+                                            )),
                                     ),
                             );
                     }
