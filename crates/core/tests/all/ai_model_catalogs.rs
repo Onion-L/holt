@@ -110,6 +110,18 @@ fn openrouter_qwen_tee_records_use_the_encrypted_routes_limits_and_prices() {
 }
 
 #[test]
+fn openrouter_single_route_limits_match_the_advertised_output_cap() {
+    for id in [
+        "bytedance-seed/seed-2-1-turbo",
+        "inclusionai/ling-3.2-flash",
+    ] {
+        let model = get_model("openrouter", id);
+        assert_eq!(model.context_window, 262_144);
+        assert_eq!(model.max_tokens, 235_929);
+    }
+}
+
+#[test]
 fn openrouter_reference_price_refresh_updates_base_and_long_context_rates() {
     let qwen = get_model("openrouter", "qwen/qwen3.7-plus");
     assert_eq!(qwen.cost.rates, cost(0.2208, 0.8808, 0.0448, 0.2752).rates);
