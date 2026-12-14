@@ -172,14 +172,17 @@ pub(super) fn provider_configure_dialog(
     let dialect = variant.and_then(|variant| variant.api.clone());
     let custom = provider.custom;
 
+    let variant_label = variant
+        .map(|variant| variant.name.clone())
+        .unwrap_or_else(|| provider.name.clone());
+
     let probe_id = variant_id.clone();
     let save_variant = variant_id.clone();
     let save_org = org_id.clone();
-    // The header's Reset: this provider's catalog overrides go back to the
-    // compiled row. Two-step, like the old Advanced link.
-    let armed = page.armed_reset.as_deref() == Some(variant_id.as_str());
+    // The header's Reset: confirms in a modal before dropping this provider's
+    // live overrides back to the compiled catalog.
     let reset_id = variant_id.clone();
-    let reset = reset_catalog_link(index, &reset_id, armed, theme, cx);
+    let reset = reset_catalog_link(index, &reset_id, &variant_label, custom, theme, cx);
     let header = div()
         .w_full()
         .px(px(24.0))
@@ -253,38 +256,45 @@ pub(super) fn provider_configure_dialog(
                     .on_click(cx.listener(move |page, _, _, cx| page.probe(probe_id.clone(), cx)))
                     .child(t!("settings_providers_usage.providers.test")),
             )
-            // Remove key: a variant with a stored key has one to remove, and
-            // a variant without one does not show the action at all. Two
-            // steps, like the header's Reset — the key is gone once removed —
-            // in the danger tone once armed.
+            // Remove key: a variant with a stored key shows a compact trash
+            // icon button that opens a confirmation dialog; a variant without
+            // a key does not show the action at all.
             .children(variant.and_then(|variant| {
                 variant.configured.then(|| {
                     let remove_key_id = variant_id.clone();
-                    let armed = page.armed_remove_key.as_deref() == Some(variant_id.as_str());
-                    let tone = if armed {
-                        theme.danger
-                    } else {
-                        theme.text_muted
-                    };
+                    let remove_key_label = variant_label.clone();
                     let danger = theme.danger;
-                    let label = if armed {
-                        t!("settings_providers_usage.providers.remove_key_armed")
-                    } else {
-                        t!("settings_providers_usage.providers.remove_key")
-                    };
-                    let button = widgets::quiet_text_button(theme)
-                        .id(("remove-provider-key", index))
+                    let danger_muted = theme.danger_muted;
+                    let group_name = SharedString::from(format!("remove-provider-key-{index}"));
+                    widgets::small_icon_button_frame(group_name.clone())
+                        .size(px(28.0))
                         .debug_selector(|| "remove-provider-key".into())
-                        .text_color(tone)
+                        .group(group_name.clone())
+                        .hover(move |style| style.bg(danger.opacity(0.10)))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| {
+                                crate::popover::TextTooltip(
+                                    t!("settings_providers_usage.providers.remove_key").into(),
+                                )
+                            })
+                            .into()
+                        })
                         .on_click(cx.listener(move |page, _, _, cx| {
-                            page.arm_or_remove_key(remove_key_id.clone(), cx)
+                            cx.stop_propagation();
+                            page.request_remove_key(
+                                remove_key_id.clone(),
+                                remove_key_label.clone(),
+                                cx,
+                            )
                         }))
-                        .child(label);
-                    if armed {
-                        button.hover(move |style| style.bg(danger.opacity(0.10)))
-                    } else {
-                        button.hover(|el| el.bg(crate::theme::ink(0.06)).text_color(theme.text))
-                    }
+                        .child(
+                            crate::icons::icon(crate::icons::TRASH_BIN_MINIMALISTIC)
+                                .size(px(14.0))
+                                .text_color(theme.text_muted)
+                                .group_hover(group_name, move |style| {
+                                    style.text_color(danger_muted)
+                                }),
+                        )
                 })
             }))
             .into_any_element(),
@@ -914,42 +924,201 @@ pub(super) struct RemoveConfirm {
     pub(super) name: String,
 }
 
-/// The two-step Reset: the header's quiet icon button. The first click
-/// arms it, the second drops this provider's user-written entries.
+/// Which destructive action a Configure-dialog confirmation modal guards.
+#[derive(Clone, Copy)]
+pub(super) enum VariantConfirmKind {
+    RemoveKey,
+    Reset { custom: bool },
+}
+
+/// A pending key removal or per-provider reset, awaiting its confirm dialog.
+pub(super) struct VariantConfirm {
+    pub(super) kind: VariantConfirmKind,
+    pub(super) variant_id: String,
+    pub(super) name: String,
+    pub(super) focus: gpui::FocusHandle,
+    pub(super) focus_pending: bool,
+}
+
+struct ConfirmDialogSpec<'a> {
+    title: &'a str,
+    body: SharedString,
+    cancel_id: &'static str,
+    cancel_label: &'a str,
+    confirm_id: &'static str,
+    confirm_label: &'a str,
+    focus: Option<&'a gpui::FocusHandle>,
+}
+
+fn confirm_dialog_card(
+    spec: ConfirmDialogSpec<'_>,
+    theme: &Theme,
+    on_cancel: impl Fn(&mut ProvidersPage, &mut Window, &mut Context<ProvidersPage>) + 'static,
+    on_confirm: impl Fn(&mut ProvidersPage, &mut Window, &mut Context<ProvidersPage>) + 'static,
+    cx: &mut Context<ProvidersPage>,
+) -> AnyElement {
+    let cancel_id = spec.cancel_id;
+    let confirm_id = spec.confirm_id;
+    let on_cancel = std::rc::Rc::new(on_cancel);
+    let cancel_out = on_cancel.clone();
+    let cancel_key = on_cancel.clone();
+    let mut card = popover::dialog_card(theme)
+        .on_mouse_down_out(cx.listener(move |page, _, window, cx| {
+            cancel_out(page, window, cx);
+        }))
+        .on_key_down(
+            cx.listener(move |page, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    cancel_key(page, window, cx);
+                    cx.stop_propagation();
+                }
+            }),
+        );
+    if let Some(focus) = spec.focus {
+        card = card.track_focus(focus);
+    }
+    card.child(popover::dialog_title(theme, spec.title))
+        .child(
+            div()
+                .mt(px(6.0))
+                .child(popover::dialog_body(theme, spec.body)),
+        )
+        .child(
+            div()
+                .mt(px(16.0))
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    popover::btn_ghost(theme, spec.cancel_label, cancel_id)
+                        .id(cancel_id)
+                        .debug_selector(move || cancel_id.into())
+                        .on_click(cx.listener(move |page, _, window, cx| {
+                            on_cancel(page, window, cx);
+                        })),
+                )
+                .child(
+                    popover::btn_danger(theme, spec.confirm_label)
+                        .id(confirm_id)
+                        .debug_selector(move || confirm_id.into())
+                        .on_click(cx.listener(move |page, _, window, cx| {
+                            on_confirm(page, window, cx);
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+/// The header's Reset button: opens the per-provider reset confirm dialog.
 pub(super) fn reset_catalog_link(
     index: usize,
     provider_id: &str,
-    armed: bool,
+    provider_label: &str,
+    custom: bool,
     theme: &Theme,
     cx: &mut Context<ProvidersPage>,
 ) -> AnyElement {
     let reset_provider = provider_id.to_string();
-    let label = if armed {
-        t!("settings_providers_usage.providers.reset_armed")
-    } else {
-        t!("settings_providers_usage.providers.reset")
-    };
-    let tone = if armed {
-        theme.warning
-    } else {
-        theme.text_muted
-    };
+    let reset_label = provider_label.to_string();
+    let group_name = SharedString::from(format!("reset-provider-{index}"));
+    let hover_text = theme.text;
     widgets::quiet_text_button(theme)
         .id(("reset-provider", index))
         .debug_selector(move || format!("reset-provider-{index}"))
+        .group(group_name.clone())
         .flex_none()
         .gap(px(6.0))
-        .text_color(tone)
-        .hover(|style| style.bg(crate::theme::ink(0.06)))
-        .on_click(cx.listener(move |page, _, _, cx| page.arm_or_reset(reset_provider.clone(), cx)))
+        .hover(move |style| style.bg(crate::theme::ink(0.06)).text_color(hover_text))
+        .on_click(cx.listener(move |page, _, _, cx| {
+            cx.stop_propagation();
+            page.request_reset(reset_provider.clone(), reset_label.clone(), custom, cx);
+        }))
         .child(
             crate::icons::icon(crate::icons::RESTART)
                 .size(px(13.0))
                 .flex_none()
-                .text_color(tone),
+                .text_color(theme.text_muted)
+                .group_hover(group_name, move |style| style.text_color(hover_text)),
         )
-        .child(label)
+        .child(t!("settings_providers_usage.providers.reset"))
         .into_any_element()
+}
+
+/// Confirm removing a stored API key or resetting a provider's live catalog entries.
+pub(super) fn variant_confirm_dialog(
+    confirm: &VariantConfirm,
+    theme: &Theme,
+    cx: &mut Context<ProvidersPage>,
+) -> (&'static str, AnyElement) {
+    let variant_id = confirm.variant_id.clone();
+    let cancel_label = t!("settings_providers_usage.providers.cancel");
+    match confirm.kind {
+        VariantConfirmKind::RemoveKey => {
+            let title = t!(
+                "settings_providers_usage.providers.remove_key_dialog_title",
+                name = confirm.name.as_str()
+            );
+            let body = t!(
+                "settings_providers_usage.providers.remove_key_dialog_body",
+                name = confirm.name.as_str()
+            );
+            let confirm_label = t!("settings_providers_usage.providers.remove_key");
+            let card = confirm_dialog_card(
+                ConfirmDialogSpec {
+                    title: &title,
+                    body: SharedString::from(body.into_owned()),
+                    cancel_id: "remove-key-cancel",
+                    cancel_label: &cancel_label,
+                    confirm_id: "remove-key-confirm",
+                    confirm_label: &confirm_label,
+                    focus: Some(&confirm.focus),
+                },
+                theme,
+                |page, window, cx| page.dismiss_variant_confirm(window, cx),
+                move |page, window, cx| {
+                    page.dismiss_variant_confirm(window, cx);
+                    page.remove_key(variant_id.clone(), cx);
+                },
+                cx,
+            );
+            ("remove-provider-key-dialog", card)
+        }
+        VariantConfirmKind::Reset { custom } => {
+            let title = t!(
+                "settings_providers_usage.providers.reset_dialog_title",
+                name = confirm.name.as_str()
+            );
+            let body = if custom {
+                t!("settings_providers_usage.providers.remove_dialog_body")
+            } else {
+                t!(
+                    "settings_providers_usage.providers.reset_dialog_body",
+                    name = confirm.name.as_str()
+                )
+            };
+            let confirm_label = t!("settings_providers_usage.providers.reset");
+            let card = confirm_dialog_card(
+                ConfirmDialogSpec {
+                    title: &title,
+                    body: SharedString::from(body.into_owned()),
+                    cancel_id: "reset-provider-cancel",
+                    cancel_label: &cancel_label,
+                    confirm_id: "reset-provider-confirm",
+                    confirm_label: &confirm_label,
+                    focus: Some(&confirm.focus),
+                },
+                theme,
+                |page, window, cx| page.dismiss_variant_confirm(window, cx),
+                move |page, window, cx| {
+                    page.dismiss_variant_confirm(window, cx);
+                    page.reset_provider(variant_id.clone(), custom, cx);
+                },
+                cx,
+            );
+            ("reset-provider-dialog", card)
+        }
+    }
 }
 
 /// Confirm removing a custom provider and its catalog entries.
@@ -960,101 +1129,64 @@ pub(super) fn remove_provider_dialog(
 ) -> AnyElement {
     let provider = confirm.provider.clone();
     let org = confirm.org.clone();
-    popover::dialog_card(theme)
-        .on_mouse_down_out(cx.listener(|page, _, _, cx| {
+    let title = t!(
+        "settings_providers_usage.providers.remove_dialog_title",
+        name = confirm.name.as_str()
+    );
+    let body = t!("settings_providers_usage.providers.remove_dialog_body");
+    let cancel_label = t!("settings_providers_usage.providers.cancel");
+    let confirm_label = t!("settings_providers_usage.providers.remove");
+    confirm_dialog_card(
+        ConfirmDialogSpec {
+            title: &title,
+            body: SharedString::from(body.into_owned()),
+            cancel_id: "remove-provider-cancel",
+            cancel_label: &cancel_label,
+            confirm_id: "remove-provider-confirm",
+            confirm_label: &confirm_label,
+            focus: None,
+        },
+        theme,
+        |page, _, cx| {
             page.confirm_remove = None;
             cx.notify();
-        }))
-        .child(popover::dialog_title(
-            theme,
-            &t!(
-                "settings_providers_usage.providers.remove_dialog_title",
-                name = confirm.name.as_str()
-            ),
-        ))
-        .child(div().mt(px(6.0)).child(popover::dialog_body(
-            theme,
-            t!("settings_providers_usage.providers.remove_dialog_body"),
-        )))
-        .child(
-            div()
-                .mt(px(16.0))
-                .flex()
-                .flex_row()
-                .justify_end()
-                .gap(px(8.0))
-                .child(
-                    popover::btn_ghost(
-                        theme,
-                        &t!("settings_providers_usage.providers.cancel"),
-                        "remove-provider-cancel",
-                    )
-                    .id("remove-provider-cancel")
-                    .debug_selector(|| "remove-provider-cancel".into())
-                    .on_click(cx.listener(|page, _, _, cx| {
-                        page.confirm_remove = None;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    popover::btn_danger(theme, &t!("settings_providers_usage.providers.remove"))
-                        .id("remove-provider-confirm")
-                        .debug_selector(|| "remove-provider-confirm".into())
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            page.confirm_remove = None;
-                            page.remove_custom_provider(provider.clone(), org.clone(), cx);
-                        })),
-                ),
-        )
-        .into_any_element()
+        },
+        move |page, _, cx| {
+            page.confirm_remove = None;
+            page.remove_custom_provider(provider.clone(), org.clone(), cx);
+        },
+        cx,
+    )
 }
 
 /// The global reset's confirm dialog (the archived page's clear-all
 /// pattern): destructive, counted-out, explicit.
 pub(super) fn reset_all_dialog(theme: &Theme, cx: &mut Context<ProvidersPage>) -> AnyElement {
-    popover::dialog_card(theme)
-        .on_mouse_down_out(cx.listener(|page, _, _, cx| {
+    let title = t!("settings_providers_usage.providers.reset_all_title");
+    let body = t!("settings_providers_usage.providers.reset_all_body");
+    let cancel_label = t!("settings_providers_usage.providers.cancel");
+    let confirm_label = t!("settings_providers_usage.providers.reset_all");
+    confirm_dialog_card(
+        ConfirmDialogSpec {
+            title: &title,
+            body: SharedString::from(body.into_owned()),
+            cancel_id: "reset-all-cancel",
+            cancel_label: &cancel_label,
+            confirm_id: "reset-all-confirm",
+            confirm_label: &confirm_label,
+            focus: None,
+        },
+        theme,
+        |page, _, cx| {
             page.confirm_reset_all = false;
             cx.notify();
-        }))
-        .child(popover::dialog_title(
-            theme,
-            &t!("settings_providers_usage.providers.reset_all_title"),
-        ))
-        .child(div().mt(px(6.0)).child(popover::dialog_body(
-            theme,
-            t!("settings_providers_usage.providers.reset_all_body"),
-        )))
-        .child(
-            div()
-                .mt(px(16.0))
-                .flex()
-                .flex_row()
-                .justify_end()
-                .gap(px(8.0))
-                .child(
-                    popover::btn_ghost(
-                        theme,
-                        &t!("settings_providers_usage.providers.cancel"),
-                        "reset-all-cancel",
-                    )
-                    .id("reset-all-cancel")
-                    .on_click(cx.listener(|page, _, _, cx| {
-                        page.confirm_reset_all = false;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    popover::btn_danger(theme, &t!("settings_providers_usage.providers.reset_all"))
-                        .id("reset-all-confirm")
-                        .debug_selector(|| "reset-all-confirm".into())
-                        .on_click(cx.listener(|page, _, _, cx| {
-                            page.confirm_reset_all = false;
-                            page.reset_all(cx);
-                        })),
-                ),
-        )
-        .into_any_element()
+        },
+        |page, _, cx| {
+            page.confirm_reset_all = false;
+            page.reset_all(cx);
+        },
+        cx,
+    )
 }
 
 impl ProvidersPage {
@@ -1237,10 +1369,10 @@ impl ProvidersPage {
         cx.notify();
     }
 
-    /// The Configure dialog closed: its transients (drafts, armed reset,
-    /// record form) retire with it and the key re-masks. A key typed and
-    /// then cancelled is no draft to keep: the field empties with the
-    /// dialog, and a reveal still on its way is dropped with it, so
+    /// The Configure dialog closed: its transients (drafts, pending
+    /// confirmations, record form) retire with it and the key re-masks. A key
+    /// typed and then cancelled is no draft to keep: the field empties with
+    /// the dialog, and a reveal still on its way is dropped with it, so
     /// reopening reads the store again instead of resurfacing what was
     /// abandoned — masked, that draft passed for the stored key, and rode
     /// the next save.
@@ -1476,16 +1608,53 @@ impl ProvidersPage {
         }));
     }
 
-    /// The key row's Remove key: the first click arms it, the second drops
-    /// the stored key. A variant with no stored key does not show it.
-    pub(super) fn arm_or_remove_key(&mut self, variant_id: String, cx: &mut Context<Self>) {
-        if self.armed_remove_key.as_deref() == Some(variant_id.as_str()) {
-            self.armed_remove_key = None;
-            self.remove_key(variant_id, cx);
-        } else {
-            self.armed_remove_key = Some(variant_id);
-            cx.notify();
+    /// Open the confirmation dialog to drop one variant's stored key.
+    pub(super) fn request_remove_key(
+        &mut self,
+        variant_id: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.saving {
+            return;
         }
+        self.confirm_variant = Some(VariantConfirm {
+            kind: VariantConfirmKind::RemoveKey,
+            variant_id,
+            name,
+            focus: cx.focus_handle(),
+            focus_pending: true,
+        });
+        cx.notify();
+    }
+
+    /// Open the confirmation dialog to reset one provider's catalog overrides.
+    pub(super) fn request_reset(
+        &mut self,
+        variant_id: String,
+        name: String,
+        custom: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.saving {
+            return;
+        }
+        self.confirm_variant = Some(VariantConfirm {
+            kind: VariantConfirmKind::Reset { custom },
+            variant_id,
+            name,
+            focus: cx.focus_handle(),
+            focus_pending: true,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn dismiss_variant_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_variant = None;
+        if self.configure_open {
+            window.focus(&self.configure_focus, cx);
+        }
+        cx.notify();
     }
 
     /// `RemoveProviderKey` for one variant. It is unconfigured from here:
@@ -1573,16 +1742,15 @@ impl ProvidersPage {
         cx.notify();
     }
 
-    /// Retire the per-provider transients: the record form and any armed
-    /// reset or Remove key belong to the provider and variant the pane was
+    /// Retire the per-provider transients: the record form and any pending
+    /// key/reset confirmation belong to the provider and variant the pane was
     /// showing.
     pub(super) fn close_panel_forms(&mut self) {
         // A record still on its way must not reopen the form over a provider
         // the user has switched away from.
         self.record_form_epoch += 1;
         self.record_form = None;
-        self.armed_reset = None;
-        self.armed_remove_key = None;
+        self.confirm_variant = None;
         self.configure_models_menu = Popup::default();
     }
 
@@ -1757,18 +1925,12 @@ impl ProvidersPage {
         }));
     }
 
-    /// Two-step per-provider reset: first click arms, second executes.
-    pub(super) fn arm_or_reset(&mut self, provider: String, cx: &mut Context<Self>) {
-        if self.armed_reset.as_deref() == Some(provider.as_str()) {
-            self.armed_reset = None;
-            self.reset_provider(provider, cx);
-        } else {
-            self.armed_reset = Some(provider);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn reset_provider(&mut self, provider: String, cx: &mut Context<Self>) {
+    pub(super) fn reset_provider(
+        &mut self,
+        provider: String,
+        custom: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
         };
@@ -1783,11 +1945,18 @@ impl ProvidersPage {
             this.update(cx, |page, cx| {
                 match result {
                     Ok(_) => {
-                        page.close_panel_forms();
+                        if custom && page.selected.as_deref() == Some(provider.as_str()) {
+                            page.selected = None;
+                            page.close_configure(cx);
+                        } else {
+                            page.close_panel_forms();
+                        }
                         crate::pickers::bump_provider_catalog(cx);
                         page.load(cx);
-                        page.load_models(&provider, true, cx);
-                        page.load_hidden(&provider, true, cx);
+                        if !custom {
+                            page.load_models(&provider, true, cx);
+                            page.load_hidden(&provider, true, cx);
+                        }
                     }
                     Err(error) => page.fail(error.to_string(), cx),
                 }
@@ -2410,9 +2579,12 @@ mod tests {
             // A probe marks itself as it starts; none may start here.
             let probed = page.probes.contains_key("gw");
             page.save_configure("gw".into(), "gw".into(), cx);
-            // Remove key twice: the first arms it, the second would drop it.
-            page.arm_or_remove_key("gw".into(), cx);
-            page.arm_or_remove_key("gw".into(), cx);
+            // Remove key: neither the confirm modal nor a direct removal may
+            // start while a save is already in flight.
+            page.request_remove_key("gw".into(), "Company Gateway".into(), cx);
+            let confirm_opened = page.confirm_variant.is_some();
+            assert!(!confirm_opened, "Remove key during a save opens no confirm");
+            page.remove_key("gw".into(), cx);
             // A listing for the dialog's Hidden menu: it spawns into the
             // page's shared task slot.
             page.load_hidden("gw", true, cx);
@@ -2528,11 +2700,12 @@ mod tests {
     }
 
     /// The key row's Remove key, on a builtin through a real engine: a
-    /// variant without a stored key offers none, the first click only arms,
-    /// the second drops the key — and the variant is unconfigured from then
-    /// on: the field empties, an earlier Test's verdict goes with the key,
-    /// the row files it under Not configured, and the action goes too. The
-    /// page had no way to do this at all: a key, once saved, stayed.
+    /// variant without a stored key offers none; clicking the trash button
+    /// opens a confirm modal without shifting the row, Cancel / Escape / mask
+    /// click dismiss only the confirm modal, and confirming drops the key —
+    /// leaving the variant unconfigured from then on (the field empties, an
+    /// earlier Test's verdict goes with the key, the row files it under Not
+    /// configured, and the action goes too).
     #[gpui::test]
     fn removing_a_key_leaves_the_variant_unconfigured(cx: &mut gpui::TestAppContext) {
         use crate::settings::providers::test_support::{EngineHarness, engine_harness};
@@ -2561,10 +2734,6 @@ mod tests {
         // Reopened, the row is configured and offers the removal — with an
         // earlier Test's verdict under it, standing until the key goes.
         open_configure(&mut harness, &builtin);
-        assert!(
-            harness.visual.debug_bounds("remove-provider-key").is_some(),
-            "a variant with a stored key offers its removal"
-        );
         harness.page.update(&mut *harness.visual, |page, cx| {
             page.probes.insert(
                 builtin.clone(),
@@ -2579,27 +2748,73 @@ mod tests {
             );
             cx.notify();
         });
+        harness.pump();
+        let remove_bounds = harness
+            .visual
+            .debug_bounds("remove-provider-key")
+            .expect("a variant with a stored key offers its removal");
+
+        // Clicking Remove key opens the confirmation dialog without shifting
+        // the button or touching the stored key / probe verdict.
         harness.click("remove-provider-key");
+        assert!(
+            harness.visual.debug_bounds("remove-key-confirm").is_some(),
+            "clicking Remove key opens the confirmation dialog"
+        );
+        assert_eq!(
+            harness.visual.debug_bounds("remove-provider-key"),
+            Some(remove_bounds),
+            "opening the confirm dialog never shifts the row"
+        );
         let (key, _) = harness.runtime.block_on(stored_provider(&engine, &builtin));
         assert_eq!(
             key.as_deref(),
             Some("sk-builtin"),
-            "the first click only arms"
+            "opening the confirm dialog drops nothing"
         );
-        let (armed, verdict_stands) = harness.page.update(&mut *harness.visual, |page, _| {
-            (
-                page.armed_remove_key.clone(),
-                page.probes.contains_key(&builtin),
-            )
-        });
-        assert_eq!(
-            armed.as_deref(),
-            Some(builtin.as_str()),
-            "armed for this variant"
-        );
-        assert!(verdict_stands, "the arming alone retires no verdict");
 
+        // Escape dismisses only the confirmation dialog, not Configure.
+        harness.visual.simulate_keystrokes("escape");
+        harness.pump();
+        let (open, confirming, verdict_stands) =
+            harness.page.update(&mut *harness.visual, |page, _| {
+                (
+                    page.configure_open,
+                    page.confirm_variant.is_some(),
+                    page.probes.contains_key(&builtin),
+                )
+            });
+        assert!(open, "Escape dismissed only the confirm dialog");
+        assert!(!confirming, "Escape closed the confirm dialog");
+        assert!(verdict_stands, "cancelling retires no verdict");
+
+        // Clicking Cancel leaves the key and Configure dialog open too.
         harness.click("remove-provider-key");
+        harness.click("remove-key-cancel");
+        let (open, confirming) = harness.page.update(&mut *harness.visual, |page, _| {
+            (page.configure_open, page.confirm_variant.is_some())
+        });
+        assert!(open, "Cancel keeps Configure open");
+        assert!(!confirming, "Cancel closed the confirm dialog");
+
+        // Clicking the scrim outside the confirm card dismisses only the
+        // confirm dialog and leaves Configure open.
+        harness.click("remove-provider-key");
+        harness.visual.simulate_mouse_down(
+            gpui::point(px(5.0), px(5.0)),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        harness.pump();
+        let (open, confirming) = harness.page.update(&mut *harness.visual, |page, _| {
+            (page.configure_open, page.confirm_variant.is_some())
+        });
+        assert!(open, "a mask click dismissed only the confirm dialog");
+        assert!(!confirming, "the mask click closed the confirm dialog");
+
+        // Confirming removes the stored key and leaves the variant unconfigured.
+        harness.click("remove-provider-key");
+        harness.click("remove-key-confirm");
         harness.settle(|visual| key_field(visual, &page, &builtin).is_empty());
         assert!(
             key_field(harness.visual, &page, &builtin).is_empty(),
@@ -2625,5 +2840,81 @@ mod tests {
             harness.visual.debug_bounds("remove-provider-key").is_none(),
             "the action went with the key"
         );
+    }
+
+    /// The header's Reset button opens a confirmation modal instead of
+    /// morphing inline: Cancel and Escape dismiss only the confirm dialog,
+    /// and Confirm resets the provider's live catalog entries while keeping
+    /// its stored API key.
+    #[gpui::test]
+    fn resetting_a_provider_confirms_first(cx: &mut gpui::TestAppContext) {
+        let mut harness = providers_harness(cx);
+        harness
+            .visual
+            .update(|_window, cx| cx.set_reduce_motion(true));
+        harness.click("configure-provider-0");
+        let engine = harness.engine.clone();
+        let has_custom = || {
+            engine
+                .catalog
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == "acme/acme-custom")
+        };
+        assert!(has_custom(), "premise: custom model is present");
+
+        harness.click("reset-provider-0");
+        assert!(
+            harness
+                .visual
+                .debug_bounds("reset-provider-confirm")
+                .is_some(),
+            "clicking Reset opens the confirmation dialog"
+        );
+        assert!(has_custom(), "opening the dialog resets nothing yet");
+
+        harness.click("reset-provider-cancel");
+        assert!(has_custom(), "Cancel keeps the custom model");
+        assert!(
+            harness
+                .page
+                .update(&mut *harness.visual, |page, _| page.configure_open),
+            "Cancel keeps Configure open"
+        );
+
+        harness.click("reset-provider-0");
+        harness.visual.simulate_keystrokes("escape");
+        harness.pump();
+        assert!(
+            harness
+                .visual
+                .debug_bounds("reset-provider-confirm")
+                .is_none(),
+            "Escape dismisses the reset confirm dialog"
+        );
+        assert!(
+            harness
+                .page
+                .update(&mut *harness.visual, |page, _| page.configure_open),
+            "the first Escape keeps Configure open"
+        );
+        assert!(has_custom(), "Escape resets nothing");
+
+        // Focus returns to Configure so a second Escape closes it; reopen and confirm.
+        harness.visual.simulate_keystrokes("escape");
+        harness.pump();
+        assert!(
+            !harness
+                .page
+                .update(&mut *harness.visual, |page, _| page.configure_open),
+            "the second Escape closes Configure"
+        );
+        harness.click("configure-provider-0");
+
+        harness.click("reset-provider-0");
+        harness.click("reset-provider-confirm");
+        harness.pump();
+        assert!(!has_custom(), "Confirm drops the provider's custom entries");
     }
 }

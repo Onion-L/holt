@@ -274,13 +274,8 @@ pub struct ProvidersPage {
     /// Hidden rows per variant, loaded beside the model list; the detail
     /// pane shows them as its Not-in-picker section.
     hidden: HashMap<String, Loadable<Vec<HiddenModel>>>,
-    /// Two-step per-provider reset confirmation: the first click arms, the
-    /// second executes. The GLOBAL reset rides a confirm dialog instead
-    /// (`confirm_reset_all`) — the armed-button copy never fit the row.
-    armed_reset: Option<String>,
-    /// The key row's two-step Remove key, armed for one variant: the first
-    /// click arms it, the second drops the stored key.
-    armed_remove_key: Option<String>,
+    /// A pending key removal or per-provider reset, awaiting its confirm dialog.
+    confirm_variant: Option<VariantConfirm>,
     /// The remove-custom-provider confirm dialog.
     confirm_remove: Option<RemoveConfirm>,
     /// The logo dialog of the selected custom provider.
@@ -557,6 +552,7 @@ fn stacked_dialog_open(page: &ProvidersPage) -> bool {
         || page.fetch_dialog.is_some()
         || page.logo_dialog.is_some()
         || page.add_dialog
+        || page.confirm_variant.is_some()
         || page.confirm_remove.is_some()
         || page.confirm_reset_all
 }
@@ -762,6 +758,15 @@ impl Render for ProvidersPage {
                 card.into_any_element(),
             ));
         }
+        if let Some(confirm) = self.confirm_variant.as_mut()
+            && std::mem::take(&mut confirm.focus_pending)
+        {
+            window.focus(&confirm.focus, cx);
+        }
+        if let Some(confirm) = self.confirm_variant.as_ref() {
+            let (id, card) = variant_confirm_dialog(confirm, &theme, cx);
+            overlays.push(popover::modal(id, window.viewport_size(), card));
+        }
         if self.confirm_reset_all {
             overlays.push(popover::modal(
                 "reset-all-providers-dialog",
@@ -949,8 +954,7 @@ impl ProvidersPage {
             record_api_menu: Popup::default(),
             api_dialects: Loadable::Idle,
             hidden: HashMap::new(),
-            armed_reset: None,
-            armed_remove_key: None,
+            confirm_variant: None,
             confirm_remove: None,
             logo_dialog: None,
             confirm_reset_all: false,

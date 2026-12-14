@@ -461,8 +461,10 @@ settings_providers_usage:
       zh-CN: API 密钥
     remove_key:
       zh-CN: 移除密钥
-    remove_key_armed:
-      zh-CN: 确认移除密钥
+    remove_key_dialog_title:
+      zh-CN: "移除 %{name} 的 API 密钥？"
+    remove_key_dialog_body:
+      zh-CN: "将从此设备删除 %{name} 已保存的 API 密钥。重新保存密钥前，该提供商将处于未配置状态。"
     models_label:
       zh-CN: 模型
     fetch_models:
@@ -496,8 +498,10 @@ settings_providers_usage:
         zh-CN: "无法验证 — %{error}"
     reset:
       zh-CN: 重置
-    reset_armed:
-      zh-CN: 确认重置
+    reset_dialog_title:
+      zh-CN: "重置 %{name}？"
+    reset_dialog_body:
+      zh-CN: "%{name} 的自定义模型、模型记录、隐藏列表和端点覆盖都将恢复为内置目录。API 密钥会保留。此操作无法撤销。"
     remove_provider:
       zh-CN: 移除提供商
     remove_dialog_title:
