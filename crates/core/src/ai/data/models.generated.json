@@ -7809,7 +7809,7 @@
 			},
 			"deepseek-flash": {
 				"id": "deepseek-flash",
-				"name": "DeepSeek V4.1 Flash 1017",
+				"name": "DeepSeek V4.1 Flash 1214",
 				"api": "openai-completions",
 				"provider": "deepseek",
 				"baseUrl": "https://api.deepseek.com",
@@ -12561,6 +12561,35 @@
 				},
 				"contextWindow": 1000000,
 				"maxTokens": 262144
+			},
+			"MiniMax-M4-Highspeed": {
+				"id": "MiniMax-M4-Highspeed",
+				"name": "MiniMax-M4-Highspeed",
+				"api": "anthropic-messages",
+				"provider": "minimax",
+				"baseUrl": "https://api.minimax.io/anthropic",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 1.6,
+					"output": 6.2,
+					"cacheRead": 0.1,
+					"cacheWrite": 0
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 262144
 			}
 		},
 		"minimax-cn": {
@@ -12646,6 +12675,35 @@
 					"input": 0.7491,
 					"output": 2.9963,
 					"cacheRead": 0.0449,
+					"cacheWrite": 0
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 262144
+			},
+			"MiniMax-M4-Highspeed": {
+				"id": "MiniMax-M4-Highspeed",
+				"name": "MiniMax-M4-Highspeed",
+				"api": "anthropic-messages",
+				"provider": "minimax-cn",
+				"baseUrl": "https://api.minimaxi.com/anthropic",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 1.4981,
+					"output": 5.9925,
+					"cacheRead": 0.0899,
 					"cacheWrite": 0
 				},
 				"contextWindow": 1000000,
@@ -17971,7 +18029,7 @@
 			},
 			"deepseek-v4.1-flash": {
 				"id": "deepseek-v4.1-flash",
-				"name": "DeepSeek V4.1 Flash 1017",
+				"name": "DeepSeek V4.1 Flash 1214",
 				"api": "openai-completions",
 				"provider": "opencode-go",
 				"baseUrl": "https://opencode.ai/zen/go/v1",
@@ -26950,7 +27008,7 @@
 					"cacheWrite": 0
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 524288,
+				"maxTokens": 262144,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -28607,6 +28665,40 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 384000
+			},
+			"deepseek/deepseek-v4.1-flash-1214": {
+				"id": "deepseek/deepseek-v4.1-flash-1214",
+				"name": "DeepSeek V4.1 Flash 1214",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.15,
+					"output": 0.6,
+					"cacheRead": 0.003,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter",
+					"requiresReasoningContentOnAssistantMessages": true
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 393216
 			},
 			"openrouter/bodybuilder": {
 				"id": "openrouter/bodybuilder",
@@ -41634,6 +41726,35 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 1048576
+			},
+			"deepseek/deepseek-v4.1-flash-1214": {
+				"id": "deepseek/deepseek-v4.1-flash-1214",
+				"name": "DeepSeek V4.1 Flash 1214",
+				"api": "anthropic-messages",
+				"provider": "vercel-ai-gateway",
+				"baseUrl": "https://ai-gateway.vercel.sh",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.1,
+					"output": 0.4,
+					"cacheRead": 0.002,
+					"cacheWrite": 0
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 384000
 			},
 			"deepseek/deepseek-v4.1-flash-fast": {
 				"id": "deepseek/deepseek-v4.1-flash-fast",
