@@ -241,6 +241,10 @@ pub(crate) struct FailedSubmission {
 pub(crate) struct FailureNotice {
     pub(crate) text: SharedString,
     engine_not_connected: bool,
+    /// The engine's storage failure for this chat, read from the live queue
+    /// snapshot: not dismissable (the engine owns it), and its button is
+    /// Continue rather than a resend (ADR-storage-errors-surface-outside-the-queue).
+    storage: bool,
 }
 
 impl FailureNotice {
@@ -250,6 +254,16 @@ impl FailureNotice {
         Self {
             text: crate::state::engine_not_connected().into(),
             engine_not_connected: true,
+            storage: false,
+        }
+    }
+
+    /// The storage-failure notice — red, with Continue as its action.
+    fn storage(text: Cow<'static, str>) -> Self {
+        Self {
+            text: text.into_owned().into(),
+            engine_not_connected: false,
+            storage: true,
         }
     }
 }
@@ -259,6 +273,7 @@ impl From<SharedString> for FailureNotice {
         Self {
             text,
             engine_not_connected: false,
+            storage: false,
         }
     }
 }
@@ -268,6 +283,7 @@ impl From<Cow<'static, str>> for FailureNotice {
         Self {
             text: text.into_owned().into(),
             engine_not_connected: false,
+            storage: false,
         }
     }
 }
@@ -277,6 +293,7 @@ impl From<String> for FailureNotice {
         Self {
             text: text.into(),
             engine_not_connected: false,
+            storage: false,
         }
     }
 }
@@ -889,15 +906,29 @@ impl Render for Composer {
         );
         let expanded = self.expanded_mode;
 
+        // The engine's storage failure for this chat is live state, not an
+        // action's result: it renders from the queue snapshot every frame and
+        // takes the notice slot, because an action failure underneath it (a
+        // send refused by the same broken disk) would only repeat its text
+        // (ADR-storage-errors-surface-outside-the-queue).
+        let storage_notice = self
+            .state
+            .read(cx)
+            .message_queue
+            .as_ref()
+            .and_then(|queue| queue.storage_error.clone())
+            .map(|error| {
+                FailureNotice::storage(t!("composer_input.banner.storage", error = error))
+            });
         // Chat-scoped failures render only under their own chat; a global
         // failure (no key) renders everywhere.
-        let failure = self
-            .failure
-            .clone()
-            .filter(|_| {
-                self.failure_key
-                    .as_ref()
-                    .is_none_or(|key| *key == self.current_key)
+        let failure = storage_notice
+            .or_else(|| {
+                self.failure.clone().filter(|_| {
+                    self.failure_key
+                        .as_ref()
+                        .is_none_or(|key| *key == self.current_key)
+                })
             })
             .or_else(|| {
                 (!self.sending && self.failed_submissions.contains_key(&self.current_key))
@@ -957,6 +988,9 @@ impl Render for Composer {
                 // live catalog would mis-file the notice after a language
                 // switch (amber would degrade to red).
                 let offline = message.engine_not_connected;
+                let storage = message.storage;
+                // Copied out so the `move` listeners below capture no `self`.
+                let held_here = self.failed_submissions.contains_key(&self.current_key);
                 let (border_c, wash, text_c) = if offline {
                     let amber = theme.warning; // amber-400
                     let amber_200 = theme.warning_muted;
@@ -977,6 +1011,7 @@ impl Render for Composer {
                 el.child(
                     div()
                         .id("composer-failure")
+                        .debug_selector(|| "composer-failure".into())
                         .mx(px(4.0))
                         .mt(px(6.0))
                         .flex()
@@ -992,8 +1027,10 @@ impl Render for Composer {
                         .line_height(crate::typography::ui_rems(16.0))
                         .text_color(text_c)
                         .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.failed_submissions.contains_key(&this.current_key) {
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            // A storage notice is the engine's to clear; a held
+                            // submission keeps its box for the resend.
+                            if storage || held_here {
                                 return;
                             }
                             this.failure = None;
@@ -1007,37 +1044,50 @@ impl Render for Composer {
                                 .text_color(text_c),
                         )
                         .child(div().min_w_0().flex_1().child(message.text))
-                        .when(
-                            self.failed_submissions.contains_key(&self.current_key),
-                            |el| {
-                                el.child(
-                                    div()
-                                        .id("retry-message")
-                                        .role(gpui::Role::Button)
-                                        .aria_label(t!("composer_input.banner.retry_aria"))
-                                        .focusable()
-                                        .px_2()
-                                        .cursor_pointer()
-                                        .hover(|el| el.bg(theme.glass_hover()))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
+                        .when(storage || held_here, |el| {
+                            el.child(
+                                div()
+                                    .id("retry-message")
+                                    .debug_selector(|| "retry-message".into())
+                                    .role(gpui::Role::Button)
+                                    .aria_label(if storage {
+                                        t!("composer_input.queue.resume_aria")
+                                    } else {
+                                        t!("composer_input.banner.retry_aria")
+                                    })
+                                    .focusable()
+                                    .px_2()
+                                    .cursor_pointer()
+                                    .hover(|el| el.bg(theme.glass_hover()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        // The storage notice's button is
+                                        // Continue: the save it attempts is
+                                        // what clears the failure.
+                                        if storage {
+                                            this.resume_queue(cx);
+                                        } else {
                                             this.retry_submission(cx);
-                                        }))
-                                        .on_key_down(cx.listener(
-                                            |this, event: &gpui::KeyDownEvent, _, cx| {
-                                                if matches!(
-                                                    event.keystroke.key.as_str(),
-                                                    "enter" | "space"
-                                                ) {
-                                                    cx.stop_propagation();
+                                        }
+                                    }))
+                                    .on_key_down(cx.listener(
+                                        move |this, event: &gpui::KeyDownEvent, _, cx| {
+                                            if matches!(
+                                                event.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                cx.stop_propagation();
+                                                if storage {
+                                                    this.resume_queue(cx);
+                                                } else {
                                                     this.retry_submission(cx);
                                                 }
-                                            },
-                                        ))
-                                        .child(t!("composer_input.banner.retry")),
-                                )
-                            },
-                        ),
+                                            }
+                                        },
+                                    ))
+                                    .child(t!("composer_input.banner.retry")),
+                            )
+                        }),
                 )
             })
             .when_some(queue_notice, |el, (notice, offline)| {
@@ -1597,6 +1647,164 @@ mod tests {
         );
         visual.run_until_parked();
         assert_eq!(behind_clicks.get(), 1);
+    }
+
+    /// A storage failure is the engine's live state, not a queued message: it
+    /// renders as the composer notice with Continue as its action, the queue
+    /// panel stays down while nothing is queued, and the notice leaves with the
+    /// next frame that reports the save succeeded
+    /// (ADR-storage-errors-surface-outside-the-queue).
+    #[gpui::test]
+    fn a_storage_failure_renders_the_notice_and_continue_clears_it(cx: &mut gpui::TestAppContext) {
+        use holt_rpc::methods;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Engine {
+            calls: Mutex<Vec<(String, serde_json::Value)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl holt_rpc::RpcService for Engine {
+            async fn handle(
+                &self,
+                method: &str,
+                params: serde_json::Value,
+            ) -> Result<holt_rpc::RpcReply, holt_rpc::RpcError> {
+                if method != methods::CONTINUE_MESSAGE_QUEUE {
+                    // The watches stay unsubscribed: the test seeds the queue
+                    // snapshot itself instead of an empty frame replacing it.
+                    return Err(holt_rpc::RpcError::UnknownMethod(method.to_owned()));
+                }
+                self.calls.lock().unwrap().push((method.to_owned(), params));
+                holt_rpc::RpcReply::value(&serde_json::json!({}))
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Arc::new(Engine::default());
+        let client = {
+            let _guard = runtime.enter();
+            holt_rpc::memory_client(engine.clone())
+        };
+        cx.update(|cx| cx.set_global(Theme::default()));
+
+        struct TestView {
+            composer: Entity<Composer>,
+        }
+
+        impl Render for TestView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div().size_full().child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .justify_end()
+                        .child(
+                            div()
+                                .flex_none()
+                                .debug_selector(|| "composer-block".into())
+                                .child(self.composer.clone()),
+                        ),
+                )
+            }
+        }
+
+        let state = cx.new(|_| {
+            let mut state = crate::state::AppState::new();
+            state.chats.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "c", "deviceId": "d", "archived": false, "cwd": "/tmp",
+                    "createdAt": "2026-10-10T00:00:00Z",
+                    "config": { "provider": "openai", "model": "openai/gpt-5.4" },
+                }))
+                .unwrap(),
+            );
+            state.selected_chat = Some("c".into());
+            state
+        });
+        state.update(cx, |state, cx| state.attach_test_engine(client, cx));
+        let (view, visual) = cx.add_window_view(|_window, cx| {
+            let composer = cx.new(|cx| Composer::new(state.clone(), cx));
+            TestView { composer }
+        });
+        let drive = |visual: &mut gpui::VisualTestContext| {
+            for _ in 0..8 {
+                runtime.block_on(tokio::task::yield_now());
+                visual.run_until_parked();
+            }
+        };
+        view.update_in(&mut *visual, |_, _, cx| cx.notify());
+        drive(visual);
+        // The disk filled mid-settle: the queue is paused by the failure and
+        // nothing is queued. Seeded after the watch pass above: an attached
+        // engine with no watch frames would otherwise replace it with None.
+        visual.update(|_, cx| {
+            state.update(cx, |state, _| {
+                state.message_queue = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "pending": [],
+                        "paused": true,
+                        "storageError": "No space left on device (os error 28)"
+                    }))
+                    .unwrap(),
+                );
+            });
+        });
+        view.update_in(&mut *visual, |_, _, cx| cx.notify());
+        visual.run_until_parked();
+
+        // The failure is the notice's to show; the queue panel is not up for
+        // an empty queue.
+        assert!(
+            visual.debug_bounds("message-queue").is_none(),
+            "no queued work, no queue panel"
+        );
+        let notice = visual
+            .debug_bounds("composer-failure")
+            .expect("the storage failure renders as the notice");
+        assert!(notice.size.height > px(0.0));
+
+        // Continue is the notice's action.
+        let retry = visual
+            .debug_bounds("retry-message")
+            .expect("the storage notice carries Continue");
+        visual.simulate_click(retry.center(), Modifiers::none());
+        drive(visual);
+        let calls = engine.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![(
+                methods::CONTINUE_MESSAGE_QUEUE.to_owned(),
+                serde_json::json!({ "chatId": "c" })
+            )],
+            "Continue reaches the engine for the chat"
+        );
+
+        // The save succeeded: the engine's next frame carries no failure, and
+        // the notice goes with it.
+        visual.update(|_, cx| {
+            state.update(cx, |state, _| {
+                let queue = state.message_queue.as_mut().unwrap();
+                queue.paused = false;
+                queue.storage_error = None;
+            });
+        });
+        view.update_in(&mut *visual, |_, _, cx| cx.notify());
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("composer-failure").is_none(),
+            "a healed save clears the notice"
+        );
     }
 
     /// Clicking a slash-menu row fills the command into the composer

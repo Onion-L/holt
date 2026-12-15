@@ -558,11 +558,11 @@ async fn a_queue_completion_persistence_failure_publishes_no_event() {
     std::fs::set_permissions(&queues, std::fs::Permissions::from_mode(0o500)).unwrap();
     gate.notify_one();
 
-    // The existing queue error surfaces; no terminal event is published for
+    // The storage error surfaces (ADR-storage-errors-surface-outside-the-queue); no terminal event is published for
     // a completion whose durable recording failed.
-    let queue = wait_for_queue(&engine, "chat-1", |frame| frame["error"].is_string()).await;
+    let queue = wait_for_queue(&engine, "chat-1", |frame| frame["storageError"].is_string()).await;
     assert!(
-        queue["error"]
+        queue["storageError"]
             .as_str()
             .unwrap()
             .contains("Could not save the message queue"),

@@ -101,9 +101,9 @@ async fn break_storage_mid_turn(
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o444)).unwrap();
     gate.notify_one();
 
-    let frame = wait_for_queue(engine, "chat-1", |f| f["error"].is_string()).await;
+    let frame = wait_for_queue(engine, "chat-1", |f| f["storageError"].is_string()).await;
     assert!(
-        frame["error"]
+        frame["storageError"]
             .as_str()
             .unwrap()
             .contains("Permission denied"),

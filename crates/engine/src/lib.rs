@@ -1531,8 +1531,9 @@ mod tests {
             .unwrap();
         let chat = engine.service.runtime.chat("chat-1");
         let mut watch = chat.queue.lock().unwrap().tx.subscribe();
-        // The panicked Turn settles as a failure: paused, with a queue-level
-        // error carrying the panic detail, and no pending work left.
+        // The panicked Turn settles as a failure: paused with no pending work
+        // left. The queue frame carries no error — the panic reaches the user
+        // as an Error part on the conversation (ADR-storage-errors-surface-outside-the-queue).
         let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if watch.borrow()["paused"] == true {
@@ -1549,14 +1550,43 @@ mod tests {
             );
         }
         let frame = watch.borrow().clone();
+        assert!(frame["error"].is_null(), "unexpected queue frame: {frame}");
         assert!(
-            frame["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("internal error"),
+            frame["storageError"].is_null(),
             "unexpected queue frame: {frame}"
         );
         assert!(frame["pending"].as_array().unwrap().is_empty());
+        // The panic detail reaches the user where a Turn failure lives: as an
+        // Error part on the conversation (ADR-storage-errors-surface-outside-the-queue).
+        let reported = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let reported = chat.transcript.read().unwrap().iter().any(|entry| {
+                    entry.id == "message-1-panic-error"
+                        && entry.parts.iter().any(|part| {
+                            matches!(
+                                part,
+                                holt_doc::MessagePart::Error { message, .. }
+                                    if message.contains("injected provider panic")
+                            )
+                        })
+                });
+                if reported {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            reported.is_ok(),
+            "the panicked Turn reports on the transcript; frame: {frame}; entries: {:?}",
+            chat.transcript
+                .read()
+                .unwrap()
+                .iter()
+                .map(|entry| entry.id.clone())
+                .collect::<Vec<_>>()
+        );
 
         // The driver must still be alive: Continue runs the next message to
         // its own (panicking) settle instead of parking it forever.

@@ -14,6 +14,8 @@ composer_input:
   banner:
     delivery_unconfirmed:
       zh-CN: 消息送达未获确认。
+    storage:
+      zh-CN: "Holt 无法写入数据——保存成功前不会执行新任务：%{error}"
     retry_aria:
       zh-CN: 重试发送
     retry:

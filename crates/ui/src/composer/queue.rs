@@ -14,12 +14,13 @@ use super::{Composer, ComposerInput, ComposerInputEvent};
 use crate::i18n::t;
 use crate::theme::Theme;
 
-/// Continue automatic execution when work waits, an error can be cleared,
-/// or a parked Goal requires an explicit Continue before it can Resume.
+/// Continue automatic execution when work waits or a parked Goal requires
+/// an explicit Continue before it can Resume. A failure alone never opens
+/// the panel: its text surfaces where the failure lives
+/// (ADR-storage-errors-surface-outside-the-queue).
 pub(super) fn queue_resume_visible(queue: &holt_proto::MessageQueue) -> bool {
     queue.paused
         && (!queue.pending.is_empty()
-            || queue.error.is_some()
             || queue.goal_activity.as_ref().is_some_and(|activity| {
                 matches!(
                     activity.phase,
@@ -560,7 +561,10 @@ impl Composer {
                 self.queue_edit = None;
             }
         }
-        if queue.pending.is_empty() && queue.error.is_none() && !queue_resume_visible(&queue) {
+        // The panel is queued work and its pause, nothing else: an empty queue
+        // renders no panel even when a failure holds its pause
+        // (ADR-storage-errors-surface-outside-the-queue).
+        if queue.pending.is_empty() && !queue_resume_visible(&queue) {
             self.queue_pending_since = None;
             self.queue_pending_grace_task = None;
             return div().into_any_element();
@@ -572,7 +576,6 @@ impl Composer {
         // genuinely needs attention (pause, error, an executing Turn, a
         // parked refusal) renders immediately.
         let settled = queue.paused
-            || queue.error.is_some()
             || queue.active_message_id.is_some()
             || queue.pending.iter().any(|item| item.error.is_some());
         if settled {
@@ -625,10 +628,11 @@ impl Composer {
             .as_ref()
             .filter(|edit| !edit.references.is_empty())
             .map(|edit| edit.references.clone());
-        let error = queue
-            .error
-            .clone()
-            .or_else(|| pending.first().and_then(|item| item.error.clone()));
+        // The head's admission failure (missing credentials, an unresolved
+        // skill) is the one error the panel carries: it belongs to queued
+        // work. Storage failures and a failed Turn's error are not queue
+        // state and render elsewhere (ADR-storage-errors-surface-outside-the-queue).
+        let error = pending.first().and_then(|item| item.error.clone());
         // Only a pause names itself: the rows below already show what is
         // waiting, and nothing else about a running queue needs a header.
         let list_visible = count > 0;
@@ -1412,6 +1416,65 @@ mod tests {
             resume.right(),
             header.right() - px(4.0),
             "Resume stays at the right edge"
+        );
+    }
+
+    /// A failure alone never opens the panel: the pause a storage failure
+    /// holds is invisible on an empty queue, because its text is the composer
+    /// notice's, and the legacy queue-level `error` opens nothing either
+    /// (ADR-storage-errors-surface-outside-the-queue).
+    #[gpui::test]
+    fn a_failure_alone_opens_no_queue_panel(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+
+        struct QueueView {
+            composer: Entity<Composer>,
+        }
+
+        impl Render for QueueView {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .justify_end()
+                        .child(
+                            self.composer
+                                .update(cx, |this, cx| this.render_message_queue(window, cx)),
+                        ),
+                )
+            }
+        }
+
+        let state = cx.new(|_| AppState::new());
+        let (view, visual) = cx.add_window_view(|_window, cx| QueueView {
+            composer: cx.new(|cx| Composer::new(state.clone(), cx)),
+        });
+        let set_queue =
+            |visual: &mut gpui::VisualTestContext, storage: Option<&str>, error: Option<&str>| {
+                visual.update(|_, cx| {
+                    state.update(cx, |state, _| {
+                        let queue = state.message_queue.get_or_insert_with(Default::default);
+                        queue.pending.clear();
+                        queue.paused = true;
+                        queue.storage_error = storage.map(str::to_owned);
+                        queue.error = error.map(str::to_owned);
+                    });
+                });
+                view.update_in(&mut *visual, |_, _, cx| cx.notify());
+                visual.run_until_parked();
+            };
+        set_queue(visual, Some("No space left on device (os error 28)"), None);
+        assert!(
+            visual.debug_bounds("message-queue").is_none(),
+            "a storage failure on an empty queue opens no panel"
+        );
+        set_queue(visual, None, Some("legacy queue error"));
+        assert!(
+            visual.debug_bounds("message-queue").is_none(),
+            "a legacy queue-level error on an empty queue opens no panel"
         );
     }
 

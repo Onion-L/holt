@@ -181,7 +181,9 @@ async fn watch(
 }
 
 /// The prompt's queue-level rejection: its own pending error, or the queue
-/// pausing on an error while the prompt was never started.
+/// pausing on a storage failure while the prompt was never started — the
+/// frame carries queue state only
+/// (ADR-storage-errors-surface-outside-the-queue).
 fn queue_error(frame: &Value) -> Option<String> {
     let pending = frame["pending"]
         .as_array()
@@ -191,7 +193,7 @@ fn queue_error(frame: &Value) -> Option<String> {
     }
     let started = frame["activeMessageId"] == MESSAGE_ID;
     if frame["paused"] == true && !started {
-        return frame["error"].as_str().map(str::to_owned);
+        return frame["storageError"].as_str().map(str::to_owned);
     }
     None
 }

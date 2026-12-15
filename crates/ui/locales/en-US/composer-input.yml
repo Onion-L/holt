@@ -14,6 +14,8 @@ composer_input:
   banner:
     delivery_unconfirmed:
       en-US: Message delivery was not confirmed.
+    storage:
+      en-US: "Holt can't save its data — nothing new will run until a save succeeds: %{error}"
     retry_aria:
       en-US: Retry message
     retry:

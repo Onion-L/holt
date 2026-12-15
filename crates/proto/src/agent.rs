@@ -445,7 +445,16 @@ pub struct MessageQueue {
     pub pending: Vec<PendingMessage>,
     pub paused: bool,
     pub active_message_id: Option<String>,
+    /// Legacy: a queue-level error text. The engine no longer writes it — a
+    /// queue frame carries queue state only
+    /// (ADR-storage-errors-surface-outside-the-queue); storage failures ride
+    /// `storage_error`, and a failed Turn's error is on its transcript row.
     pub error: Option<String>,
+    /// The chat's durable state could not be read, written or confirmed: the
+    /// queue stays paused until a save succeeds, and the text is the engine's
+    /// (untranslated) reason. Surfaced by clients outside the queue panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_activity: Option<crate::GoalActivity>,
 }

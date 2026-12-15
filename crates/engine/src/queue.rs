@@ -175,7 +175,15 @@ impl Record {
 pub(crate) struct Queue {
     record: Record,
     path: PathBuf,
-    error: Option<String>,
+    /// The last durable read, write or confirmation that failed. With
+    /// `unreadable` it holds the pause and blocks commits until a save
+    /// succeeds; the text is the engine's untranslated reason
+    /// (ADR-storage-errors-surface-outside-the-queue).
+    storage_error: Option<String>,
+    /// The started Turn's own failure that paused the remaining work. The
+    /// text lives on the transcript row; here it only holds the pause
+    /// against the self-clearing paths until an explicit Continue or a save.
+    turn_error: Option<String>,
     unreadable: bool,
     /// A confirm or an unfinished durable rewind fences admission without
     /// rewriting the user's persisted pause.
@@ -201,7 +209,7 @@ impl Queue {
                 Err(e) => Err(e.to_string()),
             }
         };
-        let (mut record, error) = match result {
+        let (mut record, storage_error) = match result {
             Ok(record) => (record, None),
             Err(error) => (
                 Record::default(),
@@ -216,7 +224,7 @@ impl Queue {
         // the meantime just stays text, matching live mentions. Started
         // legacy items keep their kind for restart recovery, which knows
         // the old shapes.
-        if error.is_none() {
+        if storage_error.is_none() {
             let mut migrated = false;
             record.pending.retain_mut(|item| {
                 if item.kind != PendingKind::Skill {
@@ -257,7 +265,8 @@ impl Queue {
                     record,
                     path: path.clone(),
                     unreadable: false,
-                    error: None,
+                    storage_error: None,
+                    turn_error: None,
                     rewind_hold: false,
                     rewind_blocked: false,
                     driver_activity: None,
@@ -292,8 +301,9 @@ impl Queue {
             // while fencing its obsolete Turn from relaunch.
             started.stopped = true;
         }
-        record.paused |= !record.pending.is_empty() || record.started.is_some() || error.is_some();
-        if record.started.is_none() && error.is_none() {
+        record.paused |=
+            !record.pending.is_empty() || record.started.is_some() || storage_error.is_some();
+        if record.started.is_none() && storage_error.is_none() {
             // A saved file's stale pause must not resurrect on an empty,
             // error-free queue (ADR-attended-sends-run-through-a-paused-queue).
             record.clear_pause_when_empty();
@@ -302,8 +312,9 @@ impl Queue {
         let queue = Self {
             record,
             path,
-            unreadable: error.is_some(),
-            error,
+            unreadable: storage_error.is_some(),
+            storage_error,
+            turn_error: None,
             rewind_hold: false,
             rewind_blocked: false,
             driver_activity: None,
@@ -339,7 +350,7 @@ impl Queue {
     pub fn recovered(&mut self, error: Option<String>) {
         if let Some(error) = error {
             self.unreadable = true;
-            self.error = Some(format!("Could not recover the interrupted Turn: {error}"));
+            self.storage_error = Some(format!("Could not recover the interrupted Turn: {error}"));
             self.publish();
             return;
         }
@@ -351,12 +362,19 @@ impl Queue {
         {
             goal.status = GoalStatus::Paused;
         }
-        if self.error.is_none() {
+        if !self.held() {
             next.clear_pause_when_empty();
         }
         if self.commit(next).is_err() {
             self.unreadable = true;
         }
+    }
+
+    /// A failure holds the pause against the self-clearing paths: a storage
+    /// failure until a save succeeds, a failed Turn until an explicit
+    /// Continue (ADR-attended-sends-run-through-a-paused-queue).
+    fn held(&self) -> bool {
+        self.storage_error.is_some() || self.turn_error.is_some()
     }
 
     pub fn snapshot(&self) -> MessageQueue {
@@ -368,7 +386,8 @@ impl Queue {
                 .started
                 .as_ref()
                 .map(|s| s.message.message_id.clone()),
-            error: self.error.clone(),
+            error: None,
+            storage_error: self.storage_error.clone(),
             goal_activity: self.goal_activity(),
         }
     }
@@ -455,7 +474,7 @@ impl Queue {
         }
         self.record.sweep_goal_work(|_| false);
         self.record.paused = true;
-        self.error = Some(error);
+        self.storage_error = Some(error);
         self.publish();
     }
 
@@ -593,9 +612,9 @@ impl Queue {
 
     fn commit_inner(&mut self, record: Record, kind: CommitKind) -> Result<(), RpcError> {
         if self.unreadable || (self.rewind_blocked && kind != CommitKind::Rewind) {
-            return Err(RpcError::Failed(self.error.clone().unwrap_or_else(|| {
-                "A rewind must finish before the queue can change".into()
-            })));
+            return Err(RpcError::Failed(self.storage_error.clone().unwrap_or_else(
+                || "A rewind must finish before the queue can change".into(),
+            )));
         }
         let mut renamed = false;
         let mut write = || -> Result<(), Box<dyn std::error::Error>> {
@@ -631,7 +650,8 @@ impl Queue {
                 // recovery will read either complete version of the record.
                 tracing::warn!(target: "holt::goal", %error, "could not sync the goal record's directory");
                 self.record = record;
-                self.error = None;
+                self.storage_error = None;
+                self.turn_error = None;
                 return Ok(());
             }
             // After rename the durable outcome is uncertain. Keep the new
@@ -640,12 +660,15 @@ impl Queue {
                 self.record = record;
                 self.record.paused = true;
             }
-            self.error = Some(format!("Could not save the message queue: {error}"));
+            self.storage_error = Some(format!("Could not save the message queue: {error}"));
             self.publish();
-            return Err(RpcError::Failed(self.error.clone().unwrap()));
+            return Err(RpcError::Failed(self.storage_error.clone().unwrap()));
         }
         self.record = record;
-        self.error = None;
+        // A save succeeded: the storage failure is over, and a failed Turn's
+        // hold on the pause ends with the next durable change after it.
+        self.storage_error = None;
+        self.turn_error = None;
         if kind != CommitKind::Goal {
             self.publish();
         }
@@ -690,7 +713,7 @@ impl Queue {
             next.pending.push(work);
         }
         if next.started.is_none()
-            && self.error.is_none()
+            && !self.held()
             && (self.record.pending.len() != next.pending.len() || change == GoalQueueChange::Stop)
         {
             next.clear_pause_when_empty();
@@ -782,7 +805,7 @@ impl Queue {
         workflow_result: Option<holt_proto::WorkflowResultMark>,
     ) -> Result<(), RpcError> {
         if self.record.accepted.contains(&message_id) {
-            return if self.error.is_some() {
+            return if self.storage_error.is_some() {
                 self.commit(self.record.clone())
             } else {
                 Ok(())
@@ -957,7 +980,7 @@ impl Queue {
         if next.attended_grant.as_deref() == Some(message_id) {
             next.attended_grant = None;
         }
-        if next.pending.is_empty() && next.started.is_none() && self.error.is_none() {
+        if next.pending.is_empty() && next.started.is_none() && !self.held() {
             next.clear_pause_when_empty();
         }
         if paused_goal {
@@ -988,7 +1011,7 @@ impl Queue {
             }
             goal.objective_stated_at = None;
         }
-        if next.pending.is_empty() && next.started.is_none() && self.error.is_none() {
+        if next.pending.is_empty() && next.started.is_none() && !self.held() {
             next.clear_pause_when_empty();
         }
         self.commit_inner(next, CommitKind::Rewind)
@@ -1014,7 +1037,7 @@ impl Queue {
     pub(crate) fn block_rewind_recovery(&mut self, error: String) {
         self.rewind_hold = true;
         self.rewind_blocked = true;
-        self.error = Some(format!(
+        self.storage_error = Some(format!(
             "Could not finish the rewind: {error}. Reopen the chat after repairing storage"
         ));
         self.publish();
@@ -1236,7 +1259,7 @@ impl Queue {
             // must settle this checkpoint before another item can start.
             self.unreadable = true;
             self.record.paused = true;
-            self.error = Some("Turn admission could not be confirmed. Restore storage and reopen Holt to recover the checkpoint.".into());
+            self.storage_error = Some("Turn admission could not be confirmed. Restore storage and reopen Holt to recover the checkpoint.".into());
             self.publish();
         }
         result.map(|()| started)
@@ -1293,23 +1316,28 @@ impl Queue {
         if result.is_err() && self.record.started.is_some() {
             self.unreadable = true;
             self.record.paused = true;
-            self.error = Some("Turn admission could not be confirmed. Restore storage and reopen Holt to recover the checkpoint.".into());
+            self.storage_error = Some("Turn admission could not be confirmed. Restore storage and reopen Holt to recover the checkpoint.".into());
             self.publish();
         }
         result
     }
 
-    /// Settle the active work. `goal_phase` is applied before the commit so
-    /// the settlement frame never reports an ended Goal Turn as Working.
-    /// The returned Result reports whether the completion was durably
-    /// recorded: the queue/session error behavior on a persistence failure
-    /// is unchanged, but callers publishing downstream signals (the Turn
-    /// terminal event, ADR-turn-completion-is-an-engine-owned-event) must
+    /// Settle the active work. `error` is the Turn's own failure: it lands on
+    /// the head item when admission failed, or holds the pause when the Turn
+    /// had started. `storage_error` is a persistence failure of this Turn —
+    /// the storage failure that failed the settle, reported as such
+    /// (ADR-storage-errors-surface-outside-the-queue). `goal_phase` is applied
+    /// before the commit so the settlement frame never reports an ended Goal
+    /// Turn as Working. The returned Result reports whether the completion was
+    /// durably recorded: the queue/session error behavior on a persistence
+    /// failure is unchanged, but callers publishing downstream signals (the
+    /// Turn terminal event, ADR-turn-completion-is-an-engine-owned-event) must
     /// only fire after a successful commit.
     fn finish(
         &mut self,
         success: bool,
         error: Option<String>,
+        storage_error: Option<String>,
         goal_phase: Option<GoalActivityPhase>,
     ) -> Result<(), RpcError> {
         if let Some(phase) = goal_phase
@@ -1327,9 +1355,9 @@ impl Queue {
             head.error = error.clone();
         }
         // The clean-state invariant outranks the failure pause: with no
-        // work left and no queue-level error (this settle must not be one),
+        // work left and no failure holding it (this settle must not be one),
         // there is nothing for a pause to protect (ADR-attended-sends-run-through-a-paused-queue).
-        if self.error.is_none() && error.is_none() {
+        if !self.held() && error.is_none() && storage_error.is_none() {
             next.clear_pause_when_empty();
         }
         if let Err(commit_error) = self.commit(next) {
@@ -1341,12 +1369,22 @@ impl Queue {
             }
             self.record.paused = true;
             self.unreadable |= self.record.started.is_some();
-            self.error = Some(commit_error.to_string());
+            self.storage_error = Some(commit_error.to_string());
             self.publish();
             Err(commit_error)
         } else {
+            // The commit above cleared both; this settle's own failures
+            // land after it.
+            let mut changed = false;
             if was_started && let Some(error) = error {
-                self.error = Some(error);
+                self.turn_error = Some(error);
+                changed = true;
+            }
+            if let Some(storage_error) = storage_error {
+                self.storage_error = Some(storage_error);
+                changed = true;
+            }
+            if changed {
                 self.publish();
             }
             Ok(())
@@ -1787,9 +1825,11 @@ impl EngineService {
                             let finished = queue.finish(
                                 finish_success,
                                 // This attempt's own failure is the settle's
-                                // cause; a persist error from this same Turn
-                                // is the fallback, never a stale stand-in.
-                                error.or(persistence_error.clone()),
+                                // cause, never a stale stand-in; a persist
+                                // error from this same Turn is the storage
+                                // failure that failed it.
+                                error,
+                                persistence_error.clone(),
                                 goal_phase,
                             );
                             if finished.is_ok()
@@ -1989,6 +2029,22 @@ impl EngineService {
                         // before the goal hook below awaits.
                     };
                     if started {
+                        // A panicking iteration never reaches the run loop's own
+                        // error settle, so its detail lands on the conversation
+                        // here — where a Turn failure lives, never on the queue
+                        // frame (ADR-storage-errors-surface-outside-the-queue).
+                        if !worker_chat.is_removed() {
+                            crate::decode::push_system_part(
+                                &worker_chat,
+                                &service.engine_info.device_id,
+                                format!("{picked}-panic-error"),
+                                MessagePart::Error {
+                                    id: "e0".into(),
+                                    message: format!("internal error: {detail}"),
+                                },
+                            );
+                            service.runtime.publish_chats();
+                        }
                         service.runtime.set_session(
                             &worker_chat.chat_id,
                             if kind == PendingKind::Compact || cancel.is_cancelled() {
@@ -2031,6 +2087,7 @@ fn finish_panicked_turn(queue: &mut Queue, goal_generation: Option<&str>, detail
     let _ = queue.finish(
         false,
         Some(format!("internal error: {detail}")),
+        None,
         goal_generation.map(|_| GoalActivityPhase::Stopping),
     );
 }
@@ -2251,7 +2308,7 @@ mod tests {
         assert!(!Queue::load(dir.path(), "chat-1").snapshot().paused);
         enqueue_ordinary(&mut queue, "hi", "openai/gpt-5.4", "m-hi");
         queue.start("m-hi", 1).unwrap();
-        queue.finish(true, None, None).unwrap();
+        queue.finish(true, None, None, None).unwrap();
         assert!(
             !queue.snapshot().paused,
             "a deleted priority item must not re-pause the queue"
@@ -2266,7 +2323,7 @@ mod tests {
         queue.delete("m-c").unwrap();
         assert!(queue.snapshot().paused);
         assert_eq!(queue.snapshot().active_message_id.as_deref(), Some("m-b"));
-        queue.finish(true, None, None).unwrap();
+        queue.finish(true, None, None, None).unwrap();
         // The delete itself must not lift the pause while m-b executes, but
         // once it settles with no work left and no queue-level error, the
         // clean-state invariant clears the pause (ADR-attended-sends-run-through-a-paused-queue).
@@ -2278,7 +2335,7 @@ mod tests {
         let (mut queue, _dir) = queue_with_pending();
         queue.pause(true).unwrap();
         queue.delete("m-b").unwrap();
-        queue.error = Some("Could not save the message queue".into());
+        queue.storage_error = Some("Could not save the message queue".into());
         queue.delete("m-c").unwrap();
         assert!(queue.snapshot().paused);
     }
@@ -2310,7 +2367,7 @@ mod tests {
             .start("m-fresh", 1)
             .expect("the grant runs ahead of parked priority");
         assert_eq!(started.message.request.prompt, "fresh");
-        queue.finish(true, None, None).expect("settle");
+        queue.finish(true, None, None, None).expect("settle");
 
         assert!(queue.snapshot().paused, "the solo run re-pauses the queue");
         assert_eq!(
@@ -2387,7 +2444,9 @@ mod tests {
             )
             .expect("attended enqueue");
         queue.start("m-fresh", 1).unwrap();
-        queue.finish(false, None, None).expect("failed settle");
+        queue
+            .finish(false, None, None, None)
+            .expect("failed settle");
         assert!(
             !queue.snapshot().paused,
             "nothing left to protect: the clean-state invariant outranks the failure pause"
@@ -2411,8 +2470,8 @@ mod tests {
             )
             .expect("attended enqueue");
         queue.start("m-fresh", 1).unwrap();
-        queue.error = Some("Could not save the message queue".into());
-        queue.finish(true, None, None).expect("settle");
+        queue.storage_error = Some("Could not save the message queue".into());
+        queue.finish(true, None, None, None).expect("settle");
         assert!(
             queue.snapshot().paused,
             "a queue-level error keeps the pause"
@@ -2479,7 +2538,7 @@ mod tests {
         // single-run scope: when the interrupted-or-promoted work settles,
         // the queue still returns to its pause (ADR-attended-sends-run-through-a-paused-queue).
         queue.promote("m-b").expect("promote during the run");
-        queue.finish(true, None, None).expect("settle");
+        queue.finish(true, None, None, None).expect("settle");
         assert!(
             queue.snapshot().paused,
             "the solo scope survives a mid-run promotion"
@@ -2687,7 +2746,7 @@ mod tests {
             crate::goal::SettledTurn::Succeeded,
             true,
         );
-        queue.finish(true, None, phase).expect("settle goal");
+        queue.finish(true, None, None, phase).expect("settle goal");
         let frame = queue.tx.borrow().clone();
         assert!(frame["activeMessageId"].is_null(), "{frame}");
         assert_eq!(frame["goalActivity"]["phase"], "checking", "{frame}");
@@ -2705,7 +2764,9 @@ mod tests {
         ] {
             let (mut queue, _dir) = working_goal();
             let phase = computed_goal_phase(&queue, &ChatRuntime::new(), outcome, success);
-            queue.finish(success, error, phase).expect("settle goal");
+            queue
+                .finish(success, error, None, phase)
+                .expect("settle goal");
             let frame = queue.tx.borrow().clone();
             assert!(frame["activeMessageId"].is_null(), "{frame}");
             assert_eq!(frame["goalActivity"]["phase"], "stopping", "{frame}");
@@ -2739,7 +2800,7 @@ mod tests {
         let phase = computed_goal_phase(&queue, &chat, crate::goal::SettledTurn::Succeeded, true);
         assert_eq!(phase, Some(GoalActivityPhase::AwaitingAnswer));
 
-        queue.finish(true, None, phase).expect("settle goal");
+        queue.finish(true, None, None, phase).expect("settle goal");
         let frame = queue.tx.borrow().clone();
         assert!(frame["activeMessageId"].is_null(), "{frame}");
         assert_eq!(frame["goalActivity"]["phase"], "awaitingAnswer", "{frame}");
@@ -2767,7 +2828,7 @@ mod tests {
         );
         assert_eq!(phase, Some(GoalActivityPhase::Queued));
 
-        queue.finish(true, None, phase).expect("settle goal");
+        queue.finish(true, None, None, phase).expect("settle goal");
         let frame = queue.tx.borrow().clone();
         assert!(frame["activeMessageId"].is_null(), "{frame}");
         assert_eq!(frame["goalActivity"]["phase"], "queued", "{frame}");
@@ -2783,7 +2844,7 @@ mod tests {
         std::fs::create_dir(&queue_path).expect("break the completion target");
 
         queue
-            .finish(true, None, Some(GoalActivityPhase::Checking))
+            .finish(true, None, None, Some(GoalActivityPhase::Checking))
             .expect_err("completion cannot replace a directory");
         let frame = queue.tx.borrow().clone();
         assert_eq!(frame["goalActivity"]["phase"], "stopping", "{frame}");
@@ -2796,12 +2857,12 @@ mod tests {
         let frame = queue.tx.borrow().clone();
         assert!(frame["activeMessageId"].is_null(), "{frame}");
         assert_eq!(frame["goalActivity"]["phase"], "stopping", "{frame}");
-        assert!(
-            frame["error"]
-                .as_str()
-                .is_some_and(|error| error.contains("injected panic")),
-            "{frame}"
-        );
+        // The panic is the Turn's failure: it holds the pause but rides the
+        // terminal event, never the queue frame
+        // (ADR-storage-errors-surface-outside-the-queue).
+        assert_eq!(frame["paused"], true, "{frame}");
+        assert!(frame["error"].is_null(), "{frame}");
+        assert!(frame["storageError"].is_null(), "{frame}");
     }
 
     #[test]
@@ -2923,7 +2984,7 @@ mod tests {
         std::fs::write(&legacy_path, serde_json::to_vec(&legacy_json).unwrap()).expect("write");
 
         let loaded = Queue::load(dir.path(), "chat-legacy");
-        assert!(loaded.error.is_none(), "{:?}", loaded.error);
+        assert!(loaded.storage_error.is_none(), "{:?}", loaded.storage_error);
         assert!(loaded.record.pending[0].request.workflow_requested);
         assert!(!loaded.record.pending[1].request.workflow_requested);
         assert!(!loaded.record.pending[2].request.workflow_requested);
@@ -2952,7 +3013,11 @@ mod tests {
         let plain_bytes = br#"{"pending":[{"messageId":"m1","request":{"prompt":"ordinary please use workflow","provider":"openai","model":"openai/gpt-5.4","reasoning":null,"cwd":"/tmp"},"kind":"ordinary","submittedAt":1,"error":null},{"messageId":"m2","request":{"prompt":"Report:\nRun this task as a workflow: call the Workflow tool and orchestrate it with subagents.","provider":"openai","model":"openai/gpt-5.4","reasoning":null,"cwd":"/tmp"},"kind":"ordinary","workflowResult":{"name":"w","failed":false},"submittedAt":2,"error":null}],"started":null,"accepted":["m1","m2"],"paused":true}"#;
         std::fs::write(&plain_path, plain_bytes).expect("write plain");
         let plain_loaded = Queue::load(dir.path(), "chat-plain");
-        assert!(plain_loaded.error.is_none(), "{:?}", plain_loaded.error);
+        assert!(
+            plain_loaded.storage_error.is_none(),
+            "{:?}",
+            plain_loaded.storage_error
+        );
         assert!(!plain_loaded.record.pending[0].request.workflow_requested);
         assert!(!plain_loaded.record.pending[1].request.workflow_requested);
         assert_eq!(
