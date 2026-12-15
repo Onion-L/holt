@@ -601,6 +601,9 @@ impl Composer {
             window.focus(&handle, cx);
         }
         let theme = Theme::of(cx);
+        let row_hover_bg = theme.ink(0.05);
+        let row_edit_bg = theme.ink(0.06);
+        let action_hover_bg = theme.ink(0.08);
         let pending = queue.pending.clone();
         let count = pending.len();
         let editing_id = self.queue_edit.as_ref().map(|edit| edit.message_id.clone());
@@ -634,7 +637,7 @@ impl Composer {
         let body_present = list_visible || error_visible || chips_visible;
         // The list viewport; rows beyond the cap scroll inside `uniform_list`.
         let list_content_height = if list_visible {
-            QUEUE_ROW_HEIGHT * count as f32 + 8.0
+            QUEUE_ROW_HEIGHT * count as f32
         } else {
             0.0
         };
@@ -655,7 +658,8 @@ impl Composer {
                     .items_center()
                     .gap(px(6.0))
                     .overflow_hidden()
-                    .pl(px(12.0));
+                    .pl(px(12.0))
+                    .pr(px(4.0));
                 for (cix, reference) in refs.iter().enumerate() {
                     let path = reference.path.clone();
                     strip = strip.child(crate::badges::render_removable_ref(
@@ -712,20 +716,25 @@ impl Composer {
                                 let drop_after_last = drop_slot == Some(count) && ix + 1 == count;
                                 let row = div()
                                     .id(gpui::SharedString::from(item.message_id.clone()))
+                                    .debug_selector({
+                                        let id = item.message_id.clone();
+                                        move || format!("queue-row-{id}")
+                                    })
                                     .relative()
                                     .h(px(QUEUE_ROW_HEIGHT))
                                     .w_full()
                                     .min_w_0()
+                                    .px(px(4.0))
+                                    .rounded(px(8.0))
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap_2()
-                                    .pr(px(6.0))
+                                    .gap(px(6.0))
                                     .text_size(crate::typography::ui_rems(12.5))
-                                    .when(!editing, |el| el.hover(|el| el.bg(theme.glass_hover())))
+                                    .when(!editing, |el| el.hover(move |el| el.bg(row_hover_bg)))
                                     .when(dragging, |el| el.opacity(0.4))
                                     .when(editing, |el| {
-                                        el.bg(theme.glass_hover()).on_key_down({
+                                        el.bg(row_edit_bg).on_key_down({
                                             let composer = composer.clone();
                                             move |event: &KeyDownEvent, _, cx| {
                                                 // Escape cancels the edit; it
@@ -761,14 +770,13 @@ impl Composer {
                                                 })
                                                 .aria_label(t!("composer_input.queue.drag_aria"))
                                                 .flex_none()
-                                                .size(px(20.0))
-                                                .ml(px(2.0))
+                                                .size(px(22.0))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .rounded(px(Theme::CONTROL_RADIUS))
                                                 .cursor_move()
-                                                .hover(|el| el.bg(theme.glass_hover()))
+                                                .hover(move |el| el.bg(action_hover_bg))
                                                 .on_drag(
                                                     QueueRowDrag {
                                                         message_id: item.message_id.clone(),
@@ -795,7 +803,7 @@ impl Composer {
                                             .flex()
                                             .items_center()
                                             .gap(px(8.0))
-                                            .pl(px(if editing { 12.0 } else { 2.0 }))
+                                            .pl(px(if editing { 8.0 } else { 0.0 }))
                                             // Editing swaps the row's title
                                             // for a borderless inline input;
                                             // the attachments sit in the chip
@@ -906,7 +914,7 @@ impl Composer {
                                                 format!("queue-save-{}", item.message_id),
                                                 t!("composer_input.queue.save_aria"),
                                                 crate::icons::CHECK,
-                                                theme.glass_hover(),
+                                                action_hover_bg,
                                                 theme.text_muted,
                                                 {
                                                     let composer = composer.clone();
@@ -924,7 +932,7 @@ impl Composer {
                                                 format!("queue-cancel-{}", item.message_id),
                                                 t!("composer_input.queue.cancel_aria"),
                                                 crate::icons::CLOSE,
-                                                theme.glass_hover(),
+                                                action_hover_bg,
                                                 theme.text_muted,
                                                 {
                                                     let composer = composer.clone();
@@ -947,7 +955,7 @@ impl Composer {
                                         t!("composer_input.queue.delete_aria")
                                     },
                                     crate::icons::TRASH_BIN_MINIMALISTIC,
-                                    theme.glass_hover(),
+                                    action_hover_bg,
                                     theme.text_muted,
                                     {
                                         let composer = composer.clone();
@@ -986,7 +994,7 @@ impl Composer {
                                             format!("queue-run-{}", item.message_id),
                                             t!("composer_input.queue.run_now_aria"),
                                             crate::icons::ARROW_RIGHT,
-                                            theme.glass_hover(),
+                                            action_hover_bg,
                                             theme.text_muted,
                                             {
                                                 let composer = composer.clone();
@@ -1008,7 +1016,7 @@ impl Composer {
                                                 format!("queue-edit-{}", item.message_id),
                                                 t!("composer_input.queue.edit_aria"),
                                                 crate::icons::PEN,
-                                                theme.glass_hover(),
+                                                action_hover_bg,
                                                 theme.text_muted,
                                                 {
                                                     let composer = composer.clone();
@@ -1062,6 +1070,8 @@ impl Composer {
                 content = content.child(
                     div()
                         .min_w_0()
+                        .px(px(8.0))
+                        .pb(px(2.0))
                         .text_color(theme.danger)
                         .child(error.clone()),
                 );
@@ -1072,6 +1082,7 @@ impl Composer {
         };
         div()
             .id("message-queue")
+            .debug_selector(|| "message-queue".into())
             .w_full()
             .min_w_0()
             // This is an overlay above the transcript, so it must paint an
@@ -1083,11 +1094,11 @@ impl Composer {
             .border_color(theme.border)
             .rounded_tl(px(12.0))
             .rounded_tr(px(12.0))
-            .px_2()
-            .py_1()
+            .px(px(4.0))
+            .py(px(4.0))
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(4.0))
             .text_size(crate::typography::ui_rems(12.0))
             // A pause is the one state that names itself, so it is the only
             // state with a header: the label plus the Resume control. An
@@ -1116,7 +1127,7 @@ impl Composer {
                                     "queue-resume".into(),
                                     t!("composer_input.queue.resume_aria"),
                                     crate::icons::ARROW_RIGHT,
-                                    theme.glass_hover(),
+                                    action_hover_bg,
                                     theme.text_muted,
                                     {
                                         let composer = header_composer.clone();
@@ -1142,15 +1153,15 @@ impl Composer {
 fn queue_drop_line(theme: &Theme, top: f32) -> gpui::Div {
     div()
         .absolute()
-        .left(px(12.0))
-        .right(px(6.0))
+        .left(px(8.0))
+        .right(px(8.0))
         .top(px(top))
         .h(px(2.0))
         .rounded(px(1.0))
         .bg(theme.accent)
 }
 
-/// One 26px icon button in a pending row (edit / delete). `on_click` runs
+/// One 24px icon button in a pending row (edit / delete). `on_click` runs
 /// with `&mut App`; row handlers dispatch through the composer's weak handle.
 fn queue_row_action(
     id: String,
@@ -1165,7 +1176,7 @@ fn queue_row_action(
         .role(gpui::Role::Button)
         .aria_label(label)
         .focusable()
-        .size(px(26.0))
+        .size(px(24.0))
         .flex()
         .items_center()
         .justify_center()
@@ -1349,8 +1360,21 @@ mod tests {
         view.update_in(&mut *visual, |_, _, cx| cx.notify());
         visual.run_until_parked();
 
-        // The panel is on screen for its rows alone.
+        // The panel is on screen for its rows alone, with symmetric framing
+        // around the row and no trailing empty strip beneath it.
         assert!(height.get() > px(0.0), "the pending row keeps the panel up");
+        let panel = visual
+            .debug_bounds("message-queue")
+            .expect("the queue panel bounds exist");
+        let row = visual
+            .debug_bounds("queue-row-m-1")
+            .expect("the queued row bounds exist");
+        // #message-queue has a 1px top/left/right border (`border_b_0`) and 4px
+        // padding around the row on all four sides.
+        assert_eq!(row.top() - panel.top() - px(1.0), px(4.0));
+        assert_eq!(panel.bottom() - row.bottom(), px(4.0));
+        assert_eq!(row.left() - panel.left() - px(1.0), px(4.0));
+        assert_eq!(panel.right() - px(1.0) - row.right(), px(4.0));
         assert!(
             visual.debug_bounds("queue-drag-m-1").is_some(),
             "a pending row carries its drag grip"
