@@ -122,6 +122,46 @@ fn openrouter_single_route_limits_match_the_advertised_output_cap() {
 }
 
 #[test]
+fn openrouter_inkling_matches_the_documented_output_cap() {
+    let model = get_model("openrouter", "thinkingmachines/inkling");
+    assert_eq!(model.context_window, 1_048_576);
+    assert_eq!(model.max_tokens, 262_144);
+}
+
+#[test]
+fn deepseek_flash_1214_is_available_without_replacing_the_1017_routes() {
+    let id = "deepseek/deepseek-v4.1-flash-1214";
+    for (provider, output) in [("openrouter", 393_216), ("vercel-ai-gateway", 384_000)] {
+        let model = get_model(provider, id);
+        assert_eq!(model.context_window, 1_048_576);
+        assert_eq!(model.max_tokens, output);
+        assert_eq!(
+            model.api,
+            get_model(provider, "deepseek/deepseek-v4.1-flash-1017").api
+        );
+    }
+    for (provider, id) in [
+        ("deepseek", "deepseek-flash"),
+        ("opencode-go", "deepseek-v4.1-flash"),
+    ] {
+        assert_eq!(get_model(provider, id).name, "DeepSeek V4.1 Flash 1214");
+    }
+}
+
+#[test]
+fn minimax_m4_highspeed_keeps_each_regions_m4_contract() {
+    for provider in ["minimax", "minimax-cn"] {
+        let standard = get_model(provider, "MiniMax-M4");
+        let highspeed = get_model(provider, "MiniMax-M4-Highspeed");
+        assert_eq!(highspeed.api, standard.api);
+        assert_eq!(highspeed.base_url, standard.base_url);
+        assert_eq!(highspeed.context_window, 1_000_000);
+        assert_eq!(highspeed.max_tokens, 262_144);
+        assert_eq!(highspeed.thinking_level_map, standard.thinking_level_map);
+    }
+}
+
+#[test]
 fn openrouter_reference_price_refresh_updates_base_and_long_context_rates() {
     let qwen = get_model("openrouter", "qwen/qwen3.7-plus");
     assert_eq!(qwen.cost.rates, cost(0.2208, 0.8808, 0.0448, 0.2752).rates);
