@@ -2076,12 +2076,7 @@ impl Shell {
         // active state follows the same visibility calculation. The stack
         // stays below Titlebar controls; clicking outside never dismisses it.
         let chat_controls = self.render_chat_controls(&theme, viewport, cx);
-        if !self.holt_notices.is_empty() || chat_controls.is_some() {
-            // Top-right stacked holt notices. Newest at the bottom of the
-            // visual stack, so a fresh notice does not push existing ones
-            // off-screen; a single fixed slot means the column only grows
-            // downward and only ever needs one anchor. Each toast animates
-            // in independently on its own id.
+        if chat_controls.is_some() || !self.holt_notices.is_empty() {
             let pane_inset = if matches!(self.route, Route::Chat) && self.right_pane_open(cx) {
                 if self.right_pane_expanded {
                     // The Chat column has no seam during takeover.
@@ -2095,39 +2090,46 @@ impl Shell {
             } else {
                 0.0
             };
-            let mut stack = div()
-                .id("holt-notice-stack")
-                .w(viewport.width)
-                .flex()
-                .flex_col()
-                .items_end()
-                .gap(px(8.0))
-                // Window-anchored: the stack starts below the WHOLE chrome
-                // band, which is two rows tall on Windows.
-                .pt(px(Theme::window_chrome_height() + 8.0))
-                .pr(px(chat_controls::PANEL_SIDE_MARGIN + pane_inset));
+            // Window-anchored: both layers start below the WHOLE chrome band,
+            // which is two rows tall on Windows.
+            let top_inset = Theme::window_chrome_height() + 8.0;
+            let right_inset = chat_controls::PANEL_SIDE_MARGIN + pane_inset;
             if let Some(controls) = chat_controls {
-                stack = stack.child(controls);
-            }
-            for notice in &self.holt_notices {
-                let id = notice.id;
-                // Outer div satisfies `dialog_in`'s `Styled` bound; the
-                // chip itself is a `Stateful<Div>` because of the hover
-                // listener and is rendered as `AnyElement`.
-                stack = stack.child(motion::dialog_in(
-                    ("holt-notice", id),
-                    div().child(self.render_holt_notice(notice, &theme, cx)),
+                overlays.push(top_right_overlay(
+                    "chat-controls-layer",
+                    viewport,
+                    top_inset,
+                    right_inset,
+                    3,
+                    div().child(controls),
                 ));
             }
-            overlays.push(
-                gpui::deferred(
-                    gpui::anchored()
-                        .position(gpui::point(px(0.0), px(0.0)))
-                        .child(stack),
-                )
-                .priority(3)
-                .into_any_element(),
-            );
+            if !self.holt_notices.is_empty() {
+                // Top-right stacked holt notices sit in their own higher-
+                // priority overlay so they stay anchored at the top-right
+                // corner (overlaying Chat Controls rather than sitting beneath
+                // it or pushing it down). Newest stays at the bottom of the
+                // stack.
+                let mut stack = div().gap(px(8.0));
+                for notice in &self.holt_notices {
+                    let id = notice.id;
+                    // Outer div satisfies `dialog_in`'s `Styled` bound; the
+                    // chip itself is a `Stateful<Div>` because of the hover
+                    // listener and is rendered as `AnyElement`.
+                    stack = stack.child(crate::layer::glass_layer(motion::dialog_in(
+                        ("holt-notice", id),
+                        div().child(self.render_holt_notice(notice, &theme, cx)),
+                    )));
+                }
+                overlays.push(top_right_overlay(
+                    "holt-notice-stack",
+                    viewport,
+                    top_inset,
+                    right_inset,
+                    4,
+                    stack,
+                ));
+            }
         }
 
         overlays
@@ -3250,6 +3252,33 @@ impl Render for Shell {
     }
 }
 
+/// Anchor a right-aligned deferred overlay below the window chrome band.
+fn top_right_overlay(
+    id: &'static str,
+    viewport: gpui::Size<Pixels>,
+    top_inset: f32,
+    right_inset: f32,
+    priority: usize,
+    content: gpui::Div,
+) -> AnyElement {
+    gpui::deferred(
+        gpui::anchored()
+            .position(gpui::point(px(0.0), px(0.0)))
+            .child(
+                content
+                    .id(id)
+                    .w(viewport.width)
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .pt(px(top_inset))
+                    .pr(px(right_inset)),
+            ),
+    )
+    .priority(priority)
+    .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4219,5 +4248,143 @@ mod tests {
             .expect("reserved status strip");
         assert_eq!(f32::from(strip.size.height), Theme::STATUS_STRIP_HEIGHT);
         assert!(cx.debug_bounds("status-strip-sending").is_none());
+    }
+
+    /// Top-right notices sit in their own higher-priority overlay at the
+    /// top-right corner — covering the top of Chat Controls rather than
+    /// stacking underneath it or pushing it downward — and intercept pointer
+    /// events in the overlap while visible.
+    #[gpui::test]
+    fn notices_overlay_chat_controls_at_top_right(cx: &mut gpui::TestAppContext) {
+        let _locale = crate::i18n::tests::locale_lock();
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            crate::motion::set_reduced_motion(cx, true);
+        });
+        let now = Utc::now();
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.spaces.push(holt_proto::Space {
+                id: "space-1".into(),
+                device_id: "d".into(),
+                name: Some("holt".into()),
+                path: "/tmp/holt".into(),
+                git_detected: true,
+                git_checked_at: None,
+                checkout_id: None,
+                created_at: now,
+            });
+            state.selected_chat = Some("c-overlay".into());
+            state.chats.push(holt_proto::Chat {
+                id: "c-overlay".into(),
+                device_id: "d".into(),
+                title: Some("Overlay".into()),
+                title_source: Default::default(),
+                title_task_started: false,
+                archived: false,
+                pinned: false,
+                cwd: Some("/tmp/holt".into()),
+                branch: Some("main".into()),
+                checkout_id: None,
+                source_context: None,
+                config: None,
+                last_message_preview: None,
+                last_message_at: Some(now),
+                created_at: now,
+                space_id: Some("space-1".into()),
+                last_seen_at: None,
+                room_gen: None,
+                compact_before_next_turn: false,
+                plan_mode: None,
+                worktree: None,
+                provider_mode: false,
+                routine_run: None,
+                goal: None,
+            });
+            state
+        });
+        let (shell, visual) = cx.add_window_view(|_, cx| {
+            let mut shell = Shell::new(
+                state.clone(),
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            );
+            shell.debug_gate = Some(GatePhase::Ready);
+            shell.settings.sidebar_collapsed = true;
+            shell.settings.state_card_expanded = true;
+            shell.chat_controls_snapshot_seen = true;
+            shell.chat_controls_changes.push(holt_proto::CheckoutDiff {
+                checkout_id: "checkout-1".into(),
+                device_id: "d".into(),
+                cwd: "/tmp/holt".into(),
+                patch: String::new(),
+                files: Vec::new(),
+                additions: 0,
+                deletions: 0,
+                truncated: false,
+                branch: Some("main".into()),
+                head_sha: Some("a".repeat(40)),
+                checksum: "chk".into(),
+                updated_at: now,
+            });
+            shell
+        });
+        visual.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        visual.run_until_parked();
+
+        let panel_before = visual
+            .debug_bounds("chat-controls-panel")
+            .expect("chat controls panel");
+        let changes_row = visual
+            .debug_bounds("chat-controls-changes-open")
+            .expect("changes row");
+
+        shell.update(visual, |shell, cx| {
+            shell.push_holt_notice(
+                HoltNoticeKind::Success,
+                "Rewound the conversation.".into(),
+                cx,
+            );
+        });
+        visual.run_until_parked();
+
+        let panel_after = visual
+            .debug_bounds("chat-controls-panel")
+            .expect("chat controls panel stays mounted");
+        assert_eq!(
+            panel_after, panel_before,
+            "notices never push Chat Controls down"
+        );
+        let notice = visual
+            .debug_bounds("holt-notice-card-0")
+            .expect("top-right notice card");
+        assert_eq!(notice.top(), panel_after.top());
+        assert_eq!(notice.right(), panel_after.right());
+
+        // Click inside the overlapping band of the notice and Changes row:
+        // the notice absorbs the click and dismisses without opening the pane.
+        assert!(
+            notice.bottom() > changes_row.top(),
+            "notice overlaps the upper part of Changes row: {notice:?} vs {changes_row:?}"
+        );
+        let overlap = gpui::point(changes_row.center().x, notice.bottom() - px(2.0));
+        visual.simulate_click(overlap, Default::default());
+        visual.run_until_parked();
+        shell.read_with(visual, |shell, cx| {
+            assert!(shell.holt_notices.is_empty(), "click dismissed the notice");
+            assert!(
+                !shell.right_pane_open(cx),
+                "overlay blocked the click from reaching Changes beneath it"
+            );
+        });
+
+        // Once the notice is gone, clicking the same point reaches Changes.
+        visual.simulate_click(overlap, Default::default());
+        visual.run_until_parked();
+        shell.read_with(visual, |shell, cx| {
+            assert!(shell.right_pane_open(cx), "Changes opens once uncovered");
+        });
     }
 }

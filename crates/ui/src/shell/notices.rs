@@ -156,6 +156,7 @@ impl Shell {
         let (accent, _text) = holt_notice_palette(notice.kind, theme);
         div()
             .id(("holt-notice-card", id))
+            .debug_selector(move || format!("holt-notice-card-{id}"))
             .occlude()
             .flex()
             .flex_row()
