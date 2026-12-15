@@ -3768,6 +3768,139 @@ mod tests {
         });
     }
 
+    /// Closing the last surface tab closes the pane with it, while a pane the
+    /// user opened on purpose stays up on the picker, and a strip that still
+    /// holds a tab keeps the pane (user request).
+    #[gpui::test]
+    fn closing_the_last_surface_tab_closes_the_pane(cx: &mut gpui::TestAppContext) {
+        let _locale = crate::i18n::tests::locale_lock();
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.selected_chat = Some("context-chat".into());
+            state.chats.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "context-chat", "deviceId": "test-device", "archived": false,
+                    "cwd": "/tmp", "createdAt": "2026-09-11T00:00:00Z"
+                }))
+                .unwrap(),
+            );
+            state
+        });
+        let (shell, cx) = cx.add_window_view(|_, cx| {
+            let mut shell = Shell::new(
+                state,
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            );
+            shell.debug_gate = Some(GatePhase::Ready);
+            shell.route = Route::Chat;
+            shell.active_chat = "context-chat".into();
+            shell
+        });
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                // Opened on purpose with nothing to show: the picker's pane,
+                // and it stays up.
+                shell.toggle_right_pane(cx);
+                assert!(shell.right_pane_open(cx));
+                assert_eq!(shell.resolved_right_active(cx), RightSurface::Picker);
+
+                // Two tabs: the Context Usage report and a fresh diff.
+                shell.open_context_usage(cx);
+                shell.add_diff_surface(cx);
+                let rows = shell.right_surface_rows(cx);
+                assert_eq!(rows.len(), 2, "{rows:?}");
+                let diff = rows
+                    .iter()
+                    .find_map(|(surface, _)| {
+                        matches!(surface, RightSurface::Diff(_)).then_some(*surface)
+                    })
+                    .expect("the diff tab is on the strip");
+
+                shell.close_right_surface(diff, window, cx);
+                assert!(
+                    shell.right_pane_open(cx),
+                    "a strip that still holds a tab keeps the pane"
+                );
+                assert_eq!(shell.right_surface_rows(cx).len(), 1);
+
+                shell.close_right_surface(RightSurface::ContextUsage, window, cx);
+                assert!(
+                    !shell.right_pane_open(cx),
+                    "the last tab's close closes the pane"
+                );
+                let panels = shell.panels.get(&shell.panel_key(cx));
+                assert_eq!(panels.right_active, RightSurface::Picker);
+
+                // The next explicit open lands on the picker again.
+                shell.toggle_right_pane(cx);
+                assert!(shell.right_pane_open(cx));
+                assert_eq!(shell.resolved_right_active(cx), RightSurface::Picker);
+            });
+        });
+    }
+
+    /// A background process's log is a strip tab like any other: closing the
+    /// last one closes the pane (user request).
+    #[gpui::test]
+    fn closing_the_last_process_log_closes_the_pane(cx: &mut gpui::TestAppContext) {
+        let _locale = crate::i18n::tests::locale_lock();
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.selected_chat = Some("context-chat".into());
+            state.chats.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "context-chat", "deviceId": "test-device", "archived": false,
+                    "cwd": "/tmp", "createdAt": "2026-09-11T00:00:00Z"
+                }))
+                .unwrap(),
+            );
+            state
+        });
+        let (shell, cx) = cx.add_window_view(|_, cx| {
+            let mut shell = Shell::new(
+                state,
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            );
+            shell.debug_gate = Some(GatePhase::Ready);
+            shell.route = Route::Chat;
+            shell.active_chat = "context-chat".into();
+            shell
+        });
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                let status: holt_rpc::background::BackgroundProcessStatus =
+                    serde_json::from_value(serde_json::json!({
+                        "processId": "p-1", "chatId": "context-chat", "command": "cargo test",
+                        "cwd": "/tmp", "running": true, "startedAt": 0
+                    }))
+                    .unwrap();
+                shell.open_process_log(&status, cx);
+                assert!(shell.right_pane_open(cx), "opening a log opens the pane");
+                assert_eq!(shell.right_surface_rows(cx).len(), 1);
+                let id = shell.process_log_seq;
+                assert_eq!(
+                    shell.resolved_right_active(cx),
+                    RightSurface::ProcessLog(id)
+                );
+
+                shell.close_right_surface(RightSurface::ProcessLog(id), window, cx);
+                assert!(
+                    !shell.right_pane_open(cx),
+                    "the last log's close closes the pane"
+                );
+                assert!(shell.process_logs.is_empty());
+            });
+        });
+    }
+
     #[gpui::test]
     fn every_default_shortcut_binds_on_this_platform(cx: &mut gpui::TestAppContext) {
         // `apply_keymap` silently falls back on an unparseable combo, so a

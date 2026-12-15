@@ -7076,8 +7076,8 @@ mod tests {
             shell.read_with(visual, |shell, cx| {
                 assert!(shell.process_logs.is_empty());
                 assert!(
-                    shell.right_pane_open(cx),
-                    "closing the tab leaves the pane open"
+                    !shell.right_pane_open(cx),
+                    "closing the last tab closes the pane (user request)"
                 );
                 assert!(
                     shell
@@ -7089,8 +7089,8 @@ mod tests {
                     "closing the tab leaves the process"
                 );
             });
-            shell.update(visual, |shell, cx| shell.toggle_right_pane(cx));
-            pump(visual, runtime);
+            // The pane is closed with the tab, and the process row — which
+            // lives in Chat Controls, not the pane — remains.
             assert!(
                 visual.debug_bounds("chat-controls-bg-row-p1").is_some(),
                 "the process row remains"

@@ -503,6 +503,7 @@ impl Shell {
             }
         });
         cx.notify();
+        self.collapse_right_pane_if_empty(cx);
     }
 
     /// The dirty-close dialog's decision. Save runs the save and closes only
@@ -2235,13 +2236,19 @@ mod surface_tests {
                 // (Cmd+S etc.) address it.
                 assert_eq!(shell.resolved_right_active(cx), RightSurface::File(4));
 
-                // Closing it heals to the File surface's own empty state —
-                // the pick never points at a dead tab.
+                // Closing the last tab closes the pane with it (user
+                // request); the pick never points at a dead tab, and the next
+                // explicit open lands on the picker, where the File card
+                // still reaches the surface's own empty state.
                 shell.close_file_tab("space-1", 4, cx);
+                assert!(!shell.right_pane_open(cx));
                 assert_eq!(
                     shell.panels.get(&shell.panel_key(cx)).right_active,
-                    RightSurface::Files
+                    RightSurface::Picker
                 );
+                shell.toggle_right_pane(cx);
+                assert_eq!(shell.resolved_right_active(cx), RightSurface::Picker);
+                shell.set_right_active(RightSurface::Files, cx);
                 assert_eq!(shell.resolved_right_active(cx), RightSurface::Files);
             });
         });

@@ -205,10 +205,22 @@ impl Shell {
             let key = this.panel_key(cx);
             let summaries = terminal.read(cx).tab_summaries(cx);
             let stored = this.right_tabs.entry(key.clone()).or_default();
+            let terminals_before = stored
+                .iter()
+                .filter(|s| matches!(s, RightSurface::Terminal(_)))
+                .count();
             stored.retain(|surface| match surface {
                 RightSurface::Terminal(id) => summaries.iter().any(|(key, _, _)| key == id),
                 _ => true,
             });
+            // A terminal tab the panel closed on its own (its drawer's ×, a
+            // middle click, a confirmed close) leaves through here: a close
+            // that emptied the strip closes the pane like any other.
+            let terminals_after = stored
+                .iter()
+                .filter(|s| matches!(s, RightSurface::Terminal(_)))
+                .count();
+            let closed_one = terminals_after < terminals_before;
             for (id, _, _) in summaries {
                 let surface = RightSurface::Terminal(id);
                 if !stored.contains(&surface) {
@@ -224,6 +236,9 @@ impl Shell {
                     .update(&key, |p| p.right_active = RightSurface::Terminal(id));
             }
             cx.notify();
+            if closed_one {
+                this.collapse_right_pane_if_empty(cx);
+            }
         })
         .detach();
         self.right_terminal = Some(terminal.clone());
@@ -1150,6 +1165,22 @@ impl Shell {
                 p.right_active = RightSurface::Picker;
             }
         });
+        self.collapse_right_pane_if_empty(cx);
+    }
+
+    /// A close that leaves the pane with no surface tab closes the pane with
+    /// it: an open pane with nothing to show is the picker's to fill only when
+    /// the user opened it on purpose, never the residue of a closed tab (user
+    /// request — closing the last tab closed the pane).
+    pub(super) fn collapse_right_pane_if_empty(&mut self, cx: &mut Context<Self>) {
+        if !self.right_surface_rows(cx).is_empty() {
+            return;
+        }
+        let key = self.panel_key(cx);
+        self.panels.update(&key, |p| {
+            p.changes_open = false;
+            p.right_active = RightSurface::Picker;
+        });
         cx.notify();
     }
 
@@ -1236,6 +1267,11 @@ impl Shell {
             }
         });
         cx.notify();
+        // Only the strip on screen can have lost its last tab; a log retired
+        // in another session leaves that session's pane alone.
+        if key == self.panel_key(cx) {
+            self.collapse_right_pane_if_empty(cx);
+        }
     }
 
     /// A process row that left the standing list takes its log with it,
