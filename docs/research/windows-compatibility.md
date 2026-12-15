@@ -21,7 +21,7 @@ Classify the symptom into a class before reading any code:
 | 3 | Environment shape | `HOME` vs `USERPROFILE`, git-bash's fake `SHELL`, minimal GUI-launch `PATH`, OEM code pages | Shell tool, MCP children, home-dir expansion |
 | 4 | Process model | No process groups or signals; `kill_on_drop` reaches only the direct child | bash tool cleanup, terminal jobs, orphaned descendants |
 | 5 | FS durability & locking | Directory fsync needs a write handle; rename over an open file fails (sharing violation) | Atomic saves, checkpoint restores, AV/indexer races |
-| 6 | Rendering stack | D3D11 driver quirks, Rust-scene↔HLSL struct alignment, DirectWrite family resolution, non-client-area math | gpui_windows, titlebar, fonts, DPI |
+| 6 | Rendering stack | D3D11 driver quirks, Rust-scene↔HLSL struct alignment, DirectWrite family resolution, non-client-area math | gpui_platform_windows, titlebar, fonts, DPI |
 
 Two structural facts amplify all six:
 
@@ -105,7 +105,7 @@ prefix-strip, then folds separators to `/`), `skills.rs` `Catalog::by_path`
   fixture can pass there and fail here.
 - **MAX_PATH 260** by default. Verbatim `\\?\` paths bypass it; plain paths
   need the system LongPathsEnabled policy **and** a `longPathAware`
-  manifest — the embedded gpui manifest (`gpui-pre`'s
+  manifest — the embedded gpui manifest (official `gpui`'s
   `resources/windows/gpui.manifest.xml`, pulled in through `gpui-kit`)
   carries DPI awareness but not that. Deep user workspaces + long data-dir
   transcripts are the exposure; uuid ids keep Holt's own files shallow.
@@ -313,14 +313,15 @@ POSIX shells — cmd.exe takes no session flags
   CRLF-vs-index differences that macOS never shows. `core.filemode` and
   `core.symlinks` differences follow the same shape.
 
-## 7. Class 6 — rendering and windowing (gpui_windows)
+## 7. Class 6 — rendering and windowing (gpui_platform_windows)
 
-The platform crate is `gpui-pre-windows`, pulled in through `gpui-kit`
+The platform crate is `gpui_platform_windows` (renderer
+`gpui_renderer_d3d11`), pulled in through `gpui-kit`
 (the vendored `third_party/gpui` fork this section was written against is
 gone — see `gpui-kit-owns-the-gpui-stack` in DECISION.md) (D3D11 + HLSL **fxc SM 4.1** — not
 D3D12/blade — with DirectComposition for the transparent titlebar,
 DirectWrite text, IMM32 IME, and a PerMonitorV2 manifest embedded by
-`gpui-pre`'s `build.rs`).
+official `gpui`'s `build.rs` behind its default `windows-manifest` feature).
 
 ### 7.1 The two fixed rendering bug classes (expect them again)
 
@@ -343,7 +344,7 @@ DirectWrite text, IMM32 IME, and a PerMonitorV2 manifest embedded by
   bullet).
 - **Debug/release shader paths differ**: debug compiles `shaders.hlsl` at
   runtime (`D3DCompileFromFile`); release embeds build-time fxc output, and
-  the build **hard-fails** without `fxc.exe` (`gpui_windows/build.rs`:
+  the build **hard-fails** without `fxc.exe` (`gpui_renderer_d3d11/build.rs`:
   `GPUI_FXC_PATH` → `where.exe` → newest Windows SDK). A machine that builds
   debug fine can fail release builds; a shader bug can reproduce in only
   one configuration.
@@ -433,7 +434,7 @@ so nobody re-diagnoses its gate. What remains open:
 | Trash unavailable | `trash.rs` | open (macOS-only impl; needs IFileOperation) |
 | Self-update unavailable | `update.rs`, `update_platform.rs` | closed (#61): the workflow publishes `manifest.json`, the zip and setup install drop `holt-release.marker`, and the Windows arm swaps the exe in place — an unmarked directory (a hand-copied exe, `cargo run`) reports availability but cannot apply; the marker is the gate, not a bug |
 | Terminal `has_running_jobs` always false | `terminals.rs` unix-only session scan | open (documented on terminals page) |
-| `holt://` scheme not registered | gpui_windows `register_url_scheme` no-op | open |
+| `holt://` scheme not registered | gpui_platform_windows `register_url_scheme` no-op | open |
 | Credential files not hardened (no ACLs) | `credentials.rs`, `mcp/config.rs`, `provider_*.rs` | unix-only 0600 |
 | MCP children get no login-PATH injection | `shell_env::login_path` None on Windows | by design (registry PATH); watch for minimal-PATH launchers |
 | OS dialogs cannot mix files and folders | `ui/file_dialog.rs` `prompt_for_files_and_dirs` | worked around (two sequential passes) |

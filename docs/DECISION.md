@@ -37,7 +37,7 @@ in the same commit.
 | [workspace-git](subsystems/workspace-git.md) | [git2-as-the-git-backend](#git2-as-the-git-backend) · [git-hangs-off-spaces-no-repo-registry](#git-hangs-off-spaces-no-repo-registry) · [branch-is-live-working-tree-state](#branch-is-live-working-tree-state) · [ui-driven-git-writes-agent-surface-stays-read-only](#ui-driven-git-writes-agent-surface-stays-read-only) · [turn-diff-net-change-baseline](#turn-diff-net-change-baseline) · [turn-change-sets-and-review](#turn-change-sets-and-review) · [turn-restore-from-change-records](#turn-restore-from-change-records) · [session-worktrees-are-chat-owned-isolation](#session-worktrees-are-chat-owned-isolation) · [session-worktree-branches-use-readable-stable-names](#session-worktree-branches-use-readable-stable-names) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [step-checkpoints-are-bounded-per-chat](#step-checkpoints-are-bounded-per-chat) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [checkout-diff-carries-head-identity](#checkout-diff-carries-head-identity) · [checkout-diff-watch-gates-on-head-identity-too](#checkout-diff-watch-gates-on-head-identity-too) · [checkout-diff-watch-gates-on-the-summaries-too](#checkout-diff-watch-gates-on-the-summaries-too) · [checkout-diff-watch-retires-an-unreadable-checkout](#checkout-diff-watch-retires-an-unreadable-checkout) · [one-checkout-identity-for-frames-spaces-and-chats](#one-checkout-identity-for-frames-spaces-and-chats) · [checkout-diff-watch-probes-root-presence](#checkout-diff-watch-probes-root-presence) · [checkout-diff-watch-opens-on-one-read](#checkout-diff-watch-opens-on-one-read) · [checkout-diff-watch-takes-its-watch-on-one-directory](#checkout-diff-watch-takes-its-watch-on-one-directory) |
 | [workspace-files](subsystems/workspace-files.md) | [file-editing-state-belongs-to-spaces](#file-editing-state-belongs-to-spaces) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
 | [shell-registry](subsystems/shell-registry.md) | [home-space-for-project-less-chats](#home-space-for-project-less-chats) · [self-update-trust-is-per-platform](#self-update-trust-is-per-platform) · [self-update-swaps-the-install-in-place-from-a-release-manifest](#self-update-swaps-the-install-in-place-from-a-release-manifest) · [chat-controls-changes-reuse-one-canonical-working-tree-tab](#chat-controls-changes-reuse-one-canonical-working-tree-tab) · [stream-receiver-drop-cancels-server-side-at-once](#stream-receiver-drop-cancels-server-side-at-once) |
-| UI, no page | [gpui-kit-owns-the-gpui-stack](#gpui-kit-owns-the-gpui-stack) · [own-send-holds-in-place-when-there-is-reply-room](#own-send-holds-in-place-when-there-is-reply-room) · [main-transcript-is-top-anchored](#main-transcript-is-top-anchored) · [nested-scroll-containers-isolate-wheel-events](#nested-scroll-containers-isolate-wheel-events) · [urls-wrap-after-slashes-never-before](#urls-wrap-after-slashes-never-before) · [ui-strings-live-in-a-compile-time-catalog](#ui-strings-live-in-a-compile-time-catalog) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [background-processes-carry-a-model-given-name-and-a-read-only-log](#background-processes-carry-a-model-given-name-and-a-read-only-log) · [main-window-opens-asynchronously](#main-window-opens-asynchronously) · [text-selection-rides-gpui-kits-window-layer](#text-selection-rides-gpui-kits-window-layer) · [selection-participant-is-the-scrolling-surface](#selection-participant-is-the-scrolling-surface) |
+| UI, no page | [gpui-kit-owns-the-gpui-stack](#gpui-kit-owns-the-gpui-stack) · [own-send-holds-in-place-when-there-is-reply-room](#own-send-holds-in-place-when-there-is-reply-room) · [main-transcript-is-top-anchored](#main-transcript-is-top-anchored) · [nested-scroll-containers-isolate-wheel-events](#nested-scroll-containers-isolate-wheel-events) · [urls-wrap-after-slashes-never-before](#urls-wrap-after-slashes-never-before) · [ui-strings-live-in-a-compile-time-catalog](#ui-strings-live-in-a-compile-time-catalog) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [background-processes-carry-a-model-given-name-and-a-read-only-log](#background-processes-carry-a-model-given-name-and-a-read-only-log) · [main-window-opens-asynchronously](#main-window-opens-asynchronously) · [text-selection-rides-gpui-kits-window-layer](#text-selection-rides-gpui-kits-window-layer) · [selection-participant-is-the-scrolling-surface](#selection-participant-is-the-scrolling-surface) · [official-gpui-through-gpui-kit](#official-gpui-through-gpui-kit) |
 
 ---
 
@@ -1088,6 +1088,10 @@ PR creation (needless local/remote ref and upstream churn). The readable name
 is only an identifier; task semantics stay in the chat, commit, and PR titles.
 
 ## gpui-kit-owns-the-gpui-stack
+
+Partly superseded by `official-gpui-through-gpui-kit`: since gpui-kit 1.0
+the Kit's default backend is official GPUI 0.3.0, so the `gpui-pre` runtime
+named below is history; the facade-only shape stands.
 
 Holt consumes GPUI through `gpui-kit` with the component and asset features
 disabled, and deletes the vendored GPUI fork. The existing `gpui` crate name
@@ -2157,3 +2161,24 @@ shift-click and edge auto-scroll the Kit ships, around a process-global
 registry every surface reset for the others. What stays Holt's own: a press
 on no text starts no selection, the share an unmounted row lends to copy, and
 the chip-to-Markdown copy projection.
+
+## official-gpui-through-gpui-kit
+
+Holt follows the Kit's default backend onto the official standalone GPUI
+crates: gpui-kit 1.0 keeps `gpui-pre` as the feature name but makes it
+select official `gpui` 0.3.0 (the Kit pins `=0.3.0`), so the move off the
+Kit-maintained `gpui-pre` snapshots is a version bump with no import or
+derive change — the Kit still re-exports `gpui-pre-macros` 0.3.16 behind its
+facade rewrite, and Holt enables neither `component` nor `assets`, so none
+of 1.0's component-level breaks apply. The requirement is `~1.0`: the Kit
+promises its own API stable across 1.x but moves GPUI only in minor
+releases, and `~1.0` turns the next GPUI into a manifest edit read against
+the Kit's "GPUI upgrade" notes instead of a plain `cargo update`. Rejected:
+staying on 0.13 (the snapshots carry no compatibility promise and the Kit
+no longer ships them by default); `=1.0.0` (the committed `Cargo.lock`
+already fixes the exact build — the manifest only has to gate minors);
+switching to the `gpui-fast` backend in the same change (a second runtime
+swap; it stays a one-feature experiment for later). Upstream brings the 42
+Zed commits between the two snapshots: a per-window glyph cache, macOS
+ending IME composition on mouse-down, a byte limit on images read from
+files and URLs, a Wayland layer-shell fix and wgpu 31.

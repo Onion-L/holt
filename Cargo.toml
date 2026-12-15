@@ -32,7 +32,11 @@ holt-core = { path = "crates/core" }
 # CRDT
 loro = "1.13"
 
-gpui = { package = "gpui-kit", version = "0.13.0", default-features = false, features = ["gpui-pre", "x11"] }
+# `gpui-pre` is gpui-kit's compatibility name for its default backend —
+# official GPUI 0.3.0 since 1.0 — and `x11` its Linux X11 backend; both are
+# opt-in. `~1.0`: the Kit moves GPUI only in minor releases, so a GPUI
+# upgrade is a deliberate edit here, never a plain `cargo update`.
+gpui = { package = "gpui-kit", version = "~1.0", default-features = false, features = ["gpui-pre", "x11"] }
 
 # diffs
 similar = "2"
