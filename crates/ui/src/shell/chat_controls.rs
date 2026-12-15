@@ -1374,8 +1374,10 @@ impl Shell {
     /// `WatchBackgroundProcesses` frames
     /// [`crate::state::AppState::apply_background_processes`] folds. That watch is attach-scoped
     /// — it runs whether or not this panel is open, so closing the panel
-    /// never stops, removes, or hides background work — and this section
-    /// issues no request of its own. No rows, no section at all.
+    /// never stops, removes, or hides background work — and it is also what
+    /// removes an exited row
+    /// ([`crate::state::AppState::remove_exited_background_processes`]); this
+    /// section issues no request of its own. No rows, no section at all.
     fn chat_controls_background_section(
         &mut self,
         body_max_height: f32,
@@ -1529,7 +1531,8 @@ impl Shell {
     }
 
     /// Fire one process control call — `KillBackgroundProcess` (a running
-    /// row's Stop) or `RemoveBackgroundProcess` (an exited row's Remove).
+    /// row's Stop) or `RemoveBackgroundProcess` (an exited row's ×: the
+    /// hand retry of the remove its exit frame already sent).
     /// Failure stays a `tracing::warn!`: the row keeps whatever state the
     /// next watch frame reports and the button remains for a retry — no
     /// local fake success, and a kill never removes its row.
@@ -1555,8 +1558,9 @@ impl Shell {
     /// stop/remove at the right end. A workflow's stop is the armed
     /// two-click kind ending in `StopWorkflow`, never a kill; a running
     /// process offers only Stop (a kill keeps the row listed); an exited
-    /// process only Remove. A process row opens its log; a workflow row does
-    /// not. The stop/remove button does not.
+    /// process only Remove — the retry of the remove its exit frame already
+    /// sent, kept for a refused one. A process row opens its log; a workflow
+    /// row does not. The stop/remove button does not.
     fn chat_controls_background_row(
         &mut self,
         status: &BackgroundProcessStatus,
@@ -5578,6 +5582,18 @@ mod tests {
                 "row {id} renders"
             );
         }
+        // The exited row removes itself: the frame's exit sent one
+        // RemoveBackgroundProcess for it — nothing for the running row or
+        // the workflow — and the row itself stays until the engine's frame
+        // says otherwise (no local removal).
+        let actions = engine.actions();
+        assert_eq!(actions.len(), 1, "the exit frame sent one remove");
+        assert_eq!(actions[0].0, methods::REMOVE_BACKGROUND_PROCESS);
+        assert_eq!(actions[0].1, serde_json::json!({ "processId": "p2" }));
+        assert!(
+            visual.debug_bounds("chat-controls-bg-act-p2").is_some(),
+            "the engine has not yet answered: the row is still on screen"
+        );
 
         // An empty-list chat hides the whole section — no placeholder.
         state.update(visual, |state, cx| state.select_chat(Some("c2".into()), cx));
@@ -5619,7 +5635,8 @@ mod tests {
             assert!(row.running, "no local fake exit either");
         });
 
-        // An exited process's only action is Remove, with the real params.
+        // An exited process's × is the hand-rolled retry of that remove,
+        // with the real params.
         engine.clear_calls();
         let remove = visual
             .debug_bounds("chat-controls-bg-act-p2")
@@ -5664,14 +5681,24 @@ mod tests {
         attach_background_engine(&state, engine.clone(), &runtime, cx);
         let visual = mount(&shell, cx);
         pump(visual, &runtime);
+        // Every action fails, the way an unreachable engine would — set
+        // before the frame, so the exited row's own remove is refused too.
+        engine.set_fail_actions(true);
         engine.push_background_frame(vec![
             workflow_row("w1", "c1", "long haul", 2, 0, 1_000),
             process_row("p1", "c1", "sleep 30", Some(4321), true, None, 2_000),
             process_row("p2", "c1", "sleep 5", Some(505), false, Some(3), 3_000),
         ]);
         pump(visual, &runtime);
-        // Every action now fails, the way an unreachable engine would.
-        engine.set_fail_actions(true);
+        assert_eq!(
+            engine.failed(),
+            [methods::REMOVE_BACKGROUND_PROCESS],
+            "the exit frame's own remove was refused"
+        );
+        assert!(
+            visual.debug_bounds("chat-controls-bg-act-p2").is_some(),
+            "a refused automatic remove leaves the row listed"
+        );
         engine.clear_calls();
 
         // A failed kill keeps the row exactly as it was: still listed,
@@ -5699,7 +5726,8 @@ mod tests {
             assert_eq!(row.exit_code, None, "no fabricated exit code either");
         });
 
-        // A failed remove keeps the exited row listed for a retry.
+        // The × retries that refused remove by hand; refused again, the
+        // exited row stays listed for the next try.
         let remove = visual
             .debug_bounds("chat-controls-bg-act-p2")
             .expect("the exited row's Remove");
@@ -5711,7 +5739,7 @@ mod tests {
         assert_eq!(actions[1].1, serde_json::json!({ "processId": "p2" }));
         assert!(
             visual.debug_bounds("chat-controls-bg-act-p2").is_some(),
-            "the exited row survives a failed remove"
+            "the exited row survives a refused remove"
         );
         state.read_with(visual, |state, _| {
             assert!(
@@ -5739,12 +5767,14 @@ mod tests {
             2,
             "the failed kill is retryable"
         );
-        // The seam was live the whole time: all three presses actually drew
-        // errors from the engine, so the preserved rows above are the
-        // failure branch's doing, not a stub that quietly succeeded.
+        // The seam was live the whole time: every remove — the frame's own
+        // and the hand one — and both kills actually drew errors from the
+        // engine, so the preserved rows above are the failure branch's
+        // doing, not a stub that quietly succeeded.
         assert_eq!(
             engine.failed(),
             [
+                methods::REMOVE_BACKGROUND_PROCESS,
                 methods::KILL_BACKGROUND_PROCESS,
                 methods::REMOVE_BACKGROUND_PROCESS,
                 methods::KILL_BACKGROUND_PROCESS
@@ -5758,6 +5788,86 @@ mod tests {
                 .all(|(method, _)| method != methods::STOP_WORKFLOW),
             "the failure phase sent no workflow stop"
         );
+    }
+
+    /// The exited row's self-removal as a transition out of the running
+    /// state, and again as an opening snapshot: a running row sends
+    /// nothing; its exit frame sends one `RemoveBackgroundProcess`; the
+    /// engine's frame without the row takes it off screen; and a frame that
+    /// still carries an exited row (a resubscribe's snapshot after a
+    /// refused remove) tries again rather than adopting the row.
+    #[gpui::test]
+    fn chat_controls_background_exited_rows_remove_themselves(cx: &mut gpui::TestAppContext) {
+        let _locale = crate::i18n::tests::locale_lock();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let engine = Arc::new(BackgroundEngine::default());
+        let (shell, state) = make_changes_shell(cx, vec![plain_chat("c1")], Vec::new(), true);
+        attach_background_engine(&state, engine.clone(), &runtime, cx);
+        let visual = mount(&shell, cx);
+        pump(visual, &runtime);
+
+        // Running: the frame sends nothing.
+        engine.push_background_frame(vec![
+            workflow_row("w1", "c1", "research sweep", 3, 3400, 1_000),
+            process_row("p1", "c1", "sleep 30", Some(4321), true, None, 2_000),
+        ]);
+        pump(visual, &runtime);
+        assert!(engine.actions().is_empty(), "a running row removes nothing");
+
+        // Exit: one remove, for the exited row alone — the workflow row and
+        // a running one never become remove traffic.
+        engine.push_background_frame(vec![
+            workflow_row("w1", "c1", "research sweep", 3, 3400, 1_000),
+            process_row("p1", "c1", "sleep 30", Some(4321), false, Some(0), 2_000),
+            process_row("p2", "c1", "sleep 9", Some(9), true, None, 2_100),
+        ]);
+        pump(visual, &runtime);
+        let actions = engine.actions();
+        assert_eq!(actions.len(), 1, "the exit frame sent exactly one remove");
+        assert_eq!(actions[0].0, methods::REMOVE_BACKGROUND_PROCESS);
+        assert_eq!(actions[0].1, serde_json::json!({ "processId": "p1" }));
+        assert!(
+            visual.debug_bounds("chat-controls-bg-act-p1").is_some(),
+            "the row stays until the engine's frame takes it"
+        );
+
+        // The engine's own bump: its frame without the row takes it off
+        // screen, and an exited-free frame sends nothing further.
+        engine.clear_calls();
+        engine.push_background_frame(vec![
+            workflow_row("w1", "c1", "research sweep", 3, 3400, 1_000),
+            process_row("p2", "c1", "sleep 9", Some(9), true, None, 2_100),
+        ]);
+        pump(visual, &runtime);
+        assert!(
+            visual.debug_bounds("chat-controls-bg-act-p1").is_none(),
+            "the removed row is gone"
+        );
+        assert!(
+            visual.debug_bounds("chat-controls-bg-act-p2").is_some(),
+            "the running row is untouched"
+        );
+        assert!(engine.actions().is_empty(), "nothing exited, nothing sent");
+
+        // A snapshot that still carries an exited row — a resubscribe after
+        // a refused remove — removes it too, rather than adopting the row.
+        engine.push_background_frame(vec![process_row(
+            "p1",
+            "c1",
+            "sleep 30",
+            Some(4321),
+            false,
+            Some(0),
+            2_000,
+        )]);
+        pump(visual, &runtime);
+        let actions = engine.actions();
+        assert_eq!(actions.len(), 1, "the snapshot's exited row is removed too");
+        assert_eq!(actions[0].0, methods::REMOVE_BACKGROUND_PROCESS);
+        assert_eq!(actions[0].1, serde_json::json!({ "processId": "p1" }));
     }
 
     /// The Goal Resume arm's window, as the tests hand it to `armed_for`.
@@ -6999,23 +7109,20 @@ mod tests {
             visual.simulate_click(row.center(), Default::default());
             pump(visual, runtime);
 
+            // The exit removes the row by itself; the engine's answer —
+            // the frame without it — takes the log with it, pane closed or
+            // not.
             push_named_process(engine, false, Some(3));
-            pump(visual, runtime);
-            shell.update(visual, |shell, cx| shell.toggle_right_pane(cx));
-            pump(visual, runtime);
-            engine.clear_calls();
-            let remove = visual
-                .debug_bounds("chat-controls-bg-act-p1")
-                .expect("the exited row's remove");
-            visual.simulate_click(remove.center(), Default::default());
             pump(visual, runtime);
             assert!(
                 engine
                     .actions()
                     .iter()
                     .any(|(method, _)| method == methods::REMOVE_BACKGROUND_PROCESS),
-                "the click records RemoveBackgroundProcess"
+                "the exit frame records RemoveBackgroundProcess"
             );
+            shell.update(visual, |shell, cx| shell.toggle_right_pane(cx));
+            pump(visual, runtime);
 
             engine.push_background_frame(Vec::new());
             pump(visual, runtime);

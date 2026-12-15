@@ -496,6 +496,41 @@ impl AppState {
         self.background_processes = processes;
     }
 
+    /// An exited process leaves the list on its own
+    /// (ADR-background-exited-rows-leave-the-list): every exited process
+    /// row of the frame just applied gets a `RemoveBackgroundProcess`, and
+    /// the engine's own bump delivers the frame without it. Nothing is
+    /// dropped locally — a refused remove leaves the row and its × for a
+    /// retry, and the next frame tries again. A workflow row is never
+    /// touched: a run leaves the list when it settles.
+    fn remove_exited_background_processes(&mut self, cx: &mut Context<Self>) {
+        let Some(handle) = self.engine.clone() else {
+            return;
+        };
+        let exited: Vec<String> = self
+            .background_processes
+            .iter()
+            .filter(|row| {
+                !row.running && row.kind == holt_rpc::background::BackgroundProcessKind::Process
+            })
+            .map(|row| row.process_id.clone())
+            .collect();
+        for process_id in exited {
+            let handle = handle.clone();
+            cx.spawn(async move |_, _| {
+                let params = serde_json::json!({ "processId": process_id });
+                if let Err(err) = handle
+                    .client()
+                    .call(methods::REMOVE_BACKGROUND_PROCESS, params)
+                    .await
+                {
+                    tracing::warn!(process = %process_id, error = %err, "RemoveBackgroundProcess failed");
+                }
+            })
+            .detach();
+        }
+    }
+
     pub fn apply_spaces(&mut self, mut spaces: Vec<Space>) {
         sort_spaces(&mut spaces);
         self.spaces = spaces;
@@ -1749,6 +1784,9 @@ fn spawn_watch<T: DeserializeOwned + 'static>(
                     state.apply_pending_deep_link(cx);
                     if method == methods::WATCH_SPACES {
                         state.reconcile_change_request_watches(cx);
+                    }
+                    if method == methods::WATCH_BACKGROUND_PROCESSES {
+                        state.remove_exited_background_processes(cx);
                     }
                     cx.notify();
                 });

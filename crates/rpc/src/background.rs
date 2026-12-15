@@ -37,7 +37,9 @@ pub struct BackgroundProcessStatus {
     pub cwd: String,
     pub pid: Option<u32>,
     /// Whether the process's whole group is still alive. An exited process
-    /// stays listed with its `exitCode` until the user clears it.
+    /// stays listed with its `exitCode` until `RemoveBackgroundProcess` takes
+    /// it — the UI sends that on sight of the exit
+    /// (ADR-background-exited-rows-leave-the-list).
     pub running: bool,
     /// Unix epoch milliseconds.
     pub started_at: u64,

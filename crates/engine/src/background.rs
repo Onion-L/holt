@@ -505,7 +505,7 @@ impl BackgroundProcesses {
 
     /// TERM → grace → KILL the process's group. The supervisor observes the
     /// exit and finishes the session; the entry stays listed with its exit
-    /// code until the user clears it.
+    /// code until a remove takes it (the UI sends one on sight of the exit).
     pub fn kill(&self, id: &str) -> Result<(), RpcError> {
         let process = self
             .registry
