@@ -68,6 +68,13 @@ const CHANGES_TITLE_INDENT: f32 = 7.0;
 /// padding above and below the box is half their difference.
 const CHANGES_ROW_HEIGHT: f32 = 28.0;
 const CHANGES_ROW_LINE_HEIGHT: f32 = 18.0;
+const BG_ROW_HEIGHT: f32 = 28.0;
+const BG_ROW_GAP: f32 = 6.0;
+const TODO_ROW_MIN_HEIGHT: f32 = 24.0;
+/// Minimum rows kept unclipped when another section overflows on a normal window.
+const SCROLL_LIST_FLOOR_ROWS: usize = 3;
+/// Below this body budget, floors relax to 0 so tight windows never clip headers.
+const MIN_BODY_FOR_LIST_FLOOR: f32 = 240.0;
 
 /// What the Mode section shows and does for one active mode. Plan wins when
 /// both flags are somehow set; the engine keeps them mutually exclusive.
@@ -138,7 +145,7 @@ fn zone_rule(theme: &Theme, alpha: f32) -> AnyElement {
 /// One zone of the panel: its stacked sections, a [`zone_rule`] between
 /// them. `zone` names the group's debug selector.
 fn chat_controls_zone(zone: &'static str, sections: Vec<AnyElement>, theme: &Theme) -> AnyElement {
-    div()
+    let container = div()
         .debug_selector(move || format!("chat-controls-zone-{zone}"))
         .w_full()
         .flex()
@@ -156,8 +163,32 @@ fn chat_controls_zone(zone: &'static str, sections: Vec<AnyElement>, theme: &The
                         .chain(std::iter::once(section))
                         .collect::<Vec<_>>()
                 }),
-        )
-        .into_any_element()
+        );
+    if zone == "changes" {
+        container.flex_none().into_any_element()
+    } else {
+        container.flex_initial().min_h_0().into_any_element()
+    }
+}
+
+/// Inner scroll viewport shared by Background and Todo lists so only the
+/// overflowing list scrolls while panel headers and fixed sections stay pinned.
+fn scrollable_section_list(
+    id: &'static str,
+    min_h: f32,
+    scroll: &gpui::ScrollHandle,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .w_full()
+        .flex_initial()
+        .min_h(px(min_h))
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .occlude()
+        .flex()
+        .flex_col()
 }
 
 fn fade_controls(el: gpui::Stateful<gpui::Div>, id: &'static str) -> AnyElement {
@@ -638,7 +669,9 @@ impl Shell {
             "changes",
             vec![self.chat_controls_changes_section(chat, space_git, theme, cx)],
         ));
-        if let Some(background) = self.chat_controls_background_section(theme, cx) {
+        if let Some(background) =
+            self.chat_controls_background_section(layout.body_max_height, theme, cx)
+        {
             zones.push(("background", vec![background]));
         }
         // Mode and a Goal never share a chat — the engine refuses a goal
@@ -653,7 +686,12 @@ impl Shell {
             chat_state.push(self.chat_controls_goal_section(goal, phase, theme, cx));
         }
         if let Some(todo) = todo {
-            chat_state.push(self.chat_controls_todo_section(todo, theme, cx));
+            chat_state.push(self.chat_controls_todo_section(
+                todo,
+                layout.body_max_height,
+                theme,
+                cx,
+            ));
         }
         if !chat_state.is_empty() {
             zones.push(("state", chat_state));
@@ -669,16 +707,16 @@ impl Shell {
                     .chain(std::iter::once(group))
                     .collect::<Vec<_>>()
             });
-        let scroll = self.chat_controls_scroll.clone();
         // No title bar: the Titlebar icon that opens the panel is its only
-        // label, so the first zone starts at the panel's top edge.
+        // label, so the first zone starts at the panel's top edge. Fixed
+        // sections stay pinned while overflowing lists (Background / Todo)
+        // scroll inside their own viewports.
         let body = div()
             .id("chat-controls-body")
             .debug_selector(|| "chat-controls-body".into())
             .w_full()
             .max_h(px(layout.body_max_height))
-            .overflow_y_scroll()
-            .track_scroll(&scroll)
+            .overflow_hidden()
             .occlude()
             .flex()
             .flex_col()
@@ -703,6 +741,7 @@ impl Shell {
         let tooltip: SharedString = mode.tooltip.into();
         div()
             .debug_selector(|| "chat-controls-mode-section".into())
+            .flex_none()
             .w_full()
             .px(px(12.0))
             .py(px(10.0))
@@ -812,6 +851,7 @@ impl Shell {
         };
         let mut section = div()
             .debug_selector(|| "chat-controls-goal-section".into())
+            .flex_none()
             .w_full()
             .px(px(12.0))
             .py(px(10.0))
@@ -1006,6 +1046,7 @@ impl Shell {
     fn chat_controls_todo_section(
         &mut self,
         todo: &TodoList,
+        body_max_height: f32,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1013,12 +1054,14 @@ impl Shell {
         let card_id = todo.card_id.clone();
         let expanded = self.chat_controls_todo_expanded.as_deref() == Some(&card_id);
         let indices = todo_list::visible_indices(&todo.items, expanded);
+        let row_count = indices.len();
         let view = cx.entity_id();
         let rows = indices
             .into_iter()
             .map(|index| todo_list::todo_row(todo, index, theme, view, cx));
         let toggle_card = card_id.clone();
         let mut header = div()
+            .flex_none()
             .flex()
             .flex_row()
             .items_center()
@@ -1057,6 +1100,8 @@ impl Shell {
         let mut section = div()
             .debug_selector(|| "chat-controls-todo-section".into())
             .w_full()
+            .flex_initial()
+            .min_h_0()
             .px(px(12.0))
             .py(px(10.0))
             .flex()
@@ -1067,6 +1112,7 @@ impl Shell {
             section = section.child(
                 div()
                     .debug_selector(|| "chat-controls-todo-cancelled".into())
+                    .flex_none()
                     .pl(px(20.0))
                     .text_size(crate::typography::ui_rems(11.0))
                     .text_color(theme.text_faint)
@@ -1076,12 +1122,22 @@ impl Shell {
                     )),
             );
         }
-        section = section.child(div().flex().flex_col().children(rows));
+        let floor_rows = if body_max_height >= MIN_BODY_FOR_LIST_FLOOR {
+            row_count.min(SCROLL_LIST_FLOOR_ROWS)
+        } else {
+            0
+        };
+        let min_h = floor_rows as f32 * TODO_ROW_MIN_HEIGHT;
+        let todo_scroll = self.chat_controls_todo_scroll.clone();
+        section = section.child(
+            scrollable_section_list("chat-controls-todo-list", min_h, &todo_scroll).children(rows),
+        );
         if todo.items.len() > todo_list::COLLAPSED_ROWS {
             section = section.child(
                 div()
                     .id("chat-controls-todo-toggle")
                     .debug_selector(|| "chat-controls-todo-toggle".into())
+                    .flex_none()
                     .self_start()
                     .ml(px(20.0))
                     .px(px(5.0))
@@ -1092,6 +1148,8 @@ impl Shell {
                     .text_size(crate::typography::ui_rems(11.5))
                     .text_color(theme.text_muted)
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.chat_controls_todo_scroll
+                            .set_offset(gpui::Point::default());
                         if this.chat_controls_todo_expanded.as_deref() == Some(&toggle_card) {
                             this.chat_controls_todo_expanded = None;
                         } else {
@@ -1320,6 +1378,7 @@ impl Shell {
     /// issues no request of its own. No rows, no section at all.
     fn chat_controls_background_section(
         &mut self,
+        body_max_height: f32,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -1343,6 +1402,7 @@ impl Shell {
         }
         let engine = self.state.read(cx).engine().cloned();
         let header = div()
+            .flex_none()
             .flex()
             .flex_row()
             .items_center()
@@ -1366,17 +1426,31 @@ impl Shell {
             .iter()
             .map(|status| self.chat_controls_background_row(status, engine.clone(), theme, cx))
             .collect::<Vec<_>>();
+        let floor_rows = if body_max_height >= MIN_BODY_FOR_LIST_FLOOR {
+            statuses.len().min(SCROLL_LIST_FLOOR_ROWS)
+        } else {
+            0
+        };
+        let min_h =
+            floor_rows as f32 * BG_ROW_HEIGHT + (floor_rows.saturating_sub(1) as f32) * BG_ROW_GAP;
+        let bg_scroll = self.chat_controls_bg_scroll.clone();
         Some(
             div()
                 .debug_selector(|| "chat-controls-background-section".into())
                 .w_full()
+                .flex_initial()
+                .min_h_0()
                 .px(px(12.0))
                 .py(px(10.0))
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(BG_ROW_GAP))
                 .child(header)
-                .child(div().flex().flex_col().gap(px(6.0)).children(rows))
+                .child(
+                    scrollable_section_list("chat-controls-bg-list", min_h, &bg_scroll)
+                        .gap(px(BG_ROW_GAP))
+                        .children(rows),
+                )
                 .into_any_element(),
         )
     }
@@ -1607,7 +1681,7 @@ impl Shell {
                     }))
             })
             .w_full()
-            .h(px(28.0))
+            .h(px(BG_ROW_HEIGHT))
             .px(px(8.0))
             .flex()
             .flex_row()
@@ -7035,6 +7109,199 @@ mod tests {
                     super::super::RightSurface::ProcessLog(_)
                 ));
             });
+        });
+    }
+
+    #[gpui::test]
+    fn overflowing_todo_scrolls_only_its_list_while_changes_and_headers_stay_pinned(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        with_process_log_window(cx, |shell, state, engine, runtime, visual| {
+            let todos: Vec<TodoCardItem> = (0..18)
+                .map(|index| TodoCardItem {
+                    title: format!("Task {index}: {}", "long description ".repeat(4)),
+                    status: if index < 4 {
+                        TodoItemStatus::Done
+                    } else if index == 4 {
+                        TodoItemStatus::InProgress
+                    } else {
+                        TodoItemStatus::Pending
+                    },
+                })
+                .collect();
+            state.update(visual, |state, cx| {
+                state.transcript = todo_transcript(todos);
+                cx.notify();
+            });
+            engine.push_background_frame(vec![
+                process_row("p1", "a", "sleep 10", None, true, None, 1_000),
+                process_row("p2", "a", "sleep 20", None, true, None, 2_000),
+            ]);
+            pump(visual, runtime);
+
+            // Expand Todo so all 18 rows render and exceed the 480px panel cap.
+            let toggle = visual
+                .debug_bounds("chat-controls-todo-toggle")
+                .expect("Show all toggle");
+            visual.simulate_click(toggle.center(), Default::default());
+            pump(visual, runtime);
+
+            let body = visual
+                .debug_bounds("chat-controls-body")
+                .expect("panel body");
+            assert!(
+                body.size.height <= px(PANEL_MAX_BODY_HEIGHT + 0.5),
+                "panel stays capped: {body:?}"
+            );
+            let changes_before = visual
+                .debug_bounds("chat-controls-changes-section")
+                .expect("changes section");
+            let bg_list_before = visual
+                .debug_bounds("chat-controls-bg-list")
+                .expect("background list");
+            assert!(
+                bg_list_before.size.height >= px(2.0 * BG_ROW_HEIGHT + BG_ROW_GAP - 0.5),
+                "small 2-row Background list stays unclipped: {bg_list_before:?}"
+            );
+            let progress_before = visual
+                .debug_bounds("chat-controls-todo-progress")
+                .expect("todo header progress");
+            let toggle_before = visual
+                .debug_bounds("chat-controls-todo-toggle")
+                .expect("todo toggle");
+            let todo_list = visual
+                .debug_bounds("chat-controls-todo-list")
+                .expect("todo list");
+            let row0_before = visual
+                .debug_bounds("chat-controls-todo-row-0")
+                .expect("first todo row");
+
+            visual.simulate_event(gpui::ScrollEvent {
+                position: todo_list.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-120.0))),
+                ..Default::default()
+            });
+            visual.run_until_parked();
+
+            let row0_after = visual
+                .debug_bounds("chat-controls-todo-row-0")
+                .expect("first todo row after scroll");
+            assert!(
+                row0_after.top() < row0_before.top(),
+                "todo rows scrolled upward: before={row0_before:?} after={row0_after:?}"
+            );
+            let offset_y = shell.read_with(visual, |shell, _| {
+                shell.chat_controls_todo_scroll.offset().y
+            });
+            assert!(offset_y < px(0.0), "todo scroll handle moved: {offset_y:?}");
+
+            assert_eq!(
+                visual.debug_bounds("chat-controls-changes-section"),
+                Some(changes_before),
+                "Changes stays pinned at the top"
+            );
+            assert_eq!(
+                visual.debug_bounds("chat-controls-bg-list"),
+                Some(bg_list_before),
+                "Background stays pinned and unclipped"
+            );
+            assert_eq!(
+                visual.debug_bounds("chat-controls-todo-progress"),
+                Some(progress_before),
+                "Todo header stays pinned"
+            );
+            assert_eq!(
+                visual.debug_bounds("chat-controls-todo-toggle"),
+                Some(toggle_before),
+                "Show fewer toggle stays pinned"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn overflowing_background_scrolls_only_its_list(cx: &mut gpui::TestAppContext) {
+        with_process_log_window(cx, |shell, state, engine, runtime, visual| {
+            let todos: Vec<TodoCardItem> = (0..2)
+                .map(|index| TodoCardItem {
+                    title: format!("Short task {index}"),
+                    status: TodoItemStatus::Pending,
+                })
+                .collect();
+            state.update(visual, |state, cx| {
+                state.transcript = todo_transcript(todos);
+                cx.notify();
+            });
+            let bg_rows: Vec<serde_json::Value> = (0..20)
+                .map(|index| {
+                    process_row(
+                        &format!("p{index}"),
+                        "a",
+                        &format!("cmd {index}"),
+                        None,
+                        true,
+                        None,
+                        1_000 + index as u64,
+                    )
+                })
+                .collect();
+            engine.push_background_frame(bg_rows);
+            pump(visual, runtime);
+
+            let body = visual
+                .debug_bounds("chat-controls-body")
+                .expect("panel body");
+            assert!(
+                body.size.height <= px(PANEL_MAX_BODY_HEIGHT + 0.5),
+                "panel stays capped: {body:?}"
+            );
+            let changes_before = visual
+                .debug_bounds("chat-controls-changes-section")
+                .expect("changes section");
+            let todo_list_before = visual
+                .debug_bounds("chat-controls-todo-list")
+                .expect("todo list");
+            assert!(
+                todo_list_before.size.height >= px(2.0 * TODO_ROW_MIN_HEIGHT - 0.5),
+                "small 2-row Todo list stays unclipped: {todo_list_before:?}"
+            );
+            let bg_list = visual
+                .debug_bounds("chat-controls-bg-list")
+                .expect("background list");
+            let bg_row0_before = visual
+                .debug_bounds("chat-controls-bg-row-p0")
+                .expect("first background row");
+
+            visual.simulate_event(gpui::ScrollEvent {
+                position: bg_list.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-120.0))),
+                ..Default::default()
+            });
+            visual.run_until_parked();
+
+            let bg_row0_after = visual
+                .debug_bounds("chat-controls-bg-row-p0")
+                .expect("first background row after scroll");
+            assert!(
+                bg_row0_after.top() < bg_row0_before.top(),
+                "background rows scrolled upward: before={bg_row0_before:?} after={bg_row0_after:?}"
+            );
+            let offset_y =
+                shell.read_with(visual, |shell, _| shell.chat_controls_bg_scroll.offset().y);
+            assert!(
+                offset_y < px(0.0),
+                "background scroll handle moved: {offset_y:?}"
+            );
+
+            assert_eq!(
+                visual.debug_bounds("chat-controls-changes-section"),
+                Some(changes_before),
+                "Changes stays pinned at the top"
+            );
+            assert_eq!(
+                visual.debug_bounds("chat-controls-todo-list"),
+                Some(todo_list_before),
+                "Todo stays pinned and unclipped"
+            );
         });
     }
 }

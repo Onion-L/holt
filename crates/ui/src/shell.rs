@@ -350,7 +350,8 @@ pub struct Shell {
     /// Chat Controls' internal scroll position and the TodoCard whose long
     /// list is explicitly expanded. Neither is business state; only the
     /// panel open preference is persisted in UiSettings.
-    chat_controls_scroll: gpui::ScrollHandle,
+    chat_controls_bg_scroll: gpui::ScrollHandle,
+    chat_controls_todo_scroll: gpui::ScrollHandle,
     chat_controls_todo_expanded: Option<String>,
     /// The width the conversation content gives up to the Chat Controls panel
     /// this frame, the tween that animates a visibility flip, and the
@@ -890,7 +891,8 @@ impl Shell {
             // Seed with the compact composer stack's rough height so the
             // first frame's clearance isn't zero (the measure corrects it).
             bottom_stack: std::rc::Rc::new(std::cell::Cell::new(120.0)),
-            chat_controls_scroll: gpui::ScrollHandle::new(),
+            chat_controls_bg_scroll: gpui::ScrollHandle::new(),
+            chat_controls_todo_scroll: gpui::ScrollHandle::new(),
             chat_controls_todo_expanded: None,
             chat_controls_inset: 0.0,
             chat_controls_inset_tween: None,
