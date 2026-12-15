@@ -56,6 +56,7 @@ pub(crate) fn subscribe(
     let (mut out_tx, out_rx) = mpsc::channel::<serde_json::Value>(16);
     let mut events = turn_events.subscribe();
     let mut retractions = changes.subscribe_retractions();
+    let mut attributions = changes.subscribe_attributions();
     tokio::spawn(async move {
         // While this task lives the queue driver may arm its final-frame
         // signal on the chat; the claim drops on every exit below.
@@ -176,6 +177,16 @@ pub(crate) fn subscribe(
                         {
                             break;
                         }
+                        debounce.event(Instant::now());
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {}
+                },
+                attributed = attributions.recv() => match attributed {
+                    Ok(chat) if chat == chat_id => {
+                        debounce.event(Instant::now());
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
                         debounce.event(Instant::now());
                     }
                     Err(broadcast::error::RecvError::Closed) => {}

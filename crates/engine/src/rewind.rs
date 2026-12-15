@@ -387,13 +387,14 @@ fn apply_files_and_log(
                 .map_err(|()| format!("rewind {}: content missing", write.path))?;
             let written = match bytes {
                 Some(bytes) => crate::turn_restore::write_atomic(&path, &bytes),
-                None => std::fs::remove_file(&path).or_else(|error| {
-                    if error.kind() == std::io::ErrorKind::NotFound {
-                        Ok(())
-                    } else {
-                        Err(error)
-                    }
-                }),
+                None => crate::turn_restore::retry_transient_fs(|| std::fs::remove_file(&path))
+                    .or_else(|error| {
+                        if error.kind() == std::io::ErrorKind::NotFound {
+                            Ok(())
+                        } else {
+                            Err(error)
+                        }
+                    }),
             };
             written.map_err(|error| format!("rewind {}: {error}", write.path))?;
         }

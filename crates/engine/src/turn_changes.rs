@@ -31,12 +31,32 @@ use crate::git::{Git, GitFault, TurnBaseline, TurnChangeCapture};
 #[derive(Default)]
 pub(crate) struct Attribution {
     paths: Mutex<HashSet<String>>,
+    notifier: Option<(String, broadcast::Sender<String>)>,
 }
 
 impl Attribution {
+    fn with_notifier(chat_id: String, notifier: broadcast::Sender<String>) -> Self {
+        Self {
+            paths: Mutex::new(HashSet::new()),
+            notifier: Some((chat_id, notifier)),
+        }
+    }
+
     pub(crate) fn record<I: IntoIterator<Item = String>>(&self, paths: I) {
-        let mut guard = self.paths.lock().unwrap_or_else(|error| error.into_inner());
-        guard.extend(paths);
+        let mut added = false;
+        {
+            let mut guard = self.paths.lock().unwrap_or_else(|error| error.into_inner());
+            for path in paths {
+                added |= guard.insert(path);
+            }
+        }
+        // Only wake Turn change-set watches after releasing the mutex, and
+        // only when new attributed paths actually arrived — otherwise a disk
+        // write whose `repo_relative`/`changed_sections` ran past the 200 ms
+        // fs-event debounce can miss its first live frame.
+        if added && let Some((chat_id, tx)) = &self.notifier {
+            let _ = tx.send(chat_id.clone());
+        }
     }
 
     pub(crate) fn snapshot(&self) -> HashSet<String> {
@@ -99,16 +119,21 @@ pub(crate) struct TurnChanges {
     /// with them — live watchers learn the (chat, message) id here so a stale
     /// card cannot outlive the Turn. Live-only, like the terminal events.
     retractions: broadcast::Sender<(String, String)>,
+    /// Chat ids whose `Attribution` just gained new paths, so live
+    /// change-set watches recapture if the fs event already fired first.
+    attributions: broadcast::Sender<String>,
 }
 
 impl TurnChanges {
     pub(crate) fn new() -> Self {
         let (retractions, _) = broadcast::channel(64);
+        let (attributions, _) = broadcast::channel(64);
         Self {
             inner: Mutex::new(Registry::default()),
             final_emitted: Mutex::new(HashMap::new()),
             watchers: Mutex::new(HashMap::new()),
             retractions,
+            attributions,
         }
     }
 
@@ -123,7 +148,10 @@ impl TurnChanges {
                 message_id: message_id.to_string(),
                 cwd: cwd.to_string(),
                 baseline,
-                attribution: Arc::new(Attribution::default()),
+                attribution: Arc::new(Attribution::with_notifier(
+                    chat_id.to_string(),
+                    self.attributions.clone(),
+                )),
                 settled: false,
                 final_change: None,
             },
@@ -204,6 +232,10 @@ impl TurnChanges {
 
     pub(crate) fn subscribe_retractions(&self) -> broadcast::Receiver<(String, String)> {
         self.retractions.subscribe()
+    }
+
+    pub(crate) fn subscribe_attributions(&self) -> broadcast::Receiver<String> {
+        self.attributions.subscribe()
     }
 
     /// The named Turn's attribution recorder. Subagents resolve this against
@@ -508,6 +540,30 @@ mod tests {
         let snapshot = attribution.snapshot();
         assert!(snapshot.contains("a.txt") && snapshot.contains("b.txt"));
         assert_eq!(snapshot.len(), 2, "an empty record adds nothing");
+    }
+
+    #[test]
+    fn attribution_record_notifies_only_when_new_paths_arrive() {
+        let changes = TurnChanges::new();
+        let mut rx = changes.subscribe_attributions();
+        changes.begin(
+            "chat-1",
+            "m-1",
+            "/tmp",
+            TurnBaseline {
+                head_sha: String::new(),
+                patch: String::new(),
+            },
+        );
+        let attribution = changes.attribution("chat-1", "m-1").unwrap();
+        attribution.record(Vec::<String>::new());
+        assert!(rx.try_recv().is_err(), "empty record emits nothing");
+        attribution.record(["a.txt".to_string()]);
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("chat-1"));
+        attribution.record(["a.txt".to_string()]);
+        assert!(rx.try_recv().is_err(), "duplicate path emits nothing");
+        attribution.record(["b.txt".to_string()]);
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("chat-1"));
     }
 
     #[tokio::test]

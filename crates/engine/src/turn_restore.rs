@@ -256,7 +256,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         if let Ok(meta) = std::fs::metadata(path) {
             std::fs::set_permissions(&temp, meta.permissions())?;
         }
-        std::fs::rename(&temp, path)?;
+        retry_transient_fs(|| std::fs::rename(&temp, path))?;
         crate::store::sync_dir(parent)?;
         Ok(())
     })();
@@ -264,6 +264,43 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&temp);
     }
     result
+}
+
+/// Windows transient sharing (`ERROR_SHARING_VIOLATION` = 32) or memory-mapped
+/// section (`ERROR_USER_MAPPED_FILE` = 1224) errors observed while background
+/// readers (`libgit2`'s `MapViewOfFile` or OS indexers) release handles.
+pub(crate) fn is_windows_transient_lock(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 1224))
+}
+
+/// Bounded retry for [`is_windows_transient_lock`] on file operations against
+/// workspace targets; passes every other error and platform through on the
+/// first try.
+pub(crate) fn retry_transient_fs<T>(
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    retry_until(
+        is_windows_transient_lock,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+        || std::thread::sleep(std::time::Duration::from_millis(10)),
+        &mut op,
+    )
+}
+
+fn retry_until<T>(
+    is_retryable: impl Fn(&std::io::Error) -> bool,
+    deadline: std::time::Instant,
+    mut pause: impl FnMut(),
+    op: &mut impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    loop {
+        match op() {
+            Err(error) if is_retryable(&error) && std::time::Instant::now() < deadline => {
+                pause();
+            }
+            other => return other,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -534,5 +571,60 @@ mod tests {
         let rec = record("m-1", Vec::new());
         assert!(restore(&dir, &rec, &[], &["nope.txt".into()], false).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn retry_until_retries_transient_errors_until_success_and_stops_at_deadline() {
+        let mut attempts = 0;
+        let result = retry_until(
+            |err| err.kind() == std::io::ErrorKind::WouldBlock,
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            || {},
+            &mut || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "busy"))
+                } else {
+                    Ok(42)
+                }
+            },
+        );
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(attempts, 3);
+
+        let mut immediate = 0;
+        let non_retryable = retry_until(
+            |err| err.kind() == std::io::ErrorKind::WouldBlock,
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            || panic!("non-retryable error must not sleep"),
+            &mut || {
+                immediate += 1;
+                Err::<(), _>(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "real error",
+                ))
+            },
+        );
+        assert_eq!(immediate, 1);
+        assert_eq!(
+            non_retryable.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let mut expired_attempts = 0;
+        let expired = retry_until(
+            |err| err.kind() == std::io::ErrorKind::WouldBlock,
+            std::time::Instant::now(),
+            || panic!("expired deadline must not sleep"),
+            &mut || {
+                expired_attempts += 1;
+                Err::<(), _>(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "still busy",
+                ))
+            },
+        );
+        assert_eq!(expired_attempts, 1);
+        assert_eq!(expired.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 }

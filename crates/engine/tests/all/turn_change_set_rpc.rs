@@ -422,6 +422,7 @@ async fn park_two_sends_behind_a_stop(
         "more parked work",
     )
     .await;
+    let mut events = subscribe_events(engine).await;
     engine
         .handle(
             methods::QUEUE_COMMAND,
@@ -432,6 +433,17 @@ async fn park_two_sends_behind_a_stop(
     // The gated transport does not observe cancellation on its own; release
     // it so the Turn ends and the pause settles.
     gate.notify_one();
+    // Wait for Turn 2's terminal event (`WatchTurnTerminalEvents` fires after
+    // `settle_turn_change_set` finishes its libgit2 worktree capture), not only
+    // `SessionStatus::Idle` — on Windows libgit2 mmaps working-tree files during
+    // settle, which rejects immediate writes/deletes with OS errors 1224 / 32.
+    let expected = common::message_id("second turn");
+    loop {
+        let event = next_frame(&mut events).await;
+        if event["chatId"] == "chat-1" && event["messageId"] == expected {
+            break;
+        }
+    }
     common::wait_for_chat_status(engine, "chat-1", "idle").await;
     let parked = queue_snapshot(engine, "chat-1").await;
     assert_eq!(
@@ -579,7 +591,7 @@ async fn a_running_turn_reports_a_live_change_set_and_settles_to_final() {
 
     // Later edits — the user's own, outside any tool — do not move the
     // frozen result.
-    std::fs::write(fixture.path("README.md"), "hello\nagent edit\nlater\n").unwrap();
+    write_after_settle_releases(fixture.path("README.md"), "hello\nagent edit\nlater\n").await;
     let again = captured(&engine, "chat-1").await;
     assert_eq!(again.files, final_set.files, "final is immutable");
 }
@@ -954,7 +966,7 @@ async fn an_external_edit_during_the_turn_never_enters_the_change_set() {
     wait_for_requests(&provider, 1).await;
     // The user (or any other process) edits a tracked file mid-Turn —
     // outside the Turn's tools, so it is not the Turn's change.
-    std::fs::write(fixture.path("README.md"), "hello\nsomeone else\n").unwrap();
+    write_after_settle_releases(fixture.path("README.md"), "hello\nsomeone else\n").await;
 
     gate.notify_one();
     settle_queue(&engine, "chat-1", true).await;
@@ -1246,7 +1258,7 @@ async fn the_persisted_file_diff_is_immutable_under_later_edits_and_restarts() {
 
     // And the same answer after a second restart, with the file changed
     // again: history does not move.
-    std::fs::write(fixture.path("README.md"), "hello\nand again\n").unwrap();
+    write_after_settle_releases(fixture.path("README.md"), "hello\nand again\n").await;
     drop(engine);
     let engine = fixture.engine(&provider);
     let again = file_diff_text(&engine, "chat-1", "m-1", "README.md", &fixture.repo_path())
@@ -1698,27 +1710,50 @@ async fn wait_for_file(path: &std::path::Path) {
     }
 }
 
-/// Remove a worktree file a just-dropped engine was reading. The queue
-/// driver's settle captures the final change set past the queue-idle
-/// frame this suite waits on, and Windows reports a lingering sharing
-/// violation (OS error 32) for a moment after those handles close — so a
-/// removal right after `drop(engine)` races the release there and only
-/// there. The wait is bounded: a holder that never lets go is a finding,
-/// not something to wait out.
-async fn remove_after_settle_releases(path: impl AsRef<std::path::Path>) {
-    let path = path.as_ref();
+/// Mutate a worktree path after an engine settle/read. The queue driver's
+/// settle captures the final change set past the queue-idle frame this suite
+/// waits on, and Windows reports a lingering sharing violation (OS error 32) or
+/// open user-mapped section (OS error 1224, `libgit2`'s `MapViewOfFile`) for a
+/// moment after those handles close — so a write or removal right after settle
+/// or `drop(engine)` races the release there. The wait is bounded: a holder that
+/// never lets go is a finding, not something to wait out.
+async fn retry_after_settle_releases(
+    label: &str,
+    path: &std::path::Path,
+    mut op: impl FnMut() -> std::io::Result<()>,
+) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        match std::fs::remove_file(path) {
+        match op() {
             Ok(()) => return,
             Err(error)
-                if error.raw_os_error() == Some(32) && std::time::Instant::now() < deadline =>
+                if matches!(error.raw_os_error(), Some(32 | 1224))
+                    && std::time::Instant::now() < deadline =>
             {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            Err(error) => panic!("removing {path:?}: {error}"),
+            Err(error) => panic!("{label} {path:?}: {error}"),
         }
     }
+}
+
+async fn remove_after_settle_releases(path: impl AsRef<std::path::Path>) {
+    let path = path.as_ref();
+    retry_after_settle_releases("removing", path, || std::fs::remove_file(path)).await;
+}
+
+async fn remove_dir_after_settle_releases(path: impl AsRef<std::path::Path>) {
+    let path = path.as_ref();
+    retry_after_settle_releases("removing dir", path, || std::fs::remove_dir_all(path)).await;
+}
+
+async fn write_after_settle_releases(
+    path: impl AsRef<std::path::Path>,
+    contents: impl AsRef<[u8]>,
+) {
+    let path = path.as_ref();
+    let contents = contents.as_ref();
+    retry_after_settle_releases("writing", path, || std::fs::write(path, contents)).await;
 }
 
 #[tokio::test]
@@ -2015,7 +2050,7 @@ async fn a_file_that_moved_on_refuses_the_whole_rewind() {
     run_prompt(&engine, "chat-1", &fixture.repo_path(), "three steps").await;
     settle_queue(&engine, "chat-1", true).await;
     // The user edits a file the rewind would put back.
-    std::fs::write(fixture.path("a.txt"), "mine\n").unwrap();
+    write_after_settle_releases(fixture.path("a.txt"), "mine\n").await;
 
     let reply = rewind_plan(&engine, &common::message_id("three steps")).await;
     assert!(!reply.applied);
@@ -2401,7 +2436,7 @@ async fn a_rewind_while_a_turn_runs_interrupts_it_and_waits_out_the_settle() {
     // the verdict is provisional while the run holds the file, and the
     // confirm stops the run and re-derives — the plan must not dead-end
     // on a race the stop resolves.
-    std::fs::write(fixture.path("a.txt"), "external\n").unwrap();
+    write_after_settle_releases(fixture.path("a.txt"), "external\n").await;
     // The plan is read-only: the Turn keeps running while the dialog is
     // open — canceling the dialog must leave the run untouched — and the
     // plan says the confirm will stop it instead of stopping it here.
@@ -2415,7 +2450,7 @@ async fn a_rewind_while_a_turn_runs_interrupts_it_and_waits_out_the_settle() {
     );
     // Back to the step's recorded after side, so the post-stop
     // re-derivation finds the honest state.
-    std::fs::write(fixture.path("a.txt"), "one\n").unwrap();
+    write_after_settle_releases(fixture.path("a.txt"), "one\n").await;
 
     // The confirm is the stop: its interrupt reaches the transport; the
     // test releases its terminal event so the Turn settles while the
@@ -2513,7 +2548,7 @@ async fn a_rewind_in_a_working_tree_that_disappeared_refuses_with_the_stable_rea
     grant_full_access(&engine, "chat-1").await;
     run_prompt(&engine, "chat-1", &fixture.repo_path(), "three steps").await;
     settle_queue(&engine, "chat-1", true).await;
-    std::fs::remove_dir_all(fixture.repo_dir.path().join(".git")).unwrap();
+    remove_dir_after_settle_releases(fixture.repo_dir.path().join(".git")).await;
 
     let refused = engine
         .handle(
@@ -2595,7 +2630,7 @@ async fn a_confirm_refused_by_new_conflicts_keeps_the_queue() {
     park_two_sends_behind_a_stop(&fixture, &engine, &provider, &gate).await;
 
     let plan = rewind_plan(&engine, &common::message_id("three steps")).await;
-    std::fs::write(fixture.path("b.txt"), "moved on\n").unwrap();
+    write_after_settle_releases(fixture.path("b.txt"), "moved on\n").await;
 
     let refused = rewind_confirm(&engine, &plan.plan_id).await.unwrap();
     assert!(!refused.applied, "the conflict refuses");
@@ -2659,7 +2694,7 @@ async fn a_refused_confirm_preserves_a_pause_chosen_while_it_waits() {
     )
     .await;
     let plan = rewind_plan(&engine, &common::message_id("three steps")).await;
-    std::fs::write(fixture.path("b.txt"), "moved on\n").unwrap();
+    write_after_settle_releases(fixture.path("b.txt"), "moved on\n").await;
 
     let confirm = rewind_confirm(&engine, &plan.plan_id);
     let pause_while_waiting = async {
