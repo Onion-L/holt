@@ -312,6 +312,12 @@ pub(crate) struct ChatRuntime {
     /// exact pair.
     pub(crate) approved_key_destinations: Arc<Mutex<std::collections::HashSet<(String, String)>>>,
     pub(crate) child: Option<Arc<crate::subagents::ChildLink>>,
+    /// Set when this runtime drives an orchestration task's run environment
+    /// ([`crate::orchestration::runtime`]): the run identity behind the
+    /// main-only bookkeeping gates (`is_main`) and the toolset narrowing.
+    /// A task runtime is loaded fresh per turn from the task's own
+    /// documents and never joins the chat registry.
+    pub(crate) task: Option<Arc<crate::orchestration::runtime::TaskRunLink>>,
     pub(crate) usage: Mutex<holt_core::ai::types::Usage>,
     /// The running Turn's captured usage records (the usage ledger): they
     /// accumulate here and land as ONE settlement append after queue
@@ -382,6 +388,16 @@ impl ChatRuntime {
         }
     }
 
+    /// Whether this runtime drives an ordinary main chat: the run identity
+    /// (main / child / task, dynamic-orchestration §3.3 pt 4) behind every
+    /// main-chat-only behavior — titles, Goal, Routines, Session status,
+    /// the Context report, background processes, the overflow flag, and
+    /// the main Turn's terminal event — none of which a child or task run
+    /// may touch. A child run carries `child`; a task run carries `task`.
+    pub(crate) fn is_main(&self) -> bool {
+        self.child.is_none() && self.task.is_none()
+    }
+
     /// Wake the backoff whose notice announced `retry_id`. Repeated clicks
     /// on one live sleep are idempotent while that same sleep is settling;
     /// a click for any other backoff — one that already ended, or one the
@@ -433,6 +449,7 @@ impl ChatRuntime {
             key_request_settling: Arc::new(Mutex::new(None)),
             approved_key_destinations: Arc::new(Mutex::new(Default::default())),
             child: None,
+            task: None,
             usage: Mutex::new(Default::default()),
             usage_pending: Mutex::new(Vec::new()),
             usage_totals: Mutex::new(Default::default()),
@@ -746,6 +763,7 @@ impl ChatRuntime {
                 provider_mode.approved_key_destinations,
             )),
             child: None,
+            task: None,
             usage: Mutex::new(Default::default()),
             usage_pending: Mutex::new(Vec::new()),
             // Replay warms the running totals from the ledger; a damaged
@@ -1031,6 +1049,29 @@ impl ChatRuntime {
                 .unwrap_or_else(|e| e.into_inner()) = Some(error.to_string());
         }
     }
+
+    /// Capture the chat's effective History for a reusable-context snapshot
+    /// (dynamic-orchestration §3.3): the persisted record replayed under
+    /// this chat's persistence lock. The persisted record, not the
+    /// in-memory sequence: every completed message lands on disk as it
+    /// completes, while memory settles only when the run does — so this is
+    /// the freshest completed view, and a source paused mid-run (behind an
+    /// approval or a running command) contributes everything finished so
+    /// far and none of what is in flight. Compaction records replay into
+    /// the effective sequence the same way they do for the next Turn.
+    /// Strictly read-only — nothing is repaired, appended, or rewritten;
+    /// the lock is held only for the replay.
+    pub(crate) fn capture_history(&self) -> Result<Vec<AgentMessage>, String> {
+        let _persistence = self.persistence.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(path) = crate::history::history_path(&self.data_dir, &self.chat_id) else {
+            // An id that builds no path (an ephemeral test runtime) has no
+            // History to capture — the same "no History" shape as replay.
+            return Ok(Vec::new());
+        };
+        crate::history::replay_at(&path)
+            .map(|replayed| replayed.messages)
+            .map_err(|reason| format!("{}: {reason}", path.display()))
+    }
 }
 
 pub(crate) struct AgentRuntime {
@@ -1084,6 +1125,17 @@ pub(crate) struct AgentRuntime {
     /// at boot. Runtimes assembled without it (narrow tests) advertise
     /// every catalog skill — the pre-setting behavior.
     skill_settings: std::sync::OnceLock<crate::skill_settings::SkillSettingsStore>,
+    /// The orchestration task collections opened so far, one per root chat
+    /// — the single-writer entry point every task storage call goes
+    /// through (dynamic-orchestration §3.2). A collection is opened only
+    /// for a registered chat; the cache keeps one instance per root so all
+    /// callers share one writer.
+    task_collections: Mutex<HashMap<String, Arc<crate::orchestration::store::TaskCollection>>>,
+    /// The orchestration task run tables opened so far, one per root chat
+    /// — the per-task executors and the root's parallel limit
+    /// (dynamic-orchestration §3.2/§3.5). Cached per registered root like
+    /// `task_collections`; the entry dies with the chat.
+    task_drivers: Mutex<HashMap<String, Arc<crate::orchestration::driver::TaskRunTable>>>,
     /// `EngineConfig::exec_shell`: when set, agent commands run through this
     /// program instead of the user's login shell. The app leaves it unset.
     pub(crate) exec_shell: Option<String>,
@@ -1096,7 +1148,9 @@ impl AgentRuntime {
         plan_mode: bool,
         provider_mode: bool,
     ) -> crate::mcp::Selection {
-        if chat.child.is_some() || plan_mode || provider_mode {
+        // MCP joins main-chat Turns only: a child or task run mounts none
+        // (§3.5 — a task run mounts no MCP server).
+        if !chat.is_main() || plan_mode || provider_mode {
             return Default::default();
         }
         self.mcp.selection()
@@ -1106,6 +1160,12 @@ impl AgentRuntime {
         let _chats_store = self.chats_store.lock().unwrap_or_else(|e| e.into_inner());
         self.stopping
             .store(true, std::sync::atomic::Ordering::Release);
+        // The task runs stop with the app (dynamic-orchestration §3.2 —
+        // 应用退出期间不执行): queued turns withdrawn, live turns
+        // cancelled, drivers stopped. The records stand as the cancelled
+        // runs left them; the lifecycle recovery sorts the phases at the
+        // next start.
+        crate::orchestration::lifecycle::stop_task_runs(self);
         self.workflows.stop_all();
         for chat in self
             .chat_runtime
@@ -1179,6 +1239,8 @@ impl AgentRuntime {
             routines: std::sync::OnceLock::new(),
             background: std::sync::OnceLock::new(),
             skill_settings: std::sync::OnceLock::new(),
+            task_collections: Mutex::new(HashMap::new()),
+            task_drivers: Mutex::new(HashMap::new()),
             exec_shell,
         }
     }
@@ -1217,6 +1279,154 @@ impl AgentRuntime {
             .cloned()
     }
 
+    /// The chat runtime of a chat that is still registered — loaded and
+    /// cached on first use like [`AgentRuntime::chat`], but `None` when the
+    /// registry row is already gone, without inserting anything. The check
+    /// sits inside the cache lock: the delete flow retains the row before
+    /// `remove_chat` clears this cache, so a row already gone here means
+    /// the delete is mid-flight or done — an unconditional get-or-insert
+    /// would re-insert a runtime the removal can never retire, and a chat
+    /// nobody opens again would carry it until the process ends. No lock
+    /// order is added: every `chats` writer drops the guard before anything
+    /// can ask for this cache (delete_chat before `remove_chat`, the title
+    /// task and the overflow flag before their persists), so cache →
+    /// registry is never the reverse of an existing order.
+    pub(crate) fn live_chat(&self, chat_id: &str) -> Option<Arc<ChatRuntime>> {
+        let mut chats = self.chat_runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if !self
+            .chats
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .any(|chat| chat.id == chat_id)
+        {
+            return None;
+        }
+        Some(
+            chats
+                .entry(chat_id.to_string())
+                .or_insert_with(|| {
+                    Arc::new(ChatRuntime::load(&self.data_dir, chat_id, &self.device_id))
+                })
+                .clone(),
+        )
+    }
+
+    /// The orchestration task collection of a registered main chat — the
+    /// single writer of that root's `orchestration/` storage. The root
+    /// must be a registered chat (storage paths are built only from
+    /// validated chats, dynamic-orchestration §3.2), and one collection is
+    /// opened and cached per root so every caller shares one writer. An
+    /// unusable collection (`state.json` kept and blocked) surfaces here
+    /// as the open error, every time — the collection never half-opens.
+    pub(crate) fn task_collection(
+        &self,
+        root_chat_id: &str,
+    ) -> Result<Arc<crate::orchestration::store::TaskCollection>, crate::EngineError> {
+        if !self
+            .chats
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .any(|chat| chat.id == root_chat_id)
+        {
+            return Err(crate::EngineError::Other(format!(
+                "chat {root_chat_id} is not registered; no task collection for it"
+            )));
+        }
+        let mut collections = self
+            .task_collections
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = collections.get(root_chat_id) {
+            return Ok(Arc::clone(existing));
+        }
+        let collection = Arc::new(crate::orchestration::store::TaskCollection::open(
+            &self.data_dir,
+            root_chat_id,
+        )?);
+        // The first open after a restart is where a record the last
+        // process left mid-run gets its honest phase back (the lifecycle
+        // slice's recovery): it runs before the collection is cached, so
+        // no driver, delivery, or watch ever acts on the stale phase.
+        crate::orchestration::lifecycle::recover_on_open(&collection);
+        collections.insert(root_chat_id.to_string(), Arc::clone(&collection));
+        Ok(collection)
+    }
+
+    /// The cached task collection of a root chat, without opening one —
+    /// what the delete fence walks (an absent entry means no writer ever
+    /// resolved a collection for this root).
+    pub(crate) fn cached_task_collection(
+        &self,
+        root_chat_id: &str,
+    ) -> Option<Arc<crate::orchestration::store::TaskCollection>> {
+        self.task_collections
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(root_chat_id)
+            .cloned()
+    }
+
+    /// The cached task run table of a root chat, without creating one —
+    /// what the delete fence walks.
+    pub(crate) fn cached_task_driver(
+        &self,
+        root_chat_id: &str,
+    ) -> Option<Arc<crate::orchestration::driver::TaskRunTable>> {
+        self.task_drivers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(root_chat_id)
+            .cloned()
+    }
+
+    /// Every cached task run table — what the application shutdown stops.
+    pub(crate) fn task_driver_tables(
+        &self,
+    ) -> Vec<Arc<crate::orchestration::driver::TaskRunTable>> {
+        self.task_drivers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// The orchestration task run table of a registered main chat — the
+    /// per-task executors and the root's parallel limit
+    /// (dynamic-orchestration §3.5). One table per root, cached like the
+    /// task collection; the entry dies with the chat.
+    pub(crate) fn task_driver(
+        self: &Arc<Self>,
+        root_chat_id: &str,
+    ) -> Result<Arc<crate::orchestration::driver::TaskRunTable>, crate::EngineError> {
+        if !self
+            .chats
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .any(|chat| chat.id == root_chat_id)
+        {
+            return Err(crate::EngineError::Other(format!(
+                "chat {root_chat_id} is not registered; no task run table for it"
+            )));
+        }
+        let mut drivers = self
+            .task_drivers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = drivers.get(root_chat_id) {
+            return Ok(Arc::clone(existing));
+        }
+        let table = Arc::new(crate::orchestration::driver::TaskRunTable::new(
+            Arc::clone(self),
+            root_chat_id.to_string(),
+        ));
+        drivers.insert(root_chat_id.to_string(), Arc::clone(&table));
+        Ok(table)
+    }
+
     /// Every currently-open chat runtime — the chats whose live views a
     /// catalog change should refresh (occupancy windows are seeded once per
     /// watch open; a write makes them stale until re-seeded).
@@ -1237,6 +1447,17 @@ impl AgentRuntime {
     /// can neither resurrect the transcript file nor re-append History; a
     /// pending Title task is cancelled for the same reason (ADR-automatic-titles-run-outside-pi-hooks).
     pub(crate) fn remove_chat(&self, chat_id: &str) {
+        // The delete fence lands first (dynamic-orchestration §3.6 pt 5:
+        // 先封住新动作，取消并等所有相关操作结束): the chat's task
+        // collection refuses every write, its run table refuses new sends
+        // and withdraws queued turns, and each live task turn is
+        // neutralized — its chat runtime flagged removed under its
+        // persistence lock (the same lock span every write path checks),
+        // then its token cancelled. When this returns, nothing the
+        // winding-down turns write can recreate the task documents, so
+        // the collection directory removal below cannot be resurrected by
+        // a late callback.
+        crate::orchestration::lifecycle::fence_root(self, chat_id);
         let runtime = self
             .chat_runtime
             .lock()
@@ -1271,6 +1492,31 @@ impl AgentRuntime {
         crate::turn_change_store::delete_chat(&self.data_dir, chat_id);
         crate::checkpoints::delete_chat(&self.data_dir, chat_id);
         crate::provider_mode::delete(&self.data_dir, chat_id);
+        // The chat's orchestration collection goes with it: the cache
+        // entry drops so later `task_collection` calls see the chat as
+        // unregistered, and the records, task documents, background, and
+        // evidence are removed (dynamic-orchestration §3.2 — a deleted
+        // root leaves no collection behind to answer late reports). The
+        // fence above has already refused every write — including through
+        // Arcs held across this delete — so the removal below cannot be
+        // resurrected by a winding-down turn or a late delivery.
+        self.task_collections
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(chat_id);
+        crate::orchestration::store::delete_collection(&self.data_dir, chat_id);
+        // The root's task run table goes with it: already fenced and
+        // stopped by the fence above; dropping the cache entry is the
+        // last step, so no new task turn can start against a deleted
+        // root.
+        if let Some(table) = self
+            .task_drivers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(chat_id)
+        {
+            table.shutdown();
+        }
         self.workflows.stop_chat(chat_id);
         self.subagents.remove_parent(&self.data_dir, chat_id);
         // The usage ledger archives before it dies: the chat's records move
@@ -1465,10 +1711,16 @@ fn user_agent_message(text: String, timestamp: i64) -> AgentMessage {
 /// The base a run's loop continues from, shared with the mid-Turn
 /// compaction hook and the end-of-run consolidation. `consumed` counts the
 /// run's own messages a mid-Turn compaction folded into `history`, so the
-/// consolidation never re-appends them.
+/// consolidation never re-appends them. `offset` is where the CURRENT loop
+/// invocation's own message list starts inside the run's final message
+/// table: 0 until an In-Turn overflow recovery continued the run — its
+/// hooks then see the continued loop's fresh list while the consolidation
+/// splices the concatenated table — and the offset translates between the
+/// two coordinates.
 struct RunBase {
     history: Vec<AgentMessage>,
     consumed: usize,
+    offset: usize,
 }
 
 pub(crate) struct AgentRun {
@@ -1524,6 +1776,12 @@ pub(crate) struct AgentRun {
     /// This Turn was explicitly submitted through `/workflow`: mounts the
     /// `Workflow` tool for this Turn only.
     pub(crate) workflow_requested: bool,
+    /// A task turn's inherited context (dynamic-orchestration §3.3 pt 3):
+    /// source-marked background material the model reads on this turn's
+    /// requests. It rides the converted LLM view ONLY — never the task's
+    /// History — so later turns read the task's own record without
+    /// re-copying it. Empty on main and child runs.
+    pub(crate) background: Vec<AgentMessage>,
 }
 
 /// The run's event-sink state: everything the agent-loop event → transcript
@@ -2045,8 +2303,9 @@ pub(crate) async fn assemble_main_context(
         .unwrap_or_else(|| chat_id.clone());
     // Background processes are chat-scoped: only the main chat mounts the
     // tools that spawn and manage them. A child's work never outlives the
-    // child, so its shell never needs the chat's process registry.
-    if chat.child.is_none()
+    // child, so its shell never needs the chat's process registry, and a
+    // task run never owns one either (§3.5 — investigation tools only).
+    if chat.is_main()
         && let Some(background) = runtime.background.get()
     {
         tools.extend(crate::tools::background::create_background_tools(
@@ -2070,6 +2329,15 @@ pub(crate) async fn assemble_main_context(
         if let Some(output) = &child.output {
             tools.push(crate::subagents::submit_result_tool(output.clone()));
         }
+    } else if chat.task.is_some() {
+        // A task run mounts the investigation set only (dynamic-orchestration
+        // §3.5): the shared read-only surface — never delegation, writes,
+        // background processes, routines, or MCP (`mcp_selection` keeps MCP
+        // empty for a non-main run, and the delegation/todo/routine tools
+        // below are main-chat arms). Development access widens this with
+        // the shared-write slice (§3.6); [`crate::orchestration::runtime`]'s
+        // before-tool-call gate refuses anything outside this set outright.
+        tools.retain(|tool| explorer_tool_allowed(&tool.name));
     } else if provider_mode {
         // Provider Mode mounts catalog research/proposal tools without file
         // writes, delegation, or an apply tool (the card RPC applies).
@@ -2200,6 +2468,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
         attribution,
         resume,
         workflow_requested,
+        background,
     } = run;
     // The run's fresh skill catalog: one scan feeds the system-prompt block
     // AND the transcript's SKILL.md read collapsing — both see the same
@@ -2221,7 +2490,31 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
             &unadvertised,
         )
         .await;
+    } else if let Some(task) = &chat.task {
+        system_prompt = crate::orchestration::runtime::system_prompt(
+            task,
+            &cwd,
+            &catalog,
+            search_backend.is_some(),
+            Some(model.context_window),
+            &unadvertised,
+        )
+        .await;
     }
+    // A task turn's inherited context rides the converted LLM view only
+    // (dynamic-orchestration §3.3 pt 3): the config's convert closure
+    // splices it ahead of the task History on every request of this turn,
+    // so the background counts toward model input but never enters the
+    // task's History — later turns read the task's own record without
+    // re-copying it. The turn-start compaction estimates from the History
+    // alone (the background is spliced at transport), so a large background
+    // can overflow once before the overflow fallback compacts — the same
+    // miss the estimator makes for any long conversation.
+    let background_view = if background.is_empty() {
+        None
+    } else {
+        Some(harness_convert_to_llm(background))
+    };
     let skill_files: HashMap<String, String> = catalog
         .winners
         .iter()
@@ -2285,7 +2578,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
     // the persisted flag. Either way this is never a Turn: no
     // source-context stamping, no turn-diff baseline reset, no status
     // change.
-    let overflow_recovery = chat.child.is_none() && runtime.take_compact_before_next_turn(&chat_id);
+    let overflow_recovery = chat.is_main() && runtime.take_compact_before_next_turn(&chat_id);
     // The summary responses bill into the Turn's usage batch (a child run's
     // compaction books nothing here — its delegation's metered transport
     // sees the request).
@@ -2362,6 +2655,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
     let run_base = Arc::new(Mutex::new(RunBase {
         history: history.clone(),
         consumed: 0,
+        offset: 0,
     }));
     let mut prompt = prompt;
 
@@ -2369,7 +2663,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
     // only on the main Turn (not resume, not subagent). This ensures notices
     // are persisted with the message and survive restore without loss.
     #[allow(clippy::collapsible_if)]
-    if !resume && chat.child.is_none() {
+    if !resume && chat.is_main() {
         if let Some(background) = runtime.background.get() {
             let notices = background.take_exit_notices(&chat_id);
             if !notices.is_empty() {
@@ -2429,6 +2723,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
     let hook_chat = chat.clone();
     let hook_device_id = runtime.device_id.clone();
     let hook_model = model.clone();
+    let hook_runtime = runtime.clone();
     let hook_stream_fn = stream_fn.clone();
     let hook_api_key = api_key.clone();
     let hook_base = Arc::clone(&run_base);
@@ -2439,6 +2734,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
         move |last_turn: holt_core::agent::types::PrepareNextTurnContext| {
             let chat = hook_chat.clone();
             let model = hook_model.clone();
+            let runtime = hook_runtime.clone();
             let stream_fn = hook_stream_fn.clone();
             let api_key = hook_api_key.clone();
             let base = Arc::clone(&hook_base);
@@ -2448,64 +2744,126 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
             let on_retry = hook_on_retry.clone();
             Box::pin(async move {
                 let pre_run_len = base.lock().unwrap_or_else(|e| e.into_inner()).history.len();
-                if !crate::compaction::needed(&last_turn.context.messages, &model) {
-                    return None;
-                }
-                // Mid-Turn summaries bill into the batch like the Turn-start
-                // ones (a child run books nothing — see there).
-                let compaction_meter = |response: &holt_core::ai::types::AssistantMessage| {
-                    crate::usage::capture_compaction(&chat, response)
-                };
-                let outcome = match crate::compaction::compact(
-                    &last_turn.context.messages,
-                    &model,
-                    &stream_fn,
-                    &api_key,
-                    holt_doc::parts::CompactionTrigger::Automatic,
-                    Some(&cancel),
-                    &compaction_meter,
-                    Some(on_retry),
-                )
-                .await
-                {
-                    Ok(Some(outcome)) => outcome,
-                    Ok(None) => return None,
-                    Err(_) if cancel.is_cancelled() => return None,
-                    Err(reason) => {
-                        // Same rule as the Turn-start failure: the Turn
-                        // continues uncompacted, visibly.
-                        tracing::warn!(target: "holt::compaction", %reason, "mid-turn compaction failed");
-                        push_system_part(
-                            &chat,
-                            &device_id,
-                            format!("compaction-failed-{}", uuid::Uuid::new_v4()),
-                            MessagePart::Notice {
-                                id: "n0".into(),
-                                message: format!(
-                                    "Automatic compaction failed ({reason}); the Turn \
-                                     continues with the full conversation."
-                                ),
-                                goal: None,
-                            },
-                        );
-                        return None;
+                // Mid-Turn compaction first (ADR-compaction-is-not-a-turn): the same
+                // estimate-and-compact check as the Turn-start one, as often as
+                // the estimate calls for it — the round after a compaction
+                // reports the compacted request's usage, which becomes the
+                // estimator's anchor. A Turn that overflows anyway is the
+                // overflow fallback's business. The session status never
+                // changes. A failed or unneeded compaction still lets the
+                // absorption below run; only a cancelled run skips it.
+                let mut compacted: Option<Vec<AgentMessage>> = None;
+                if crate::compaction::needed(&last_turn.context.messages, &model) {
+                    // Mid-Turn summaries bill into the batch like the Turn-start
+                    // ones (a child run books nothing — see there).
+                    let compaction_meter = |response: &holt_core::ai::types::AssistantMessage| {
+                        crate::usage::capture_compaction(&chat, response)
+                    };
+                    match crate::compaction::compact(
+                        &last_turn.context.messages,
+                        &model,
+                        &stream_fn,
+                        &api_key,
+                        holt_doc::parts::CompactionTrigger::Automatic,
+                        Some(&cancel),
+                        &compaction_meter,
+                        Some(on_retry),
+                    )
+                    .await
+                    {
+                        Ok(Some(outcome)) => {
+                            record_mid_turn_compaction(&chat, &outcome.record, &base_parts);
+                            // Run messages since the previous base — cumulative,
+                            // since the loop's returned list spans every compaction.
+                            let consumed =
+                                last_turn.context.messages.len().saturating_sub(pre_run_len);
+                            let mut guard = base.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.history = outcome.messages.clone();
+                            guard.consumed += consumed;
+                            drop(guard);
+                            compacted = Some(outcome.messages);
+                        }
+                        Ok(None) => {}
+                        Err(_) if cancel.is_cancelled() => return None,
+                        Err(reason) => {
+                            // Same rule as the Turn-start failure: the Turn
+                            // continues uncompacted, visibly.
+                            tracing::warn!(target: "holt::compaction", %reason, "mid-turn compaction failed");
+                            push_system_part(
+                                &chat,
+                                &device_id,
+                                format!("compaction-failed-{}", uuid::Uuid::new_v4()),
+                                MessagePart::Notice {
+                                    id: "n0".into(),
+                                    message: format!(
+                                        "Automatic compaction failed ({reason}); the Turn \
+                                         continues with the full conversation."
+                                    ),
+                                    goal: None,
+                                },
+                            );
+                        }
                     }
-                };
-                record_mid_turn_compaction(&chat, &outcome.record, &base_parts);
-                // Run messages since the previous base — cumulative, since
-                // the loop's returned list spans every compaction.
-                let consumed = last_turn.context.messages.len().saturating_sub(pre_run_len);
-                let mut context = last_turn.context.clone();
-                context.messages = outcome.messages.clone();
-                let mut guard = base.lock().unwrap_or_else(|e| e.into_inner());
-                guard.history = outcome.messages;
-                guard.consumed += consumed;
-                drop(guard);
-                Some(holt_core::agent::types::AgentLoopTurnUpdate {
-                    context: Some(context),
-                    model: None,
-                    thinking_level: None,
-                })
+                }
+                // Task supplements (dynamic-orchestration §3.3 pt 5): at the
+                // end of a complete tool round — after any compaction it
+                // triggered, so an absorbed supplement lands after the
+                // summary and is never trimmed by it — the confirmed inbox
+                // entries join the History, the transcript, and the next
+                // request in arrival order, each recorded as absorbed by the
+                // current run. Only a task run absorbs; main chats and
+                // children keep their loop untouched.
+                let mut absorbed = Vec::new();
+                if let Some(task) = chat.task.as_ref() {
+                    absorbed = crate::orchestration::inbox::absorb_into_live_turn(
+                        runtime.as_ref(),
+                        task,
+                        chat.as_ref(),
+                    );
+                    if !absorbed.is_empty() {
+                        let mut guard = base.lock().unwrap_or_else(|e| e.into_inner());
+                        // The base must end exactly where the supplements
+                        // are appended — the end-of-run splice keeps
+                        // `base.history` and appends the run's messages
+                        // from `consumed` on. A compaction in this hook
+                        // already folded those messages into the base; a
+                        // plain absorption hook has not, so fold them now
+                        // and move `consumed` with them — otherwise the
+                        // splice would place the supplements BEFORE the
+                        // prompt and the rounds that preceded this
+                        // boundary, a memory order no reader wrote.
+                        // `new_messages` is the CURRENT loop invocation's
+                        // list while `consumed` counts the run's final
+                        // concatenated table — translate through `offset`
+                        // (an overflow-continued run's hooks otherwise
+                        // double-fold or strand the continued prefix).
+                        let end = guard.offset + last_turn.new_messages.len();
+                        let local_start = guard
+                            .consumed
+                            .saturating_sub(guard.offset)
+                            .min(last_turn.new_messages.len());
+                        guard
+                            .history
+                            .extend(last_turn.new_messages[local_start..].iter().cloned());
+                        guard.consumed = end;
+                        guard.history.extend(absorbed.iter().cloned());
+                    }
+                }
+                match (&compacted, absorbed.is_empty()) {
+                    (None, true) => None,
+                    _ => {
+                        let mut context = last_turn.context.clone();
+                        if let Some(messages) = compacted {
+                            context.messages = messages;
+                        }
+                        context.messages.extend(absorbed);
+                        Some(holt_core::agent::types::AgentLoopTurnUpdate {
+                            context: Some(context),
+                            model: None,
+                            thinking_level: None,
+                        })
+                    }
+                }
             })
         },
     );
@@ -2561,22 +2919,29 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
     }
     // The permission gate (ADR-permission-modes-gate-mutations-no-os-sandbox): the before-tool-call hook that pauses
     // every mutating call behind the Turn's snapshotted mode. The title
-    // task and compaction mount no tools and never pass through here.
-    let gate = crate::gate::before_tool_call_hook(crate::gate::GateWiring {
-        mode: permission_mode,
-        mcp_installations,
-        chat: chat.clone(),
-        base_parts: Arc::clone(&base_parts),
-        approvals: Arc::clone(&runtime.approvals),
-        cwd: cwd.clone(),
-        review: crate::gate::ReviewTransport {
-            model: model.clone(),
-            api_key: api_key.clone(),
-            stream_fn: stream_fn.clone(),
-        },
-        cancel: cancel.clone(),
-        routines: runtime.routines.get().cloned(),
-    });
+    // task and compaction mount no tools and never pass through here. A
+    // task run gates differently: its investigation surface refuses
+    // anything outside the read-only set outright (§3.5), because the
+    // mounted toolset already has nothing a refusal could act on.
+    let gate = if chat.task.is_some() {
+        crate::orchestration::runtime::investigation_before_tool_call()
+    } else {
+        crate::gate::before_tool_call_hook(crate::gate::GateWiring {
+            mode: permission_mode,
+            mcp_installations,
+            chat: chat.clone(),
+            base_parts: Arc::clone(&base_parts),
+            approvals: Arc::clone(&runtime.approvals),
+            cwd: cwd.clone(),
+            review: crate::gate::ReviewTransport {
+                model: model.clone(),
+                api_key: api_key.clone(),
+                stream_fn: stream_fn.clone(),
+            },
+            cancel: cancel.clone(),
+            routines: runtime.routines.get().cloned(),
+        })
+    };
     // The gate is the last hook before a call runs, so the intent journal
     // rides behind it: what it records is what executes.
     let gate = journal_tool_intents(gate, chat.clone());
@@ -2589,10 +2954,19 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
         // after a compaction — the pass-through would drop it. The MCP
         // bootstrap pair (ADR-mcp-tool-schemas-defer-through-a-loader) prefixes the initial LLM view only;
         // later requests rely on tool-result markers from actual loader
-        // calls. It is never persisted to the transcript.
+        // calls. It is never persisted to the transcript. A task turn's
+        // inherited background splices ahead of the converted History.
         convert_to_llm: Arc::new(move |messages| {
             let bootstrap = mcp_bootstrap.clone();
-            Box::pin(async move { convert_main_messages(messages, bootstrap.as_deref()) })
+            let background = background_view.clone();
+            Box::pin(async move {
+                let mut converted = convert_main_messages(messages, bootstrap.as_deref());
+                if let Some(mut background) = background {
+                    background.extend(converted);
+                    converted = background;
+                }
+                converted
+            })
         }),
         transform_context: None,
         get_api_key: None,
@@ -2617,7 +2991,9 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
         let chat = chat.clone();
         let cwd = cwd.clone();
         Arc::new(move |model, context, options| {
-            if chat.child.is_none() {
+            // The Context report follows the main chat's requests only — a
+            // child or task run never replaces the capture.
+            if chat.is_main() {
                 crate::usage::capture_context(&chat, model, context, &cwd);
             }
             upstream(model, context, options)
@@ -2651,7 +3027,9 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
     // and every finished round kept) and continue the same Turn, once. The
     // divider's "after overflow" trigger keeps the miss visible. A second
     // overflow, or a compaction that fails, falls back to compacting before
-    // the next Turn.
+    // the next Turn. A persistent conversation recovers — a main chat or a
+    // task run, whose History is its own record; a child run fails its
+    // bounded brief instead.
     if chat.child.is_none()
         && !cancel.is_cancelled()
         && let Ok(messages) = &result
@@ -2698,11 +3076,15 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
             );
             // The first run's messages are all folded into the compacted
             // base; the end-of-run consolidation appends only what follows.
+            // The continued loop's hooks see a FRESH message list, so the
+            // offset records where it starts inside the concatenated table
+            // the consolidation splices.
             let first_run = messages.clone();
             {
                 let mut base = run_base.lock().unwrap_or_else(|e| e.into_inner());
                 base.history = outcome.messages.clone();
                 base.consumed = first_run.len();
+                base.offset = first_run.len();
             }
             result = run_agent_loop_continue(
                 AgentContext {
@@ -2804,7 +3186,10 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
                 }
                 _ => None,
             });
-            if overflowed == Some(true) && chat.child.is_none() {
+            // The overflow flag is main-chat bookkeeping: a task run's
+            // overflow policy (the flag has no registry row to live on)
+            // lands with the driver slice, which owns its next turn.
+            if overflowed == Some(true) && chat.is_main() {
                 runtime.set_compact_before_next_turn(&chat_id);
                 push_system_part(
                     &chat,
@@ -2838,7 +3223,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
                 ),
                 _ => None,
             });
-            if empty_reply == Some(true) && chat.child.is_none() {
+            if empty_reply == Some(true) && chat.is_main() {
                 push_system_part(
                     &chat,
                     &runtime.device_id,
@@ -3006,6 +3391,140 @@ mod tests {
         assert!(path.exists());
         runtime.remove_chat("chat-1");
         assert!(!path.exists());
+    }
+
+    /// The orchestration collections serve registered roots only, cache
+    /// one writer per root, and die with the chat's deletion — records,
+    /// task documents, background, and evidence all removed.
+    #[test]
+    fn orchestration_store_collections_serve_registered_roots_only_and_die_with_the_chat() {
+        use holt_proto::{TaskAccess, TaskCreator, TaskSeed, TaskSource};
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::new(
+            "device".into(),
+            WorkspaceScope::Local,
+            dir.path().to_path_buf(),
+            vec![session_chat("chat-1")],
+            None,
+            crate::mcp::McpPool::load(dir.path()).unwrap(),
+            None,
+        );
+
+        // An unregistered root gets no collection — storage paths are
+        // built only from validated chats.
+        let error = runtime.task_collection("chat-2").unwrap_err();
+        assert!(error.to_string().contains("not registered"), "{error}");
+        assert!(!dir.path().join("orchestration").join("chat-2").exists());
+
+        let first = runtime.task_collection("chat-1").unwrap();
+        let second = runtime.task_collection("chat-1").unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "one collection per root: every caller shares one writer"
+        );
+
+        // The collection writes under the chat's own directory.
+        let task = first
+            .create_task(
+                TaskSeed {
+                    title: "Pinyin search".into(),
+                    source: TaskSource::Root,
+                    source_revision: 0,
+                    created_by: TaskCreator::MainAgent,
+                    access: TaskAccess::Development,
+                    managed: true,
+                    objective: "Implement pinyin search".into(),
+                    criteria: vec![],
+                    depends_on: vec![],
+                },
+                b"background",
+            )
+            .unwrap();
+        assert!(
+            dir.path()
+                .join("orchestration")
+                .join("chat-1")
+                .join("state.json")
+                .exists()
+        );
+
+        // Deleting the chat removes the whole collection and its cache —
+        // nothing is left to answer a late report. The delete flow drops
+        // the registry row first, then the records.
+        runtime
+            .chats
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|chat| chat.id != "chat-1");
+        runtime.remove_chat("chat-1");
+        assert!(!dir.path().join("orchestration").join("chat-1").exists());
+        let error = runtime.task_collection("chat-1").unwrap_err();
+        assert!(error.to_string().contains("not registered"), "{error}");
+        assert_eq!(task.task_id.len(), 36);
+    }
+
+    /// The orchestration run table serves registered roots only, caches
+    /// one table per root, and dies with the chat — a send on a deleted
+    /// root is refused, not silently served by a stale table.
+    #[test]
+    fn orchestration_driver_the_run_table_serves_registered_roots_and_dies_with_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(AgentRuntime::new(
+            "device".into(),
+            WorkspaceScope::Local,
+            dir.path().to_path_buf(),
+            vec![session_chat("chat-1")],
+            None,
+            crate::mcp::McpPool::load(dir.path()).unwrap(),
+            None,
+        ));
+
+        let error = runtime
+            .task_driver("chat-2")
+            .err()
+            .expect("an unregistered root has no run table");
+        assert!(error.to_string().contains("not registered"), "{error}");
+        let first = runtime.task_driver("chat-1").unwrap();
+        let second = runtime.task_driver("chat-1").unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "one run table per root: every caller shares one"
+        );
+        assert_eq!(first.root_chat_id(), "chat-1");
+        assert_eq!(first.parallel_limit(), 3);
+
+        // Deleting the chat stops the table's drivers and drops the cache;
+        // the stale Arc refuses further sends.
+        runtime
+            .chats
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|chat| chat.id != "chat-1");
+        runtime.remove_chat("chat-1");
+        let error = match runtime.task_driver("chat-1") {
+            Ok(_) => panic!("a deleted root has no run table"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("not registered"), "{error}");
+        let error = match first.enqueue_turn(
+            "00000000-0000-0000-0000-000000000000",
+            crate::orchestration::driver::TaskTurnRequest {
+                instruction: "after deletion".into(),
+                background: None,
+                params: crate::orchestration::runtime::TaskRunParams {
+                    model: holt_core::ai::types::Model::default(),
+                    api_key: String::new(),
+                    reasoning: None,
+                    search_backend: None,
+                    skills: crate::skills::Skills::new(dir.path(), None),
+                },
+            },
+        ) {
+            Ok(()) => panic!("a deleted root refuses sends"),
+            Err(error) => error,
+        };
+        assert!(error.contains("no longer accepts task turns"), "{error}");
     }
 
     #[test]

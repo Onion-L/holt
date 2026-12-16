@@ -1,0 +1,1635 @@
+//! Task-watch state (dynamic-orchestration task 11): the task-collection
+//! subscription a main chat keeps, and the message subscriptions a task
+//! view keeps — the state the task tab (task 12) and the task list panel
+//! (task 15) render from.
+//!
+//! The two subscriptions deliberately have different lifetimes:
+//!
+//! - the LIST follows the selected chat: one `WatchChatTasks` subscription
+//!   for the selected root, swapped on every selection change the way the
+//!   primary transcript is (dropping the task cancels the engine-side
+//!   stream); its latest frame caches PER ROOT, so switching back finds the
+//!   list without waiting for the fresh opening frame, and a stale pump
+//!   racing a newer selection is dropped by the generation guard — a late
+//!   frame from chat A never lands in chat B's view;
+//! - a VIEW (one task's messages) lives with the view that opened it:
+//!   `watch_task_view` pins one `WatchTaskMessages` subscription per
+//!   `(rootChatId, taskId)`, independent of the selection — the tab
+//!   survives chat switches, and closing it drops that subscription alone,
+//!   leaving the root list untouched.
+//!
+//! Both reuse the shared transcript frame contract (`holt_doc`): a full
+//! reset first, then deltas over stable ids. The list's frames are full
+//! snapshots that also carry a per-subscription `seq`: a stale or duplicate
+//! seq is dropped in place, a GAP resubscribes (a lost frame's change may
+//! never be re-sent); a view's delta desync (`apply_transcript_frame`
+//! error) resubscribes for a fresh reset instead of stitching onto an
+//! unreliable copy. Failures stay honest: loading is distinguishable from
+//! a genuinely empty list, a real failure keeps its error while the watch
+//! keeps retrying (the reconnect), and an old backend's `UnknownMethod`
+//! retires the surface as unsupported instead of retrying forever — the
+//! chat itself keeps working.
+
+use std::collections::HashMap;
+
+use gpui::{Context, Task};
+use holt_doc::{SessionMessageEntry, TranscriptFrame};
+use holt_rpc::methods;
+use holt_rpc::orchestration::{TaskListFrame, TaskListTask};
+
+use crate::state::{AppState, EngineHandle};
+use crate::watch_coordinator::{WatchCoordinator, WatchSupport};
+
+use holt_rpc::orchestration::ContinuableLegacyDoc;
+
+/// One open task view's identity: the root chat that owns the task and the
+/// task itself. Frames are applied per key, never by selection.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct TaskViewKey {
+    pub chat_id: String,
+    pub task_id: String,
+}
+
+impl TaskViewKey {
+    /// The one-string form a [`crate::transcript::Transcript`] override
+    /// carries: `sub_transcript` keys stay plain doc ids, task views are
+    /// `"chatId␀taskId"` — the separator is the NUL byte, which no id in
+    /// either store can contain.
+    pub(crate) fn encoded(&self) -> String {
+        format!("{}\u{0}{}", self.chat_id, self.task_id)
+    }
+
+    /// Decode an override key back into its two halves; `None` for a plain
+    /// subagent doc id (no separator).
+    pub(crate) fn decode(key: &str) -> Option<Self> {
+        let (chat_id, task_id) = key.split_once('\u{0}')?;
+        Some(Self {
+            chat_id: chat_id.to_string(),
+            task_id: task_id.to_string(),
+        })
+    }
+}
+
+/// How one root chat's task list stands.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) enum TaskListStatus {
+    /// The subscription is opening — no frame has landed. An empty list is
+    /// never this: emptiness only exists once a frame names it.
+    #[default]
+    Loading,
+    /// The opening frame (at least) landed. Zero rows is a genuinely empty
+    /// list.
+    Ready,
+    /// The last subscription attempt failed (storage, transport). Any frame
+    /// that landed earlier stays readable — an error never erases the rows,
+    /// and it is never rendered as an empty list either. The watch keeps
+    /// retrying; the next successful frame returns the list to
+    /// [`TaskListStatus::Ready`].
+    Failed(String),
+    /// The engine does not serve the orchestration watches (an old
+    /// backend): the new entries hide and the plain chat stands. Never
+    /// retried for this attachment; the next attach asks again.
+    Unsupported,
+}
+
+/// One root chat's cached list posture: the latest `WatchChatTasks` frame
+/// plus the status it landed in.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct RootTaskList {
+    frame: Option<TaskListFrame>,
+    status: TaskListStatus,
+}
+
+// The list posture's read surface is consumed by the task tab (task 12)
+// and the task list panel (task 15); until those slices land only the
+// tests read it. Same for the view posture below.
+#[allow(dead_code)]
+impl RootTaskList {
+    pub(crate) fn status(&self) -> &TaskListStatus {
+        &self.status
+    }
+
+    /// The latest frame, when one has landed.
+    pub(crate) fn frame(&self) -> Option<&TaskListFrame> {
+        self.frame.as_ref()
+    }
+
+    /// Rows of the latest frame; empty before the first frame lands (that
+    /// gap is what [`Self::is_loading`] distinguishes).
+    pub(crate) fn tasks(&self) -> &[TaskListTask] {
+        match &self.frame {
+            Some(frame) => frame.tasks.as_slice(),
+            None => &[],
+        }
+    }
+
+    pub(crate) fn is_loading(&self) -> bool {
+        self.status == TaskListStatus::Loading && self.frame.is_none()
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.status == TaskListStatus::Ready && self.frame.is_some()
+    }
+
+    pub(crate) fn is_unsupported(&self) -> bool {
+        self.status == TaskListStatus::Unsupported
+    }
+
+    /// The standing failure's message, when the last attempt failed.
+    pub(crate) fn error(&self) -> Option<&str> {
+        match &self.status {
+            TaskListStatus::Failed(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// One task view's message state: the copy of the task's merged (prefix +
+/// own) transcript, whether its opening reset landed, and how its
+/// subscription stands.
+#[allow(dead_code)]
+#[derive(Debug, Default, Clone)]
+pub(crate) struct TaskView {
+    entries: Vec<SessionMessageEntry>,
+    /// The view's opening reset landed — an empty transcript is now a fact,
+    /// not the pre-replay gap.
+    ready: bool,
+    /// The subscription generation this copy belongs to: the pump whose
+    /// generation differs is a stale one (the view was closed and even
+    /// reopened since) and must not write.
+    generation: u64,
+    /// The last failed subscription attempt's message, while one stands.
+    /// Cleared when a fresh reset lands. A failure never clears `entries` —
+    /// the rows seen so far stay readable beside the error.
+    error: Option<String>,
+    /// The engine does not serve the message watch (an old backend): the
+    /// view retires as unsupported for this attachment.
+    unsupported: bool,
+}
+
+#[allow(dead_code)]
+impl TaskView {
+    pub(crate) fn entries(&self) -> &[SessionMessageEntry] {
+        &self.entries
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    /// The subscription is opening — no reset yet and nothing has failed.
+    pub(crate) fn is_loading(&self) -> bool {
+        !self.ready && self.error.is_none() && !self.unsupported
+    }
+
+    pub(crate) fn is_unsupported(&self) -> bool {
+        self.unsupported
+    }
+
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+}
+
+/// All task-watch state: the selected chat's list subscription and cache,
+/// plus every open task view.
+///
+/// The read accessors below (and with them several fields) have no
+/// production reader yet — the task tab (task 12) and the task list panel
+/// (task 15) read them; until those slices land only the tests do. This
+/// scoped allow is the same seam marker the previous slices carried;
+/// removing it breaks `cargo clippy -- -D warnings` on the lib build.
+#[allow(dead_code)]
+#[derive(Default)]
+pub(crate) struct TaskWatchState {
+    /// Latest known list posture per root chat. Survives chat switches (the
+    /// cache is what makes "switch back and find the tasks" instant) and
+    /// panel closes; cleared only with the engine runtime.
+    lists: HashMap<String, RootTaskList>,
+    /// Identifies the active list subscription. The selected chat id alone
+    /// cannot distinguish an old A watcher from a new A watcher after an
+    /// A→B→A switch; the generation does.
+    list_generation: u64,
+    /// The current list watch task. Dropped (cancelling the engine-side
+    /// stream) and respawned on every selection change and re-attach.
+    list_task: Option<Task<()>>,
+    /// Open task views keyed by (root chat, task).
+    views: HashMap<TaskViewKey, TaskView>,
+    /// Mint for view generations — monotonic across open/close cycles, so a
+    /// stale pump of a closed view can never answer for the reopened one.
+    next_view_generation: u64,
+    /// One watch task per open view (single-flight per key). Dropping a
+    /// task cancels the engine-side stream; closing a view MUST go through
+    /// [`AppState::unwatch_task_view`].
+    view_tasks: HashMap<TaskViewKey, Task<()>>,
+}
+
+impl TaskWatchState {
+    /// A root's cached list posture; `None` before the watch's first write —
+    /// the same posture as a `Loading` list (the subscription is opening).
+    /// The task list panel (task 15) reads it; until then only tests do.
+    #[allow(dead_code)]
+    pub(crate) fn root_list(&self, chat_id: &str) -> Option<&RootTaskList> {
+        self.lists.get(chat_id)
+    }
+
+    /// An open view's message state; `None` when no view is pinned for the
+    /// task. The task tab (task 12) reads it; until then only tests do.
+    #[allow(dead_code)]
+    pub(crate) fn task_view(&self, chat_id: &str, task_id: &str) -> Option<&TaskView> {
+        let key = TaskViewKey {
+            chat_id: chat_id.to_string(),
+            task_id: task_id.to_string(),
+        };
+        self.views.get(&key)
+    }
+
+    /// One task's row out of the cached list frame — the record's phase,
+    /// waiting reason, revision, and spend the tab renders and commands
+    /// carry. `None` before the frame lands or while the task is absent
+    /// from it.
+    #[allow(dead_code)]
+    pub(crate) fn task_row(&self, chat_id: &str, task_id: &str) -> Option<&TaskListTask> {
+        self.root_list(chat_id)?
+            .tasks()
+            .iter()
+            .find(|row| row.summary.task_id == task_id)
+    }
+
+    /// The continuation entry a finished child document carries in the
+    /// cached list frame — the engine-verified continue affordance (its
+    /// role, ceiling, and the bound task when one exists). `None` for a
+    /// record the engine does not offer: scripted, structured, running, and
+    /// unprovable records stay read-only.
+    #[allow(dead_code)]
+    pub(crate) fn continuable_doc(
+        &self,
+        chat_id: &str,
+        doc_id: &str,
+    ) -> Option<&ContinuableLegacyDoc> {
+        self.root_list(chat_id)?
+            .frame()?
+            .continuable
+            .iter()
+            .find(|entry| entry.doc_id == doc_id)
+    }
+
+    /// The root's list entry, created (Loading) on first write.
+    fn list_mut(&mut self, chat_id: &str) -> &mut RootTaskList {
+        self.lists.entry(chat_id.to_string()).or_default()
+    }
+
+    /// Drop the active list watch: the selection is gone (its chat vanished
+    /// or the selection cleared). The generation bumps so a stale pump can
+    /// never answer for a later retarget.
+    pub(crate) fn drop_list_watch(&mut self) {
+        self.list_generation = self.list_generation.wrapping_add(1);
+        self.list_task = None;
+    }
+
+    /// Clear everything: the engine runtime is being replaced, so no
+    /// subscription or cached frame of the old one may survive into the
+    /// new attachment.
+    pub(crate) fn reset(&mut self) {
+        self.lists.clear();
+        self.drop_list_watch();
+        self.views.clear();
+        self.view_tasks.clear();
+    }
+}
+
+impl AppState {
+    /// Swap the task-list subscription to the selected chat: the previous
+    /// watch is dropped (cancelling its engine-side stream), the generation
+    /// bumps so any stale pump's in-flight frame is discarded, and a watch
+    /// opens for the new selection — none without one. The per-root cache
+    /// is kept; the fresh subscription's opening frame replaces it.
+    pub(crate) fn retarget_task_list_watch(&mut self, cx: &mut Context<Self>) {
+        self.tasks.drop_list_watch();
+        let Some(chat_id) = self.selected_chat.clone() else {
+            cx.notify();
+            return;
+        };
+        let Some(handle) = self.engine().cloned() else {
+            cx.notify();
+            return;
+        };
+        let generation = self.tasks.list_generation;
+        self.tasks.list_task = Some(spawn_task_list_watch(cx, handle, chat_id, generation));
+        cx.notify();
+    }
+
+    /// Pin one task's message subscription for a view (single-flight per
+    /// key): a fresh Loading view takes a fresh generation, so a stale pump
+    /// of an earlier view of the same task can never write into it. The
+    /// task tab (task 12) calls this from its open path; until then only
+    /// tests do.
+    #[allow(dead_code)]
+    pub(crate) fn watch_task_view(
+        &mut self,
+        chat_id: String,
+        task_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = TaskViewKey {
+            chat_id: chat_id.clone(),
+            task_id: task_id.clone(),
+        };
+        if self.tasks.view_tasks.contains_key(&key) {
+            return;
+        }
+        let Some(handle) = self.engine().cloned() else {
+            return;
+        };
+        self.tasks.next_view_generation = self.tasks.next_view_generation.wrapping_add(1);
+        let generation = self.tasks.next_view_generation;
+        self.tasks.views.insert(
+            key.clone(),
+            TaskView {
+                generation,
+                ..TaskView::default()
+            },
+        );
+        let task = spawn_task_messages_watch(cx, handle, key.clone(), generation);
+        self.tasks.view_tasks.insert(key, task);
+        cx.notify();
+    }
+
+    /// A view closed: drop its subscription (the engine-side stream cancels
+    /// with it) and its rows alone. The root list's subscription and cache
+    /// are untouched — closing a task view never stops the list. The task
+    /// tab (task 12) calls this from its close path; until then only tests
+    /// do.
+    #[allow(dead_code)]
+    pub(crate) fn unwatch_task_view(&mut self, chat_id: &str, task_id: &str) {
+        let key = TaskViewKey {
+            chat_id: chat_id.to_string(),
+            task_id: task_id.to_string(),
+        };
+        self.tasks.view_tasks.remove(&key);
+        self.tasks.views.remove(&key);
+    }
+
+    /// The transcript rows behind an OVERRIDE key: a subagent doc's copy
+    /// (plain doc id), or a task view's merged copy (`chatId␀taskId` —
+    /// [`TaskViewKey::encoded`]). One accessor so a transcript override
+    /// instance renders either source without knowing which store holds
+    /// it; `sub_retry` keeps its plain-doc lookup (task streams carry no
+    /// retry watch).
+    pub(crate) fn override_transcript(&self, key: &str) -> &[SessionMessageEntry] {
+        if let Some(rows) = self.sub_transcript_rows(key) {
+            return rows;
+        }
+        if let Some(task_key) = TaskViewKey::decode(key)
+            && let Some(view) = self.tasks.views.get(&task_key)
+        {
+            return &view.entries;
+        }
+        &[]
+    }
+}
+
+/// The selected chat's `WatchChatTasks` watch. Outer loop: a subscribe
+/// failure retries on a delay (keeping any last frame and the error —
+/// never a silent downgrade to empty), an old backend's UnknownMethod
+/// retires the surface as unsupported, and a malformed frame or a seq gap
+/// resubscribes for a fresh snapshot. The task is dropped by
+/// [`AppState::retarget_task_list_watch`] on the next selection change, so
+/// retrying cannot outlive relevance.
+fn spawn_task_list_watch(
+    cx: &mut Context<AppState>,
+    handle: EngineHandle,
+    chat_id: String,
+    generation: u64,
+) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        'resubscribe: loop {
+            // Frames are full snapshots whose `seq` counts frames within
+            // one subscription (0 = the opening snapshot) — reset per
+            // resubscribe, never compared across ones.
+            let mut last_seq: Option<u64> = None;
+            let mut rx = match handle
+                .client()
+                .subscribe_checked(
+                    methods::WATCH_CHAT_TASKS,
+                    serde_json::json!({ "chatId": chat_id }),
+                )
+                .await
+            {
+                Ok(rx) => rx,
+                Err(err) => match WatchCoordinator::classify_subscribe_error(&err) {
+                    WatchSupport::Unsupported => {
+                        tracing::debug!(
+                            %chat_id,
+                            "task list watch unsupported; retiring the surface"
+                        );
+                        if this
+                            .update(cx, |state, cx| {
+                                if state.tasks.list_generation == generation {
+                                    state.tasks.list_mut(&chat_id).status =
+                                        TaskListStatus::Unsupported;
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        return;
+                    }
+                    WatchSupport::Retry => {
+                        tracing::debug!(
+                            %chat_id,
+                            error = %err,
+                            "task list watch failed; retrying"
+                        );
+                        if this
+                            .update(cx, |state, cx| {
+                                // A real failure stands beside any frame
+                                // already shown — it is never rendered as
+                                // an empty list.
+                                if state.tasks.list_generation == generation {
+                                    state.tasks.list_mut(&chat_id).status =
+                                        TaskListStatus::Failed(err.to_string());
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        cx.background_executor()
+                            .timer(WatchCoordinator::RETRY_DELAY)
+                            .await;
+                        continue 'resubscribe;
+                    }
+                },
+            };
+            while let Some(value) = rx.recv().await {
+                let frame: TaskListFrame = match WatchCoordinator::decode(value) {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        // Schema skew: a skipped frame is a silently stale
+                        // list, so resubscribe for a fresh snapshot —
+                        // delayed, in case the snapshot itself is what
+                        // cannot parse.
+                        tracing::warn!(%chat_id, error = %err, "malformed task list frame; resubscribing");
+                        cx.background_executor()
+                            .timer(WatchCoordinator::RETRY_DELAY)
+                            .await;
+                        continue 'resubscribe;
+                    }
+                };
+                if let Some(last) = last_seq {
+                    if frame.seq <= last {
+                        // A stale or duplicate snapshot: every frame is a
+                        // full refresh of the same collection, so it cannot
+                        // carry anything new.
+                        continue;
+                    }
+                    if frame.seq > last + 1 {
+                        // A gap: the missed frame's change may never be
+                        // re-sent (frames only follow changes), so the copy
+                        // could stand stale for good — resubscribe at once
+                        // for a fresh snapshot (the subscription itself is
+                        // healthy, so unlike a malformed frame there is no
+                        // reason to wait).
+                        tracing::warn!(
+                            %chat_id,
+                            seq = frame.seq,
+                            "task list frame gap; resubscribing"
+                        );
+                        continue 'resubscribe;
+                    }
+                }
+                last_seq = Some(frame.seq);
+                let mut stale = false;
+                let alive = this.update(cx, |state, cx| {
+                    // Guard against a stale pump racing a newer selection.
+                    // A chat id match is insufficient after A -> B -> A.
+                    if state.tasks.list_generation != generation {
+                        stale = true;
+                        return;
+                    }
+                    // The frame names its owner; nothing lands in another
+                    // chat's view, ever.
+                    if frame.chat_id != chat_id {
+                        return;
+                    }
+                    let list = state.tasks.list_mut(&chat_id);
+                    list.frame = Some(frame);
+                    list.status = TaskListStatus::Ready;
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    return;
+                }
+                if stale {
+                    return;
+                }
+            }
+            // Stream ended: engine restart or RPC drop. The last frame and
+            // its status stand while the retry reopens; the fresh
+            // subscription's opening snapshot refreshes them.
+            tracing::debug!(%chat_id, "task list stream ended; resubscribing");
+            if this.update(cx, |_, _| {}).is_err() {
+                return;
+            }
+            cx.background_executor()
+                .timer(WatchCoordinator::RETRY_DELAY)
+                .await;
+        }
+    })
+}
+
+/// One task view's `WatchTaskMessages` watch — the transcript watch's shape
+/// applied per view key: the apply guard is the view map still holding the
+/// key under the pump's own generation (unwatch removes the key; close and
+/// reopen mints a new generation), never the selection — a view outlives
+/// chat switches. Its only caller is [`AppState::watch_task_view`], which
+/// is itself test-only until task 12.
+#[allow(dead_code)]
+fn spawn_task_messages_watch(
+    cx: &mut Context<AppState>,
+    handle: EngineHandle,
+    key: TaskViewKey,
+    generation: u64,
+) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        let chat_id = key.chat_id.clone();
+        let task_id = key.task_id.clone();
+        'resubscribe: loop {
+            let mut rx = match handle
+                .client()
+                .subscribe_checked(
+                    methods::WATCH_TASK_MESSAGES,
+                    serde_json::json!({ "chatId": chat_id, "taskId": task_id }),
+                )
+                .await
+            {
+                Ok(rx) => rx,
+                Err(err) => match WatchCoordinator::classify_subscribe_error(&err) {
+                    WatchSupport::Unsupported => {
+                        tracing::debug!(
+                            %chat_id,
+                            %task_id,
+                            "task message watch unsupported; retiring the view"
+                        );
+                        if this
+                            .update(cx, |state, cx| {
+                                if let Some(view) = state.tasks.views.get_mut(&key)
+                                    && view.generation == generation
+                                {
+                                    view.unsupported = true;
+                                    view.error = None;
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        return;
+                    }
+                    WatchSupport::Retry => {
+                        tracing::debug!(
+                            %chat_id,
+                            %task_id,
+                            error = %err,
+                            "task message watch failed; retrying"
+                        );
+                        if this
+                            .update(cx, |state, cx| {
+                                if let Some(view) = state.tasks.views.get_mut(&key)
+                                    && view.generation == generation
+                                {
+                                    view.error = Some(err.to_string());
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        cx.background_executor()
+                            .timer(WatchCoordinator::RETRY_DELAY)
+                            .await;
+                        continue 'resubscribe;
+                    }
+                },
+            };
+            while let Some(value) = rx.recv().await {
+                let frame: TranscriptFrame = match WatchCoordinator::decode(value) {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        tracing::warn!(
+                            %chat_id,
+                            %task_id,
+                            error = %err,
+                            "malformed task message frame; resubscribing"
+                        );
+                        cx.background_executor()
+                            .timer(WatchCoordinator::RETRY_DELAY)
+                            .await;
+                        continue 'resubscribe;
+                    }
+                };
+                let is_reset = matches!(&frame, TranscriptFrame::Reset { .. });
+                let mut stale = false;
+                let mut desync = None;
+                let alive = this.update(cx, |state, cx| {
+                    // A stale pump racing an unwatch (no key) or a reopen
+                    // (new generation) finds nothing to write.
+                    let Some(view) = state.tasks.views.get_mut(&key) else {
+                        stale = true;
+                        return;
+                    };
+                    if view.generation != generation {
+                        stale = true;
+                        return;
+                    }
+                    match holt_doc::apply_transcript_frame(&mut view.entries, frame) {
+                        Ok(()) => {
+                            // The fresh reset of a resubscribe heals a
+                            // desynced copy and clears the standing error
+                            // with it — never stitched on top.
+                            if is_reset {
+                                view.ready = true;
+                                view.error = None;
+                            }
+                            cx.notify();
+                        }
+                        Err(err) => desync = Some(err),
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+                if stale {
+                    return;
+                }
+                if let Some(err) = desync {
+                    tracing::warn!(%chat_id, %task_id, error = %err, "resubscribing task view");
+                    continue 'resubscribe;
+                }
+            }
+            // Stream ended: entries and status stand while the retry
+            // reopens; the fresh reset refreshes them.
+            tracing::debug!(%chat_id, %task_id, "task message stream ended; resubscribing");
+            if this.update(cx, |_, _| {}).is_err() {
+                return;
+            }
+            cx.background_executor()
+                .timer(WatchCoordinator::RETRY_DELAY)
+                .await;
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::UiSettings;
+    use crate::shell::Shell;
+    use crate::state::EngineBootConfig;
+    use crate::theme::Theme;
+    use futures::StreamExt as _;
+    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use holt_proto::{TaskAccess, TaskCreator, TaskPhase, TaskSource};
+    use holt_rpc::orchestration::{ContinuableLegacyDoc, TaskUsageSummary};
+    use holt_rpc::{RpcError, RpcReply, RpcService, memory_client, methods};
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use tokio::sync::mpsc;
+
+    // ------------------------------------------------------------------
+    // Fake engine: controlled orchestration streams with captured senders,
+    // so the test can observe subscriptions opening and closing and push
+    // frames (including ones a real engine would never send) into them.
+    // ------------------------------------------------------------------
+
+    #[derive(Default)]
+    struct FakeEngine {
+        /// One entry per WATCH_CHAT_TASKS subscription: `chatId`, sender.
+        /// Pruned as senders die, so liveness checks read the surviving
+        /// entry; how many times a label subscribed reads `list_opens`.
+        lists: Mutex<Vec<(String, mpsc::UnboundedSender<serde_json::Value>)>>,
+        /// One entry per WATCH_TASK_MESSAGES subscription:
+        /// `chatId␀taskId`, sender.
+        messages: Mutex<Vec<(String, mpsc::UnboundedSender<serde_json::Value>)>>,
+        /// How many times each chat's task list subscribed (resubscribes
+        /// included) — pruned registries cannot count.
+        list_opens: Mutex<HashMap<String, u32>>,
+        /// The same for `chatId␀taskId`.
+        message_opens: Mutex<HashMap<String, u32>>,
+        /// When set, WATCH_CHAT_TASKS subscribes fail with this text — the
+        /// wire shape of a real storage failure (`RpcError::Failed`).
+        list_error: Mutex<Option<String>>,
+        /// When set, WATCH_CHAT_TASKS answers UnknownMethod (an old backend).
+        list_unknown: Mutex<bool>,
+        /// The same two postures for WATCH_TASK_MESSAGES.
+        message_error: Mutex<Option<String>>,
+        message_unknown: Mutex<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl RpcService for FakeEngine {
+        async fn handle(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+        ) -> Result<RpcReply, RpcError> {
+            let (orchestration, label, error, unknown) = match method {
+                methods::WATCH_CHAT_TASKS => (
+                    true,
+                    params["chatId"].as_str().unwrap_or("").to_string(),
+                    self.list_error.lock().unwrap().clone(),
+                    *self.list_unknown.lock().unwrap(),
+                ),
+                methods::WATCH_TASK_MESSAGES => (
+                    false,
+                    format!(
+                        "{}\u{0}{}",
+                        params["chatId"].as_str().unwrap_or(""),
+                        params["taskId"].as_str().unwrap_or("")
+                    ),
+                    self.message_error.lock().unwrap().clone(),
+                    *self.message_unknown.lock().unwrap(),
+                ),
+                // The standing AppState watches are irrelevant here — a
+                // pending stream parks their pumps without retry noise.
+                _ => return Ok(RpcReply::Stream(futures::stream::pending().boxed())),
+            };
+            if let Some(text) = error {
+                return Err(RpcError::Failed(text));
+            }
+            if unknown {
+                return Err(RpcError::UnknownMethod(method.to_string()));
+            }
+            let (tx, rx) = mpsc::unbounded_channel();
+            let opens = if orchestration {
+                &self.list_opens
+            } else {
+                &self.message_opens
+            };
+            *opens.lock().unwrap().entry(label.clone()).or_default() += 1;
+            if orchestration {
+                self.lists.lock().unwrap().push((label, tx));
+            } else {
+                self.messages.lock().unwrap().push((label, tx));
+            }
+            Ok(RpcReply::Stream(
+                futures::stream::unfold(rx, |mut rx| async move {
+                    rx.recv().await.map(|value| (value, rx))
+                })
+                .boxed(),
+            ))
+        }
+    }
+
+    impl FakeEngine {
+        /// Push a frame to every live subscription of one chat's task list.
+        fn push_list(&self, chat_id: &str, frame: &TaskListFrame) {
+            let value = serde_json::to_value(frame).unwrap();
+            self.lists
+                .lock()
+                .unwrap()
+                .retain(|(label, tx)| label != chat_id || tx.send(value.clone()).is_ok());
+        }
+
+        /// Push a raw frame value to every subscription of one task's
+        /// message stream.
+        fn push_message(&self, chat_id: &str, task_id: &str, value: serde_json::Value) {
+            let label = format!("{chat_id}\u{0}{task_id}");
+            self.messages
+                .lock()
+                .unwrap()
+                .retain(|(entry, tx)| entry != &label || tx.send(value.clone()).is_ok());
+        }
+
+        fn list_senders(&self, chat_id: &str) -> Vec<mpsc::UnboundedSender<serde_json::Value>> {
+            self.lists
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(label, _)| label == chat_id)
+                .map(|(_, tx)| tx.clone())
+                .collect()
+        }
+
+        fn message_senders(
+            &self,
+            chat_id: &str,
+            task_id: &str,
+        ) -> Vec<mpsc::UnboundedSender<serde_json::Value>> {
+            let label = format!("{chat_id}\u{0}{task_id}");
+            self.messages
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(entry, _)| entry == &label)
+                .map(|(_, tx)| tx.clone())
+                .collect()
+        }
+
+        fn list_opens(&self, chat_id: &str) -> u32 {
+            self.list_opens
+                .lock()
+                .unwrap()
+                .get(chat_id)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn message_opens(&self, chat_id: &str, task_id: &str) -> u32 {
+            let label = format!("{chat_id}\u{0}{task_id}");
+            self.message_opens
+                .lock()
+                .unwrap()
+                .get(&label)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Harness: full Shell over the fake engine, RPC dispatch on a
+    // current-thread runtime pumped from the test thread (gpui's test
+    // scheduler forbids cross-thread activity). The shell shows whatever
+    // its state gate says — attaching the engine flips it to Ready, the
+    // same run the watches open.
+    // ------------------------------------------------------------------
+
+    struct Harness {
+        state: gpui::Entity<AppState>,
+        engine: Arc<FakeEngine>,
+        runtime: tokio::runtime::Runtime,
+        _data_dir: tempfile::TempDir,
+    }
+
+    /// Drive RPC dispatch a few rounds (test thread), then the gpui
+    /// foreground executor.
+    fn pump(harness: &Harness, cx: &mut VisualTestContext) {
+        for _ in 0..20 {
+            harness
+                .runtime
+                .block_on(async { tokio::task::yield_now().await });
+            cx.run_until_parked();
+        }
+    }
+
+    fn advance_clock(cx: &mut VisualTestContext, duration: std::time::Duration) {
+        cx.background_executor.advance_clock(duration);
+    }
+
+    /// Mount the full Shell with `chats` seeded and `selected` preselected,
+    /// attach the fake engine, and run `body` against the settled harness.
+    fn with_harness(
+        cx: &mut TestAppContext,
+        chats: &[&str],
+        selected: Option<&str>,
+        body: impl FnOnce(&Harness, &mut VisualTestContext),
+    ) {
+        let _locale = crate::i18n::tests::locale_lock();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Arc::new(FakeEngine::default());
+        let client = {
+            let _enter = runtime.enter();
+            memory_client(engine.clone())
+        };
+        let data_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            crate::settings::init(UiSettings::default(), data_dir.path(), cx);
+        });
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            for id in chats {
+                state.chats.push(
+                    serde_json::from_value(serde_json::json!({
+                        "id": id, "deviceId": "test-device", "archived": false,
+                        "cwd": "/tmp", "createdAt": "2026-12-01T00:00:00Z"
+                    }))
+                    .unwrap(),
+                );
+            }
+            state.selected_chat = selected.map(str::to_string);
+            state
+        });
+        let (_shell, cx) = cx.add_window_view(|_, cx| {
+            Shell::new(
+                state.clone(),
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            )
+        });
+        let harness = Harness {
+            state,
+            engine,
+            runtime,
+            _data_dir: data_dir,
+        };
+        harness
+            .state
+            .update(cx, |state, cx| state.attach_test_engine(client, cx));
+        pump(&harness, cx);
+        body(&harness, cx);
+    }
+
+    // ------------------------------------------------------------------
+    // Frame builders
+    // ------------------------------------------------------------------
+
+    fn task_row(root_chat_id: &str, task_id: &str, phase: TaskPhase) -> TaskListTask {
+        TaskListTask {
+            summary: holt_proto::TaskSummary {
+                root_chat_id: root_chat_id.into(),
+                task_id: task_id.into(),
+                title: format!("Task {task_id}"),
+                source: TaskSource::LegacyChild {
+                    doc_id: "doc-1".into(),
+                },
+                created_by: TaskCreator::User,
+                access: TaskAccess::Investigation,
+                managed: false,
+                revision: 1,
+                attempt: 0,
+                phase,
+                waiting_for: None,
+                run_id: None,
+                archived: false,
+                inbox: Default::default(),
+                outcome: None,
+                review: None,
+                report_id: None,
+            },
+            usage: TaskUsageSummary::default(),
+        }
+    }
+
+    fn list_frame(chat_id: &str, seq: u64, tasks: Vec<TaskListTask>) -> TaskListFrame {
+        TaskListFrame {
+            chat_id: chat_id.into(),
+            seq,
+            collection_version: seq,
+            parallel_runs: 3,
+            tasks,
+            continuable: Vec::<ContinuableLegacyDoc>::new(),
+        }
+    }
+
+    fn entry(id: &str, text: &str) -> SessionMessageEntry {
+        SessionMessageEntry {
+            id: id.into(),
+            role: holt_doc::MessageRole::User,
+            parts: vec![holt_doc::MessagePart::Text {
+                id: format!("{id}-t0"),
+                text: text.into(),
+            }],
+            created_at: 0,
+            device_id: "dev".into(),
+            status: None,
+            continuation_of: None,
+        }
+    }
+
+    fn entries_ids(view: &TaskView) -> Vec<String> {
+        view.entries().iter().map(|e| e.id.clone()).collect()
+    }
+
+    fn root_task_ids(harness: &Harness, cx: &VisualTestContext, chat_id: &str) -> Vec<String> {
+        cx.read(|cx| {
+            harness
+                .state
+                .read(cx)
+                .tasks
+                .root_list(chat_id)
+                .map(|list| {
+                    list.tasks()
+                        .iter()
+                        .map(|row| row.summary.task_id.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    fn root_status(
+        harness: &Harness,
+        cx: &VisualTestContext,
+        chat_id: &str,
+    ) -> Option<TaskListStatus> {
+        cx.read(|cx| {
+            harness
+                .state
+                .read(cx)
+                .tasks
+                .root_list(chat_id)
+                .map(|list| list.status().clone())
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // AC-1: A/B chat switches isolate late frames; a closed task view
+    // releases only that view.
+    // ------------------------------------------------------------------
+
+    /// Selecting A then B swaps the list subscription; a late frame pushed
+    /// on A's stream after the switch never lands in B's view, B's posture
+    /// distinguishes loading from its own empty list, and re-selecting A
+    /// opens a fresh subscription whose snapshot replaces the cache.
+    #[gpui::test]
+    fn orchestration_task_watches_a_late_frame_from_chat_a_never_lands_on_chat_b(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, &["chat-a", "chat-b"], None, |harness, cx| {
+            harness
+                .state
+                .update(cx, |state, cx| state.select_chat(Some("chat-a".into()), cx));
+            pump(harness, cx);
+            assert_eq!(
+                harness.engine.list_opens("chat-a"),
+                1,
+                "the watch for the selected root opened"
+            );
+
+            // A's snapshot lands: one task.
+            harness.engine.push_list(
+                "chat-a",
+                &list_frame(
+                    "chat-a",
+                    0,
+                    vec![task_row("chat-a", "task-a1", TaskPhase::Running)],
+                ),
+            );
+            pump(harness, cx);
+            assert_eq!(
+                root_status(harness, cx, "chat-a"),
+                Some(TaskListStatus::Ready),
+                "A's opening frame makes the list ready"
+            );
+            assert_eq!(root_task_ids(harness, cx, "chat-a"), ["task-a1"]);
+
+            // Switch to B: B's watch opens, and B distinguishes LOADING
+            // from an empty list — nothing has landed yet.
+            harness
+                .state
+                .update(cx, |state, cx| state.select_chat(Some("chat-b".into()), cx));
+            pump(harness, cx);
+            assert_eq!(
+                harness.engine.list_opens("chat-b"),
+                1,
+                "the watch followed the selection"
+            );
+            assert!(
+                matches!(
+                    root_status(harness, cx, "chat-b"),
+                    None | Some(TaskListStatus::Loading)
+                ),
+                "before B's first frame the list is loading, not empty"
+            );
+
+            // B's own snapshot: a genuinely empty list.
+            harness
+                .engine
+                .push_list("chat-b", &list_frame("chat-b", 0, Vec::new()));
+            pump(harness, cx);
+            assert_eq!(
+                root_status(harness, cx, "chat-b"),
+                Some(TaskListStatus::Ready),
+                "an empty list is a fact only after a frame"
+            );
+            assert_eq!(root_task_ids(harness, cx, "chat-b"), Vec::<String>::new());
+
+            // A late frame on A's stream after the switch: it must not move
+            // B's view.
+            harness.engine.push_list(
+                "chat-a",
+                &list_frame(
+                    "chat-a",
+                    1,
+                    vec![task_row("chat-a", "task-a2", TaskPhase::Idle)],
+                ),
+            );
+            pump(harness, cx);
+            assert_eq!(
+                root_status(harness, cx, "chat-b"),
+                Some(TaskListStatus::Ready)
+            );
+            assert_eq!(
+                root_task_ids(harness, cx, "chat-b"),
+                Vec::<String>::new(),
+                "a late frame from chat A never lands on chat B"
+            );
+
+            // Back to A: a fresh subscription opens and its snapshot
+            // replaces the cache (cached rows were a cache, not a live
+            // subscription).
+            harness
+                .state
+                .update(cx, |state, cx| state.select_chat(Some("chat-a".into()), cx));
+            pump(harness, cx);
+            assert!(
+                harness.engine.list_opens("chat-a") >= 2,
+                "re-selecting A opens a fresh subscription"
+            );
+            harness.engine.push_list(
+                "chat-a",
+                &list_frame(
+                    "chat-a",
+                    0,
+                    vec![task_row("chat-a", "task-a3", TaskPhase::Idle)],
+                ),
+            );
+            pump(harness, cx);
+            assert_eq!(
+                root_task_ids(harness, cx, "chat-a"),
+                ["task-a3"],
+                "the fresh snapshot replaces the cache"
+            );
+        });
+    }
+
+    /// A task view's subscription is independent of the selection: it keeps
+    /// updating across a chat switch, and frames of two views (different
+    /// roots, different tasks) never cross.
+    #[gpui::test]
+    fn orchestration_task_watches_message_views_survive_chat_switches_without_crossing(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, &["chat-a", "chat-b"], None, |harness, cx| {
+            harness
+                .state
+                .update(cx, |state, cx| state.select_chat(Some("chat-a".into()), cx));
+            pump(harness, cx);
+            harness.state.update(cx, |state, cx| {
+                state.watch_task_view("chat-a".into(), "task-1".into(), cx);
+                // A view of ANOTHER chat's task, opened while chat-a is
+                // selected (its entry came from that chat's task list).
+                state.watch_task_view("chat-b".into(), "task-2".into(), cx);
+            });
+            pump(harness, cx);
+            assert_eq!(harness.engine.message_opens("chat-a", "task-1"), 1);
+            assert_eq!(harness.engine.message_opens("chat-b", "task-2"), 1);
+            let view_a = harness.engine.message_senders("chat-a", "task-1")[0].clone();
+
+            // Switch the selection: the views (and their subscriptions) are
+            // untouched.
+            harness
+                .state
+                .update(cx, |state, cx| state.select_chat(Some("chat-b".into()), cx));
+            pump(harness, cx);
+            assert!(!view_a.is_closed(), "a view outlives a chat switch");
+
+            // Each view receives exactly its own frames.
+            let reset = TranscriptFrame::Reset {
+                reset: vec![entry("m1", "first"), entry("m2", "second")],
+            };
+            harness
+                .engine
+                .push_message("chat-a", "task-1", serde_json::to_value(&reset).unwrap());
+            let other = TranscriptFrame::Reset {
+                reset: vec![entry("n1", "other task")],
+            };
+            harness
+                .engine
+                .push_message("chat-b", "task-2", serde_json::to_value(&other).unwrap());
+            pump(harness, cx);
+            cx.read(|cx| {
+                let state = harness.state.read(cx);
+                let view_a = state.tasks.task_view("chat-a", "task-1").unwrap();
+                assert_eq!(entries_ids(view_a), ["m1", "m2"]);
+                let view_b = state.tasks.task_view("chat-b", "task-2").unwrap();
+                assert_eq!(entries_ids(view_b), ["n1"], "frames never cross views");
+            });
+        });
+    }
+
+    /// Closing a task view cancels its subscription alone; the root list's
+    /// subscription keeps updating, and a sibling view is untouched.
+    #[gpui::test]
+    fn orchestration_task_watches_closing_a_view_releases_only_that_view(cx: &mut TestAppContext) {
+        with_harness(cx, &["chat-a"], Some("chat-a"), |harness, cx| {
+            pump(harness, cx);
+            harness.state.update(cx, |state, cx| {
+                state.watch_task_view("chat-a".into(), "task-1".into(), cx);
+                state.watch_task_view("chat-a".into(), "task-2".into(), cx);
+            });
+            pump(harness, cx);
+            let reset = TranscriptFrame::Reset {
+                reset: vec![entry("m1", "one")],
+            };
+            harness
+                .engine
+                .push_message("chat-a", "task-1", serde_json::to_value(&reset).unwrap());
+            harness
+                .engine
+                .push_message("chat-a", "task-2", serde_json::to_value(&reset).unwrap());
+            pump(harness, cx);
+            cx.read(|cx| {
+                let state = harness.state.read(cx);
+                assert!(
+                    state
+                        .tasks
+                        .task_view("chat-a", "task-1")
+                        .unwrap()
+                        .is_ready()
+                );
+                assert!(
+                    state
+                        .tasks
+                        .task_view("chat-a", "task-2")
+                        .unwrap()
+                        .is_ready()
+                );
+            });
+            // Capture the senders before the close — the fake prunes dead
+            // senders on push, so liveness reads the captured handles.
+            let t1 = harness.engine.message_senders("chat-a", "task-1")[0].clone();
+            let t2 = harness.engine.message_senders("chat-a", "task-2")[0].clone();
+            let list = harness.engine.list_senders("chat-a")[0].clone();
+
+            // Close task-1's view.
+            harness
+                .state
+                .update(cx, |state, _| state.unwatch_task_view("chat-a", "task-1"));
+            pump(harness, cx);
+            assert!(
+                t1.is_closed(),
+                "the closed view's subscription ends engine-side"
+            );
+            assert!(!t2.is_closed(), "the sibling view keeps its subscription");
+            assert!(
+                cx.read(|cx| harness
+                    .state
+                    .read(cx)
+                    .tasks
+                    .task_view("chat-a", "task-1")
+                    .is_none()),
+                "the closed view's rows go with it"
+            );
+
+            // The root list's subscription is alive and still updates.
+            assert!(!list.is_closed(), "the list outlives a view close");
+            harness.engine.push_list(
+                "chat-a",
+                &list_frame(
+                    "chat-a",
+                    1,
+                    vec![task_row("chat-a", "task-a2", TaskPhase::Idle)],
+                ),
+            );
+            pump(harness, cx);
+            assert_eq!(
+                root_task_ids(harness, cx, "chat-a"),
+                ["task-a2"],
+                "the root list still updates after a view closed"
+            );
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // AC-2: a missed frame reconnects without stitching; an old backend
+    // keeps the original chat; a storage failure is never an empty list.
+    // ------------------------------------------------------------------
+
+    /// A delta the copy cannot apply (its anchor is unknown — the shape of a
+    /// missed frame) resubscribes, and the fresh reset REPLACES the copy:
+    /// nothing is stitched onto the diverged state.
+    #[gpui::test]
+    fn orchestration_task_watches_a_missed_frame_resubscribes_without_stitching(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, &["chat-a"], Some("chat-a"), |harness, cx| {
+            pump(harness, cx);
+            harness.state.update(cx, |state, cx| {
+                state.watch_task_view("chat-a".into(), "task-1".into(), cx);
+            });
+            pump(harness, cx);
+
+            let reset = TranscriptFrame::Reset {
+                reset: vec![entry("m1", "one"), entry("m2", "two")],
+            };
+            harness
+                .engine
+                .push_message("chat-a", "task-1", serde_json::to_value(&reset).unwrap());
+            pump(harness, cx);
+            cx.read(|cx| {
+                let view = harness
+                    .state
+                    .read(cx)
+                    .tasks
+                    .task_view("chat-a", "task-1")
+                    .unwrap();
+                assert_eq!(entries_ids(view), ["m1", "m2"]);
+            });
+
+            // A delta anchored on an entry this copy never saw: desync.
+            let diverged = serde_json::json!({
+                "upsert": [{
+                    "after": "ghost",
+                    "entry": serde_json::to_value(entry("m9", "lost")).unwrap()
+                }],
+                "append": [],
+                "remove": [],
+                "count": 3,
+            });
+            harness.engine.push_message("chat-a", "task-1", diverged);
+            pump(harness, cx);
+            assert!(
+                harness.engine.message_opens("chat-a", "task-1") >= 2,
+                "the desync resubscribed"
+            );
+
+            // The fresh subscription's reset replaces the copy wholesale.
+            let healed = TranscriptFrame::Reset {
+                reset: vec![entry("m1", "one"), entry("m2", "two"), entry("m3", "three")],
+            };
+            harness
+                .engine
+                .push_message("chat-a", "task-1", serde_json::to_value(&healed).unwrap());
+            pump(harness, cx);
+            cx.read(|cx| {
+                let view = harness
+                    .state
+                    .read(cx)
+                    .tasks
+                    .task_view("chat-a", "task-1")
+                    .unwrap();
+                assert_eq!(
+                    entries_ids(view),
+                    ["m1", "m2", "m3"],
+                    "the reset replaces the copy instead of stitching onto it"
+                );
+                assert!(view.is_ready());
+                assert!(view.error().is_none());
+            });
+        });
+    }
+
+    /// A list frame gap (a lost frame's change may never be re-sent)
+    /// resubscribes for a fresh snapshot; a duplicate seq is dropped in
+    /// place without a resubscribe storm.
+    #[gpui::test]
+    fn orchestration_task_watches_a_list_frame_gap_resubscribes_for_a_fresh_snapshot(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, &["chat-a"], Some("chat-a"), |harness, cx| {
+            pump(harness, cx);
+            harness.engine.push_list(
+                "chat-a",
+                &list_frame(
+                    "chat-a",
+                    0,
+                    vec![task_row("chat-a", "task-a1", TaskPhase::Idle)],
+                ),
+            );
+            pump(harness, cx);
+            assert_eq!(
+                root_status(harness, cx, "chat-a"),
+                Some(TaskListStatus::Ready)
+            );
+
+            // seq 2 skips 1: a gap.
+            harness.engine.push_list(
+                "chat-a",
+                &list_frame(
+                    "chat-a",
+                    2,
+                    vec![task_row("chat-a", "task-a9", TaskPhase::Idle)],
+                ),
+            );
+            pump(harness, cx);
+            assert!(
+                harness.engine.list_opens("chat-a") >= 2,
+                "the gap resubscribed"
+            );
+
+            // The fresh subscription's snapshot replaces the list; the gap
+            // frame's task never entered it.
+            harness.engine.push_list(
+                "chat-a",
+                &list_frame(
+                    "chat-a",
+                    0,
+                    vec![task_row("chat-a", "task-a2", TaskPhase::Idle)],
+                ),
+            );
+            pump(harness, cx);
+            assert_eq!(root_task_ids(harness, cx, "chat-a"), ["task-a2"]);
+
+            // A duplicate seq on the live subscription is dropped in place.
+            let opens_before = harness.engine.list_opens("chat-a");
+            harness.engine.push_list(
+                "chat-a",
+                &list_frame(
+                    "chat-a",
+                    0,
+                    vec![task_row("chat-a", "task-stale", TaskPhase::Idle)],
+                ),
+            );
+            pump(harness, cx);
+            assert_eq!(
+                root_task_ids(harness, cx, "chat-a"),
+                ["task-a2"],
+                "a stale snapshot never moves the list"
+            );
+            assert_eq!(
+                harness.engine.list_opens("chat-a"),
+                opens_before,
+                "a duplicate seq is dropped, not resubscribed over"
+            );
+        });
+    }
+
+    /// An old backend (UnknownMethod) retires the task surface: the entry
+    /// hides as unsupported without retrying, and the original chat stands
+    /// (its selection and rows untouched, no error posture).
+    #[gpui::test]
+    fn orchestration_task_watches_an_old_backend_hides_the_entry_and_keeps_the_chat(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, &["chat-a"], None, |harness, cx| {
+            *harness.engine.list_unknown.lock().unwrap() = true;
+            harness
+                .state
+                .update(cx, |state, cx| state.select_chat(Some("chat-a".into()), cx));
+            pump(harness, cx);
+
+            assert_eq!(
+                root_status(harness, cx, "chat-a"),
+                Some(TaskListStatus::Unsupported),
+                "the surface retires as unsupported, not as a failure or an empty list"
+            );
+            assert_eq!(
+                cx.read(|cx| harness.state.read(cx).selected_chat.clone()),
+                Some("chat-a".to_string()),
+                "the original chat stands"
+            );
+            assert_eq!(cx.read(|cx| harness.state.read(cx).chats.len()), 1);
+
+            // And it stays retired: the watch stopped instead of retrying
+            // against an engine that will never serve the method.
+            let opens_before = harness.engine.list_opens("chat-a");
+            advance_clock(cx, std::time::Duration::from_secs(5));
+            pump(harness, cx);
+            assert_eq!(
+                harness.engine.list_opens("chat-a"),
+                opens_before,
+                "an unsupported watch never retries within this attachment"
+            );
+        });
+    }
+
+    /// A real subscription failure (a storage error) keeps the error and
+    /// reconnects — the posture is never an empty ready list, and the
+    /// retry loop lands the list once the engine recovers.
+    #[gpui::test]
+    fn orchestration_task_watches_a_storage_failure_is_not_an_empty_list(cx: &mut TestAppContext) {
+        with_harness(cx, &["chat-a"], None, |harness, cx| {
+            *harness.engine.list_error.lock().unwrap() =
+                Some("task collection state.json is corrupt".into());
+            harness
+                .state
+                .update(cx, |state, cx| state.select_chat(Some("chat-a".into()), cx));
+            pump(harness, cx);
+
+            assert_eq!(
+                root_status(harness, cx, "chat-a"),
+                Some(TaskListStatus::Failed(
+                    "task collection state.json is corrupt".into()
+                )),
+                "a storage failure keeps its error — it is not an empty list"
+            );
+            cx.read(|cx| {
+                let state = harness.state.read(cx);
+                let list = state.tasks.root_list("chat-a").unwrap();
+                assert!(!list.is_loading());
+                assert!(!list.is_ready(), "an error is never a ready empty list");
+                assert_eq!(list.tasks(), &[] as &[_]);
+                assert!(list.error().is_some());
+            });
+
+            // The watch keeps retrying: once the failure clears, the next
+            // attempt lands the list.
+            *harness.engine.list_error.lock().unwrap() = None;
+            advance_clock(
+                cx,
+                WatchCoordinator::RETRY_DELAY + std::time::Duration::from_millis(500),
+            );
+            pump(harness, cx);
+            harness.engine.push_list(
+                "chat-a",
+                &list_frame(
+                    "chat-a",
+                    0,
+                    vec![task_row("chat-a", "task-a1", TaskPhase::Idle)],
+                ),
+            );
+            pump(harness, cx);
+            assert_eq!(
+                root_status(harness, cx, "chat-a"),
+                Some(TaskListStatus::Ready),
+                "the reconnect healed the posture"
+            );
+            assert_eq!(root_task_ids(harness, cx, "chat-a"), ["task-a1"]);
+        });
+    }
+
+    /// The message watch's own unsupported posture: an old backend retires
+    /// the view without retrying, and the view never reads as loading.
+    #[gpui::test]
+    fn orchestration_task_watches_an_unsupported_message_watch_retires_the_view(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, &["chat-a"], Some("chat-a"), |harness, cx| {
+            *harness.engine.message_unknown.lock().unwrap() = true;
+            pump(harness, cx);
+            harness.state.update(cx, |state, cx| {
+                state.watch_task_view("chat-a".into(), "task-1".into(), cx);
+            });
+            pump(harness, cx);
+            cx.read(|cx| {
+                let view = harness
+                    .state
+                    .read(cx)
+                    .tasks
+                    .task_view("chat-a", "task-1")
+                    .unwrap();
+                assert!(view.is_unsupported());
+                assert!(!view.is_loading());
+                assert!(view.error().is_none());
+            });
+            // No retry storm against an engine that will never serve it.
+            let opens_before = harness.engine.message_opens("chat-a", "task-1");
+            advance_clock(cx, std::time::Duration::from_secs(5));
+            pump(harness, cx);
+            assert_eq!(
+                harness.engine.message_opens("chat-a", "task-1"),
+                opens_before
+            );
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Pure posture predicates: loading vs empty vs failure.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn orchestration_task_watches_distinguish_loading_empty_and_failed_lists() {
+        let mut list = RootTaskList::default();
+        assert!(list.is_loading(), "no frame and no failure is loading");
+        assert!(!list.is_ready());
+        assert_eq!(list.tasks(), &[] as &[_]);
+
+        list.frame = Some(list_frame("chat-a", 0, Vec::new()));
+        list.status = TaskListStatus::Ready;
+        assert!(list.is_ready(), "a landed frame names emptiness");
+        assert!(!list.is_loading());
+        assert_eq!(list.tasks(), &[] as &[_]);
+
+        let standing = list.clone();
+        list.status = TaskListStatus::Failed("corrupt frame".into());
+        assert_eq!(list.error(), Some("corrupt frame"));
+        assert!(!list.is_loading() && !list.is_ready());
+        assert_eq!(
+            list.tasks(),
+            standing.tasks(),
+            "a failure never erases the rows it stands beside"
+        );
+
+        list.status = TaskListStatus::Unsupported;
+        assert!(list.is_unsupported());
+        assert!(list.error().is_none());
+    }
+
+    #[test]
+    fn orchestration_task_watches_distinguish_loading_empty_and_failed_views() {
+        let mut view = TaskView::default();
+        assert!(view.is_loading());
+        assert!(!view.is_ready());
+        assert!(view.error().is_none());
+
+        view.error = Some("collection went away".into());
+        assert!(!view.is_loading(), "a failure is never a loading view");
+        assert_eq!(view.error(), Some("collection went away"));
+
+        view.error = None;
+        view.entries = vec![entry("m1", "one")];
+        assert!(
+            !view.is_ready(),
+            "entries without a reset are still opening"
+        );
+        view.ready = true;
+        assert!(view.is_ready());
+
+        view.unsupported = true;
+        assert!(view.is_unsupported());
+        assert!(!view.is_loading());
+    }
+}

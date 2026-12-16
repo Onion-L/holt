@@ -891,6 +891,7 @@ impl EngineService {
             stream_fn: self.runtime.stream_fn.clone(),
             resume,
             workflow_requested: request.workflow_requested,
+            background: Vec::new(),
         })
     }
 

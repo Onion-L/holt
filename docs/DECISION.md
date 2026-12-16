@@ -27,6 +27,7 @@ in the same commit.
 | [provider-transport](subsystems/provider-transport.md) | [three-layer-provider-catalog](#three-layer-provider-catalog) · [custom-providers-accept-plaintext-http](#custom-providers-accept-plaintext-http) · [fetched-models-carry-the-dialogs-reasoning-flag](#fetched-models-carry-the-dialogs-reasoning-flag) · [compiled-model-catalog-refreshes-from-models-dev](#compiled-model-catalog-refreshes-from-models-dev) · [retired-models-leave-the-compiled-catalog](#retired-models-leave-the-compiled-catalog) · [provider-overlay-carries-overrides-not-a-snapshot](#provider-overlay-carries-overrides-not-a-snapshot) · [released-boot-snapshots-are-pinned-by-content](#released-boot-snapshots-are-pinned-by-content) · [fetched-models-adopt-the-catalogs-record](#fetched-models-adopt-the-catalogs-record) · [provider-definition-and-key-land-as-one-operation](#provider-definition-and-key-land-as-one-operation) |
 | [subagents](subsystems/subagents.md) | [subagents-use-independent-history-and-foreground-results](#subagents-use-independent-history-and-foreground-results) · [agent-fan-out-is-one-call-with-display-only-item-parts](#agent-fan-out-is-one-call-with-display-only-item-parts) · [subagent-spend-is-visible-not-bounded](#subagent-spend-is-visible-not-bounded) · [workflows-run-scripts-in-the-background-and-report-by-continuation](#workflows-run-scripts-in-the-background-and-report-by-continuation) · [workflow-runs-declare-their-plan-up-front](#workflow-runs-declare-their-plan-up-front) |
 | [workflows](subsystems/workflows.md) | [workflow-tool-requires-explicit-slash-invocation](#workflow-tool-requires-explicit-slash-invocation) |
+| [task-orchestration](subsystems/task-orchestration.md) | [first-turn-background-is-spliced-at-admission](#first-turn-background-is-spliced-at-admission) |
 | [prompts-skills](subsystems/prompts-skills.md) | [skills-referenced-in-place-from-standard-roots](#skills-referenced-in-place-from-standard-roots) · [metadata-only-skill-advertising](#metadata-only-skill-advertising) · [skill-invocation-is-an-inline-mention](#skill-invocation-is-an-inline-mention) · [skill-listing-scales-with-context-window](#skill-listing-scales-with-context-window) · [skill-advertisement-opt-out-is-per-skill-device-setting](#skill-advertisement-opt-out-is-per-skill-device-setting) · [available-tools-block-names-the-mounted-builtins](#available-tools-block-names-the-mounted-builtins) · [workflow-tool-requires-explicit-slash-invocation](#workflow-tool-requires-explicit-slash-invocation) |
 | [permission-gate](subsystems/permission-gate.md) | [permission-modes-gate-mutations-no-os-sandbox](#permission-modes-gate-mutations-no-os-sandbox) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [mcp-grants-follow-the-mounted-installation](#mcp-grants-follow-the-mounted-installation) |
 | [modes](subsystems/modes.md) | [plan-mode-is-an-independent-approval-checkpoint](#plan-mode-is-an-independent-approval-checkpoint) · [model-setup-applies-stored-proposals](#model-setup-applies-stored-proposals) · [model-setup-scoped-chat-agent-never-applies](#model-setup-scoped-chat-agent-never-applies) · [api-keys-collected-through-key-requests](#api-keys-collected-through-key-requests) · [provider-mode-is-a-chat-mode](#provider-mode-is-a-chat-mode) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) |
@@ -2236,3 +2237,26 @@ whose lifetime depends on which pane is showing — the tab closes with the
 row instead, which is the trade the user picked); a clearer "done / exit
 N" mark instead of removal (makes the row legible without answering why it
 is still there).
+
+## first-turn-background-is-spliced-at-admission
+
+Task 10 (the orchestration RPC slice). A task's stored starting background
+joins its FIRST turn only, judged at turn admission from the empty History
+(`fill_first_background`), spliced into the LLM view only — never the
+History — and a task's first send rides the requestId-deduplicated delivery,
+so the created path and the already-continued path are ONE path: a
+concurrent first create, or a retried one, replays the receipt instead of
+sending the message twice. Rejected: passing the background from the
+create call's created branch (the found branch then delivers through the
+deduplicated path, and a create racing itself sends the first message
+twice — exactly the duplicate the wire contract promises against); a
+create-receipt ledger in the store frame (a second record for a case the
+unique `(rootChatId, legacyDocId)` index already answers); writing the
+background into the task's History (every later turn would re-copy it, and
+the record would claim inherited context as its own conversation).
+Consequences: a task interrupted before its first write re-rides the
+background when continued; one interrupted mid-run does not — its History
+is non-empty, and the model reads the History, the same shape as an
+ordinary long conversation. The reply's source boundary is read from the
+stored document, so a repeat query reports the cut its storage already
+holds, never a fresh capture nothing stored.

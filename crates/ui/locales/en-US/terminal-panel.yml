@@ -15,6 +15,67 @@ terminal_panel:
       en-US: Review
     show_file_sidebar:
       en-US: Show file sidebar
+  task:
+    continue_entry:
+      en-US: Continue conversation
+    readonly:
+      en-US: Read-only
+    readonly_prefix:
+      en-US: Continuing the finished record — everything above stays read-only.
+    input_placeholder:
+      en-US: Follow up on this task…
+    opening_placeholder:
+      en-US: Ask the first follow-up…
+    loading:
+      en-US: Loading the task…
+    unsupported:
+      en-US: This engine doesn't serve task conversations.
+    list_not_ready:
+      en-US: The task list hasn't loaded; try again.
+    reply_malformed:
+      en-US: The engine's reply was unreadable; retry the send.
+    retry:
+      en-US: Retry
+    stop:
+      en-US: Stop this task
+    continue:
+      en-US: Continue this task
+    phase:
+      idle:
+        en-US: Idle
+      running:
+        en-US: Working…
+      stopping:
+        en-US: Stopping…
+      stopped:
+        en-US: Stopped — continue to resume
+      interrupted:
+        en-US: Interrupted — continue to resume
+      pending_check:
+        en-US: Awaiting review
+      reviewing:
+        en-US: Under review
+      reworking:
+        en-US: Rework queued
+      passed:
+        en-US: Passed
+      failed:
+        en-US: Failed
+      failed_reason:
+        en-US: "Failed: %{reason}"
+    waiting:
+      slot:
+        en-US: Waiting for a slot
+      prerequisite:
+        en-US: Waiting for %{task}
+      approval:
+        en-US: Waiting for approval
+      conflict:
+        en-US: Waiting on a conflict decision
+      user:
+        en-US: Waiting for you
+      unnamed:
+        en-US: Waiting
   drawer:
     no_terminals:
       en-US: No terminals

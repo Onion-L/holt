@@ -25,8 +25,11 @@ const RESULT_TOKENS: usize = 12_000;
 /// How many children may run at once, Holt-wide: the admission cap that
 /// keeps a burst of spawns from tripping provider rate limits. A Turn may
 /// create any number of children — the budget bounds concurrency, not
-/// total, so an orchestrating Turn can run waves of children.
-const MAX_RUNNING_CHILDREN: usize = 8;
+/// total, so an orchestrating Turn can run waves of children. The
+/// orchestration task driver draws from the same semaphore
+/// ([`Subagents::slots`]), and its per-root limit clamps to this bound
+/// (dynamic-orchestration §3.5).
+pub(crate) const MAX_RUNNING_CHILDREN: usize = 8;
 
 pub(crate) async fn system_prompt(
     role: &str,
@@ -88,7 +91,10 @@ The run ends on that call; a plain-text summary is not accepted.",
 }
 
 pub(crate) struct Subagents {
-    children: Mutex<HashMap<String, Arc<ChatRuntime>>>,
+    /// Live children by doc id — inserted when `run_child` spawns and
+    /// removed when it settles. The legacy-continuation check reads this
+    /// so a chip's settled status cannot be trusted past the settle.
+    pub(crate) children: Mutex<HashMap<String, Arc<ChatRuntime>>>,
     slots: Arc<Semaphore>,
 }
 
@@ -147,6 +153,25 @@ impl Subagents {
         if crate::store::id_is_path_safe(parent) {
             let _ = std::fs::remove_dir_all(directory(data_dir, parent));
         }
+    }
+
+    /// Whether a child doc is live in this process: spawned by `run_child`
+    /// and not yet settled (the settle removes it). The
+    /// legacy-continuation eligibility check reads it so a settled chip
+    /// status can never outrun the settle itself.
+    pub(crate) fn is_running(&self, doc_id: &str) -> bool {
+        self.children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(doc_id)
+    }
+
+    /// The engine-wide eight-slot admission semaphore — the budget the
+    /// orchestration task driver also draws from, so a root's task runs
+    /// and ordinary child spawns together never exceed it
+    /// (dynamic-orchestration §3.5: 复用 Subagents 的 8 个全局名额).
+    pub(crate) fn slots(&self) -> Arc<Semaphore> {
+        self.slots.clone()
     }
 }
 
@@ -883,6 +908,7 @@ pub(crate) async fn run_child(d: &Delegation, task: ChildTask) -> Result<ChildOu
                 stream_fn: Some(stream_fn),
                 resume: false,
                 workflow_requested: false,
+                background: Vec::new(),
             })
             .await,
             crate::agent::TurnEnd::Succeeded
@@ -1134,8 +1160,9 @@ fn add_usage(t: &mut Usage, u: &Usage) {
 }
 
 /// "a", "a and b", "a, b, and c" — the enumeration grammar the subagent
-/// prompt's tool list reads naturally in.
-fn join_tool_names(names: &[&str]) -> String {
+/// prompt's tool list reads naturally in. Shared with the task run
+/// environment's prompt ([`crate::orchestration::runtime`]).
+pub(crate) fn join_tool_names(names: &[&str]) -> String {
     match names {
         [] => String::new(),
         [only] => (*only).to_string(),

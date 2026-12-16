@@ -70,6 +70,8 @@ mod panes;
 mod right_pane;
 mod spaces;
 mod tabs;
+pub(crate) mod task_state;
+mod task_tab;
 mod titlebar;
 mod todo_list;
 mod update;
@@ -315,8 +317,11 @@ struct RenameChatDialog {
 }
 
 /// One right-pane subagent tab: the doc it shows, its strip title, and the
-/// read-only transcript entity whose drop tears the view down.
+/// read-only transcript entity whose drop tears the view down. `chat_id`
+/// is the parent conversation the record belongs to — the task tab's
+/// continue entry (task 12) reads the root chat's task-list frame with it.
 struct SubagentTab {
+    chat_id: String,
     doc_id: String,
     title: SharedString,
     transcript: Entity<Transcript>,
@@ -450,6 +455,14 @@ pub struct Shell {
     /// [`Transcript`] pinned to its subagent doc.
     subagent_tabs: std::collections::HashMap<u64, SubagentTab>,
     subagent_seq: u64,
+    /// Task tabs by id (task 12) — one continued conversation per finished
+    /// child record: the merged transcript, the tab's own input, and the
+    /// stop/continue intents. The handle is [`RightSurface::Task`].
+    task_tabs: std::collections::HashMap<u64, Entity<task_tab::TaskTab>>,
+    /// Event hookups for [`Self::task_tabs`] (follow-up sends, stop,
+    /// continue, retry).
+    task_tab_subs: std::collections::HashMap<u64, Subscription>,
+    task_seq: u64,
     /// Background-process log tabs by id. The handle is [`RightSurface::ProcessLog`].
     process_logs: std::collections::HashMap<u64, ProcessLogTab>,
     process_log_seq: u64,
@@ -924,6 +937,9 @@ impl Shell {
             git_seq: 0,
             subagent_tabs: std::collections::HashMap::new(),
             subagent_seq: 0,
+            task_tabs: std::collections::HashMap::new(),
+            task_tab_subs: std::collections::HashMap::new(),
+            task_seq: 0,
             process_logs: std::collections::HashMap::new(),
             process_log_seq: 0,
             turn_reviews: std::collections::HashMap::new(),

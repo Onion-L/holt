@@ -11,6 +11,13 @@
 //!   handlers), `store` (JSON persistence), `history` (the per-chat
 //!   model-facing History record, ADR-history-is-a-separate-persisted-record), `local_fs` (folder browsing),
 //!   `path_search` (fuzzy workspace path search behind `SearchFiles`),
+//!   `orchestration` (delegated-work task identity, its pure state
+//!   transitions, the per-root-chat task collections' storage, legacy
+//!   continuation eligibility, the reusable-context snapshot a
+//!   continuation inherits, the supplement inbox, the per-root run
+//!   driver, and the task lifecycle — stop, continue, restart recovery,
+//!   and the delete fence, dynamic-orchestration §3.1–§3.3, §3.6; its
+//!   RPC surface dispatches under `rpc`, §3.8),
 //!   `git` (the git2-backed branch/diff capability — the only git2 user),
 //!   `skills` (the ADR-skills-referenced-in-place-from-standard-roots/0006 skill-root catalog), plus provider
 //!   discovery and Holt-owned credential storage behind the RPC seam.
@@ -51,6 +58,7 @@ mod local_fs;
 mod mcp;
 mod mode_default;
 mod model_adoption;
+pub mod orchestration;
 mod output_log;
 mod path_search;
 mod plan_mode;

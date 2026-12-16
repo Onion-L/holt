@@ -41,6 +41,20 @@
 //! then the per-chat file and its `.corrupt` siblings are removed. Chat-level
 //! data dies with the chat; the device stream survives it. Archiving is
 //! best-effort — a failure logs and the delete proceeds.
+//!
+//! Orchestration tasks bill through the same ledger (dynamic-orchestration
+//! §3.7: 以根聊天归账，按任务标记来源，列表按引用汇总): a task turn's
+//! round-trips — its in-Turn compactions included — land stamped with the
+//! task and run ids in the ROOT chat's ledger, appended immediately at the
+//! turn's settle ([`book_task_usage`]; a task turn is not the root's Turn,
+//! so no settlement would ever flush a pending batch on its behalf). There
+//! is no per-task ledger file. Every capture mints a per-call `requestId`,
+//! and the replay keeps the FIRST record per id: a re-booking of calls
+//! already on disk — one that raced a restart between this append and the
+//! task record's settle commit, or one a future recovery slice replays —
+//! bills them once, while two real calls always carry distinct ids and both
+//! count. Records from before the ids existed (every ledger written before
+//! task attribution) load unchanged and never dedup.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -120,8 +134,11 @@ impl TurnOutcome {
 /// One metered provider round-trip. Token fields mirror the upstream
 /// `Usage`; `cost` rides verbatim; `messageId`/`turnOutcome` are stamped at
 /// Turn settlement; `subagentDocId` marks a subagent's record in its parent
-/// chat's ledger; `chatId` is set only on archive lines, where the filename
-/// no longer carries the attribution.
+/// chat's ledger; `taskId`/`runId` stamp a task-caused call in its root
+/// chat's ledger; `requestId` is the per-call identity the dedup keys on;
+/// `chatId` is set only on archive lines, where the filename no longer
+/// carries the attribution. The three id fields default on read so every
+/// ledger written before they existed replays unchanged.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageRecord {
@@ -144,6 +161,12 @@ pub(crate) struct UsageRecord {
     pub timestamp: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_doc_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_id: Option<String>,
 }
@@ -153,7 +176,10 @@ impl UsageRecord {
     /// read before any caller decides what persists, so failed and aborted
     /// answers stay billed. Turn records get their message id and outcome
     /// at settlement; subagent records carry the child doc id from their
-    /// caller.
+    /// caller; task records get their task and run stamps at the root
+    /// ledger's booking entry. The request id minted here is the call's
+    /// dedup identity — one per real round-trip, stable across every
+    /// re-serialization of the record.
     pub(crate) fn from_message(kind: UsageKind, message: &AssistantMessage) -> Self {
         let timestamp = if message.timestamp > 0 {
             message.timestamp
@@ -175,6 +201,9 @@ impl UsageRecord {
             cost: message.usage.cost,
             timestamp,
             subagent_doc_id: None,
+            task_id: None,
+            run_id: None,
+            request_id: Some(uuid::Uuid::new_v4().to_string()),
             chat_id: None,
         }
     }
@@ -1015,7 +1044,12 @@ fn append_lines(path: &Path, records: &[UsageRecord]) -> std::io::Result<()> {
 /// Replay a chat's ledger. A missing or empty file is no ledger; an
 /// unreadable header or an unknown version is an error the caller decides
 /// how to surface (the runtime quarantines); a truncated or undecodable
-/// trailing line — the crash-mid-append shape — is treated as absent.
+/// trailing line — the crash-mid-append shape — is treated as absent. A
+/// record whose `requestId` a previous record already carried is the
+/// re-booking of a call that is on disk once (the first copy stands), so
+/// it is skipped: the replay is per real model call, never per line.
+/// Records without a request id — every ledger written before task
+/// attribution — replay exactly as written.
 pub(crate) fn load_records(data_dir: &Path, chat_id: &str) -> Result<Vec<UsageRecord>, String> {
     let Some(path) = usage_path(data_dir, chat_id) else {
         return Ok(Vec::new());
@@ -1046,12 +1080,26 @@ pub(crate) fn load_records(data_dir: &Path, chat_id: &str) -> Result<Vec<UsageRe
         ));
     }
     let mut records = Vec::new();
+    let mut seen_calls = BTreeSet::new();
     for line in lines {
         if line.trim().is_empty() {
             continue;
         }
         match serde_json::from_str::<UsageRecord>(line) {
-            Ok(record) => records.push(record),
+            Ok(record) => {
+                if let Some(request_id) = &record.request_id
+                    && !seen_calls.insert(request_id.clone())
+                {
+                    tracing::warn!(
+                        target: "holt::usage",
+                        chat_id,
+                        %request_id,
+                        "skipping a re-booked usage record already on disk"
+                    );
+                    continue;
+                }
+                records.push(record)
+            }
             Err(error) => {
                 tracing::warn!(target: "holt::usage", %error, "skipping undecodable usage ledger line")
             }
@@ -1342,6 +1390,142 @@ fn record_immediate(chat: &ChatRuntime, record: UsageRecord) {
     publish(chat);
 }
 
+/// Book a task-caused call's records into the ROOT chat's ledger — the ONE
+/// attribution entry every orchestration-task model call goes through
+/// (dynamic-orchestration §3.7: 以根聊天归账，按任务、应答和审核标记来源，
+/// 复用计量记录，列表按引用汇总). Task turns and their in-Turn compactions
+/// book today, riding the driver's settle; approval, short-answer, and
+/// review calls stamp their own kinds onto the same entry as their slices
+/// land. Booking is immediate, never batched: a task turn is not the root's
+/// Turn, so nothing would ever flush a pending batch on its behalf — and
+/// the booking lands BEFORE the task record's settle commit (§3.2: 结算先
+/// 持久化对话与证据，再提交…下一状态), so a restart in the window between
+/// the two writes leaves the metered calls counted and only the record's
+/// phase to recover.
+///
+/// Each record is stamped with the task and, when one ran, the run id. The
+/// per-call request ids are the dedup unit: a record whose call the ledger
+/// already holds is dropped here (this process's totals stay honest), and
+/// the ledger replay drops its disk copy the same way ([`load_records`]) —
+/// so a re-booking of the same calls, whatever path retries it, bills once
+/// while two real calls always carry distinct ids and both count. A root
+/// deleted mid-turn drops the batch: the delete won, and no ledger file may
+/// resurrect behind it. Fire-and-forget like every booking — a failed
+/// append costs the records, never the settle.
+pub(crate) fn book_task_usage(
+    runtime: &crate::agent::AgentRuntime,
+    root_chat_id: &str,
+    task_id: &str,
+    run_id: Option<&str>,
+    mut records: Vec<UsageRecord>,
+) {
+    if records.is_empty() {
+        return;
+    }
+    for record in &mut records {
+        record.task_id = Some(task_id.to_string());
+        record.run_id = run_id.map(str::to_string);
+    }
+    // live_chat, never chat: the registry check sits inside the runtime
+    // cache's lock, so a root deleted mid-turn resolves to nothing and the
+    // cache never gains an entry the removal can never retire. The delete
+    // won; the batch drops.
+    let Some(root) = runtime.live_chat(root_chat_id) else {
+        tracing::warn!(
+            target: "holt::usage",
+            task_id,
+            root_chat_id,
+            "dropping a task's usage records: the root chat is gone"
+        );
+        return;
+    };
+    {
+        // The same lock every ledger append of this chat takes, so
+        // concurrent task settles and the root's own Turn settles
+        // serialize; the removed flag and the registry re-check inside
+        // mirror the settle path's delete race (the ordered fence —
+        // `orchestration::lifecycle::fence_root` — flags the root removed
+        // and fences its collection before the records are removed).
+        let _persistence = root.persistence.lock().unwrap_or_else(|e| e.into_inner());
+        if root.chat_id.is_empty()
+            || root.is_removed()
+            || !runtime
+                .chats
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .any(|chat| chat.id == root_chat_id)
+        {
+            return;
+        }
+        // The calls already on disk — by request id — are the ones a
+        // re-booking must not bill twice. An unreadable ledger skips the
+        // guard rather than the booking: bookkeeping never blocks.
+        let booked: BTreeSet<String> = match load_records(&root.data_dir, &root.chat_id) {
+            Ok(records) => records
+                .iter()
+                .filter_map(|record| record.request_id.clone())
+                .collect(),
+            Err(reason) => {
+                tracing::warn!(
+                    target: "holt::usage",
+                    %reason,
+                    "could not read the root ledger before a task booking; booking without dedup"
+                );
+                BTreeSet::new()
+            }
+        };
+        let fresh: Vec<UsageRecord> = records
+            .into_iter()
+            .filter(|record| match &record.request_id {
+                Some(request_id) => !booked.contains(request_id),
+                None => true,
+            })
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        {
+            let mut totals = root.usage_totals.lock().unwrap_or_else(|e| e.into_inner());
+            for record in &fresh {
+                totals.add_record(record);
+            }
+        }
+        if let Err(error) = append_records(&root.data_dir, &root.chat_id, &fresh) {
+            tracing::warn!(target: "holt::usage", %error, "task usage ledger append failed");
+        }
+    }
+    publish(&root);
+}
+
+/// Per-task totals read back from a root chat's ledger — the reference
+/// summary a task list renders (§3.7: 列表按引用汇总): the ledger holds
+/// each record once, and a task's spend is the grouped view of the records
+/// stamped with its id, never a second ledger. Tasks with no booked record
+/// are absent; the map's gross values sum to exactly the root ledger's
+/// task-attributed increment. Strictly read-only: a damaged ledger is
+/// skipped with a warning, never quarantined from here. The task-list
+/// frames (`WatchChatTasks`) fill each row's usage from this.
+pub(crate) fn task_usage_totals(
+    data_dir: &Path,
+    root_chat_id: &str,
+) -> BTreeMap<String, UsageTotals> {
+    let mut by_task: BTreeMap<String, UsageTotals> = BTreeMap::new();
+    let records = match load_records(data_dir, root_chat_id) {
+        Ok(records) => records,
+        Err(reason) => {
+            tracing::warn!(target: "holt::usage", %reason, "skipping a damaged usage ledger");
+            return by_task;
+        }
+    };
+    for record in records {
+        if let Some(task_id) = record.task_id.clone() {
+            by_task.entry(task_id).or_default().add_record(&record);
+        }
+    }
+    by_task
+}
+
 /// The completed round-trips observed through a metered transport — one
 /// event stream per request, its result read (without consuming) once the
 /// round-trip finished. Streams that never finished (a cancelled or hung
@@ -1432,6 +1616,9 @@ mod tests {
             },
             timestamp: 1_700_000_000_000,
             subagent_doc_id: None,
+            task_id: None,
+            run_id: None,
+            request_id: None,
             chat_id: None,
         }
     }
@@ -1475,6 +1662,9 @@ mod tests {
         assert!(turn.get("cacheWrite1h").is_none());
         assert!(turn.get("reasoning").is_none());
         assert!(turn.get("subagentDocId").is_none());
+        assert!(turn.get("taskId").is_none());
+        assert!(turn.get("runId").is_none());
+        assert!(turn.get("requestId").is_none());
         assert!(turn.get("chatId").is_none());
         assert_eq!(turn["cost"]["input"], 0.001);
 
@@ -2380,5 +2570,586 @@ mod tests {
             row.estimated_tokens + deferred_tokens <= original + deferred.len() as u64,
             "each catalog line rounds up at most one token; more means it was counted twice"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Task attribution (dynamic-orchestration slice ①, task 08): the
+    // task/run/request stamps, the root-ledger booking entry, and the
+    // per-call dedup behind "续聊不搬运旧子调用用量" and "同一调用只算
+    // 一次".
+    // ------------------------------------------------------------------
+
+    use crate::test_rpc::{Fixture, ScriptedProvider, ScriptedReply};
+    use holt_rpc::{RpcReply, RpcService as _, methods};
+
+    /// An old ledger — every line written before task attribution existed —
+    /// replays unchanged: no stamp, no dedup, totals exactly as written.
+    #[test]
+    fn orchestration_usage_an_old_ledger_loads_with_task_attribution_left_empty() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(dir.join("usage")).unwrap();
+        // The exact line shapes the pre-task ledger wrote: no taskId, no
+        // runId, no requestId.
+        std::fs::write(
+            dir.join("usage/chat-1.jsonl"),
+            concat!(
+                "{\"version\":1}\n",
+                "{\"kind\":\"turn\",\"provider\":\"openai\",\"model\":\"gpt-5.4\",",
+                "\"messageId\":\"m-1\",\"turnOutcome\":\"succeeded\",",
+                "\"input\":100,\"output\":10,\"cacheRead\":0,\"cacheWrite\":0,",
+                "\"cost\":{\"input\":0.001,\"output\":0.002,\"cacheRead\":0.0,",
+                "\"cacheWrite\":0.0,\"total\":0.003},\"timestamp\":1700000000000}\n",
+                "{\"kind\":\"subagent\",\"provider\":\"openai\",\"model\":\"gpt-5.4\",",
+                "\"input\":500,\"output\":50,\"cacheRead\":0,\"cacheWrite\":0,",
+                "\"cost\":{\"input\":0.01,\"output\":0.02,\"cacheRead\":0.0,",
+                "\"cacheWrite\":0.0,\"total\":0.03},\"timestamp\":1700000000001,",
+                "\"subagentDocId\":\"chat-1--sub--doc-1\"}\n",
+            ),
+        )
+        .unwrap();
+
+        let records = load_records(&dir, "chat-1").unwrap();
+        assert_eq!(records.len(), 2, "both old lines replay");
+        assert!(
+            records.iter().all(|record| record.task_id.is_none()
+                && record.run_id.is_none()
+                && record.request_id.is_none()),
+            "the old records carry no task attribution: {records:?}"
+        );
+        let totals = warm_totals(&dir, "chat-1");
+        assert_eq!(totals.gross, 110 + 550, "{totals:?}");
+        assert_eq!(totals.records, 2);
+        assert_eq!(sum(&totals, UsageKind::Subagent).input, 500);
+
+        // The old lines re-serialize without the new keys: the records
+        // already stored keep their exact wire shape.
+        for record in &records {
+            let line = serde_json::to_string(record).unwrap();
+            assert!(!line.contains("taskId"), "{line}");
+            assert!(!line.contains("runId"), "{line}");
+            assert!(!line.contains("requestId"), "{line}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A duplicate ledger line — the shape a re-booking that bypassed the
+    /// in-process guard leaves behind across a crash — replays once: the
+    /// ledger keeps the raw lines, the reader keeps one record per real
+    /// call, and two real calls still replay separately.
+    #[test]
+    fn orchestration_usage_a_duplicated_ledger_line_replays_once() {
+        use std::io::Write as _;
+
+        let dir = temp_dir();
+        let mut first = record(UsageKind::Turn, 100, 10);
+        first.request_id = Some("call-a".into());
+        let mut second = record(UsageKind::Turn, 200, 20);
+        second.request_id = Some("call-b".into());
+        append_records(&dir, "chat-1", &[first.clone(), second.clone()]).unwrap();
+        // The re-booked copy of the same batch lands raw on disk (a crash
+        // cut the booking between the two writes; a retry appended again).
+        {
+            let path = usage_path(&dir, "chat-1").unwrap();
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            for duplicate in [&first, &second] {
+                writeln!(file, "{}", serde_json::to_string(duplicate).unwrap()).unwrap();
+            }
+        }
+
+        // Four lines on disk, two calls on replay: the first copy stands,
+        // the re-booked one drops, and the two real calls keep their own
+        // separate sums.
+        let raw_lines = std::fs::read_to_string(usage_path(&dir, "chat-1").unwrap())
+            .unwrap()
+            .lines()
+            .skip(1)
+            .count();
+        assert_eq!(raw_lines, 4, "the ledger holds the raw lines");
+        let records = load_records(&dir, "chat-1").unwrap();
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.request_id.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("call-a"), Some("call-b")],
+            "the first copy of each call stands"
+        );
+        let totals = warm_totals(&dir, "chat-1");
+        assert_eq!(totals.gross, 110 + 220, "{totals:?}");
+        assert_eq!(totals.records, 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // The fixture-driven shapes below run real task turns through the
+    // driver, so the booking path under test is the settle path itself.
+
+    const ROOT: &str = "chat-1";
+    const ASK_1: &str = "Where is the search box placement decided?";
+    const ASK_2: &str = "And what did the sidebar discussion conclude?";
+    const WARM: &str = "warm the chat cwd";
+
+    fn task_seed(source: holt_proto::TaskSource) -> holt_proto::TaskSeed {
+        holt_proto::TaskSeed {
+            title: "Pinyin search".into(),
+            source,
+            source_revision: 0,
+            created_by: holt_proto::TaskCreator::User,
+            access: holt_proto::TaskAccess::Investigation,
+            managed: false,
+            objective: "Find where the search box placement is decided".into(),
+            criteria: vec![],
+            depends_on: vec![],
+        }
+    }
+
+    /// One ordinary Turn parks the project directory on the root chat —
+    /// the cwd a task turn follows (the driver slice's warm_chat shape).
+    async fn warm_chat(engine: &crate::LocalEngine, fixture: &Fixture) {
+        let RpcReply::Stream(mut events) = engine
+            .handle(methods::WATCH_TURN_TERMINAL_EVENTS, serde_json::json!({}))
+            .await
+            .unwrap()
+        else {
+            panic!("WatchTurnTerminalEvents did not return a stream");
+        };
+        crate::test_rpc::run_prompt(engine, ROOT, &fixture.cwd(), WARM).await;
+        let frame = crate::test_rpc::next_frame(&mut events).await;
+        assert_eq!(frame["outcome"], "succeeded", "{frame}");
+    }
+
+    fn task_attribution(records: &[UsageRecord]) -> Vec<&UsageRecord> {
+        records
+            .iter()
+            .filter(|record| record.task_id.is_some())
+            .collect()
+    }
+
+    /// Wait until the task's driver has finished `count` dequeued requests
+    /// (the subscribe_turns watch, read fresh so an already-settled turn
+    /// never waits).
+    async fn wait_progress(
+        table: &std::sync::Arc<crate::orchestration::driver::TaskRunTable>,
+        task_id: &str,
+        count: u32,
+    ) {
+        let mut progress = table.subscribe_turns(task_id).unwrap();
+        while *progress.borrow() < count {
+            tokio::time::timeout(std::time::Duration::from_secs(10), progress.changed())
+                .await
+                .expect("timed out waiting for the driver's progress")
+                .expect("the driver dropped the progress watch");
+        }
+    }
+
+    /// Send one task turn through the driver with the model pieces resolved
+    /// the way the RPC slice will resolve them.
+    async fn send_turn(
+        engine: &crate::LocalEngine,
+        table: &std::sync::Arc<crate::orchestration::driver::TaskRunTable>,
+        task_id: &str,
+        instruction: &str,
+    ) {
+        let (model, api_key) = engine
+            .service
+            .providers
+            .model_with_key("openai", "openai/gpt-5.4")
+            .await;
+        table
+            .enqueue_turn(
+                task_id,
+                crate::orchestration::driver::TaskTurnRequest {
+                    instruction: instruction.to_string(),
+                    background: None,
+                    params: crate::orchestration::runtime::TaskRunParams {
+                        model: model.unwrap(),
+                        api_key: api_key.expect("fixture pins the key"),
+                        reasoning: None,
+                        search_backend: None,
+                        skills: engine.service.skills.clone(),
+                    },
+                },
+            )
+            .unwrap();
+    }
+
+    /// AC-1, the continuation half: a task continuing a legacy child books
+    /// only the calls its own runs made — the child's historical spend
+    /// stays in the root ledger as the subagent records it always was,
+    /// attributed to nothing else, and the task's reference summary is the
+    /// new calls alone.
+    #[tokio::test]
+    async fn orchestration_usage_a_continuation_books_only_the_calls_its_own_runs_made() {
+        use holt_core::ai::types::{JsF64, Usage, UsageCost};
+
+        let fixture = Fixture::new();
+        let continuation_usage = Usage {
+            input: 210,
+            output: 21,
+            cache_read: 3,
+            cache_write: 4,
+            total_tokens: 238,
+            cost: UsageCost {
+                input: JsF64(0.001),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let provider = ScriptedProvider::new(vec![ScriptedReply::text("warm answer")])
+            .with_chat_script(
+                ASK_1,
+                vec![ScriptedReply::text_with_usage(
+                    "task answer",
+                    continuation_usage.clone(),
+                )],
+            );
+        let engine = fixture.engine(&provider);
+        crate::test_rpc::setup_chat(&engine, ROOT).await;
+        warm_chat(&engine, &fixture).await;
+
+        // The legacy child's historical spend sits in the root ledger as
+        // the pre-task ledger wrote it — a subagent record, attributed to
+        // nothing further.
+        let mut legacy = record(UsageKind::Subagent, 500, 50);
+        legacy.subagent_doc_id = Some("chat-1--sub--doc-1".into());
+        append_records(fixture.data_dir.path(), ROOT, &[legacy]).unwrap();
+        let baseline = warm_totals(fixture.data_dir.path(), ROOT).gross;
+
+        let doc_id = "chat-1--sub--doc-1";
+        let collection = engine.service.runtime.task_collection(ROOT).unwrap();
+        let task = collection
+            .create_task(
+                task_seed(holt_proto::TaskSource::LegacyChild {
+                    doc_id: doc_id.into(),
+                }),
+                b"",
+            )
+            .unwrap();
+
+        // One real continuation turn through the driver.
+        let table = engine.service.runtime.task_driver(ROOT).unwrap();
+        send_turn(&engine, &table, &task.task_id, ASK_1).await;
+        wait_progress(&table, &task.task_id, 1).await;
+        let settled = collection
+            .snapshot()
+            .tasks
+            .into_iter()
+            .find(|record| record.task_id == task.task_id)
+            .unwrap();
+        let run_id = match &settled.outcome {
+            Some(holt_proto::TaskOutcome::Completed { run_id }) => run_id.clone(),
+            other => panic!("the continuation turn did not complete: {other:?}"),
+        };
+
+        // The task's own attribution is the new call alone: one record,
+        // the turn's usage, stamped with the task and the run it booked
+        // under.
+        let records = load_records(fixture.data_dir.path(), ROOT).unwrap();
+        let attributed = task_attribution(&records);
+        assert_eq!(attributed.len(), 1, "{attributed:?}");
+        let booked = attributed[0];
+        assert_eq!(booked.kind, UsageKind::Turn);
+        assert_eq!(booked.task_id.as_deref(), Some(task.task_id.as_str()));
+        assert_eq!(booked.run_id.as_deref(), Some(run_id.as_str()));
+        assert_eq!(
+            (
+                booked.input,
+                booked.output,
+                booked.cache_read,
+                booked.cache_write
+            ),
+            (210, 21, 3, 4),
+            "{booked:?}"
+        );
+
+        // The legacy spend never moved into the task: it replays as the
+        // subagent record it always was — untouched, attributed to nothing.
+        let untouched = records
+            .iter()
+            .find(|candidate| candidate.kind == UsageKind::Subagent)
+            .expect("the legacy subagent record survives");
+        assert_eq!(untouched.subagent_doc_id.as_deref(), Some(doc_id));
+        assert_eq!(untouched.task_id, None, "{untouched:?}");
+        assert_eq!(untouched.run_id, None, "{untouched:?}");
+        assert_eq!((untouched.input, untouched.output), (500, 50));
+
+        // The task's reference summary reads the root ledger by stamp and
+        // sums to the new call alone — the root's own increment carries
+        // exactly the same numbers.
+        let by_task = task_usage_totals(fixture.data_dir.path(), ROOT);
+        assert_eq!(by_task.len(), 1, "{by_task:?}");
+        assert_eq!(by_task[&task.task_id].gross, 210 + 21 + 3 + 4);
+        assert_eq!(
+            by_task[&task.task_id].records, 1,
+            "one real call, one record"
+        );
+        assert_eq!(
+            warm_totals(fixture.data_dir.path(), ROOT).gross - baseline,
+            210 + 21 + 3 + 4,
+            "the root ledger grew by exactly the continuation's own call"
+        );
+    }
+
+    /// AC-1, the consistency half: two tasks running under one root
+    /// summarize to exactly the root ledger's increment — each task's
+    /// reference total is its own calls, and the map's gross sums to the
+    /// delta the root ledger grew by.
+    #[tokio::test]
+    async fn orchestration_usage_two_tasks_sums_match_the_root_ledgers_increment() {
+        use holt_core::ai::types::Usage;
+
+        let fixture = Fixture::new();
+        let first_usage = Usage {
+            input: 210,
+            output: 21,
+            total_tokens: 231,
+            ..Default::default()
+        };
+        let second_usage = Usage {
+            input: 77,
+            output: 7,
+            total_tokens: 84,
+            ..Default::default()
+        };
+        let provider = ScriptedProvider::new(vec![ScriptedReply::text("warm answer")])
+            .with_chat_script(
+                ASK_1,
+                vec![ScriptedReply::text_with_usage(
+                    "first answer",
+                    first_usage.clone(),
+                )],
+            )
+            .with_chat_script(
+                ASK_2,
+                vec![ScriptedReply::text_with_usage(
+                    "second answer",
+                    second_usage.clone(),
+                )],
+            );
+        let engine = fixture.engine(&provider);
+        crate::test_rpc::setup_chat(&engine, ROOT).await;
+        warm_chat(&engine, &fixture).await;
+        let baseline = warm_totals(fixture.data_dir.path(), ROOT).gross;
+
+        let collection = engine.service.runtime.task_collection(ROOT).unwrap();
+        let first = collection
+            .create_task(task_seed(holt_proto::TaskSource::Root), b"")
+            .unwrap();
+        let second = collection
+            .create_task(task_seed(holt_proto::TaskSource::Root), b"")
+            .unwrap();
+        let table = engine.service.runtime.task_driver(ROOT).unwrap();
+        send_turn(&engine, &table, &first.task_id, ASK_1).await;
+        send_turn(&engine, &table, &second.task_id, ASK_2).await;
+        wait_progress(&table, &first.task_id, 1).await;
+        wait_progress(&table, &second.task_id, 1).await;
+
+        let by_task = task_usage_totals(fixture.data_dir.path(), ROOT);
+        assert_eq!(by_task.len(), 2, "{by_task:?}");
+        assert_eq!(by_task[&first.task_id].gross, 210 + 21);
+        assert_eq!(by_task[&second.task_id].gross, 77 + 7);
+        let increment = warm_totals(fixture.data_dir.path(), ROOT).gross - baseline;
+        assert_eq!(
+            by_task.values().map(|totals| totals.gross).sum::<u64>(),
+            increment,
+            "the per-task reference sums and the root ledger's increment agree"
+        );
+
+        // Each task's records ride the run id its own settle committed —
+        // the two runs are distinct and never cross.
+        let records = load_records(fixture.data_dir.path(), ROOT).unwrap();
+        let snapshot = collection.snapshot();
+        for (task, usage) in [(&first, &first_usage), (&second, &second_usage)] {
+            let run_id = snapshot
+                .tasks
+                .iter()
+                .find(|record| record.task_id == task.task_id)
+                .and_then(|record| record.outcome.clone())
+                .map(|outcome| match outcome {
+                    holt_proto::TaskOutcome::Completed { run_id } => run_id,
+                    other => panic!("unexpected outcome: {other:?}"),
+                })
+                .expect("the task completed");
+            let booked: Vec<&UsageRecord> = records
+                .iter()
+                .filter(|record| record.task_id.as_deref() == Some(task.task_id.as_str()))
+                .collect();
+            assert_eq!(booked.len(), 1, "{booked:?}");
+            assert_eq!(booked[0].run_id.as_deref(), Some(run_id.as_str()));
+            assert_eq!(booked[0].input, usage.input);
+            assert_eq!(booked[0].output, usage.output);
+        }
+    }
+
+    /// AC-2: re-booking the calls a settle already booked — the replay a
+    /// restart between the ledger append and the record commit produces —
+    /// bills them once, and a genuinely new call books separately on its
+    /// own id.
+    #[tokio::test]
+    async fn orchestration_usage_a_rebook_of_the_same_calls_bills_once_and_a_new_call_separately() {
+        use holt_core::ai::types::Usage;
+
+        let fixture = Fixture::new();
+        let first_usage = Usage {
+            input: 210,
+            output: 21,
+            total_tokens: 231,
+            ..Default::default()
+        };
+        let second_usage = Usage {
+            input: 55,
+            output: 5,
+            total_tokens: 60,
+            ..Default::default()
+        };
+        let provider = ScriptedProvider::new(vec![ScriptedReply::text("warm answer")])
+            .with_chat_script(
+                ASK_1,
+                vec![ScriptedReply::text_with_usage("first answer", first_usage)],
+            )
+            .with_chat_script(
+                ASK_2,
+                vec![ScriptedReply::text_with_usage(
+                    "second answer",
+                    second_usage,
+                )],
+            );
+        let engine = fixture.engine(&provider);
+        crate::test_rpc::setup_chat(&engine, ROOT).await;
+        warm_chat(&engine, &fixture).await;
+        let collection = engine.service.runtime.task_collection(ROOT).unwrap();
+        let task = collection
+            .create_task(task_seed(holt_proto::TaskSource::Root), b"")
+            .unwrap();
+        let table = engine.service.runtime.task_driver(ROOT).unwrap();
+
+        send_turn(&engine, &table, &task.task_id, ASK_1).await;
+        wait_progress(&table, &task.task_id, 1).await;
+
+        // The first turn's call is booked and stamped; take the batch as
+        // the settle produced it.
+        let booked: Vec<UsageRecord> = load_records(fixture.data_dir.path(), ROOT)
+            .unwrap()
+            .into_iter()
+            .filter(|record| record.task_id.is_some())
+            .collect();
+        assert_eq!(booked.len(), 1, "{booked:?}");
+        let first_request_id = booked[0].request_id.clone().expect("the call's id");
+        let before = warm_totals(fixture.data_dir.path(), ROOT);
+
+        // The restart between the append and the record commit: whatever
+        // replays the settled batch — this process retrying the booking,
+        // or a recovery slice re-booking a drained outcome — bills each
+        // call once. The numbers on the root chat do not move.
+        crate::usage::book_task_usage(
+            &engine.service.runtime,
+            ROOT,
+            &task.task_id,
+            booked[0].run_id.as_deref(),
+            booked.clone(),
+        );
+        let replayed = warm_totals(fixture.data_dir.path(), ROOT);
+        assert_eq!(replayed.gross, before.gross, "the re-book changed nothing");
+        assert_eq!(replayed.records, before.records, "{before:?}");
+        let raw_lines = std::fs::read_to_string(
+            fixture
+                .data_dir
+                .path()
+                .join("usage")
+                .join(format!("{ROOT}.jsonl")),
+        )
+        .unwrap()
+        .lines()
+        .skip(1)
+        .count() as u64;
+        assert_eq!(
+            raw_lines, before.records,
+            "no duplicate line joined the ledger"
+        );
+
+        // A genuinely new call — the second turn the executor really ran —
+        // books on its own id, metered separately from the first.
+        send_turn(&engine, &table, &task.task_id, ASK_2).await;
+        wait_progress(&table, &task.task_id, 2).await;
+        let records = load_records(fixture.data_dir.path(), ROOT).unwrap();
+        let attributed = task_attribution(&records);
+        assert_eq!(attributed.len(), 2, "{attributed:?}");
+        let second_request_id = attributed[1].request_id.clone().expect("the call's id");
+        assert_ne!(
+            first_request_id, second_request_id,
+            "two real calls never share a request id"
+        );
+        assert_eq!(attributed[1].input, 55);
+        let after = warm_totals(fixture.data_dir.path(), ROOT);
+        assert_eq!(after.gross - before.gross, 55 + 5);
+        assert_eq!(after.records, before.records + 1);
+        let by_task = task_usage_totals(fixture.data_dir.path(), ROOT);
+        assert_eq!(
+            by_task[&task.task_id].gross,
+            210 + 21 + 55 + 5,
+            "{by_task:?}"
+        );
+    }
+
+    /// A booking that arrives after the root chat was deleted drops the
+    /// batch and leaves nothing behind: no ledger file resurrects behind
+    /// the delete, and no runtime for the deleted root joins the runtime
+    /// cache — the booking resolves the root through `live_chat`, whose
+    /// registry check sits inside the cache lock, so a delete that raced
+    /// past its retain cannot have a runtime re-inserted for it.
+    #[tokio::test]
+    async fn orchestration_usage_a_booking_for_a_deleted_root_drops_the_batch_and_leaves_no_runtime()
+     {
+        let fixture = Fixture::new();
+        let provider = ScriptedProvider::new(vec![]);
+        let engine = fixture.engine(&provider);
+        crate::test_rpc::setup_chat(&engine, ROOT).await;
+
+        // The delete completes its whole flow before the booking lands:
+        // its remove_chat has already evicted the cached runtime, so the
+        // booking is exactly the reviewer's ghost shape — a get-or-insert
+        // arriving after the eviction.
+        engine
+            .handle(
+                methods::MUTATE,
+                serde_json::json!({"op": "deleteChat", "chatId": ROOT}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            engine.service.runtime.loaded_chat(ROOT).is_none(),
+            "the delete left the runtime cached"
+        );
+
+        let mut phantom = record(UsageKind::Turn, 210, 21);
+        phantom.request_id = Some("call-phantom".into());
+        crate::usage::book_task_usage(
+            &engine.service.runtime,
+            ROOT,
+            "task-phantom",
+            None,
+            vec![phantom],
+        );
+
+        // No ledger file resurrects behind the delete, and no runtime for
+        // the deleted root joined the cache.
+        assert!(
+            !fixture
+                .data_dir
+                .path()
+                .join("usage")
+                .join(format!("{ROOT}.jsonl"))
+                .exists(),
+            "a booking after the delete wrote a ledger file"
+        );
+        assert!(
+            engine.service.runtime.loaded_chat(ROOT).is_none(),
+            "the booking left a runtime for a deleted root in the cache"
+        );
+        // The registry-aware resolver agrees with the cache's emptiness.
+        assert!(engine.service.runtime.live_chat(ROOT).is_none());
     }
 }

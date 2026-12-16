@@ -611,7 +611,7 @@ impl Transcript {
                 return None;
             }
             let state = self.state.read(cx);
-            let last = state.sub_transcript(doc_id).last()?;
+            let last = state.override_transcript(doc_id).last()?;
             let live =
                 last.status == Some(MessageStatus::Streaming) || last.role == MessageRole::User;
             if !live {
@@ -736,7 +736,7 @@ impl Transcript {
             let state = self.state.read(cx);
             match &self.doc_override {
                 Some(doc_id) => {
-                    super::super::pending_approval_gate(state.sub_transcript(doc_id)).is_some()
+                    super::super::pending_approval_gate(state.override_transcript(doc_id)).is_some()
                 }
                 None => super::super::pending_approval_gate(&state.transcript).is_some(),
             }

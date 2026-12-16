@@ -18,6 +18,38 @@ pub(crate) fn chats_path(data_dir: &Path) -> PathBuf {
     data_dir.join("chats.json")
 }
 
+/// Atomically replace `path` with `bytes`: a fresh temp file in the target's
+/// own directory (so the rename never crosses a filesystem), written, synced,
+/// renamed over the target, and the directory flushed so the rename survives
+/// a crash. Any failure removes the temp and leaves the target byte-for-byte
+/// untouched — the caller's whole-file atomicity guarantee. The registry
+/// writers, the transcript/History rewrites, and the orchestration task
+/// collections commit through this one shape.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| {
+            std::io::Error::other(format!("{} has no parent directory", path.display()))
+        })?
+        .to_path_buf();
+    std::fs::create_dir_all(&dir)?;
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)?;
+        sync_dir(&dir)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 pub(crate) fn load_chats(data_dir: &Path) -> Result<Vec<Chat>, EngineError> {
     let path = chats_path(data_dir);
     match std::fs::read(&path) {
@@ -30,12 +62,9 @@ pub(crate) fn load_chats(data_dir: &Path) -> Result<Vec<Chat>, EngineError> {
 }
 
 pub(crate) fn persist_chats(data_dir: &Path, chats: &[Chat]) -> Result<(), EngineError> {
-    let path = chats_path(data_dir);
-    let temp_path = data_dir.join(format!("chats.{}.tmp", uuid::Uuid::new_v4()));
     let bytes =
         serde_json::to_vec_pretty(chats).map_err(|error| EngineError::Other(error.to_string()))?;
-    std::fs::write(&temp_path, bytes)?;
-    std::fs::rename(temp_path, path)?;
+    write_atomic(&chats_path(data_dir), &bytes)?;
     Ok(())
 }
 
@@ -51,12 +80,9 @@ pub(crate) fn load_spaces(data_dir: &Path) -> Result<Vec<Space>, EngineError> {
 }
 
 pub(crate) fn persist_spaces(data_dir: &Path, spaces: &[Space]) -> Result<(), EngineError> {
-    let path = spaces_path(data_dir);
-    let temp_path = data_dir.join("spaces.json.tmp");
     let bytes =
         serde_json::to_vec_pretty(spaces).map_err(|error| EngineError::Other(error.to_string()))?;
-    std::fs::write(&temp_path, bytes)?;
-    std::fs::rename(temp_path, path)?;
+    write_atomic(&spaces_path(data_dir), &bytes)?;
     Ok(())
 }
 
@@ -272,33 +298,19 @@ pub(crate) fn rewrite_transcript(
     let Some(path) = transcript_log_path(data_dir, chat_id) else {
         return Ok(());
     };
-    let dir = path.parent().expect("transcript log path has a parent");
-    std::fs::create_dir_all(dir)?;
-    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp)?;
-        let header = serde_json::json!({ "version": TRANSCRIPT_VERSION });
-        writeln!(file, "{header}")?;
-        for entry in entries {
-            let line = serde_json::to_string(&TranscriptLine::Entry(Box::new(entry.clone())))
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-            writeln!(file, "{line}")?;
-        }
-        file.sync_all()?;
-        std::fs::rename(&temp, &path)?;
-        sync_dir(dir)?;
-        Ok(())
-    })();
-    let _ = std::fs::remove_file(&temp);
-    if result.is_ok()
-        && let Some(legacy) = transcript_path(data_dir, chat_id)
-    {
+    let mut bytes = Vec::new();
+    let header = serde_json::json!({ "version": TRANSCRIPT_VERSION });
+    writeln!(bytes, "{header}")?;
+    for entry in entries {
+        let line = serde_json::to_string(&TranscriptLine::Entry(Box::new(entry.clone())))
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        writeln!(bytes, "{line}")?;
+    }
+    write_atomic(&path, &bytes)?;
+    if let Some(legacy) = transcript_path(data_dir, chat_id) {
         let _ = std::fs::remove_file(legacy);
     }
-    result
+    Ok(())
 }
 
 /// Replay one log line onto the transcript. A full entry line upserts by

@@ -461,6 +461,24 @@ impl Transcript {
         Self::build(state, Some(doc_id), follow, cx)
     }
 
+    /// A read-only transcript over one TASK's merged message view (the
+    /// continued legacy child's finished document as the read-only prefix,
+    /// then the task's own turns) — the right-pane task tab's body. Rows
+    /// come from the task view the caller pins with
+    /// [`AppState::watch_task_view`] (`shell::task_state`); the override key
+    /// is the view's encoded identity, so every read-only override rule
+    /// (no echoes, no rewind, no own-stop trailer) applies unchanged.
+    pub fn for_task(
+        state: Entity<AppState>,
+        chat_id: String,
+        task_id: String,
+        follow: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let key = crate::shell::task_state::TaskViewKey { chat_id, task_id }.encoded();
+        Self::build(state, Some(key), follow, cx)
+    }
+
     fn build(
         state: Entity<AppState>,
         doc_override: Option<String>,
@@ -1565,14 +1583,16 @@ impl Transcript {
         let (selected, entries, echoes, replay, turn_change_sets, turn_restores, turn_retry) = {
             let s = self.state.read(cx);
             match &self.doc_override {
-                // Pinned to a subagent doc: `selected` equals `chat_id` by
-                // construction, so the attach/reset branch below never fires,
-                // and echoes stay empty (nothing is ever sent from here).
-                // Change-set cards are main-chat Turns only — the map stays
-                // empty here, whatever the selected chat holds.
+                // Pinned to a subagent doc or a task view (the override key
+                // names which store holds the rows —
+                // [`AppState::override_transcript`]): `selected` equals
+                // `chat_id` by construction, so the attach/reset branch below
+                // never fires, and echoes stay empty (nothing is ever sent
+                // from here). Change-set cards are main-chat Turns only — the
+                // map stays empty here, whatever the selected chat holds.
                 Some(doc_id) => (
                     Some(doc_id.clone()),
-                    s.sub_transcript(doc_id).to_vec(),
+                    s.override_transcript(doc_id).to_vec(),
                     Vec::new(),
                     TranscriptReplayState::Populated,
                     HashMap::new(),

@@ -44,6 +44,11 @@ pub enum RightSurface {
     /// A subagent's transcript, read-only (per-subagent viz) — the handle
     /// keys [`Shell::subagent_tabs`].
     Subagent(u64),
+    /// One continued conversation (dynamic-orchestration task 12): the
+    /// finished child's transcript as the read-only prefix, the task's own
+    /// turns below, and the tab's own input, stop, and continue — the
+    /// handle keys [`Shell::task_tabs`].
+    Task(u64),
     /// A Space-owned file contents tab (ADR-file-editing-state-belongs-to-spaces) — the handle keys
     /// [`Shell::file_state`]'s tabs for the CURRENT space, not any chat.
     File(u64),
@@ -282,6 +287,10 @@ impl Shell {
                     .subagent_tabs
                     .get(id)
                     .map(|tab| (*surface, tab.title.clone())),
+                RightSurface::Task(id) => self.task_tabs.get(id).map(|tab| {
+                    let tab = tab.read(cx);
+                    (*surface, tab.title.clone())
+                }),
                 RightSurface::ProcessLog(id) => self
                     .process_logs
                     .get(id)
@@ -440,6 +449,9 @@ impl Shell {
             // The tab's feed (watch or snapshot) runs from open to close —
             // activation needs no revalidation.
             RightSurface::Subagent(_) => {}
+            // Same shape: the task's watches run from open to close; the
+            // tab's own status reads the cached list frame.
+            RightSurface::Task(_) => {}
             // The log's subscription runs from open to close.
             RightSurface::ProcessLog(_) => {}
             // The Git panel's History view refreshes on visibility
@@ -1034,6 +1046,7 @@ impl Shell {
         self.subagent_tabs.insert(
             id,
             SubagentTab {
+                chat_id,
                 doc_id,
                 title: title.into(),
                 transcript,
@@ -1145,10 +1158,36 @@ impl Shell {
             }
             RightSurface::Subagent(id) => {
                 // Unwatch drops the watch task — that cancels the engine-side
-                // watch and unpins the subagent doc from the engine LRU.
+                // watch and unpins the subagent doc from the engine LRU. A
+                // task tab still in its unbound stage shows the same doc's
+                // rows, so the feed outlives this tab when one is open.
                 if let Some(tab) = self.subagent_tabs.remove(&id) {
-                    self.state
-                        .update(cx, |s, _| s.unwatch_subagent_doc(&tab.doc_id));
+                    let doc_id = tab.doc_id;
+                    if !self.doc_feed_needed(&doc_id, cx) {
+                        self.state
+                            .update(cx, |s, _| s.unwatch_subagent_doc(&doc_id));
+                    }
+                }
+            }
+            RightSurface::Task(id) => {
+                // Close releases this tab's subscriptions alone: the
+                // message view dies with the tab, the document feed only
+                // when nothing else shows the doc. Never a command — a
+                // close is not a stop (REQ-02: 关闭标签不停止任务).
+                if let Some(tab) = self.task_tabs.remove(&id) {
+                    let (doc_id, chat_id, task_id) = {
+                        let tab = tab.read(cx);
+                        (tab.doc_id.clone(), tab.chat_id.clone(), tab.task_id.clone())
+                    };
+                    self.task_tab_subs.remove(&id);
+                    if let Some(task_id) = task_id {
+                        self.state
+                            .update(cx, |s, _| s.unwatch_task_view(&chat_id, &task_id));
+                    }
+                    if !self.doc_feed_needed(&doc_id, cx) {
+                        self.state
+                            .update(cx, |s, _| s.unwatch_subagent_doc(&doc_id));
+                    }
                 }
             }
             // Handled before `panel_key`: this arm keeps the match exhaustive.
@@ -1592,6 +1631,10 @@ impl Shell {
                                 cx,
                             ))
                     });
+                    // The engine-verified continue entry (task 12): only
+                    // records the engine offers get one — ineligible
+                    // records keep the plain read-only tab.
+                    let continue_entry = self.render_subagent_continue_entry(id, cx);
                     // Read-only surface: the transcript fills the pane — no
                     // composer, no status strip.
                     div()
@@ -1601,6 +1644,43 @@ impl Shell {
                         .flex_col()
                         .child(div().flex_1().min_h_0().child(transcript))
                         .children(pill)
+                        .children(continue_entry)
+                        .into_any_element()
+                }
+                RightSurface::Task(id) if self.task_tabs.contains_key(&id) => {
+                    let tab = self.task_tabs.get(&id).expect("checked").clone();
+                    let transcript = tab.read(cx).transcript();
+                    // The same pane-anchored jump pill the Subagent tab
+                    // carries (no composer stack to clear).
+                    let pill = transcript.read(cx).jump_button_shown().then(|| {
+                        div()
+                            .absolute()
+                            .bottom(px(16.0))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(self.jump_pill(
+                                "task-jump-to-bottom",
+                                "task-jump-pill",
+                                transcript.clone(),
+                                cx,
+                            ))
+                    });
+                    // The conversation: the merged transcript (the legacy
+                    // child's finished document as the read-only prefix,
+                    // then the task's own turns) over the tab's own
+                    // footer — status, input, stop, and continue. The
+                    // input, focus, and commands belong to the TAB; the
+                    // main chat's composer is untouched.
+                    div()
+                        .size_full()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .child(div().flex_1().min_h_0().child(transcript))
+                        .children(pill)
+                        .child(tab)
                         .into_any_element()
                 }
                 RightSurface::ProcessLog(id) => self.render_process_log(id, &theme, cx),
@@ -1850,6 +1930,7 @@ impl Shell {
                 RightSurface::Diff(_) => icons::GIT_BRANCH,
                 RightSurface::Git(_) => icons::CHECKLIST,
                 RightSurface::Subagent(_) => icons::BOT,
+                RightSurface::Task(_) => icons::CHAT_ROUND_LINE,
                 RightSurface::File(_) => icons::DOCUMENT,
                 RightSurface::TurnReview(_) => icons::EYE,
                 RightSurface::ContextUsage => icons::CHART_COLUMN,

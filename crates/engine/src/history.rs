@@ -83,15 +83,15 @@ pub(crate) fn append_entry(
     append_entry_with(data_dir, chat_id, entry, false)
 }
 
-fn append_entry_with(
-    data_dir: &Path,
-    chat_id: &str,
-    entry: &HistoryEntry,
-    sync: bool,
-) -> std::io::Result<()> {
-    let Some(path) = history_path(data_dir, chat_id) else {
-        return Ok(());
-    };
+/// Append one entry to an explicit History file — the format core the
+/// per-chat helpers wrap and the orchestration task records reuse
+/// (dynamic-orchestration §3.2). Same header-on-empty and crash-tail
+/// isolation rules as [`append_entry`].
+pub(crate) fn append_entry_at(path: &Path, entry: &HistoryEntry) -> std::io::Result<()> {
+    append_entry_at_with(path, entry, false)
+}
+
+fn append_entry_at_with(path: &Path, entry: &HistoryEntry, sync: bool) -> std::io::Result<()> {
     let dir = path
         .parent()
         .expect("history path has a parent")
@@ -103,7 +103,7 @@ fn append_entry_with(
         .create(true)
         .read(true)
         .append(true)
-        .open(&path)?;
+        .open(path)?;
     // Header on an empty file, not on a new one: a crash between create
     // and the header write leaves a zero-byte file that must not collect
     // headerless entries.
@@ -125,6 +125,18 @@ fn append_entry_with(
         file.sync_data()?;
     }
     Ok(())
+}
+
+fn append_entry_with(
+    data_dir: &Path,
+    chat_id: &str,
+    entry: &HistoryEntry,
+    sync: bool,
+) -> std::io::Result<()> {
+    let Some(path) = history_path(data_dir, chat_id) else {
+        return Ok(());
+    };
+    append_entry_at_with(&path, entry, sync)
 }
 
 /// Append one completed message to the chat's History.
@@ -175,28 +187,15 @@ pub(crate) fn rewrite(
     let Some(path) = history_path(data_dir, chat_id) else {
         return Ok(());
     };
-    let dir = path.parent().expect("history path has a parent");
-    std::fs::create_dir_all(dir)?;
-    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp)?;
-        let header = serde_json::json!({ "version": HISTORY_VERSION });
-        writeln!(file, "{header}")?;
-        for message in messages {
-            let line = serde_json::to_string(&HistoryEntry::Message(message.clone()))
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-            writeln!(file, "{line}")?;
-        }
-        file.sync_all()?;
-        std::fs::rename(&temp, &path)?;
-        crate::store::sync_dir(dir)?;
-        Ok(())
-    })();
-    let _ = std::fs::remove_file(&temp);
-    result
+    let mut bytes = Vec::new();
+    let header = serde_json::json!({ "version": HISTORY_VERSION });
+    writeln!(bytes, "{header}")?;
+    for message in messages {
+        let line = serde_json::to_string(&HistoryEntry::Message(message.clone()))
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        writeln!(bytes, "{line}")?;
+    }
+    crate::store::write_atomic(&path, &bytes)
 }
 
 /// Replay the History linearly into the in-memory message sequence. A
@@ -223,7 +222,16 @@ fn replay(data_dir: &Path, chat_id: &str) -> Result<Replayed, String> {
     let Some(path) = history_path(data_dir, chat_id) else {
         return Ok(Replayed::default());
     };
-    let bytes = match std::fs::read(&path) {
+    replay_at(&path)
+}
+
+/// Replay an explicit History file — the format core the per-chat helper
+/// wraps and the orchestration task records reuse
+/// (dynamic-orchestration §3.2). The tolerant-reader rules are identical:
+/// unknown kinds skipped, a truncated trailing line absent, an unknown
+/// version an error.
+pub(crate) fn replay_at(path: &Path) -> Result<Replayed, String> {
+    let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         // A chat that never ran — or whose id fails the path-safety rule —
         // has no History: one "no History" shape for callers.

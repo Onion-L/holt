@@ -23,6 +23,7 @@ pub mod background;
 mod client;
 pub mod images;
 pub mod mcp;
+pub mod orchestration;
 pub mod retries;
 mod server;
 pub mod terminals;
@@ -605,6 +606,44 @@ pub mod methods {
     /// `holt_proto::TurnRestoreReply`. A file is written only while its
     /// current content still hashes to the record's `newContentHash`.
     pub const RESTORE_TURN_CHANGES: &str = "RestoreTurnChanges";
+    /// Continue one finished ordinary child call into its task
+    /// (dynamic-orchestration §3.8): params
+    /// `holt_rpc::orchestration::CreateChatTaskRequest` — chatId, requestId,
+    /// a `legacyChild` source, the first message, and the model pieces. The
+    /// engine verifies the record's role from the chat's own call records
+    /// (a submitted role mints nothing) and finds or creates the ONE task
+    /// the document continues into — concurrent first creates land on the
+    /// same taskId, and the first send is deduplicated by requestId. Reply
+    /// `CreateChatTaskReply` (taskId, created, revision, source boundary).
+    /// The root and same-root-task sources are refused as unsupported
+    /// until the side-chat slices.
+    pub const CREATE_CHAT_TASK: &str = "CreateChatTask";
+    /// One task or collection command (dynamic-orchestration §3.8): params
+    /// `holt_rpc::orchestration::ChatTaskCommandRequest` — the tagged action
+    /// names its target kind, so a mixed target cannot be spelled. Served:
+    /// `send` (a requestId-deduplicated supplement), `stop`, and `continue`
+    /// on one task, each refusing an expired `targetRevision` with the
+    /// `staleTask` code. The collection-level actions (`setParallelRuns`,
+    /// `overallCheck`) are refused with `unsupportedAction` until their
+    /// slices. Reply `ChatTaskCommandReply` (the record's summary). A
+    /// dropped connection does not undo an accepted command.
+    pub const COMMAND_CHAT_TASK: &str = "CommandChatTask";
+    /// A chat's task-collection stream (dynamic-orchestration §3.8): params
+    /// `{chatId}`; `holt_rpc::orchestration::TaskListFrame` — the full
+    /// snapshot first, then a refreshed frame (next `seq`) per change to the
+    /// collection or to the chat's finished-child records. Each row carries
+    /// the record's summary and its ledger-attributed spend; `continuable`
+    /// lists the ended child documents the chat can continue, with the
+    /// bound taskId where one exists — references only, never the old
+    /// message bodies. Dropping the subscription changes nothing that runs.
+    pub const WATCH_CHAT_TASKS: &str = "WatchChatTasks";
+    /// One task's message stream (dynamic-orchestration §3.8): params
+    /// `{chatId, taskId}` — the task must belong to the chat. The frames
+    /// reuse the transcript watch contract: a full reset first, then
+    /// per-entry deltas with stable ids; a continued legacy child's finished
+    /// document rides as the read-only prefix. Read-only over the task's own
+    /// documents — dropping the subscription never cancels a run.
+    pub const WATCH_TASK_MESSAGES: &str = "WatchTaskMessages";
     // Agent accounts (ControlRpc, relay-forwardable — CLI logins are per-device).
     // Uploads / attachments (ControlRpc, relay-forwardable — target the chat's host device).
     pub const UPLOAD_CHUNK: &str = "UploadChunk";
@@ -690,6 +729,12 @@ pub enum RpcErrorCode {
     QueuePaused,
     McpNameConflict,
     StaleInstallation,
+    /// A task command whose `targetRevision` no longer matches the record —
+    /// the caller's view was built from an older requirements version.
+    StaleTask,
+    /// A declared orchestration action no slice serves yet (a collection
+    /// command awaiting its slice, a task source awaiting its slice).
+    UnsupportedAction,
 }
 
 impl RpcErrorCode {
@@ -701,6 +746,8 @@ impl RpcErrorCode {
             RpcErrorCode::QueuePaused => "queuePaused",
             RpcErrorCode::McpNameConflict => "nameConflict",
             RpcErrorCode::StaleInstallation => "staleInstallation",
+            RpcErrorCode::StaleTask => "staleTask",
+            RpcErrorCode::UnsupportedAction => "unsupportedAction",
         }
     }
 
@@ -713,6 +760,8 @@ impl RpcErrorCode {
             "queuePaused" => Some(RpcErrorCode::QueuePaused),
             "nameConflict" => Some(RpcErrorCode::McpNameConflict),
             "staleInstallation" => Some(RpcErrorCode::StaleInstallation),
+            "staleTask" => Some(RpcErrorCode::StaleTask),
+            "unsupportedAction" => Some(RpcErrorCode::UnsupportedAction),
             _ => None,
         }
     }
