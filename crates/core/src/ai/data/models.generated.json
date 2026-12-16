@@ -5721,6 +5721,45 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 262144
+			},
+			"deepseek-ai/DeepSeek-V4.1-Flash-1214": {
+				"id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+				"name": "DeepSeek V4.1 Flash 1214",
+				"api": "openai-completions",
+				"provider": "baseten",
+				"baseUrl": "https://inference.baseten.co/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.3,
+					"output": 1.2,
+					"cacheRead": 0.007,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsStore": false,
+					"supportsDeveloperRole": false,
+					"supportsReasoningEffort": true,
+					"supportsUsageInStreaming": true,
+					"maxTokensField": "max_tokens",
+					"supportsStrictMode": true,
+					"supportsLongCacheRetention": false,
+					"thinkingFormat": "openai"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 262144
 			}
 		},
 		"cerebras": {
@@ -7770,6 +7809,41 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 1048576
+			},
+			"@cf/deepseek-ai/deepseek-v4.1-flash-1214": {
+				"id": "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+				"name": "DeepSeek V4.1 Flash 1214",
+				"api": "openai-completions",
+				"provider": "cloudflare-workers-ai",
+				"baseUrl": "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.3,
+					"output": 1.2,
+					"cacheRead": 0.006,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsStore": false,
+					"supportsDeveloperRole": false,
+					"supportsLongCacheRetention": false,
+					"sendSessionAffinityHeaders": true
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 384000
 			}
 		},
 		"deepseek": {
@@ -8349,46 +8423,6 @@
 					"forceAdaptiveThinking": true
 				}
 			},
-			"gemini-3.8-flash": {
-				"id": "gemini-3.8-flash",
-				"name": "Gemini 3.8 Flash",
-				"api": "openai-completions",
-				"provider": "github-copilot",
-				"baseUrl": "https://api.individual.githubcopilot.com",
-				"reasoning": true,
-				"thinkingLevelMap": {
-					"off": null,
-					"minimal": null,
-					"low": "low",
-					"medium": "medium",
-					"high": "high",
-					"xhigh": null,
-					"max": null
-				},
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 0.75,
-					"output": 3.75,
-					"cacheRead": 0.075,
-					"cacheWrite": 0
-				},
-				"contextWindow": 1000000,
-				"maxTokens": 64000,
-				"headers": {
-					"User-Agent": "GitHubCopilotChat/0.35.0",
-					"Editor-Version": "vscode/1.107.0",
-					"Editor-Plugin-Version": "copilot-chat/0.35.0",
-					"Copilot-Integration-Id": "vscode-chat"
-				},
-				"compat": {
-					"supportsStore": false,
-					"supportsDeveloperRole": false,
-					"supportsReasoningEffort": false
-				}
-			},
 			"gpt-6-astra": {
 				"id": "gpt-6-astra",
 				"name": "GPT-6 Astra",
@@ -8692,50 +8726,6 @@
 					"max": null
 				}
 			},
-			"grok-4.6": {
-				"id": "grok-4.6",
-				"name": "Grok 4.6",
-				"api": "openai-responses",
-				"provider": "github-copilot",
-				"baseUrl": "https://api.individual.githubcopilot.com",
-				"reasoning": true,
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 2,
-					"output": 6,
-					"cacheRead": 0.5,
-					"cacheWrite": 0,
-					"tiers": [
-						{
-							"inputTokensAbove": 200000,
-							"input": 4,
-							"output": 12,
-							"cacheRead": 1,
-							"cacheWrite": 0
-						}
-					]
-				},
-				"contextWindow": 500000,
-				"maxTokens": 128000,
-				"headers": {
-					"User-Agent": "GitHubCopilotChat/0.35.0",
-					"Editor-Version": "vscode/1.107.0",
-					"Editor-Plugin-Version": "copilot-chat/0.35.0",
-					"Copilot-Integration-Id": "vscode-chat"
-				},
-				"thinkingLevelMap": {
-					"off": null,
-					"minimal": null,
-					"low": "low",
-					"medium": "medium",
-					"high": "high",
-					"xhigh": "xhigh",
-					"max": null
-				}
-			},
 			"mai-code-1-flash-picker": {
 				"id": "mai-code-1-flash-picker",
 				"name": "MAI-Code-1-Flash",
@@ -9008,46 +8998,6 @@
 				},
 				"contextWindow": 1050000,
 				"maxTokens": 128000
-			},
-			"gemini-4-argon": {
-				"id": "gemini-4-argon",
-				"name": "Gemini 4 Argon",
-				"api": "openai-completions",
-				"provider": "github-copilot",
-				"headers": {
-					"User-Agent": "GitHubCopilotChat/0.35.0",
-					"Editor-Version": "vscode/1.107.0",
-					"Editor-Plugin-Version": "copilot-chat/0.35.0",
-					"Copilot-Integration-Id": "vscode-chat"
-				},
-				"baseUrl": "https://api.individual.githubcopilot.com",
-				"reasoning": true,
-				"thinkingLevelMap": {
-					"off": null,
-					"minimal": null,
-					"low": "low",
-					"medium": "medium",
-					"high": "high",
-					"xhigh": null,
-					"max": null
-				},
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 4,
-					"output": 20,
-					"cacheRead": 0.2,
-					"cacheWrite": 0
-				},
-				"compat": {
-					"supportsStore": false,
-					"supportsDeveloperRole": false,
-					"supportsReasoningEffort": false
-				},
-				"contextWindow": 1048576,
-				"maxTokens": 65536
 			},
 			"claude-opus-5.5": {
 				"id": "claude-opus-5.5",
@@ -16624,7 +16574,7 @@
 			},
 			"deepseek-v4.1-flash": {
 				"id": "deepseek-v4.1-flash",
-				"name": "DeepSeek V4.1 Flash 1017",
+				"name": "DeepSeek V4.1 Flash 1214",
 				"api": "openai-completions",
 				"provider": "opencode",
 				"baseUrl": "https://opencode.ai/zen/v1",
@@ -16772,7 +16722,7 @@
 			},
 			"deepseek-v4.1-flash-free": {
 				"id": "deepseek-v4.1-flash-free",
-				"name": "DeepSeek V4.1 Flash Free",
+				"name": "DeepSeek V4.1 Flash 1214 Free",
 				"api": "openai-completions",
 				"provider": "opencode",
 				"baseUrl": "https://opencode.ai/zen/v1",
@@ -17329,7 +17279,7 @@
 			},
 			"deepseek-v4.1-flash-ultra-fast": {
 				"id": "deepseek-v4.1-flash-ultra-fast",
-				"name": "DeepSeek V4.1 Flash Ultra Fast",
+				"name": "DeepSeek V4.1 Flash 1214 Ultra Fast",
 				"api": "openai-completions",
 				"provider": "opencode",
 				"baseUrl": "https://opencode.ai/zen/v1",
@@ -17393,6 +17343,41 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 270000
+			},
+			"deepseek-v4.1-flash-fast": {
+				"id": "deepseek-v4.1-flash-fast",
+				"name": "DeepSeek V4.1 Flash 1214 Fast",
+				"api": "openai-completions",
+				"provider": "opencode",
+				"baseUrl": "https://opencode.ai/zen/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.6,
+					"output": 2.4,
+					"cacheRead": 0.012,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsStore": false,
+					"supportsDeveloperRole": false,
+					"maxTokensField": "max_tokens",
+					"supportsLongCacheRetention": false,
+					"requiresReasoningContentOnAssistantMessages": true
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 384000
 			}
 		},
 		"opencode-go": {
@@ -18479,6 +18464,41 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 270000
+			},
+			"deepseek-v4.1-flash-fast": {
+				"id": "deepseek-v4.1-flash-fast",
+				"name": "DeepSeek V4.1 Flash 1214 Fast",
+				"api": "openai-completions",
+				"provider": "opencode-go",
+				"baseUrl": "https://opencode.ai/zen/go/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.3,
+					"output": 1.2,
+					"cacheRead": 0.006,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsStore": false,
+					"supportsDeveloperRole": false,
+					"maxTokensField": "max_tokens",
+					"requiresReasoningContentOnAssistantMessages": true,
+					"thinkingFormat": "deepseek"
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 384000
 			}
 		},
 		"openrouter": {
@@ -28518,30 +28538,6 @@
 				},
 				"contextWindow": 262144,
 				"maxTokens": 250000
-			},
-			"inclusionai/ling-3.0-flash-vl": {
-				"id": "inclusionai/ling-3.0-flash-vl",
-				"name": "Ling 3.0 Flash VL",
-				"api": "openai-completions",
-				"provider": "openrouter",
-				"baseUrl": "https://openrouter.ai/api/v1",
-				"reasoning": true,
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 0.06,
-					"output": 0.18,
-					"cacheRead": 0.012,
-					"cacheWrite": 0
-				},
-				"compat": {
-					"supportsDeveloperRole": false,
-					"thinkingFormat": "openrouter"
-				},
-				"contextWindow": 131072,
-				"maxTokens": 32768
 			},
 			"inclusionai/ling-3.2-flash:free": {
 				"id": "inclusionai/ling-3.2-flash:free",
