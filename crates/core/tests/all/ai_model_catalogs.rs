@@ -142,10 +142,66 @@ fn deepseek_flash_1214_is_available_without_replacing_the_1017_routes() {
     }
     for (provider, id) in [
         ("deepseek", "deepseek-flash"),
+        ("opencode", "deepseek-v4.1-flash"),
         ("opencode-go", "deepseek-v4.1-flash"),
     ] {
         assert_eq!(get_model(provider, id).name, "DeepSeek V4.1 Flash 1214");
     }
+}
+
+#[test]
+fn deepseek_flash_1214_uses_each_new_routes_own_limits_and_transport() {
+    for (provider, id, sibling, context, output) in [
+        (
+            "baseten",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            1_048_576,
+            262_144,
+        ),
+        (
+            "cloudflare-workers-ai",
+            "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+            "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+            1_048_576,
+            384_000,
+        ),
+        (
+            "opencode",
+            "deepseek-v4.1-flash-fast",
+            "deepseek-v4.1-flash",
+            1_000_000,
+            384_000,
+        ),
+        (
+            "opencode-go",
+            "deepseek-v4.1-flash-fast",
+            "deepseek-v4.1-flash",
+            1_000_000,
+            384_000,
+        ),
+    ] {
+        let model = get_model(provider, id);
+        let sibling = get_model(provider, sibling);
+        assert_eq!(model.api, sibling.api);
+        assert_eq!(model.base_url, sibling.base_url);
+        assert_eq!(model.context_window, context);
+        assert_eq!(model.max_tokens, output);
+        assert!(model.input.contains(&ModelInput::Image));
+        let efforts = get_supported_thinking_levels(&model);
+        assert!(efforts.contains(&ModelThinkingLevel::Low));
+        assert!(efforts.contains(&ModelThinkingLevel::High));
+        assert!(efforts.contains(&ModelThinkingLevel::Max));
+        assert!(!efforts.contains(&ModelThinkingLevel::Xhigh));
+    }
+}
+
+#[test]
+fn retired_ling_vision_route_leaves_openrouter_but_not_vercel() {
+    let id = "inclusionai/ling-3.0-flash-vl";
+    assert!(get_models("openrouter").iter().all(|model| model.id != id));
+    get_model("vercel-ai-gateway", id);
+    get_model("openrouter", "inclusionai/ling-3.2-flash");
 }
 
 #[test]
@@ -1244,17 +1300,30 @@ fn embedded_copilot_catalog_drops_confirmed_retirements() {
         "gemini-3.5-flash",
         "gemini-3.6-flash",
         "gemini-3.7-flash",
+        "gemini-3.8-flash",
+        "gemini-4-argon",
         "gpt-5-mini",
         "gpt-5.4",
         "gpt-5.4-mini",
         "gpt-5.5",
         "gpt-5.6-terra",
+        "grok-4.6",
         "kimi-k2.7-code",
     ] {
         assert!(models.iter().all(|model| model.id != id), "{id}");
     }
-    // Annual subscriptions and existing runtime fallback still use these IDs.
-    for id in ["claude-opus-4.8", "claude-sonnet-4.6", "claude-opus-5"] {
+    // Preserve the published enterprise ZDR path, annual plans, runtime
+    // fallback, later Fable versions, and Kimi's postponed retirement.
+    for id in [
+        "claude-fable-5",
+        "claude-fable-5.1",
+        "claude-fable-5.2",
+        "claude-haiku-4.5",
+        "claude-opus-4.8",
+        "claude-sonnet-4.6",
+        "claude-opus-5",
+        "kimi-k3",
+    ] {
         assert!(models.iter().any(|model| model.id == id), "{id}");
     }
 }
