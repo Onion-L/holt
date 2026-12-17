@@ -83,6 +83,40 @@ fn vercel_gateway_catalog_matches_published_pricing_and_output_limit() {
 }
 
 #[test]
+fn muse_ember_1_1_uses_each_gateways_own_output_limit_and_transport() {
+    let id = "meta/muse-ember-1.1";
+    for (provider, api, output) in [
+        ("openrouter", "openai-completions", 524_288),
+        ("vercel-ai-gateway", "anthropic-messages", 1_048_576),
+    ] {
+        let model = get_model(provider, id);
+        assert_eq!(model.api, api);
+        assert_eq!(model.context_window, 1_048_576);
+        assert_eq!(model.max_tokens, output);
+        assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+        assert!(model.reasoning);
+    }
+
+    let go = get_model("opencode-go", "muse-ember-1.1");
+    assert_eq!(go.api, "openai-responses");
+    assert_eq!(go.base_url, "https://opencode.ai/inference/go/openai/v1");
+    assert_eq!(go.context_window, 1_048_576);
+    assert_eq!(go.max_tokens, 270_000);
+    assert_eq!(go.cost, cost(0.07, 0.35, 0.002, 0.0));
+    assert!(get_model("opencode-go", "muse-ember-1.1-free").reasoning);
+}
+
+#[test]
+fn openrouter_qwen_flash_next_matches_the_featherless_route() {
+    let model = get_model("openrouter", "qwen/qwen3.8-flash-next");
+    assert_eq!(model.api, "openai-completions");
+    assert_eq!(model.context_window, 262_144);
+    assert_eq!(model.max_tokens, 32_768);
+    assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+    assert!(model.reasoning);
+}
+
+#[test]
 fn openrouter_qwen_tee_records_use_the_encrypted_routes_limits_and_prices() {
     for (id, sibling, max_tokens, expected_cost) in [
         (
@@ -131,7 +165,7 @@ fn openrouter_inkling_matches_the_documented_output_cap() {
 #[test]
 fn deepseek_flash_1214_is_available_without_replacing_the_1017_routes() {
     let id = "deepseek/deepseek-v4.1-flash-1214";
-    for (provider, output) in [("openrouter", 393_216), ("vercel-ai-gateway", 384_000)] {
+    for (provider, output) in [("openrouter", 393_216), ("vercel-ai-gateway", 262_144)] {
         let model = get_model(provider, id);
         assert_eq!(model.context_window, 1_048_576);
         assert_eq!(model.max_tokens, output);
@@ -1296,6 +1330,7 @@ fn embedded_catalog_matches_exact_generated_allowlists() {
 fn embedded_copilot_catalog_drops_confirmed_retirements() {
     let models = get_models("github-copilot");
     for id in [
+        "claude-fable-5",
         "claude-opus-4.7",
         "gemini-3.5-flash",
         "gemini-3.6-flash",
@@ -1312,10 +1347,9 @@ fn embedded_copilot_catalog_drops_confirmed_retirements() {
     ] {
         assert!(models.iter().all(|model| model.id != id), "{id}");
     }
-    // Preserve the published enterprise ZDR path, annual plans, runtime
-    // fallback, later Fable versions, and Kimi's postponed retirement.
+    // The published Fable ZDR exception covers 5.1 and 5.2, not Fable 5.
+    // Preserve annual plans, the runtime fallback, and Kimi until retirement.
     for id in [
-        "claude-fable-5",
         "claude-fable-5.1",
         "claude-fable-5.2",
         "claude-haiku-4.5",
