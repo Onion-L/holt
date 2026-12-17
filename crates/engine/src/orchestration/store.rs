@@ -183,6 +183,31 @@ struct CollectionFrame {
     /// the same `(request_id, action)` are refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tool_receipts: Vec<ToolReceiptRecord>,
+    /// One ordinary main-chat send's route record per requestId (task 29):
+    /// the destination chosen first, kept so a retry or restart never
+    /// chooses another path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    send_records: Vec<SendRecord>,
+}
+
+/// Where an ordinary main-chat send was routed (task 29, §3.4): into the
+/// chat's original queue, or to the busy main-agent reply path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SendDestination {
+    Queue,
+    BusyReply,
+}
+
+/// One ordinary send's persisted route decision, keyed by requestId: the
+/// destination chosen once and the input's fingerprint. A retry with the
+/// same id and content replays it; different content is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendRecord {
+    pub request_id: String,
+    pub fingerprint: String,
+    pub destination: SendDestination,
 }
 
 /// One share's dedup record (task 16).
@@ -463,6 +488,55 @@ impl TaskCollection {
         }
         let previous = frame.clone();
         frame.tool_receipts.push(record.clone());
+        frame.version += 1;
+        if let Err(error) = self.commit(&frame) {
+            *frame = previous;
+            return Err(error.into());
+        }
+        Ok(record)
+    }
+
+    /// The route record an ordinary send's requestId already chose, if it
+    /// did (task 29). A read only; the frame stands.
+    pub fn send_record(&self, request_id: &str) -> Option<SendRecord> {
+        let frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        frame
+            .send_records
+            .iter()
+            .find(|record| record.request_id == request_id)
+            .cloned()
+    }
+
+    /// Persist an ordinary send's destination under its requestId before
+    /// the queue receives it (task 29). The same id with the same input
+    /// fingerprint replays the stored record (the path chosen first stands
+    /// whatever destination the caller computed now); different content is
+    /// refused without changing anything.
+    pub fn record_send(
+        &self,
+        request_id: &str,
+        fingerprint: &str,
+        destination: SendDestination,
+    ) -> Result<SendRecord, StoreError> {
+        self.ensure_open()?;
+        let mut frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = frame
+            .send_records
+            .iter()
+            .find(|record| record.request_id == request_id)
+        {
+            if existing.fingerprint == fingerprint {
+                return Ok(existing.clone());
+            }
+            return Err(StoreError::RequestConflict(request_id.to_string()));
+        }
+        let record = SendRecord {
+            request_id: request_id.to_string(),
+            fingerprint: fingerprint.to_string(),
+            destination,
+        };
+        let previous = frame.clone();
+        frame.send_records.push(record.clone());
         frame.version += 1;
         if let Err(error) = self.commit(&frame) {
             *frame = previous;
@@ -1209,6 +1283,26 @@ fn validate_frame(frame: &CollectionFrame, root: &str) -> Result<(), StoreError>
             return Err(corrupt(format!(
                 "a tool receipt names task {}, which the frame does not hold",
                 receipt.task_id
+            )));
+        }
+    }
+    let mut send_ids = HashSet::new();
+    for record in &frame.send_records {
+        if record.request_id.is_empty() {
+            return Err(corrupt(
+                "a send record names an empty requestId".to_string(),
+            ));
+        }
+        if record.fingerprint.is_empty() {
+            return Err(corrupt(format!(
+                "send record {} carries no input fingerprint",
+                record.request_id
+            )));
+        }
+        if !send_ids.insert(record.request_id.as_str()) {
+            return Err(corrupt(format!(
+                "send record {} appears more than once in the frame",
+                record.request_id
             )));
         }
     }
@@ -2053,5 +2147,54 @@ mod tests {
         let reopened = reopened_collection(dir.path(), ROOT);
         assert_eq!(reopened.tool_receipt("call-1", "adjust"), Some(rec));
         assert_eq!(reopened.tool_receipt("call-1", "stop"), Some(stop_rec));
+    }
+
+    #[test]
+    fn orchestration_send_routing_store_records_dedupe_and_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let collection = TaskCollection::open(dir.path(), ROOT).unwrap();
+        let record = collection
+            .record_send("send-1", "fingerprint-1", SendDestination::BusyReply)
+            .unwrap();
+        assert_eq!(
+            record,
+            SendRecord {
+                request_id: "send-1".into(),
+                fingerprint: "fingerprint-1".into(),
+                destination: SendDestination::BusyReply,
+            }
+        );
+        let after_first = collection.snapshot();
+
+        // Same id and content replays the destination chosen first even if
+        // the caller computed another one now; nothing changes.
+        let replay = collection
+            .record_send("send-1", "fingerprint-1", SendDestination::Queue)
+            .unwrap();
+        assert_eq!(replay, record);
+        assert_eq!(collection.snapshot(), after_first);
+
+        // Same id with different content is refused without a change.
+        let error = collection
+            .record_send("send-1", "fingerprint-2", SendDestination::Queue)
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::RequestConflict(ref id) if id == "send-1"),
+            "{error}"
+        );
+        assert_eq!(collection.snapshot(), after_first);
+
+        // The route record survives a reopen, and a second send gets its
+        // own destination beside it.
+        let reopened = reopened_collection(dir.path(), ROOT);
+        assert_eq!(reopened.send_record("send-1"), Some(record));
+        let second = reopened
+            .record_send("send-2", "fingerprint-2", SendDestination::Queue)
+            .unwrap();
+        assert_eq!(second.destination, SendDestination::Queue);
+        assert_eq!(
+            reopened_collection(dir.path(), ROOT).send_record("send-2"),
+            Some(second)
+        );
     }
 }

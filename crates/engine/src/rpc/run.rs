@@ -121,7 +121,7 @@ impl EngineService {
     /// chat's execution channel is settled and the queue is paused. Prep
     /// that has not reached the admission checkpoint still occupies the
     /// channel through the driver, so `driver_running` must be quiet too.
-    fn attended_send(chat: &ChatRuntime, queue: &crate::queue::Queue) -> bool {
+    pub(crate) fn attended_send(chat: &ChatRuntime, queue: &crate::queue::Queue) -> bool {
         queue.paused() && queue.idle() && !chat.driver_running.load(Ordering::Acquire)
     }
 
@@ -170,7 +170,7 @@ impl EngineService {
     /// the intent is chat-owned and never overwritten. A registry row is
     /// minted when `createChat` never arrived (the mutate is best-effort), so
     /// the run cannot land on a rowless chat (ADR-session-worktrees-are-chat-owned-isolation).
-    fn absorb_worktree_intent(
+    pub(crate) fn absorb_worktree_intent(
         &self,
         chat: &Arc<ChatRuntime>,
         spec: &holt_proto::WorktreeSpec,

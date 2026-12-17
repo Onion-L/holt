@@ -15,9 +15,10 @@
 //!   transitions, the per-root-chat task collections' storage, legacy
 //!   continuation eligibility, the reusable-context snapshot a
 //!   continuation inherits, the supplement inbox, the per-root run
-//!   driver, and the task lifecycle — stop, continue, restart recovery,
-//!   and the delete fence, dynamic-orchestration §3.1–§3.3, §3.6; its
-//!   RPC surface dispatches under `rpc`, §3.8),
+//!   driver, the task lifecycle — stop, continue, restart recovery,
+//!   and the delete fence, the durable send-route record an ordinary
+//!   main-chat send chooses once, dynamic-orchestration §3.1–§3.4,
+//!   §3.6; its RPC surface dispatches under `rpc`, §3.8),
 //!   `git` (the git2-backed branch/diff capability — the only git2 user),
 //!   `skills` (the ADR-skills-referenced-in-place-from-standard-roots/0006 skill-root catalog), plus provider
 //!   discovery and Holt-owned credential storage behind the RPC seam.

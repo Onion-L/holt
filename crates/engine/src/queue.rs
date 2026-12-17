@@ -605,6 +605,32 @@ impl Queue {
             .or_else(|| self.record.pending.first().cloned())
     }
 
+    /// Whether the queue is parked on a persistence failure (a corrupt
+    /// record or a write the store could not confirm). Main-chat send
+    /// routing keeps these on the original queue path so the existing
+    /// storage-error handling cannot be bypassed.
+    #[allow(dead_code)] // read by the send-routing slice (task 29)
+    pub(crate) fn has_storage_failure(&self) -> bool {
+        self.unreadable || self.storage_error.is_some()
+    }
+
+    /// Whether a rewind hold or an unfinished rewind apply fences the
+    /// queue. Send routing keeps these on the original queue path so the
+    /// rewind's sweep and admission fence cannot be bypassed.
+    #[allow(dead_code)] // read by the send-routing slice (task 29)
+    pub(crate) fn protected_by_rewind(&self) -> bool {
+        self.rewind_hold || self.rewind_blocked
+    }
+
+    /// Whether the queue holds queued or executing work (the parked
+    /// backlog included). A main-channel send arriving while this is true
+    /// waits behind it unless the queue is deliberately paused and
+    /// settled, where the attended-send rule applies instead.
+    #[allow(dead_code)] // read by the send-routing slice (task 29)
+    pub(crate) fn has_queued_work(&self) -> bool {
+        self.record.started.is_some() || !self.record.pending.is_empty()
+    }
+
     /// Whether no admitted work is executing. Preparation that has not yet
     /// reached the admission checkpoint still occupies the channel through
     /// the driver, so a caller granting attended admission must also check

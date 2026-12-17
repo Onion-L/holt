@@ -38,7 +38,11 @@
 //! main agent's dispatch surface — the five tools an ordinary main Turn
 //! mounts to view, create, supplement, adjust, and stop managed tasks,
 //! each through the same service functions the user's RPC commands call
-//! (§3.5; task 28).
+//! (§3.5; task 28), and [`routing`] is the ordinary main-chat send's
+//! single-destination choice: one persisted route record per requestId,
+//! the original queue received inside the queue critical section, the
+//! busy-reply destination recorded without queueing or steering, and
+//! storage/rewind/paused rules kept on the original path (§3.4; task 29).
 
 pub(crate) mod conflicts;
 pub(crate) mod cross_writes;
@@ -51,6 +55,7 @@ pub(crate) mod inbox;
 pub(crate) mod legacy;
 pub(crate) mod lifecycle;
 pub mod model;
+pub(crate) mod routing;
 pub(crate) mod runtime;
 pub mod snapshot;
 pub mod store;
