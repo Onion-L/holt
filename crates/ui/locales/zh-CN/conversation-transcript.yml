@@ -176,10 +176,14 @@ conversation_transcript:
       zh-CN: "没有任何更改。以下文件阻止了回退："
     conflict_changed:
       zh-CN: 自该消息后已被更改
+    conflict_changed_by:
+      zh-CN: "自该消息后已被更改——由%{writer}更改"
     conflict_not_stored:
       zh-CN: 内容未保存
     conflict_unsafe:
       zh-CN: 在工作树之外
+    conflict_mixed:
+      zh-CN: "%{writer}在这些步骤之间也改过它；回退会把这部分一并抹掉"
     conflict_line:
       zh-CN: "%{path} — %{reason}"
     removed_intro:
@@ -214,6 +218,8 @@ conversation_transcript:
         zh-CN: 该消息已被压缩吸收——摘要不再逐字保留它，无法回退到这条消息。
       non_git:
         zh-CN: 该聊天的工作目录不是 Git 工作树，无法恢复文件改动。
+      busy:
+        zh-CN: 工作区正忙——有任务或其他聊天正在其中运行命令。等它结束后再试。
     files_intro:
       zh-CN: "以下文件将恢复原状："
     file_restored:

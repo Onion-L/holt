@@ -9,7 +9,7 @@
 //! pending-input detection) lives in free functions/structs with unit tests;
 //! the gpui element only feeds them measurements.
 
-mod approval_bar;
+pub(crate) mod approval_bar;
 mod input;
 mod input_element;
 mod layout;
@@ -67,6 +67,14 @@ pub enum ComposerEvent {
     /// The blocked-send explanation's action (issue #71): deep-link to
     /// Settings → Providers, not the default section.
     OpenProviderSetup,
+    /// `/side [content]` (dynamic-orchestration task 14): open a side-chat
+    /// draft under `chat_id` — seeded and submitted once with `content`,
+    /// empty and unsent without it. The shell owns the tab; the directive
+    /// itself never reaches a queue.
+    OpenSideChat {
+        chat_id: String,
+        content: Option<String>,
+    },
 }
 pub struct Composer {
     state: Entity<AppState>,

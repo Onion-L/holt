@@ -23,9 +23,11 @@ mod orchestration;
 mod providers;
 pub(crate) mod routines;
 mod run;
+pub(crate) use run::{KeyedLocks, KeyedPermit};
 mod settings;
 mod spaces;
 mod terminals;
+mod undo;
 mod workspace;
 
 impl EngineService {
@@ -136,7 +138,7 @@ pub(super) fn required_string<'a>(
 }
 
 /// An optional string param: blank counts as absent.
-pub(super) fn optional_string(params: &serde_json::Value, field: &str) -> Option<String> {
+pub(crate) fn optional_string(params: &serde_json::Value, field: &str) -> Option<String> {
     params
         .get(field)
         .and_then(serde_json::Value::as_str)

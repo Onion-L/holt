@@ -16,12 +16,40 @@ terminal_panel:
     show_file_sidebar:
       zh-CN: 显示文件侧栏
   task:
+    side_chat_title:
+      zh-CN: "侧聊"
+    draft_note:
+      zh-CN: "侧聊草稿。首条消息发出时带入当前主聊天的背景——发送前不会产生任何请求。"
+    share_title:
+      zh-CN: "把结论发给主 Agent"
+    share_placeholder:
+      zh-CN: "发送前可编辑结论…"
+    share_cancel:
+      zh-CN: "取消"
+    share_confirm:
+      zh-CN: "发给主聊天"
+    share_entry:
+      zh-CN: "把结论发给主 Agent"
     continue_entry:
       zh-CN: 继续对话
     readonly:
       zh-CN: 只读
     readonly_prefix:
       zh-CN: 继续已结束的记录 — 上方内容保持只读。
+    managed:
+      zh-CN: 受管开发
+    contract_objective:
+      zh-CN: "目标：%{objective}"
+    contract_criteria:
+      zh-CN: 验收标准
+    rework_placeholder:
+      zh-CN: 说明要修改什么…
+    accept:
+      zh-CN: 确认结束
+    accept_tooltip:
+      zh-CN: 确认这项工作已完成
+    supplements_waiting:
+      zh-CN: "已送达、尚未读取：%{count}"
     input_placeholder:
       zh-CN: 向这项任务追问…
     opening_placeholder:
@@ -52,7 +80,7 @@ terminal_panel:
       interrupted:
         zh-CN: 已中断 — 可继续
       pending_check:
-        zh-CN: 待检查
+        zh-CN: 已完成——等待你的检查
       reviewing:
         zh-CN: 审核中
       reworking:
@@ -64,6 +92,10 @@ terminal_panel:
       failed_reason:
         zh-CN: "失败：%{reason}"
     waiting:
+      file:
+        zh-CN: "等待 %{path} 的写入许可"
+      question:
+        zh-CN: "等待你的回答"
       slot:
         zh-CN: 等待执行名额
       prerequisite:
@@ -76,6 +108,27 @@ terminal_panel:
         zh-CN: 等待你处理
       unnamed:
         zh-CN: 等待中
+    controls:
+      conflict_title:
+        zh-CN: 同一段出现了两项改动
+      conflict_mine:
+        zh-CN: "本任务：%{change}"
+      conflict_theirs:
+        zh-CN: "%{label}：%{change}"
+      conflict_theirs_unknown:
+        zh-CN: "应用外的改动：%{change}"
+      conflict_where:
+        zh-CN: "%{path}——%{lines}"
+      conflict_keep:
+        zh-CN: 保留另一项改动
+      conflict_take:
+        zh-CN: 采用本任务的改动
+      conflict_note_placeholder:
+        zh-CN: "给任务留一句说明…"
+      sending:
+        zh-CN: 发送中…
+      failure:
+        zh-CN: "发送失败：%{reason}"
   drawer:
     no_terminals:
       zh-CN: 暂无终端

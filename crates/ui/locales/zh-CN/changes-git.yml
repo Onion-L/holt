@@ -184,3 +184,22 @@ changes_git:
         zh-CN: 不是有效的 UTF-8
       unsafe_path:
         zh-CN: 路径在工作树之外
+      mixed:
+        zh-CN: "%{writer}在这个 Turn 期间也改过它；恢复会把这部分一并抹掉"
+      by:
+        zh-CN: "%{reason}——由%{writer}更改"
+    undo_writer:
+      task:
+        zh-CN: "任务“%{title}”"
+      task_untitled:
+        zh-CN: 某个任务
+      chat:
+        zh-CN: "聊天“%{title}”"
+      chat_untitled:
+        zh-CN: 另一个聊天
+      subagent:
+        zh-CN: "聊天“%{title}”的子代理"
+      subagent_untitled:
+        zh-CN: 另一个聊天的子代理
+      editor:
+        zh-CN: 编辑器

@@ -638,6 +638,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         let tool = configured
             .iter()

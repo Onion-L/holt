@@ -176,10 +176,14 @@ conversation_transcript:
       en-US: "Nothing was changed. These files block it:"
     conflict_changed:
       en-US: changed since that message
+    conflict_changed_by:
+      en-US: "changed since that message — by %{writer}"
     conflict_not_stored:
       en-US: content was not saved
     conflict_unsafe:
       en-US: outside the working tree
+    conflict_mixed:
+      en-US: "%{writer} also changed it between these steps; rewinding would erase that"
     conflict_line:
       en-US: "%{path} — %{reason}"
     removed_intro:
@@ -214,6 +218,8 @@ conversation_transcript:
         en-US: "That message was compacted away — the summary no longer holds it verbatim, so it cannot be rewound to."
       non_git:
         en-US: "The chat's working directory is not a Git work tree, so file changes cannot be restored."
+      busy:
+        en-US: "The workspace is busy — a task or another chat is running a command there. Try again when it finishes."
     files_intro:
       en-US: "These files go back to how they were:"
     file_restored:

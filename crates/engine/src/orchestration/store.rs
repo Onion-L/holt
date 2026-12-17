@@ -58,7 +58,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use holt_core::agent::types::AgentMessage;
-use holt_proto::{ChatTask, EvidenceRef, TaskSeed, TaskSource};
+use holt_proto::{
+    ChatTask, EvidenceRef, TaskEvent, TaskEventKind, TaskPhase, TaskSeed, TaskSource,
+    TaskWaitReason,
+};
 
 use crate::history::{self, HistoryEntry};
 use crate::orchestration::model::{TaskAction, TaskStateMachine, TransitionError};
@@ -99,6 +102,15 @@ pub enum StoreError {
     /// once the fence and the live-writer shutdown have landed.
     #[error("the orchestration collection for root {0} is fenced; its root chat is being deleted")]
     Fenced(String),
+    /// The parallel limit a caller asked for is outside 1–8
+    /// (dynamic-orchestration §3.5). Nothing changed.
+    #[error("the parallel limit must be between 1 and {max}, not {requested}")]
+    InvalidParallelRuns { requested: usize, max: usize },
+    /// The record is not settled enough to archive (task 15): it still
+    /// runs, waits, owes a check, or holds unprocessed supplements. The
+    /// reason names which.
+    #[error("task {task_id} cannot be archived: {reason}")]
+    NotArchivable { task_id: String, reason: String },
     #[error("{0}")]
     Transition(#[from] TransitionError),
     #[error("{0}")]
@@ -148,19 +160,39 @@ struct CollectionFrame {
     version: u64,
     tasks: Vec<ChatTask>,
     receipts: Vec<ReceiptRecord>,
+    /// The root's parallel limit once a user set it (task 15); `None`
+    /// keeps the default. Per root — switching chats never shares it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parallel_runs: Option<usize>,
+    /// One share's dedup record per requestId (task 16): the payload
+    /// fingerprint and the main-chat message the conclusion was queued
+    /// under. A retried share replays that id and queues nothing twice.
+    #[serde(default)]
+    share_receipts: Vec<ShareReceiptRecord>,
+}
+
+/// One share's dedup record (task 16).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareReceiptRecord {
+    pub request_id: String,
+    pub fingerprint: String,
+    pub task_id: String,
+    /// The main-chat message id the shared conclusion was queued under.
+    pub message_id: String,
 }
 
 /// One send's dedup record: the payload fingerprint and the original
 /// receipt, keyed by requestId. A retry with the same id and the same
 /// fingerprint replays the receipt without a second change; a different
 /// fingerprint is refused.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ReceiptRecord {
-    request_id: String,
-    fingerprint: String,
-    task_id: String,
-    input_id: String,
+pub struct ReceiptRecord {
+    pub request_id: String,
+    pub fingerprint: String,
+    pub task_id: String,
+    pub input_id: String,
 }
 
 /// One root chat's task collection — the single writer of
@@ -308,6 +340,71 @@ impl TaskCollection {
             return Err(error.into());
         }
         Ok(task)
+    }
+
+    /// The share a requestId already landed, when it did (task 16).
+    pub fn share_receipt(&self, request_id: &str) -> Option<ShareReceiptRecord> {
+        let frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        frame
+            .share_receipts
+            .iter()
+            .find(|record| record.request_id == request_id)
+            .cloned()
+    }
+
+    /// Record a share's landing under its requestId (task 16). The same
+    /// id with the same payload replays the original receipt; the same id
+    /// with a different payload is refused — the original stands.
+    pub fn record_share(
+        &self,
+        request_id: &str,
+        fingerprint: &str,
+        task_id: &str,
+        message_id: &str,
+    ) -> Result<ShareReceiptRecord, StoreError> {
+        self.ensure_open()?;
+        let mut frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(record) = frame
+            .share_receipts
+            .iter()
+            .find(|record| record.request_id == request_id)
+        {
+            if record.fingerprint == fingerprint {
+                return Ok(record.clone());
+            }
+            return Err(StoreError::RequestConflict(request_id.to_string()));
+        }
+        if !frame.tasks.iter().any(|task| task.task_id == task_id) {
+            return Err(StoreError::UnknownTask(task_id.to_string()));
+        }
+        let record = ShareReceiptRecord {
+            request_id: request_id.to_string(),
+            fingerprint: fingerprint.to_string(),
+            task_id: task_id.to_string(),
+            message_id: message_id.to_string(),
+        };
+        let previous = frame.clone();
+        frame.share_receipts.push(record.clone());
+        frame.version += 1;
+        if let Err(error) = self.commit(&frame) {
+            *frame = previous;
+            return Err(error.into());
+        }
+        Ok(record)
+    }
+
+    /// The receipt a requestId was answered with, when it was — the
+    /// request-level replay a task CREATE consults before minting
+    /// anything: a retried create (same id, same first message) returns
+    /// the task its first attempt minted instead of a second task. A read
+    /// only; the frame stands.
+    pub fn receipt(&self, request_id: &str) -> Option<ReceiptRecord> {
+        let frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        frame
+            .receipts
+            .iter()
+            .find(|record| record.request_id == request_id)
+            .cloned()
     }
 
     /// The task's immutable starting background, if it has one.
@@ -545,6 +642,122 @@ impl TaskCollection {
         self.task_dir(task_id)
     }
 
+    /// The root's parallel limit once a user set it, else `None` (the
+    /// default applies).
+    pub fn parallel_runs(&self) -> Option<usize> {
+        let frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        frame.parallel_runs
+    }
+
+    /// Set the root's parallel limit (dynamic-orchestration §3.5: 可调
+    /// 1–8). An out-of-range value is refused with nothing changed; an
+    /// in-range one commits like every other write, so the limit survives
+    /// a restart and stays this root's alone.
+    pub fn set_parallel_runs(&self, runs: usize) -> Result<(), StoreError> {
+        self.ensure_open()?;
+        if !(1..=crate::subagents::MAX_RUNNING_CHILDREN).contains(&runs) {
+            return Err(StoreError::InvalidParallelRuns {
+                requested: runs,
+                max: crate::subagents::MAX_RUNNING_CHILDREN,
+            });
+        }
+        let mut frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        if frame.parallel_runs == Some(runs) {
+            return Ok(());
+        }
+        let previous = frame.clone();
+        frame.parallel_runs = Some(runs);
+        frame.version += 1;
+        if let Err(error) = self.commit(&frame) {
+            *frame = previous;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Archive or unarchive a record (task 15). Archiving is open only to
+    /// a conversation that stopped with nothing undecided
+    /// ([`ChatTask::is_archivable`]); it hides the record from the list
+    /// and never deletes its history, stops nothing, and starts nothing.
+    /// Unarchiving is always open. Both are interface toggles — the state
+    /// machine never sees them.
+    pub fn set_archived(&self, task_id: &str, archived: bool) -> Result<ChatTask, StoreError> {
+        self.ensure_open()?;
+        let mut frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        let unchanged = {
+            let task = frame
+                .tasks
+                .iter()
+                .find(|task| task.task_id == task_id)
+                .ok_or_else(|| StoreError::UnknownTask(task_id.to_string()))?;
+            if archived && !task.is_archivable() {
+                return Err(StoreError::NotArchivable {
+                    task_id: task_id.to_string(),
+                    reason: archive_refusal(task),
+                });
+            }
+            task.archived == archived
+        };
+        let previous = frame.clone();
+        if !unchanged {
+            frame
+                .tasks
+                .iter_mut()
+                .find(|task| task.task_id == task_id)
+                .expect("checked above")
+                .archived = archived;
+            frame.version += 1;
+            if let Err(error) = self.commit(&frame) {
+                *frame = previous;
+                return Err(error.into());
+            }
+        }
+        Ok(frame
+            .tasks
+            .iter()
+            .find(|task| task.task_id == task_id)
+            .cloned()
+            .expect("checked above"))
+    }
+
+    /// Advance the user's read cursor to `event_id` (task 15). Only the
+    /// task's CURRENT event can be read: an id from an older frame is a
+    /// stale view, and the newer event it never saw stays unread. A read
+    /// of the cursor already held changes nothing.
+    pub fn mark_read(&self, task_id: &str, event_id: &str) -> Result<ChatTask, StoreError> {
+        self.ensure_open()?;
+        let mut frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        let unchanged = {
+            let task = frame
+                .tasks
+                .iter()
+                .find(|task| task.task_id == task_id)
+                .ok_or_else(|| StoreError::UnknownTask(task_id.to_string()))?;
+            task.read_cursor.as_deref() == Some(event_id)
+                || task.event.as_ref().map(|event| event.id.as_str()) != Some(event_id)
+        };
+        let previous = frame.clone();
+        if !unchanged {
+            frame
+                .tasks
+                .iter_mut()
+                .find(|task| task.task_id == task_id)
+                .expect("checked above")
+                .read_cursor = Some(event_id.to_string());
+            frame.version += 1;
+            if let Err(error) = self.commit(&frame) {
+                *frame = previous;
+                return Err(error.into());
+            }
+        }
+        Ok(frame
+            .tasks
+            .iter()
+            .find(|task| task.task_id == task_id)
+            .cloned()
+            .expect("checked above"))
+    }
+
     /// Apply one state-machine action to a task and commit it atomically —
     /// the record write the driver's run boundaries go through (queue,
     /// begin, settle, stop). The frame lock is the whole critical section:
@@ -552,6 +765,10 @@ impl TaskCollection {
     /// frame back on a failed commit. The caller owns any RPC-level target
     /// revision check ([`crate::orchestration::model`] — only a review
     /// verdict carries its own revision binding).
+    ///
+    /// A transition into a state worth the user's attention mints the
+    /// task's next stable event here (task 15) — inside the same commit,
+    /// so the event and the phase it reports never land apart.
     pub(crate) fn apply_task_action(
         &self,
         task_id: &str,
@@ -560,25 +777,22 @@ impl TaskCollection {
         self.ensure_open()?;
         let mut frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
         let previous = frame.clone();
-        {
+        let applied = {
             let task = frame
                 .tasks
                 .iter_mut()
                 .find(|task| task.task_id == task_id)
                 .ok_or_else(|| StoreError::UnknownTask(task_id.to_string()))?;
+            let before = event_fingerprint(task);
             task.apply(action)?;
-        }
+            record_event(task, before);
+            task.clone()
+        };
         frame.version += 1;
         if let Err(error) = self.commit(&frame) {
             *frame = previous;
             return Err(error.into());
         }
-        let applied = frame
-            .tasks
-            .iter()
-            .find(|task| task.task_id == task_id)
-            .cloned()
-            .ok_or_else(|| StoreError::UnknownTask(task_id.to_string()))?;
         Ok(applied)
     }
 
@@ -647,6 +861,86 @@ impl TaskCollection {
             });
         }
         Ok(self.dir.join("tasks").join(task_id))
+    }
+}
+
+/// What about a record an event reports: the phase, the wait, and the run
+/// an outcome names. Two records with the same fingerprint are the same
+/// news; a transition that changes it into a notable state mints an event.
+fn event_fingerprint(task: &ChatTask) -> (TaskPhase, Option<TaskWaitReason>, Option<String>) {
+    (
+        task.phase,
+        task.waiting_for.clone(),
+        task.outcome
+            .as_ref()
+            .and_then(|outcome| outcome.run_id().map(str::to_owned)),
+    )
+}
+
+/// The event a record's CURRENT state is worth — `None` for the states the
+/// user need not be reminded of (work in flight, a wait the system lifts
+/// on its own: a slot, a prerequisite, a file lock).
+fn notable_event(task: &ChatTask) -> Option<TaskEventKind> {
+    match task.phase {
+        TaskPhase::Idle => Some(TaskEventKind::Answered),
+        TaskPhase::PendingCheck => Some(TaskEventKind::AwaitingCheck),
+        TaskPhase::Failed => Some(TaskEventKind::Failed),
+        TaskPhase::Interrupted => Some(TaskEventKind::Interrupted),
+        TaskPhase::Stopped => Some(TaskEventKind::Stopped),
+        TaskPhase::Passed => Some(TaskEventKind::Passed),
+        TaskPhase::Waiting => match task.waiting_for.as_ref() {
+            Some(TaskWaitReason::Approval) => Some(TaskEventKind::Approval),
+            Some(TaskWaitReason::Question { .. }) => Some(TaskEventKind::Question),
+            Some(TaskWaitReason::Conflict) => Some(TaskEventKind::Conflict),
+            Some(TaskWaitReason::User) => Some(TaskEventKind::Decision),
+            Some(
+                TaskWaitReason::Slot
+                | TaskWaitReason::Prerequisite { .. }
+                | TaskWaitReason::File { .. },
+            )
+            | None => None,
+        },
+        TaskPhase::Running | TaskPhase::Stopping | TaskPhase::Reworking | TaskPhase::Reviewing => {
+            None
+        }
+    }
+}
+
+/// Mint the task's next stable event when the transition moved it into a
+/// notable state it was not already reporting. The id embeds the per-task
+/// counter, so ids are stable and monotonic for good.
+fn record_event(task: &mut ChatTask, before: (TaskPhase, Option<TaskWaitReason>, Option<String>)) {
+    if event_fingerprint(task) == before {
+        return;
+    }
+    let Some(kind) = notable_event(task) else {
+        return;
+    };
+    task.event_seq += 1;
+    task.event = Some(TaskEvent {
+        id: format!("e{}", task.event_seq),
+        kind,
+        at: chrono::Utc::now().timestamp_millis(),
+    });
+}
+
+/// Why a record cannot be archived, in the user's terms.
+fn archive_refusal(task: &ChatTask) -> String {
+    if task.unprocessed_inputs() > 0 {
+        return format!(
+            "it still holds {} unprocessed supplement(s)",
+            task.unprocessed_inputs()
+        );
+    }
+    match task.phase {
+        TaskPhase::PendingCheck | TaskPhase::Reviewing => "its work still awaits a check".into(),
+        TaskPhase::Waiting => match task.waiting_for.as_ref() {
+            Some(TaskWaitReason::Approval) => "it is waiting for an approval".into(),
+            Some(TaskWaitReason::Question { .. }) => "it is waiting for an answer".into(),
+            Some(TaskWaitReason::Conflict) => "it is waiting on a conflict decision".into(),
+            _ => "it is still queued".into(),
+        },
+        _ => "it is still running".into(),
     }
 }
 
@@ -769,7 +1063,41 @@ fn validate_frame(frame: &CollectionFrame, root: &str) -> Result<(), StoreError>
             )));
         }
     }
+    for receipt in &frame.share_receipts {
+        if receipt.request_id.is_empty() {
+            return Err(corrupt(
+                "a share receipt names an empty requestId".to_string(),
+            ));
+        }
+        if !frame
+            .tasks
+            .iter()
+            .any(|task| task.task_id == receipt.task_id)
+        {
+            return Err(corrupt(format!(
+                "a share receipt names task {}, which the frame does not hold",
+                receipt.task_id
+            )));
+        }
+    }
+    if let Some(runs) = frame.parallel_runs
+        && !(1..=crate::subagents::MAX_RUNNING_CHILDREN).contains(&runs)
+    {
+        return Err(corrupt(format!(
+            "the stored parallel limit {runs} is outside 1–{}",
+            crate::subagents::MAX_RUNNING_CHILDREN
+        )));
+    }
     Ok(())
+}
+
+/// The content fingerprint a send's dedup record carries — the same
+/// function the store compares on replay, exposed so a caller can look a
+/// receipt up BEFORE writing anything (a create retried under the same
+/// requestId must find the task its first attempt minted, not mint
+/// another).
+pub fn payload_fingerprint(payload: &str) -> String {
+    fingerprint(payload.as_bytes())
 }
 
 fn fingerprint(bytes: &[u8]) -> String {

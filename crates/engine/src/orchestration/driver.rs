@@ -45,13 +45,13 @@
 //! cleanup returned. A mid-flight turn's writes are fenced the same way
 //! when the root chat is deleted ([`TaskRunTable::fence_for_delete`]).
 //!
-//! Deliberately out of this slice: prerequisite waiting and review driving
-//! (the scheduling and review slices), the stop/continue RPC surface (the
-//! task RPC slice), and the persisted parallel-limit setting (the
-//! task-list slice). The model pieces of a turn ride the request: they
-//! are resolved by the caller at send time, the way Turn admission
-//! resolves its own — the provider adapter and the skills catalog live
-//! with the RPC service, not the agent runtime.
+//! Deliberately out of this module: prerequisite waiting and review
+//! driving (the scheduling and review slices). The model pieces of a turn
+//! ride the request: they are resolved by the caller at send time, the way
+//! Turn admission resolves its own — the provider adapter and the skills
+//! catalog live with the RPC service, not the agent runtime. Development
+//! opened from inside a run queues its turn here too
+//! ([`crate::orchestration::development`]).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -61,8 +61,9 @@ use std::{
     },
 };
 
-use holt_proto::{TaskOutcome, TaskPhase, TaskWaitReason};
+use holt_proto::{TaskFailureKind, TaskOutcome, TaskPhase, TaskWaitReason};
 use tokio::sync::{Notify, Semaphore, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentRuntime, TurnEnd};
 use crate::orchestration::model::{TaskAction, TransitionError};
@@ -149,18 +150,12 @@ impl TaskRunTable {
             .runtime
             .task_collection(&self.root_chat_id)
             .map_err(|error| error.to_string())?;
-        let task = collection
+        collection
             .snapshot()
             .tasks
             .into_iter()
             .find(|task| task.task_id == task_id)
             .ok_or_else(|| format!("task {task_id} is not registered in this collection"))?;
-        if task.access != holt_proto::TaskAccess::Investigation {
-            return Err(format!(
-                "task {task_id} has development access; development runs mount write tools \
-                 only with the shared-write protection slice (dynamic-orchestration §3.6)"
-            ));
-        }
         let executor = self.executor_for(task_id);
         executor
             .pending
@@ -193,18 +188,7 @@ impl TaskRunTable {
             .runtime
             .task_collection(&self.root_chat_id)
             .map_err(|error| error.to_string())?;
-        let task = collection
-            .snapshot()
-            .tasks
-            .into_iter()
-            .find(|task| task.task_id == task_id)
-            .ok_or_else(|| format!("task {task_id} is not registered in this collection"))?;
-        if task.access != holt_proto::TaskAccess::Investigation {
-            return Err(format!(
-                "task {task_id} has development access; development runs mount write tools \
-                 only with the shared-write protection slice (dynamic-orchestration §3.6)"
-            ));
-        }
+        let _ = collection;
         let executor = self.executor_for(task_id);
         executor
             .pending
@@ -370,10 +354,6 @@ impl TaskRunTable {
     /// (dynamic-orchestration §3.5: 允许 1–8). Lowering never kills a
     /// running task: already-admitted turns keep their permits, and only
     /// admissions above the new ceiling wait.
-    // No production caller yet: the task-list slice (task 15) wires the
-    // concurrency control through this — only the tests reach it until
-    // then.
-    #[allow(dead_code)]
     pub(crate) fn set_parallel_limit(&self, limit: usize) {
         self.limit.set_limit(limit);
     }
@@ -384,8 +364,8 @@ impl TaskRunTable {
     }
 
     /// Live turns under the root's limit — the count the limit bounds.
-    // No production caller yet: the task-list slice (task 15) renders the
-    // running count — only the tests reach it until then.
+    /// The list frames count running tasks off the records; only the tests
+    /// read the live permits here.
     #[allow(dead_code)]
     pub(crate) fn running_turns(&self) -> usize {
         self.limit.running()
@@ -394,8 +374,8 @@ impl TaskRunTable {
     /// Watch one task's progress: the count of dequeued requests the
     /// driver has finished with — a turn run and settled, or refused or
     /// withdrawn before its run. The observable a caller waits on instead
-    /// of polling. The task list frames supersede it for the UI; the tests
-    /// and the later slices reach it directly.
+    /// of polling. The task list frames supersede it for the UI; only the
+    /// tests reach it directly.
     #[allow(dead_code)]
     pub(crate) fn subscribe_turns(&self, task_id: &str) -> Option<watch::Receiver<u32>> {
         self.executor(task_id).map(|executor| executor.done_rx())
@@ -403,11 +383,10 @@ impl TaskRunTable {
 
     /// Resolves once the task's current driver retires — the executor
     /// drained its queue and exited, the "idle costs nothing" observable.
-    /// A task that never sent resolves immediately.
-    // No production caller yet: the inbox slice delivers its supplements
-    // as drain turns queued at delivery (compose_inbox_turn on this
-    // driver's pop, skipped when nothing is left), never a re-check
-    // through here — only the tests reach it.
+    /// A task that never sent resolves immediately. Supplements are
+    /// delivered as drain turns queued at delivery (composed on this
+    /// driver's pop, skipped when nothing is left), never re-checked
+    /// through here; only the tests reach it.
     #[allow(dead_code)]
     pub(crate) async fn wait_idle(&self, task_id: &str) {
         if let Some(executor) = self.executor(task_id) {
@@ -654,6 +633,127 @@ impl Drop for RootPermit {
     }
 }
 
+/// One live turn's holds on the root's parallel limit and the engine-wide
+/// slot (dynamic-orchestration task 21). A run that waits on the user —
+/// an approval, a question — gives them up for the wait and takes them
+/// back before it goes on, so the root's ceiling counts working runs, not
+/// waiting ones.
+#[derive(Default)]
+pub(crate) struct TurnSlots {
+    root: Option<RootPermit>,
+    global: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl TurnSlots {
+    fn release(&mut self) {
+        self.root.take();
+        self.global.take();
+    }
+
+    fn replace(&mut self, root: RootPermit, global: tokio::sync::OwnedSemaphorePermit) {
+        self.root = Some(root);
+        self.global = Some(global);
+    }
+}
+
+/// Which task run a gate runs for (task 21): every approval it opens is
+/// keyed to the task and the run, so a verdict that names either is
+/// checked before it is consumed.
+#[derive(Clone)]
+pub(crate) struct TurnOpener {
+    pub(crate) task_id: String,
+    pub(crate) run_id: String,
+}
+
+impl TurnOpener {
+    pub(crate) fn approval(&self) -> crate::gate::ApprovalOpener {
+        crate::gate::ApprovalOpener {
+            task_id: self.task_id.clone(),
+            run_id: self.run_id.clone(),
+        }
+    }
+}
+
+/// Why a run's wait on the user ended without an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitEnded {
+    /// The run was stopped while it waited, or while it queued for its
+    /// slots again.
+    Cancelled,
+    /// The engine-wide slot budget closed under the run.
+    NoSlot,
+}
+
+/// A running turn's handle for waiting on the user (task 21): the record
+/// says what the run waits for, the run's slots go back to the root for
+/// the wait, and both come back — slots first, the run waits its turn
+/// like any other — when the answer lands. The turn's own token ends the
+/// wait: a stop makes every wait settle as cancelled, and an answer that
+/// arrives after it finds nothing to resume.
+pub(crate) struct UserWait {
+    runtime: Arc<AgentRuntime>,
+    root_chat_id: String,
+    task_id: String,
+    slots: Arc<Mutex<TurnSlots>>,
+    limit: Arc<RootLimit>,
+    cancel: CancellationToken,
+}
+
+impl UserWait {
+    /// The run is waiting on the user: the record names the reason, and
+    /// the slots are released for the wait.
+    pub(crate) fn enter(&self, reason: TaskWaitReason) {
+        self.slots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .release();
+        // The record moved on meanwhile (a stop racing in): visibility
+        // only — the run's token is what ends the wait.
+        if let Err(error) = self.mark(TaskAction::WaitFor { reason }) {
+            tracing::debug!(
+                target: "holt::orchestration",
+                task_id = %self.task_id,
+                %error,
+                "a user wait's reason could not be recorded"
+            );
+        }
+    }
+
+    /// The user answered: the slots are taken back — waiting for room if
+    /// the root is at its ceiling — then the record returns to running.
+    pub(crate) async fn leave(&self) -> Result<(), WaitEnded> {
+        let root = tokio::select! {
+            root = self.limit.acquire() => root,
+            () = self.cancel.cancelled() => return Err(WaitEnded::Cancelled),
+        };
+        let global = tokio::select! {
+            slot = self.runtime.subagents.slots().acquire_owned() => {
+                slot.map_err(|_| WaitEnded::NoSlot)?
+            }
+            () = self.cancel.cancelled() => return Err(WaitEnded::Cancelled),
+        };
+        self.slots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .replace(root, global);
+        // A record that moved on meanwhile — stopped while the run queued
+        // for its slots — refuses the resume: the wait is over either way.
+        self.mark(TaskAction::Resume)
+            .map(|_| ())
+            .map_err(|_| WaitEnded::Cancelled)
+    }
+
+    fn mark(&self, action: TaskAction) -> Result<holt_proto::ChatTask, String> {
+        let collection = self
+            .runtime
+            .task_collection(&self.root_chat_id)
+            .map_err(|error| error.to_string())?;
+        collection
+            .apply_task_action(&self.task_id, action)
+            .map_err(|error| error.to_string())
+    }
+}
+
 /// The driver loop: drain the executor's queue, one turn at a time, and
 /// retire the moment nothing is queued.
 async fn drive(
@@ -775,8 +875,8 @@ async fn drive(
         // slots children draw from too (§3.5). Both hold for the whole
         // turn; every exit path drops them, so a cancel, a failure, or an
         // abnormal exit releases what it held.
-        let _root_permit = limit.acquire().await;
-        let _global_slot = match runtime.subagents.slots().acquire_owned().await {
+        let root_permit = limit.acquire().await;
+        let global_slot = match runtime.subagents.slots().acquire_owned().await {
             Ok(slot) => slot,
             Err(error) => {
                 tracing::warn!(
@@ -885,6 +985,25 @@ async fn drive(
         // flag can always reach the handle (§3.3 pt 4: the lifecycle owns
         // the deliberate cancel).
         let interrupt = Arc::new(TaskTurnInterrupt::new());
+        // The turn's slots ride the interrupt: a run that waits on the
+        // user hands them back through it and takes them again after.
+        interrupt
+            .user_wait
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .replace(Arc::new(UserWait {
+                runtime: runtime.clone(),
+                root_chat_id: root_chat_id.clone(),
+                task_id: task_id.clone(),
+                slots: Arc::clone(&interrupt.slots),
+                limit: limit.clone(),
+                cancel: interrupt.token.clone(),
+            }));
+        interrupt
+            .slots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .replace(root_permit, global_slot);
         *executor
             .active
             .lock()
@@ -916,6 +1035,10 @@ async fn drive(
         settle_turn(&runtime, &root_chat_id, &task_id, &run_id, outcome);
         executor.in_flight.store(false, Ordering::Release);
         executor.bump_done();
+        // The slots go back only here, after the settle: a waiter wakes
+        // onto a settled record. A run cancelled inside a user wait
+        // released them already and holds nothing.
+        drop(interrupt);
     }
 }
 
@@ -1008,10 +1131,16 @@ fn prepare_turn(runtime: &AgentRuntime, root_chat_id: &str, task_id: &str) -> Re
             .apply_task_action(task_id, TaskAction::Queue)
             .map(|_| ())
             .map_err(|error| error.to_string()),
+        // A slot wait, and a question wait: the answer — or a message typed
+        // instead of it — resumes the task, as a typed answer moves a main
+        // chat past its card.
         TaskPhase::Waiting
-            if task
-                .waiting_for
-                .is_none_or(|reason| matches!(reason, TaskWaitReason::Slot)) =>
+            if task.waiting_for.is_none_or(|reason| {
+                matches!(
+                    reason,
+                    TaskWaitReason::Slot | TaskWaitReason::Question { card_id: _ }
+                )
+            }) =>
         {
             Ok(())
         }
@@ -1150,7 +1279,15 @@ fn settle_turn(
                             reason: short_reason(&format!(
                                 "the task's documents could not be saved ({error})"
                             )),
+                            failure: TaskFailureKind::Storage,
                         },
+                    }
+                } else if let Some(card_id) = outcome.question.clone() {
+                    // The run asked the user and stopped for the answer
+                    // (task 21): it stays open, waiting on its card — the
+                    // answer resumes it, and only that.
+                    TaskAction::WaitFor {
+                        reason: TaskWaitReason::Question { card_id },
                     }
                 } else {
                     match outcome.end {
@@ -1163,6 +1300,7 @@ fn settle_turn(
                             outcome: TaskOutcome::Failed {
                                 run_id: run_id.to_string(),
                                 reason: short_reason(&reason),
+                                failure: TaskFailureKind::Model,
                             },
                         },
                         TurnEnd::Interrupted => unreachable!("handled above"),
@@ -1173,6 +1311,7 @@ fn settle_turn(
                 outcome: TaskOutcome::Failed {
                     run_id: run_id.to_string(),
                     reason: short_reason(&refusal),
+                    failure: refusal_failure_kind(&refusal),
                 },
             },
         }
@@ -1195,6 +1334,21 @@ fn settle_turn(
                 "a finished task turn could not settle"
             ),
         }
+    }
+}
+
+/// What a run's refusal to start was (task 15's failure kinds): a
+/// document that could not be saved is a storage failure, a working
+/// directory or worktree that could not be prepared is a preparation
+/// failure, and everything else — a refused record, an unregistered task,
+/// a gate — is a refusal the user can read in the reason.
+fn refusal_failure_kind(refusal: &str) -> TaskFailureKind {
+    if refusal.contains("could not be saved") {
+        TaskFailureKind::Storage
+    } else if refusal.contains("worktree") || refusal.contains("working directory") {
+        TaskFailureKind::Preparation
+    } else {
+        TaskFailureKind::Refused
     }
 }
 
@@ -1790,6 +1944,7 @@ mod tests {
             Some(TaskOutcome::Failed {
                 run_id: failed.run_id.clone().expect("the failed run is recorded"),
                 reason: "the provider refused this completely".into(),
+                failure: TaskFailureKind::Model,
             }),
             "{failed:?}"
         );

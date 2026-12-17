@@ -4,6 +4,14 @@
 //! gated per file on the disk still hashing to the record's
 //! `new_content_hash`. A file that moved on since settlement is refused,
 //! never merged.
+//!
+//! The disk check cannot see one cross change (dynamic-orchestration task
+//! 20): the record's new side is the settle-time file, so a write another
+//! executor — a task, another chat, the editor — landed between the Turn's
+//! start and its settle is inside what the record shows as the Turn's own.
+//! The write records answer it: such a write is refused as mixed, naming
+//! who made it; and when the disk did move, the refusal names who wrote it
+//! last, when a record does.
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -11,11 +19,93 @@ use std::path::{Component, Path, PathBuf};
 
 use holt_proto::{
     TurnFileChange, TurnFileChangeStatus, TurnRestoreFile, TurnRestoreOutcome, TurnRestoreOverlap,
-    TurnRestoreRefusal, TurnRestoreReply,
+    TurnRestoreRefusal, TurnRestoreReply, UndoWriter,
 };
 
 use crate::git::{TurnFileContent, sha256_hex};
+use crate::orchestration::cross_writes::{CrossIndex, Names, Undoer};
 use crate::turn_change_store::TurnChangeRecord;
+
+/// What a restore needs to know about the other writers of its paths.
+#[derive(Default)]
+pub(crate) struct Undo {
+    pub(crate) undoer: Option<Undoer>,
+    pub(crate) index: CrossIndex,
+    pub(crate) names: Names,
+    /// When the undone Turn started (epoch millis): the record's before
+    /// side is the file as it stood then, so every other writer's change
+    /// from then to the settle is inside the after side.
+    pub(crate) started_at: Option<i64>,
+}
+
+impl Undo {
+    /// The writer whose change the undo would erase without the disk
+    /// showing it: a change of anyone but the undoer inside `[lo, hi]` on
+    /// a path it covers.
+    pub(crate) fn mixed_between(
+        &self,
+        path: Option<&Path>,
+        lo: i64,
+        hi: i64,
+    ) -> Option<UndoWriter> {
+        let (undoer, path) = self.ready(path)?;
+        self.index
+            .crossed_between(undoer, path, lo, hi)
+            .map(|writer| self.names.call(writer))
+    }
+
+    /// A restore's window: the whole Turn, from the message that started
+    /// it to the settle.
+    fn mixed(&self, path: Option<&Path>, settled_at: i64) -> Option<UndoWriter> {
+        self.mixed_between(path, self.started_at?, settled_at)
+    }
+
+    /// Who wrote a file last when the disk no longer holds what the undo
+    /// expects, when a record names the writer.
+    pub(crate) fn last_writer(&self, path: Option<&Path>) -> Option<UndoWriter> {
+        let (undoer, path) = self.ready(path)?;
+        self.index
+            .last_cross(undoer, path)
+            .map(|writer| self.names.call(writer))
+    }
+
+    fn ready<'a>(&'a self, path: Option<&'a Path>) -> Option<(&'a Undoer, &'a Path)> {
+        Some((self.undoer.as_ref()?, path?))
+    }
+}
+
+/// The canonical paths the work-tree-relative `relatives` land on under
+/// `workdir`, sorted and deduplicated — the paths an undo locks and
+/// records. A relative that resolves to nothing (outside the tree) is not
+/// an undo's to touch.
+pub(crate) fn undo_landings(workdir: &Path, relatives: &[String]) -> Vec<PathBuf> {
+    let mut paths = relatives
+        .iter()
+        .filter_map(|relative| landing_of(workdir, relative))
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// The undo context over `landings` ([`undo_landings`]): every recorded
+/// change on them, the undoer's own writer, how the reply names writers,
+/// and when the undone Turn started. Reads every root chat's evidence, so
+/// it belongs on a blocking thread.
+pub(crate) fn undo_over(
+    data_dir: &Path,
+    undoer: Undoer,
+    started_at: Option<i64>,
+    names: Names,
+    landings: &[PathBuf],
+) -> Undo {
+    Undo {
+        undoer: Some(undoer),
+        index: CrossIndex::open(data_dir, &landings.iter().cloned().collect()),
+        names,
+        started_at,
+    }
+}
 
 /// Restore `paths` of `record` (empty = every file) under `root`, the Git
 /// work tree the record's repo-relative paths resolve against. `later` are
@@ -27,6 +117,7 @@ pub(crate) fn restore(
     later: &[TurnChangeRecord],
     paths: &[String],
     dry_run: bool,
+    undo: &Undo,
 ) -> Result<TurnRestoreReply, String> {
     let mut changes: Vec<&TurnFileChange> = Vec::new();
     if paths.is_empty() {
@@ -77,6 +168,7 @@ pub(crate) fn restore(
         });
     }
 
+    let settled_at = record.settled_at.timestamp_millis();
     let files = changes
         .into_iter()
         .map(|change| {
@@ -86,30 +178,62 @@ pub(crate) fn restore(
                     .as_deref()
                     .is_some_and(|path| overlapped.contains(path));
             let outcome = match record.content_for(&change.path) {
-                Some(content) => restore_file(&root, change, content, is_overlapped, dry_run),
+                Some(content) => restore_file(
+                    &root,
+                    change,
+                    content,
+                    is_overlapped,
+                    dry_run,
+                    undo,
+                    settled_at,
+                ),
                 None => refused(TurnRestoreRefusal::Io {
                     message: "no stored content for this file".into(),
                 }),
             };
+            // A file the content check refused names who moved it, when a
+            // record does — the path, or the old path of a rename.
+            let moved = matches!(
+                &outcome,
+                TurnRestoreOutcome::Refused {
+                    reason: TurnRestoreRefusal::Conflict | TurnRestoreRefusal::LaterTurn
+                }
+            );
+            let by = moved
+                .then(|| landing_of(&root, &change.path))
+                .flatten()
+                .and_then(|path| undo.last_writer(Some(&path)));
             TurnRestoreFile {
                 path: change.path.clone(),
                 outcome,
+                by,
             }
         })
         .collect();
     Ok(TurnRestoreReply { files, overlaps })
 }
 
+/// The canonical path a record path lands on, as the write guard keys its
+/// records; `None` when it cannot be resolved (the file's own refusal
+/// names the reason).
+fn landing_of(root: &Path, relative: &str) -> Option<PathBuf> {
+    let target = safe_target(root, relative)?;
+    crate::tools::resolve_landing(&target).ok()
+}
+
 fn refused(reason: TurnRestoreRefusal) -> TurnRestoreOutcome {
     TurnRestoreOutcome::Refused { reason }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn restore_file(
     root: &Path,
     change: &TurnFileChange,
     content: &TurnFileContent,
     overlapped: bool,
     dry_run: bool,
+    undo: &Undo,
+    settled_at: i64,
 ) -> TurnRestoreOutcome {
     if content.truncated {
         return refused(TurnRestoreRefusal::Truncated);
@@ -179,6 +303,11 @@ fn restore_file(
         } else {
             TurnRestoreRefusal::Conflict
         });
+    }
+    // The disk still holds what the record shows — and something else
+    // wrote it in between: putting the before side back would erase that.
+    if let Some(by) = undo.mixed(landing_of(root, &content.path).as_deref(), settled_at) {
+        return refused(TurnRestoreRefusal::MixedWrites { by });
     }
     if dry_run {
         return TurnRestoreOutcome::Restored;
@@ -305,7 +434,11 @@ fn retry_until<T>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::orchestration::cross_writes::CrossIndex;
+    use crate::orchestration::writes::{WriteCoordinator, WriteGuard};
     use chrono::{Duration, Utc};
 
     fn hash(text: &str) -> Option<String> {
@@ -387,11 +520,11 @@ mod tests {
             ],
         );
 
-        let dry = restore(&dir, &rec, &[], &[], true).unwrap();
+        let dry = restore(&dir, &rec, &[], &[], true, &Undo::default()).unwrap();
         assert_eq!(outcome(&dry, "m.txt"), TurnRestoreOutcome::Restored);
         assert_eq!(std::fs::read_to_string(dir.join("m.txt")).unwrap(), "new\n");
 
-        let reply = restore(&dir, &rec, &[], &[], false).unwrap();
+        let reply = restore(&dir, &rec, &[], &[], false, &Undo::default()).unwrap();
         for path in ["m.txt", "a.txt", "gone/d.txt"] {
             assert_eq!(
                 outcome(&reply, path),
@@ -406,7 +539,7 @@ mod tests {
             "kept\n"
         );
 
-        let again = restore(&dir, &rec, &[], &[], false).unwrap();
+        let again = restore(&dir, &rec, &[], &[], false, &Undo::default()).unwrap();
         for file in &again.files {
             assert_eq!(file.outcome, TurnRestoreOutcome::AlreadyRestored);
         }
@@ -431,7 +564,7 @@ mod tests {
                 ),
             ],
         );
-        let reply = restore(&dir, &rec, &[], &[], false).unwrap();
+        let reply = restore(&dir, &rec, &[], &[], false, &Undo::default()).unwrap();
         assert_eq!(
             outcome(&reply, "m.txt"),
             refused(TurnRestoreRefusal::Conflict)
@@ -457,14 +590,14 @@ mod tests {
         );
         // Same content on both sides is a pure rename; the hash gate still
         // applies to the destination.
-        let reply = restore(&dir, &rec, &[], &[], false).unwrap();
+        let reply = restore(&dir, &rec, &[], &[], false, &Undo::default()).unwrap();
         assert_eq!(outcome(&reply, "new.txt"), TurnRestoreOutcome::Restored);
         assert!(!dir.join("new.txt").exists());
         assert_eq!(
             std::fs::read_to_string(dir.join("old.txt")).unwrap(),
             "body\n"
         );
-        let again = restore(&dir, &rec, &[], &[], false).unwrap();
+        let again = restore(&dir, &rec, &[], &[], false, &Undo::default()).unwrap();
         assert_eq!(
             outcome(&again, "new.txt"),
             TurnRestoreOutcome::AlreadyRestored
@@ -505,7 +638,7 @@ mod tests {
                 ),
             ],
         );
-        let reply = restore(&dir, &rec, &[], &[], false).unwrap();
+        let reply = restore(&dir, &rec, &[], &[], false, &Undo::default()).unwrap();
         assert_eq!(
             outcome(&reply, "t.txt"),
             refused(TurnRestoreRefusal::Truncated)
@@ -550,7 +683,15 @@ mod tests {
         );
         second.settled_at = first.settled_at + Duration::seconds(5);
 
-        let reply = restore(&dir, &first, &[first.clone(), second], &[], false).unwrap();
+        let reply = restore(
+            &dir,
+            &first,
+            &[first.clone(), second],
+            &[],
+            false,
+            &Undo::default(),
+        )
+        .unwrap();
         assert_eq!(
             outcome(&reply, "m.txt"),
             refused(TurnRestoreRefusal::LaterTurn)
@@ -565,11 +706,171 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A record whose new side is `new` — the settle-time file, whoever
+    /// wrote it last.
+    fn settled_after(message_id: &str, path: &str, old: &str, new: &str) -> TurnChangeRecord {
+        record(
+            message_id,
+            vec![(
+                change(path, TurnFileChangeStatus::Modified, None),
+                content(path, Some(old), Some(new)),
+            )],
+        )
+    }
+
+    /// A task's write on `path`, recorded the way the engine records one:
+    /// a write guard over its own coordinator.
+    async fn task_writes(coordinator: &Arc<WriteCoordinator>, path: &Path, text: &str) {
+        let guard = WriteGuard::with(
+            Arc::clone(coordinator),
+            crate::orchestration::writes::Writer::Task {
+                root_chat_id: "chat-1".into(),
+                task_id: "task-1".into(),
+            },
+            "run-1",
+            path.parent().expect("a parent"),
+            None,
+        );
+        guard
+            .write(path, "write", "w", async {
+                std::fs::write(path, text).map_err(|error| error.to_string())
+            })
+            .await
+            .expect("the task's write lands");
+    }
+
+    fn undo_of(
+        coordinator: &Arc<WriteCoordinator>,
+        dir: &Path,
+        rec: &TurnChangeRecord,
+        started_at: i64,
+    ) -> Undo {
+        let root = dir.canonicalize().expect("the canonical root");
+        let paths = std::collections::HashSet::from([
+            landing_of(&root, &rec.files[0].path).expect("the file's landing path")
+        ]);
+        Undo {
+            undoer: Some(Undoer::Chat {
+                chat_id: "chat-1".into(),
+            }),
+            index: CrossIndex::over(Arc::clone(coordinator), &dir.join("data"), &paths),
+            names: Names::default(),
+            started_at: Some(started_at),
+        }
+    }
+
+    /// The disk holds what the record shows, and a task wrote the file
+    /// during the Turn: the restore would erase the task's change without
+    /// the content check ever seeing it, so the file is refused as mixed,
+    /// naming the task.
+    #[tokio::test]
+    async fn a_write_another_executor_landed_during_the_turn_refuses_the_file_as_mixed() {
+        let dir = tempdir();
+        let coordinator = Arc::new(WriteCoordinator::default());
+        let file = dir.join("m.txt");
+        task_writes(&coordinator, &file, "theirs\n").await;
+        let rec = settled_after("m-1", "m.txt", "old\n", "theirs\n");
+        let landed = chrono::Utc::now().timestamp_millis();
+
+        let undo = undo_of(&coordinator, &dir, &rec, landed - 60_000);
+        let reply = restore(&dir, &rec, &[], &[], false, &undo).unwrap();
+        assert_eq!(
+            outcome(&reply, "m.txt"),
+            TurnRestoreOutcome::Refused {
+                reason: TurnRestoreRefusal::MixedWrites {
+                    by: UndoWriter::Task {
+                        task_id: "task-1".into(),
+                        title: None,
+                    },
+                },
+            }
+        );
+        assert_eq!(
+            reply.files[0].by, None,
+            "a mixed refusal names the writer in its reason"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "theirs\n",
+            "nothing was written"
+        );
+
+        // A dry run reports the same, and writes the same nothing.
+        let dry = restore(&dir, &rec, &[], &[], true, &undo).unwrap();
+        assert_eq!(outcome(&dry, "m.txt"), outcome(&reply, "m.txt"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A write that landed before the Turn started is in the record's
+    /// before side: restoring gives the task's own content back.
+    #[tokio::test]
+    async fn a_write_before_the_turn_is_restored_not_refused() {
+        let dir = tempdir();
+        let coordinator = Arc::new(WriteCoordinator::default());
+        let file = dir.join("m.txt");
+        task_writes(&coordinator, &file, "old\n").await;
+        let landed = chrono::Utc::now().timestamp_millis();
+        let rec = settled_after("m-1", "m.txt", "old\n", "mine\n");
+        std::fs::write(&file, "mine\n").unwrap();
+
+        let undo = undo_of(&coordinator, &dir, &rec, landed + 1);
+        let reply = restore(&dir, &rec, &[], &[], false, &undo).unwrap();
+        assert_eq!(outcome(&reply, "m.txt"), TurnRestoreOutcome::Restored);
+        assert_eq!(reply.files[0].by, None);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A file that moved on after the Turn is refused as before — and the
+    /// refusal names who wrote it last when a record does.
+    #[tokio::test]
+    async fn a_file_a_task_moved_on_after_the_turn_names_the_task() {
+        let dir = tempdir();
+        let coordinator = Arc::new(WriteCoordinator::default());
+        let file = dir.join("m.txt");
+        std::fs::write(&file, "mine\n").unwrap();
+        let rec = settled_after("m-1", "m.txt", "old\n", "mine\n");
+        let landed = chrono::Utc::now().timestamp_millis();
+        task_writes(&coordinator, &file, "theirs\n").await;
+
+        let undo = undo_of(&coordinator, &dir, &rec, landed - 60_000);
+        let reply = restore(&dir, &rec, &[], &[], false, &undo).unwrap();
+        assert_eq!(
+            reply.files[0],
+            TurnRestoreFile {
+                path: "m.txt".into(),
+                outcome: TurnRestoreOutcome::Refused {
+                    reason: TurnRestoreRefusal::Conflict,
+                },
+                by: Some(UndoWriter::Task {
+                    task_id: "task-1".into(),
+                    title: None,
+                }),
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "theirs\n",
+            "nothing was written"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn a_path_outside_the_record_is_a_request_error() {
         let dir = tempdir();
         let rec = record("m-1", Vec::new());
-        assert!(restore(&dir, &rec, &[], &["nope.txt".into()], false).is_err());
+        assert!(
+            restore(
+                &dir,
+                &rec,
+                &[],
+                &["nope.txt".into()],
+                false,
+                &Undo::default()
+            )
+            .is_err()
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

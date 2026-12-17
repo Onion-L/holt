@@ -35,7 +35,7 @@ use std::collections::HashMap;
 use gpui::{Context, Task};
 use holt_doc::{SessionMessageEntry, TranscriptFrame};
 use holt_rpc::methods;
-use holt_rpc::orchestration::{TaskListFrame, TaskListTask};
+use holt_rpc::orchestration::{TaskConflict, TaskListFrame, TaskListTask};
 
 use crate::state::{AppState, EngineHandle};
 use crate::watch_coordinator::{WatchCoordinator, WatchSupport};
@@ -92,6 +92,33 @@ pub(crate) enum TaskListStatus {
     Unsupported,
 }
 
+/// Whether one task row asks for the user's attention (the trigger's
+/// badge): work in flight, a wait that only the user can lift, or an
+/// unread result (task 15's stable event against the read cursor).
+pub(crate) fn row_needs_attention(summary: &holt_proto::TaskSummary) -> bool {
+    use holt_proto::{TaskPhase, TaskWaitReason};
+    match summary.phase {
+        TaskPhase::Running | TaskPhase::Stopping | TaskPhase::Reworking | TaskPhase::Reviewing => {
+            true
+        }
+        TaskPhase::Waiting => matches!(
+            summary.waiting_for,
+            Some(TaskWaitReason::Approval | TaskWaitReason::User | TaskWaitReason::Conflict)
+        ),
+        _ => task_unread(summary),
+    }
+}
+
+/// Whether the task's latest stable event sits past the user's read cursor
+/// — an unread result or request (task 15). Rows from before the cursor
+/// existed (no event recorded) never read as unread.
+pub(crate) fn task_unread(summary: &holt_proto::TaskSummary) -> bool {
+    match (&summary.event, &summary.read_cursor) {
+        (Some(event), _) => summary.read_cursor.as_deref() != Some(event.id.as_str()),
+        (None, _) => false,
+    }
+}
+
 /// One root chat's cached list posture: the latest `WatchChatTasks` frame
 /// plus the status it landed in.
 #[derive(Debug, Default, Clone)]
@@ -101,8 +128,9 @@ pub(crate) struct RootTaskList {
 }
 
 // The list posture's read surface is consumed by the task tab (task 12)
-// and the task list panel (task 15); until those slices land only the
-// tests read it. Same for the view posture below.
+// and the task list section (task 15); a few accessors stay test-only
+// until a section renders them — the scoped allow keeps the lib build
+// warning-free without deleting the reads the tests pin.
 #[allow(dead_code)]
 impl RootTaskList {
     pub(crate) fn status(&self) -> &TaskListStatus {
@@ -133,6 +161,19 @@ impl RootTaskList {
 
     pub(crate) fn is_unsupported(&self) -> bool {
         self.status == TaskListStatus::Unsupported
+    }
+
+    /// Whether the engine has answered for this root one way or the other
+    /// — a frame landed, or a real (storage/transport) failure stands.
+    /// This is the gate the `/side` directive and the side-chat entries
+    /// key on (task 14): an old backend (`Unsupported`) and a list still
+    /// opening (`Loading`, nothing heard yet) both leave the surface off,
+    /// so an ordinary send is never intercepted on a promise.
+    pub(crate) fn serves_tasks(&self) -> bool {
+        match &self.status {
+            TaskListStatus::Ready | TaskListStatus::Failed(_) => true,
+            TaskListStatus::Loading | TaskListStatus::Unsupported => false,
+        }
     }
 
     /// The standing failure's message, when the last attempt failed.
@@ -227,21 +268,28 @@ pub(crate) struct TaskWatchState {
 impl TaskWatchState {
     /// A root's cached list posture; `None` before the watch's first write —
     /// the same posture as a `Loading` list (the subscription is opening).
-    /// The task list panel (task 15) reads it; until then only tests do.
-    #[allow(dead_code)]
+    /// The task list panel (task 15) and the task tabs read it.
     pub(crate) fn root_list(&self, chat_id: &str) -> Option<&RootTaskList> {
         self.lists.get(chat_id)
     }
 
     /// An open view's message state; `None` when no view is pinned for the
-    /// task. The task tab (task 12) reads it; until then only tests do.
-    #[allow(dead_code)]
+    /// task. The task tab (task 12) reads it.
     pub(crate) fn task_view(&self, chat_id: &str, task_id: &str) -> Option<&TaskView> {
         let key = TaskViewKey {
             chat_id: chat_id.to_string(),
             task_id: task_id.to_string(),
         };
         self.views.get(&key)
+    }
+
+    /// The root's undecided conflict cards the latest frame carries
+    /// (task 22) — none before a frame lands. The task list's rows and a
+    /// task tab's controls strip (task 23) read them.
+    pub(crate) fn conflicts(&self, chat_id: &str) -> &[TaskConflict] {
+        self.root_list(chat_id)
+            .and_then(RootTaskList::frame)
+            .map_or(&[], |frame| frame.conflicts.as_slice())
     }
 
     /// One task's row out of the cached list frame — the record's phase,
@@ -254,6 +302,30 @@ impl TaskWatchState {
             .tasks()
             .iter()
             .find(|row| row.summary.task_id == task_id)
+    }
+
+    /// How many of the root's tasks ask for the user's attention right now
+    /// — the badge on the side-chat trigger (task 15): tasks running or
+    /// stopping, tasks waiting on the user (an approval, a question, a
+    /// conflict, a decision), and tasks with an unread result. Zero for a
+    /// list nothing has landed for.
+    pub(crate) fn attention_count(&self, chat_id: &str) -> Option<u32> {
+        let list = self.root_list(chat_id)?;
+        Some(
+            list.tasks()
+                .iter()
+                .filter(|row| !row.summary.archived)
+                .filter(|row| row_needs_attention(&row.summary))
+                .count() as u32,
+        )
+    }
+
+    /// Whether side chats are offered for `chat_id`: the engine answered
+    /// for that root's task list (task 14's gate — see
+    /// [`RootTaskList::serves_tasks`]).
+    pub(crate) fn side_chats_supported(&self, chat_id: &str) -> bool {
+        self.root_list(chat_id)
+            .is_some_and(RootTaskList::serves_tasks)
     }
 
     /// The continuation entry a finished child document carries in the
@@ -696,6 +768,7 @@ mod tests {
     use futures::StreamExt as _;
     use gpui::{AppContext as _, TestAppContext, VisualTestContext};
     use holt_proto::{TaskAccess, TaskCreator, TaskPhase, TaskSource};
+    use holt_rpc::orchestration::TaskCounts;
     use holt_rpc::orchestration::{ContinuableLegacyDoc, TaskUsageSummary};
     use holt_rpc::{RpcError, RpcReply, RpcService, memory_client, methods};
     use std::sync::Arc;
@@ -967,6 +1040,9 @@ mod tests {
                 outcome: None,
                 review: None,
                 report_id: None,
+                event: None,
+                read_cursor: None,
+                managed_summary: None,
             },
             usage: TaskUsageSummary::default(),
         }
@@ -980,6 +1056,9 @@ mod tests {
             parallel_runs: 3,
             tasks,
             continuable: Vec::<ContinuableLegacyDoc>::new(),
+            counts: TaskCounts::default(),
+            usage: TaskUsageSummary::default(),
+            conflicts: Vec::new(),
         }
     }
 

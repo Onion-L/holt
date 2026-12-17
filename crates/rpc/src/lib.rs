@@ -141,7 +141,12 @@ pub mod methods {
     /// the typed text. The card must be pending and the count must match;
     /// the card is stamped chosen and the answers are queued as an
     /// ordinary user message (each question restated with its answer).
-    /// Reply `{answers}`.
+    /// Reply `{answers}`. With `taskId` (dynamic-orchestration task 21)
+    /// `chatId` is the task's root chat and the card is the task's own: the
+    /// task must be parked on exactly that question, the answer is
+    /// delivered to the task's inbox — never the root chat's queue — and
+    /// the reply also carries `{inputId}`. A task not waiting on the card
+    /// refuses before anything is stamped.
     pub const SETTLE_QUESTION: &str = "SettleQuestion";
     /// Dismisses a pending question card without answering (ADR-ask-user-is-a-question-card):
     /// params `{chatId, cardId}`. The card is stamped superseded — the
@@ -326,7 +331,10 @@ pub mod methods {
     /// `holt_proto::ApprovalVerdict` (`{"kind":"allow"}`,
     /// `{"kind":"alwaysAllow"}`, or `{"kind":"deny","note?":"…"}`). The
     /// verdict releases the gate the run is blocked in; unknown ids fail —
-    /// an approval resolves once.
+    /// an approval resolves once. A task run's approval is keyed to its
+    /// task and run (dynamic-orchestration task 21): a request carrying
+    /// `taskId` or `runId` is checked against the opening before anything
+    /// is consumed, and a mismatch refuses without touching the approval.
     pub const RESOLVE_APPROVAL: &str = "ResolveApproval";
     /// The engine's sticky permission-mode default for NEW chats (ADR-permission-modes-gate-mutations-no-os-sandbox):
     /// `{}` → `{ "mode": <kebab tier> }`. Read-only — the default moves only
@@ -613,29 +621,42 @@ pub mod methods {
     /// engine verifies the record's role from the chat's own call records
     /// (a submitted role mints nothing) and finds or creates the ONE task
     /// the document continues into — concurrent first creates land on the
-    /// same taskId, and the first send is deduplicated by requestId. Reply
-    /// `CreateChatTaskReply` (taskId, created, revision, source boundary).
-    /// The root and same-root-task sources are refused as unsupported
-    /// until the side-chat slices.
+    /// same taskId, and the first send is deduplicated by requestId. The
+    /// `root` source opens a side chat on the main chat's captured context
+    /// (dynamic-orchestration task 13). Reply `CreateChatTaskReply`
+    /// (taskId, created, revision, source boundary). The same-root-task
+    /// source is refused as unsupported until the task-source slice.
     pub const CREATE_CHAT_TASK: &str = "CreateChatTask";
     /// One task or collection command (dynamic-orchestration §3.8): params
     /// `holt_rpc::orchestration::ChatTaskCommandRequest` — the tagged action
-    /// names its target kind, so a mixed target cannot be spelled. Served:
-    /// `send` (a requestId-deduplicated supplement), `stop`, and `continue`
-    /// on one task, each refusing an expired `targetRevision` with the
-    /// `staleTask` code. The collection-level actions (`setParallelRuns`,
-    /// `overallCheck`) are refused with `unsupportedAction` until their
-    /// slices. Reply `ChatTaskCommandReply` (the record's summary). A
-    /// dropped connection does not undo an accepted command.
+    /// names its target kind, so a mixed target cannot be spelled. Served on
+    /// one task: `send` (a requestId-deduplicated supplement; on a task
+    /// waiting for the user's check it is the user's "keep revising" and
+    /// queues a rework pass — task 24), `stop`, `continue`,
+    /// `archive`/`unarchive`, `markRead`, `share`, `resolveConflict` (task
+    /// 22: a ruling on one of the task's undecided write conflicts —
+    /// `conflictId`, `keepTheirs`/`takeMine`, an optional `note`; decided
+    /// once, and "take mine" is checked against the file before anything
+    /// moves), and `acceptCheck` (task 24: the user accepts a managed
+    /// task's finished work; the check closes as passed) — each but
+    /// `markRead` refusing an expired `targetRevision` with the `staleTask`
+    /// code. On the collection: `setParallelRuns`. `overallCheck` is
+    /// refused with `unsupportedAction` until the review slice. Reply
+    /// `ChatTaskCommandReply` (the record's summary, plus the send's input
+    /// id, the share's landing, or the ruling's outcome). A dropped
+    /// connection does not undo an accepted command.
     pub const COMMAND_CHAT_TASK: &str = "CommandChatTask";
     /// A chat's task-collection stream (dynamic-orchestration §3.8): params
     /// `{chatId}`; `holt_rpc::orchestration::TaskListFrame` — the full
     /// snapshot first, then a refreshed frame (next `seq`) per change to the
-    /// collection or to the chat's finished-child records. Each row carries
-    /// the record's summary and its ledger-attributed spend; `continuable`
-    /// lists the ended child documents the chat can continue, with the
-    /// bound taskId where one exists — references only, never the old
-    /// message bodies. Dropping the subscription changes nothing that runs.
+    /// collection, to the chat's finished-child records, or to the root's
+    /// conflict ledger. Each row carries the record's summary and its
+    /// ledger-attributed spend; `continuable` lists the ended child documents
+    /// the chat can continue, with the bound taskId where one exists —
+    /// references only, never the old message bodies; `conflicts` (task 22)
+    /// carries the root's undecided write conflicts as decision cards, short
+    /// text and references only. Dropping the subscription changes nothing
+    /// that runs.
     pub const WATCH_CHAT_TASKS: &str = "WatchChatTasks";
     /// One task's message stream (dynamic-orchestration §3.8): params
     /// `{chatId, taskId}` — the task must belong to the chat. The frames

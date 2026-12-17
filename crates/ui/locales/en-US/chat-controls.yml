@@ -14,6 +14,52 @@ chat_controls:
     en-US: Unknown
   background:
     en-US: Background processes
+  tasks:
+    en-US: "Side chats"
+  tasks_new:
+    en-US: "New side chat"
+  tasks_summary_running:
+    en-US: "%{count} running"
+  tasks_summary_waiting:
+    en-US: "%{count} waiting for you"
+  tasks_summary_queued:
+    en-US: "%{count} queued"
+  tasks_summary_failed:
+    en-US: "%{count} failed"
+  tasks_summary_unread:
+    en-US: "%{count} unread"
+  tasks_summary_clear:
+    en-US: "Nothing needs your attention"
+  tasks_pending:
+    en-US: "%{count} to handle — open the task"
+  tasks_usage:
+    en-US: "%{tokens} tokens across %{records} calls"
+  tasks_list_failed:
+    en-US: "Task list unavailable:"
+  tasks_empty:
+    en-US: "No side chats yet"
+  tasks_no_archived:
+    en-US: "No archived conversations"
+  tasks_show_archived:
+    en-US: "Show archived (%{count})"
+  tasks_hide_archived:
+    en-US: "Hide archived"
+  tasks_archive:
+    en-US: "Archive"
+  tasks_unarchive:
+    en-US: "Unarchive"
+  tasks_parallel:
+    en-US: "Parallel tasks"
+  tasks_failure_model:
+    en-US: "Model request failed"
+  tasks_failure_storage:
+    en-US: "Could not save this task's records"
+  tasks_failure_gate:
+    en-US: "Refused by the permission gate"
+  tasks_failure_preparation:
+    en-US: "Working directory could not be prepared"
+  tasks_failure_refused:
+    en-US: "The run could not start"
   changes:
     en-US: Changes
   changes_loading:

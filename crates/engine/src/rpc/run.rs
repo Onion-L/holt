@@ -8,6 +8,7 @@ use holt_proto::{
 };
 use holt_rpc::{RpcError, RpcReply};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio_util::sync::CancellationToken;
@@ -17,6 +18,65 @@ use crate::EngineService;
 use crate::agent::{AgentRun, ChatRuntime};
 use crate::store::persist_spaces;
 use holt_core::agent::types::AgentMessage;
+
+/// Keyed async locks with entry cleanup — the once-only step two racing
+/// callers must not both run. Held through [`KeyedPermit`]; the entry
+/// leaves the map when its last holder is gone, so a key per send never
+/// grows the map. Two callers use it (dynamic-orchestration task 13):
+///
+/// - per CHAT around session-worktree materialization: a main Turn's
+///   admission and a side-chat task's directory preparation share one
+///   lock, so `git worktree add` never runs twice for one chat (the
+///   second would fail on the path the first just created);
+/// - per REQUEST around a task's creation, so a create submitted twice
+///   under one requestId mints one task — the loser waits and takes the
+///   receipt path.
+///
+/// A permit is held only across the critical step; nothing inside it waits
+/// on a user, a model, or another keyed lock of the same set.
+#[derive(Default)]
+pub(crate) struct KeyedLocks {
+    locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl KeyedLocks {
+    /// Take the lock for `key`, waiting for a holder to release it. The
+    /// returned permit owns the critical section; dropping it releases.
+    pub(crate) async fn hold(&self, key: &str) -> KeyedPermit<'_> {
+        let lock = {
+            let mut locks = self.locks.lock().unwrap_or_else(|error| error.into_inner());
+            Arc::clone(locks.entry(key.to_string()).or_default())
+        };
+        KeyedPermit {
+            _permit: lock.clone().lock_owned().await,
+            key: key.to_string(),
+            locks: &self.locks,
+        }
+    }
+}
+
+/// One held keyed lock: the critical section's ownership token.
+pub(crate) struct KeyedPermit<'a> {
+    _permit: tokio::sync::OwnedMutexGuard<()>,
+    key: String,
+    locks: &'a std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl Drop for KeyedPermit<'_> {
+    fn drop(&mut self) {
+        let _ = self.locks.lock().map(|mut locks| {
+            // Runs before the fields drop, so the map's own Arc plus this
+            // permit's is everyone: nothing else holds or waits on the
+            // entry, and it goes.
+            if locks
+                .get(&self.key)
+                .is_some_and(|entry| Arc::strong_count(entry) <= 2)
+            {
+                locks.remove(&self.key);
+            }
+        });
+    }
+}
 
 struct RewindHold {
     chat: Arc<ChatRuntime>,
@@ -223,6 +283,106 @@ impl EngineService {
         std::fs::create_dir_all(&per_chat)
             .map_err(|error| RpcError::Failed(format!("could not create {per_chat}: {error}")))?;
         Ok(per_chat)
+    }
+
+    /// The working directory a task of `chat_id` runs in
+    /// (dynamic-orchestration §3.3 pt 1; task 13): the main chat's own
+    /// settled directory — never one a request names. A Home chat gets its
+    /// per-chat folder (created on demand, the admission's own
+    /// resolution), a chat with a session-worktree intent gets its
+    /// materialized worktree (prepared at most once, shared with the main
+    /// Turn's admission through the chat's `worktree_preparation` lock), and
+    /// the resolved
+    /// directory lands on the chat row the way admission records it, so
+    /// every later task run and Turn reads the same path. A worktree that
+    /// cannot be prepared is a preparation failure, reported as its own
+    /// reason.
+    pub(super) async fn resolve_task_cwd(&self, chat_id: &str) -> Result<String, RpcError> {
+        let chat = self.runtime.live_chat(chat_id).ok_or_else(|| {
+            RpcError::Failed(format!(
+                "chat {chat_id} is not registered; a task has no working directory to run in"
+            ))
+        })?;
+        if chat.is_removed() {
+            return Err(RpcError::Failed("chat was deleted".into()));
+        }
+        let (settled, intent) = {
+            let chats = self.runtime.chats.read().unwrap_or_else(|e| e.into_inner());
+            let row = chats
+                .iter()
+                .find(|row| row.id == chat_id)
+                .ok_or_else(|| RpcError::Failed(format!("chat {chat_id} is not registered")))?;
+            (row.cwd.clone(), row.worktree.clone())
+        };
+        let Some(settled) = settled.filter(|cwd| !cwd.trim().is_empty()) else {
+            return Err(RpcError::Failed(format!(
+                "chat {chat_id} has no working directory; a task cannot run before the chat has \
+                 one"
+            )));
+        };
+        let mut cwd = self.resolve_home_cwd(chat_id, &settled)?;
+        let mut worktree_space = None;
+        if let Some(spec) = intent {
+            let (worktree_cwd, space) =
+                self.prepare_worktree(chat_id, &spec)
+                    .await
+                    .map_err(|error| {
+                        RpcError::Failed(format!("Session worktree could not be prepared: {error}"))
+                    })?;
+            cwd = worktree_cwd;
+            worktree_space = Some(space);
+        }
+        // Record the resolved directory on the row exactly as admission
+        // does, so the task run (which reads the row) and every later Turn
+        // agree on where this chat works.
+        if cwd != settled || worktree_space.is_some() {
+            {
+                let mut chats = self
+                    .runtime
+                    .chats
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(row) = chats.iter_mut().find(|row| row.id == chat_id) {
+                    row.cwd = Some(cwd.clone());
+                    if let Some(space) = &worktree_space {
+                        row.space_id = Some(space.id.clone());
+                        row.checkout_id = space.checkout_id.clone();
+                    }
+                }
+            }
+            self.runtime
+                .persist_chats_locked()
+                .map_err(|error| RpcError::Failed(error.to_string()))?;
+            self.runtime.publish_chats();
+        }
+        Ok(cwd)
+    }
+
+    /// Materialize the chat's session worktree and register its Space
+    /// under the chat's preparation lock ([`KeyedLocks`]) — the once-only
+    /// step both a main Turn's admission and a task's directory
+    /// preparation share (ADR-session-worktrees-are-chat-owned-isolation).
+    /// A materialization or registration failure is the caller's
+    /// preparation failure.
+    async fn prepare_worktree(
+        &self,
+        chat_id: &str,
+        spec: &holt_proto::WorktreeSpec,
+    ) -> Result<(String, Space), String> {
+        let _preparing = self.worktree_preparation.hold(chat_id).await;
+        let worktree_cwd = self
+            .git
+            .materialize_worktree(
+                &spec.repo_path,
+                &spec.base,
+                chat_id,
+                &self.data_dir.join("worktrees"),
+            )
+            .await?;
+        let space = self
+            .ensure_worktree_space(chat_id, &worktree_cwd)
+            .map_err(|error| error.to_string())?;
+        Ok((worktree_cwd, space))
     }
 
     /// The chat's dedicated worktree Space (ADR-session-worktrees-are-chat-owned-isolation): an ensure-style lookup
@@ -598,26 +758,21 @@ impl EngineService {
             self.absorb_worktree_intent(&chat, spec)?;
         }
         let intent = self.worktree_intent(chat_id);
-        let worktree_chat = intent.is_some();
         let mut preparation_failure: Option<String> = None;
+        let mut worktree_space = None;
         if let Some(spec) = intent {
-            match self
-                .git
-                .materialize_worktree(
-                    &spec.repo_path,
-                    &spec.base,
-                    chat_id,
-                    &self.data_dir.join("worktrees"),
-                )
-                .await
-            {
-                Ok(worktree_cwd) => {
+            // Through the chat's preparation lock: a side-chat task's
+            // directory preparation races this admission for the same
+            // first materialization, and only one of them may run it.
+            match self.prepare_worktree(chat_id, &spec).await {
+                Ok((worktree_cwd, space)) => {
                     // A Stop during materialization must not launch the Turn
                     // afterwards; the worktree itself stays for reuse.
                     if cancel.is_cancelled() || chat.is_removed() {
                         return Err(RpcError::Failed("Turn interrupted before execution".into()));
                     }
                     request.cwd = worktree_cwd;
+                    worktree_space = Some(space);
                 }
                 Err(error) => preparation_failure = Some(error),
             }
@@ -625,17 +780,6 @@ impl EngineService {
         if preparation_failure.is_none() && (cancel.is_cancelled() || chat.is_removed()) {
             return Err(RpcError::Failed("Turn interrupted before execution".into()));
         }
-        let worktree_space = if worktree_chat && preparation_failure.is_none() {
-            match self.ensure_worktree_space(chat_id, &request.cwd) {
-                Ok(space) => Some(space),
-                Err(error) => {
-                    preparation_failure = Some(error.to_string());
-                    None
-                }
-            }
-        } else {
-            None
-        };
         // Inline mentions resolve against a fresh catalog at admission —
         // against the RESOLVED working directory, so a worktree chat's
         // project skills come from the worktree: resolved `<skill>` blocks
@@ -1035,8 +1179,22 @@ impl EngineService {
                 .ok_or_else(|| RpcError::BadParams("invalid chatId".into()))?;
             let steps = undone.clone();
             let planned_in = workdir.clone();
+            // Who else wrote the paths the cut would put back (task 20):
+            // read with the plan, on the blocking thread.
+            let relatives = steps
+                .iter()
+                .flat_map(|step| step.files.iter().map(|file| file.path.clone()))
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let landings = crate::turn_restore::undo_landings(&workdir, &relatives);
+            let undoer = self.undoer_of(chat_id);
+            let names = self.undo_names();
+            let data_dir = self.data_dir.clone();
             let (mut reply, writes) = tokio::task::spawn_blocking(move || {
-                crate::rewind::plan(&planned_in, &store, &steps)
+                let undo =
+                    crate::turn_restore::undo_over(&data_dir, undoer, None, names, &landings);
+                crate::rewind::plan(&planned_in, &store, &steps, &undo)
             })
             .await
             .map_err(|error| RpcError::Failed(format!("rewind task failed: {error}")))?;
@@ -1235,6 +1393,84 @@ impl EngineService {
             return RpcReply::value(&reply);
         }
 
+        // The tree is not the chat's alone (dynamic-orchestration task
+        // 20): hold the write coordinator's locks over every path the
+        // rewind writes, from here to the end of the writes, so no
+        // command window and no landing write of a task, another chat, or
+        // the editor crosses them. The locks are taken before the
+        // conversation's own locks, and never waited for under them.
+        let coordinator = crate::orchestration::writes::coordinator();
+        let undoer = self.undoer_of(&chat_id);
+        let locked_workdir = pending.workdir.clone();
+        let landings = locked_workdir
+            .as_deref()
+            .map(|workdir| {
+                crate::turn_restore::undo_landings(
+                    workdir,
+                    &pending
+                        .writes
+                        .iter()
+                        .map(|write| write.path.clone())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .unwrap_or_default();
+        let locked = if locked_workdir.is_some() {
+            match super::undo::hold_for_undo(
+                &coordinator,
+                locked_workdir.as_deref().expect("a work tree"),
+                &landings,
+            )
+            .await
+            {
+                Ok(locks) => Some(locks),
+                Err(error) => {
+                    drop(hold);
+                    self.kick_queue(chat.clone());
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        let before = landings
+            .iter()
+            .map(|path| {
+                (
+                    path.clone(),
+                    crate::orchestration::writes::disk_version(path),
+                )
+            })
+            .collect::<Vec<_>>();
+        // Checked once more under the locks: another executor may have
+        // written a path between the two derivations. Anything but the
+        // same clean plan refuses whole, and nothing was written.
+        let (recheck, fresh, _) = match self
+            .rewind_pending(&chat_id, &chat, &staged.pending.message_id)
+            .await
+        {
+            Ok(derived) => derived,
+            Err(error) => {
+                drop(locked);
+                drop(hold);
+                self.kick_queue(chat.clone());
+                return Err(error);
+            }
+        };
+        if !recheck.conflicts.is_empty() || fresh != pending {
+            drop(locked);
+            drop(hold);
+            self.kick_queue(chat.clone());
+            if !recheck.conflicts.is_empty() {
+                let mut recheck = recheck;
+                recheck.plan_id = plan_id.to_string();
+                return RpcReply::value(&recheck);
+            }
+            return Err(RpcError::Failed(
+                "the plan changed while confirming; plan the rewind again".into(),
+            ));
+        }
+
         // Match chat deletion's persistence → queue order. Keep both locks
         // through the durable record's lifetime so no delivery or append can
         // cross the sweep and the recorded conversation/files cut.
@@ -1245,6 +1481,7 @@ impl EngineService {
                 queue.block_rewind_recovery(error.to_string());
             } else {
                 drop(queue);
+                drop(locked);
                 drop(hold);
                 self.kick_queue(chat.clone());
             }
@@ -1271,9 +1508,27 @@ impl EngineService {
             Ok(cut_turns) => cut_turns,
             Err(error) => {
                 queue.block_rewind_recovery(error.clone());
+                // What landed before the failure is on record like any
+                // write: the recovery finishes from `rewind.json`.
+                super::undo::record_undo(
+                    &coordinator,
+                    &undoer,
+                    &pending.message_id,
+                    "rewind",
+                    &before,
+                    locked.as_ref(),
+                );
                 return Err(RpcError::Failed(error));
             }
         };
+        super::undo::record_undo(
+            &coordinator,
+            &undoer,
+            &pending.message_id,
+            "rewind",
+            &before,
+            locked.as_ref(),
+        );
         chat.clear_persisted_parts();
         for message_id in &cut_turns {
             self.turn_changes.retract(&chat_id, message_id);

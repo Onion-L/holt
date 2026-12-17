@@ -1177,14 +1177,22 @@ impl Shell {
                 if let Some(tab) = self.task_tabs.remove(&id) {
                     let (doc_id, chat_id, task_id) = {
                         let tab = tab.read(cx);
-                        (tab.doc_id.clone(), tab.chat_id.clone(), tab.task_id.clone())
+                        (
+                            tab.origin.doc_id().map(str::to_owned),
+                            tab.chat_id.clone(),
+                            tab.task_id.clone(),
+                        )
                     };
                     self.task_tab_subs.remove(&id);
                     if let Some(task_id) = task_id {
                         self.state
                             .update(cx, |s, _| s.unwatch_task_view(&chat_id, &task_id));
                     }
-                    if !self.doc_feed_needed(&doc_id, cx) {
+                    // A continued record's document feed goes only when
+                    // nothing else shows it; a side-chat draft has none.
+                    if let Some(doc_id) = doc_id
+                        && !self.doc_feed_needed(&doc_id, cx)
+                    {
                         self.state
                             .update(cx, |s, _| s.unwatch_subagent_doc(&doc_id));
                     }
@@ -2297,7 +2305,10 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use holt_proto::{RewindConflict, RewindConflictReason, RewindReply};
+    use holt_proto::{
+        RewindConflict, RewindConflictReason, RewindReply, TurnRestoreFile, TurnRestoreOutcome,
+        TurnRestoreRefusal, TurnRestoreReply, UndoWriter,
+    };
     use holt_rpc::{RpcError, RpcReply, RpcService, memory_client};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
@@ -2305,20 +2316,34 @@ mod tests {
 
     type RewindReceiver = oneshot::Receiver<RewindReply>;
 
+    type RestoreReceiver = oneshot::Receiver<TurnRestoreReply>;
+
     struct RewindEngine {
         plans: Mutex<VecDeque<RewindReceiver>>,
         confirms: Mutex<VecDeque<RewindReceiver>>,
+        restores: Mutex<VecDeque<RestoreReceiver>>,
         plan_calls: Mutex<Vec<serde_json::Value>>,
         confirm_calls: Mutex<Vec<serde_json::Value>>,
+        restore_calls: Mutex<Vec<serde_json::Value>>,
     }
 
     impl RewindEngine {
         fn new(plans: Vec<RewindReceiver>, confirms: Vec<RewindReceiver>) -> Self {
+            Self::with_restores(plans, confirms, Vec::new())
+        }
+
+        fn with_restores(
+            plans: Vec<RewindReceiver>,
+            confirms: Vec<RewindReceiver>,
+            restores: Vec<RestoreReceiver>,
+        ) -> Self {
             Self {
                 plans: Mutex::new(plans.into()),
                 confirms: Mutex::new(confirms.into()),
+                restores: Mutex::new(restores.into()),
                 plan_calls: Mutex::new(Vec::new()),
                 confirm_calls: Mutex::new(Vec::new()),
+                restore_calls: Mutex::new(Vec::new()),
             }
         }
     }
@@ -2338,6 +2363,17 @@ mod tests {
                 holt_rpc::methods::CONFIRM_REWIND => {
                     self.confirm_calls.lock().unwrap().push(params);
                     self.confirms.lock().unwrap().pop_front()
+                }
+                holt_rpc::methods::RESTORE_TURN_CHANGES => {
+                    self.restore_calls.lock().unwrap().push(params);
+                    let receiver = self
+                        .restores
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .expect("a scripted reply for every restore call");
+                    let reply = receiver.await.map_err(|_| RpcError::Closed)?;
+                    return RpcReply::value(&reply);
                 }
                 _ => return Err(RpcError::UnknownMethod(method.into())),
             }
@@ -2386,6 +2422,31 @@ mod tests {
             self.visual
                 .simulate_click(bounds.center(), Default::default());
             self.pump();
+        }
+
+        /// Ask for the whole Turn's restore, the way the Turn card does.
+        fn restore(&mut self, message_id: &str) {
+            self.shell.update(&mut *self.visual, |shell, cx| {
+                shell.restore_turn_changes("chat-1".into(), message_id.into(), cx)
+            });
+            self.pump();
+        }
+
+        /// The card's restore mark.
+        fn mark(&self, message_id: &str) -> Option<crate::state::TurnRestoreMark> {
+            self.visual
+                .read(|cx| self.state.read(cx).turn_restores.get(message_id).cloned())
+        }
+
+        /// The newest notice's kind and text.
+        fn last_notice(&self) -> Option<(HoltNoticeKind, String)> {
+            self.visual.read(|cx| {
+                self.shell
+                    .read(cx)
+                    .holt_notices
+                    .last()
+                    .map(|notice| (notice.kind, notice.message.to_string()))
+            })
         }
 
         fn dialog(&self) -> Option<(String, String, String)> {
@@ -2513,6 +2574,194 @@ mod tests {
         assert!(harness.visual.debug_bounds("rewind-confirm").is_none());
     }
 
+    /// Dynamic-orchestration task 20: a plan another executor's writes
+    /// block opens the dialog naming each file and who changed it — a task
+    /// by its title, the editor as itself — and offers nothing to confirm:
+    /// no button renders and no ConfirmRewind leaves.
+    #[gpui::test]
+    fn orchestration_restore_a_blocked_plan_names_the_task_and_the_file(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _locale = crate::i18n::tests::locale_lock();
+        let (plan_tx, plan_rx) = oneshot::channel();
+        let engine = Arc::new(RewindEngine::new(vec![plan_rx], Vec::new()));
+        let mut harness = rewind_harness(cx, engine);
+
+        harness.plan("message-1", "restore me");
+        plan_tx
+            .send(RewindReply {
+                conflicts: vec![
+                    RewindConflict {
+                        path: "a.txt".into(),
+                        reason: RewindConflictReason::Changed,
+                        by: Some(UndoWriter::Task {
+                            task_id: "task-9".into(),
+                            title: Some("Fix the login form".into()),
+                        }),
+                    },
+                    RewindConflict {
+                        path: "b.txt".into(),
+                        reason: RewindConflictReason::MixedWrites,
+                        by: Some(UndoWriter::Editor),
+                    },
+                ],
+                ..clean_plan("plan-1")
+            })
+            .unwrap();
+        harness.pump();
+
+        let (_, plan_id, _) = harness.dialog().expect("the blocked plan opens the dialog");
+        assert_eq!(plan_id, "plan-1");
+        // What the dialog renders for the staged plan — the render's own
+        // derivation of the body, and whether it offers a confirm.
+        let plan = harness.visual.read(|cx| {
+            harness
+                .shell
+                .read(cx)
+                .rewind_confirm
+                .as_ref()
+                .map(|confirm| confirm.plan.clone())
+                .expect("the plan is staged")
+        });
+        let (_, body, can_confirm) = crate::rewind::rewind_question(&plan);
+        assert!(!can_confirm);
+        let task = t!(
+            "changes_git.restore.undo_writer.task",
+            title = "Fix the login form"
+        );
+        let moved = t!(
+            "conversation_transcript.rewind.conflict_changed_by",
+            writer = task.as_ref()
+        );
+        let editor = t!("changes_git.restore.undo_writer.editor");
+        let mixed = t!(
+            "conversation_transcript.rewind.conflict_mixed",
+            writer = editor.as_ref()
+        );
+        assert!(
+            body.contains(
+                t!(
+                    "conversation_transcript.rewind.conflict_line",
+                    path = "a.txt",
+                    reason = moved.as_ref()
+                )
+                .as_ref()
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                t!(
+                    "conversation_transcript.rewind.conflict_line",
+                    path = "b.txt",
+                    reason = mixed.as_ref()
+                )
+                .as_ref()
+            ),
+            "{body}"
+        );
+        // Nothing to confirm.
+        assert!(harness.visual.debug_bounds("rewind-confirm").is_none());
+        assert!(harness.engine.confirm_calls.lock().unwrap().is_empty());
+    }
+
+    /// Dynamic-orchestration task 20: a restore the engine refused for a
+    /// file another executor wrote inside the Turn reports it on the card
+    /// — who wrote the file, the other file restored, the card marked
+    /// failed-with-refusals — and the request is the whole Turn's.
+    #[gpui::test]
+    fn orchestration_restore_a_mixed_file_is_reported_with_its_writer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::state::TurnRestoreMark;
+
+        let _locale = crate::i18n::tests::locale_lock();
+        let (restore_tx, restore_rx) = oneshot::channel();
+        let engine = Arc::new(RewindEngine::with_restores(
+            Vec::new(),
+            Vec::new(),
+            vec![restore_rx],
+        ));
+        let mut harness = rewind_harness(cx, engine);
+
+        harness.restore("message-1");
+        assert_eq!(
+            harness.engine.restore_calls.lock().unwrap().as_slice(),
+            &[serde_json::json!({
+                "chatId": "chat-1", "messageId": "message-1", "paths": []
+            })]
+        );
+        assert_eq!(harness.mark("message-1"), Some(TurnRestoreMark::Running));
+
+        restore_tx
+            .send(TurnRestoreReply {
+                files: vec![
+                    TurnRestoreFile {
+                        path: "a.txt".into(),
+                        outcome: TurnRestoreOutcome::Refused {
+                            reason: TurnRestoreRefusal::MixedWrites {
+                                by: UndoWriter::Task {
+                                    task_id: "task-9".into(),
+                                    title: Some("Fix the login form".into()),
+                                },
+                            },
+                        },
+                        by: None,
+                    },
+                    TurnRestoreFile {
+                        path: "b.txt".into(),
+                        outcome: TurnRestoreOutcome::Refused {
+                            reason: TurnRestoreRefusal::Conflict,
+                        },
+                        by: Some(UndoWriter::Chat {
+                            chat_id: "chat-2".into(),
+                            title: None,
+                        }),
+                    },
+                ],
+                overlaps: Vec::new(),
+            })
+            .unwrap();
+        harness.pump();
+
+        assert_eq!(harness.mark("message-1"), Some(TurnRestoreMark::Failed));
+        let (kind, notice) = harness.last_notice().expect("the outcome is reported");
+        assert!(kind == HoltNoticeKind::Warning);
+        let task = t!(
+            "changes_git.restore.undo_writer.task",
+            title = "Fix the login form"
+        );
+        let mixed = t!("changes_git.restore.refusal.mixed", writer = task.as_ref());
+        assert!(
+            notice.contains(
+                t!(
+                    "changes_git.restore.summary.refused_line",
+                    path = "a.txt",
+                    reason = mixed.as_ref()
+                )
+                .as_ref()
+            ),
+            "{notice}"
+        );
+        let other = t!("changes_git.restore.undo_writer.chat_untitled");
+        let moved = t!(
+            "changes_git.restore.refusal.by",
+            reason = t!("changes_git.restore.refusal.conflict").as_ref(),
+            writer = other.as_ref()
+        );
+        assert!(
+            notice.contains(
+                t!(
+                    "changes_git.restore.summary.refused_line",
+                    path = "b.txt",
+                    reason = moved.as_ref()
+                )
+                .as_ref()
+            ),
+            "{notice}"
+        );
+    }
+
     #[gpui::test]
     fn rewind_confirm_sends_its_plan_id_and_drops_a_cross_chat_conflict(
         cx: &mut gpui::TestAppContext,
@@ -2537,6 +2786,7 @@ mod tests {
                 conflicts: vec![RewindConflict {
                     path: "moved.txt".into(),
                     reason: RewindConflictReason::Changed,
+                    by: None,
                 }],
                 ..clean_plan("the-current-plan")
             })

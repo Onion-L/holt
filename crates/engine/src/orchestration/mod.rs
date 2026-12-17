@@ -22,9 +22,23 @@
 //! records, and the delete fence (§3.2, §3.3, §3.6 pt 5). Only
 //! [`runtime`] calls the model, and only through the ordinary run loop;
 //! [`inbox`] touches a task run's chat runtime only to record the
-//! supplements it absorbs.
+//! supplements it absorbs. [`writes`] is the cross-environment write
+//! guard every landing write goes through (§3.6 pt 3), [`evidence`] keeps
+//! each change's and each command's record (pt 4), and [`cross_writes`]
+//! tells a Turn restore or a rewind who else wrote the paths it is about
+//! to put back (pt 5), and [`conflicts`] records the requirements that
+//! land on the same lines, freezes the write that walks into one, and
+//! applies the user's ruling (pt 2). [`development`] is the turn from a
+//! discussion into managed development on the user's own instruction
+//! (§3.2, §3.5; task 24), and [`gates`] routes a task run's question to
+//! the user (§3.3 pt 5).
 
+pub(crate) mod conflicts;
+pub(crate) mod cross_writes;
+pub mod development;
 pub(crate) mod driver;
+pub(crate) mod evidence;
+pub(crate) mod gates;
 pub(crate) mod inbox;
 pub(crate) mod legacy;
 pub(crate) mod lifecycle;
@@ -32,3 +46,4 @@ pub mod model;
 pub(crate) mod runtime;
 pub mod snapshot;
 pub mod store;
+pub(crate) mod writes;

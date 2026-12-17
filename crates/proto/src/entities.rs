@@ -1216,6 +1216,10 @@ pub enum TurnRestoreRefusal {
     UnsafePath,
     /// The write itself failed.
     Io { message: String },
+    /// Another writer changed the file while the Turn ran, and its change
+    /// is inside what the Turn recorded: putting the pre-Turn content back
+    /// would erase it.
+    MixedWrites { by: UndoWriter },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1232,6 +1236,35 @@ pub struct TurnRestoreFile {
     pub path: String,
     #[serde(flatten)]
     pub outcome: TurnRestoreOutcome,
+    /// Who changed the file since the Turn, when a write record names the
+    /// writer. Absent when nothing on record does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<UndoWriter>,
+}
+
+/// Who changed a file an undo — a Turn restore or a rewind — would write
+/// back. The ids are the engine's; the title is what the list shows, when
+/// the engine still knows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum UndoWriter {
+    Task {
+        task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    Chat {
+        chat_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    Subagent {
+        chat_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        doc_id: String,
+    },
+    Editor,
 }
 
 /// Paths of the requested restore that a later settled Turn also changed.
@@ -1279,6 +1312,10 @@ pub enum RewindConflictReason {
     NotStored,
     /// The path would leave the work tree.
     Unsafe,
+    /// Another writer changed the file between the rewound steps, and the
+    /// later steps were made on top of its content: going back to the
+    /// first step's before would erase it.
+    MixedWrites,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1286,6 +1323,10 @@ pub enum RewindConflictReason {
 pub struct RewindConflict {
     pub path: String,
     pub reason: RewindConflictReason,
+    /// Who changed the file, when a write record names the writer. Absent
+    /// when nothing on record does (a change made outside the process).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<UndoWriter>,
 }
 
 /// `RewindToMessage` / `ConfirmRewind` reply. `applied` is false for a

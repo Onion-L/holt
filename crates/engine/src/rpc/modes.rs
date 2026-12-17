@@ -79,21 +79,45 @@ impl EngineService {
                 .ok_or_else(|| RpcError::BadParams("verdict is required".into()))?,
         )
         .map_err(|error| RpcError::BadParams(error.to_string()))?;
-        let pending = self
-            .runtime
-            .approvals
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(approval_id);
-        let Some(pending) = pending else {
-            return Err(RpcError::Failed(
-                "unknown or already-resolved approval".into(),
-            ));
+        // A task run's approval is keyed to its task and its run
+        // (dynamic-orchestration task 21): a request that names either is
+        // checked against the opening BEFORE the approval is consumed, so a
+        // verdict meant for another run leaves this one waiting.
+        let named_task = params.get("taskId").and_then(serde_json::Value::as_str);
+        let named_run = params.get("runId").and_then(serde_json::Value::as_str);
+        let pending = {
+            let mut approvals = self
+                .runtime
+                .approvals
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match approvals.get(approval_id) {
+                None => {
+                    return Err(RpcError::Failed(
+                        "unknown or already-resolved approval".into(),
+                    ));
+                }
+                Some(open) => {
+                    if let Some(opener) = &open.opener {
+                        let mismatch = named_task.is_some_and(|task| task != opener.task_id)
+                            || named_run.is_some_and(|run| run != opener.run_id);
+                        if mismatch {
+                            return Err(RpcError::Failed(
+                                "that approval belongs to another task run".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            approvals
+                .remove(approval_id)
+                .expect("the approval was just found")
         };
         // A dropped receiver means the Turn ended between the registry hit
         // and the send (interrupt raced the verdict) — the call already
         // settled as aborted.
         pending
+            .resolve
             .send(verdict)
             .map_err(|_| RpcError::Failed("the approval's Turn already ended".into()))?;
         RpcReply::value(&serde_json::json!({}))

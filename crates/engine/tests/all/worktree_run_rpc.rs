@@ -7,9 +7,12 @@
 
 use crate::common;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use common::{Fixture, ScriptedProvider, ScriptedReply};
+use common::{
+    Fixture, ScriptedProvider, ScriptedReply, create_worktree_chat,
+    setup_worktree_repo as setup_repo,
+};
 use git2::Repository;
 use holt_rpc::{RpcReply, RpcService, methods};
 use serde_json::json;
@@ -17,89 +20,8 @@ use tempfile::TempDir;
 
 // -- fixtures ----------------------------------------------------------------
 
-/// A minimal repo: `main` with README.md, and a `feature` branch whose tip
-/// adds feature.txt — so creation-base and branch-reuse semantics have
-/// distinguishable tips while the main working tree stays clean.
-fn setup_repo(dir: &Path) {
-    let repo = common::init_repo(dir);
-    repo.set_head("refs/heads/main").unwrap();
-    let sig = git2::Signature::now("t", "t@t").unwrap();
-    let mut index = repo.index().unwrap();
-    std::fs::write(dir.join("README.md"), "hello\n").unwrap();
-    index.add_path(Path::new("README.md")).unwrap();
-    index.write().unwrap();
-    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-    repo.commit(Some("refs/heads/main"), &sig, &sig, "initial", &tree, &[])
-        .unwrap();
-    let parent = repo
-        .find_commit(repo.refname_to_id("refs/heads/main").unwrap())
-        .unwrap();
-    std::fs::write(dir.join("feature.txt"), "feature work\n").unwrap();
-    let mut index = repo.index().unwrap();
-    index.add_path(Path::new("feature.txt")).unwrap();
-    index.write().unwrap();
-    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-    repo.commit(
-        Some("refs/heads/feature"),
-        &sig,
-        &sig,
-        "feature",
-        &tree,
-        &[&parent],
-    )
-    .unwrap();
-    // The commit never touches the working tree: drop the leftover so the
-    // main checkout stays byte-clean for the isolation assertions.
-    std::fs::remove_file(dir.join("feature.txt")).unwrap();
-}
-
 fn wt_path(fixture: &Fixture, chat_id: &str) -> PathBuf {
     fixture.data_dir.path().join("worktrees").join(chat_id)
-}
-
-/// createChat with the isolation intent pre-stamped (the UI's shape), then
-/// full access so the scripted write tool executes instead of parking.
-async fn create_worktree_chat(
-    engine: &holt_engine::LocalEngine,
-    chat_id: &str,
-    repo_path: &str,
-    base: &str,
-) {
-    engine
-        .handle(
-            methods::SAVE_PROVIDER_KEY,
-            json!({ "providerId": "openai", "key": "not-a-real-key" }),
-        )
-        .await
-        .unwrap();
-    engine
-        .handle(
-            methods::MUTATE,
-            json!({
-                "op": "createChat",
-                "chatId": chat_id,
-                "cwd": repo_path,
-                "worktree": { "repoPath": repo_path, "base": base },
-                "config": {
-                    "provider": "openai",
-                    "model": "openai/gpt-5.4",
-                    "reasoning": null,
-                },
-            }),
-        )
-        .await
-        .unwrap();
-    engine
-        .handle(
-            methods::MUTATE,
-            json!({
-                "op": "setChatPermissionMode",
-                "chatId": chat_id,
-                "mode": "full-access",
-            }),
-        )
-        .await
-        .unwrap();
 }
 
 async fn queue_run(

@@ -17,6 +17,8 @@ use holt_doc::SessionCommandPayload;
 use holt_proto::RunRequest;
 use holt_rpc::methods;
 
+use super::ComposerEvent;
+
 use crate::attachments;
 use crate::i18n::t;
 use crate::state::Indicator;
@@ -165,7 +167,21 @@ impl Composer {
             cx.notify();
             return;
         }
-        match super::slash::parse(&text) {
+        // `/side` is intercepted only where the engine answered for this
+        // chat's task list (task 14): an old backend — or one nothing has
+        // been heard from yet — leaves the text an ordinary message
+        // (§3.8: 旧后端不支持时…保留原聊天行为).
+        let parsed = match super::slash::parse(&text) {
+            super::slash::Parsed::Side(_) if !self.side_offered(cx) => super::slash::Parsed::Plain,
+            other => other,
+        };
+        match parsed {
+            // Never the queue, never Steer, never a script command: the
+            // shell opens the draft and the directive goes with it.
+            super::slash::Parsed::Side(content) => {
+                self.open_side_chat(text.clone(), content, cx);
+                return;
+            }
             super::slash::Parsed::MalformedCompact => {
                 self.failure = Some(t!("composer_input.failure.usage_compact").into());
                 self.failure_key = None;
@@ -265,6 +281,43 @@ impl Composer {
             SendButtonMode::Send | SendButtonMode::Queue => self.send(text, immediate, cx),
         }
     }
+    /// Whether `/side` is offered for the selected chat (an existing chat
+    /// the engine answered for). The new-chat canvas has no main chat to
+    /// open a side chat from.
+    /// `/side [content]` (dynamic-orchestration task 14): hand the shell a
+    /// side-chat draft — seeded and submitted once with `content`, empty
+    /// and unsent without it. The raw directive never becomes a prompt: it
+    /// leaves the composer only while the input still holds exactly it,
+    /// and nothing is queued, steered, or scripted.
+    fn open_side_chat(&mut self, typed: String, content: Option<String>, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.state.read(cx).selected_chat.clone() else {
+            self.failure = Some(t!("composer_input.failure.side_needs_chat").into());
+            self.failure_key = None;
+            cx.notify();
+            return;
+        };
+        if self.state.read(cx).engine().is_none() {
+            self.fail_offline();
+            self.failure_key = Some(chat_id);
+            cx.notify();
+            return;
+        }
+        cx.emit(ComposerEvent::OpenSideChat {
+            chat_id: chat_id.clone(),
+            content,
+        });
+        if self.input.read(cx).text().trim() == typed {
+            self.input.update(cx, |input, cx| input.set_text("", cx));
+        }
+        if self.failure_key.as_ref() == Some(&chat_id)
+            && !self.failed_submissions.contains_key(&chat_id)
+        {
+            self.failure = None;
+            self.failure_key = None;
+        }
+        cx.notify();
+    }
+
     /// The control-only `/goal` forms (`off` / `pause` / `resume`,
     /// ADR-goal-mode-verified-loop-at-turn-settle) — `/goal <objective>` rides the send path instead. These
     /// need an existing chat: there is no loop to drive on the canvas.

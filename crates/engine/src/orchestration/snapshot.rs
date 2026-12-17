@@ -79,6 +79,16 @@ pub enum CaptureError {
     /// instead of starting one silently.
     #[error("the legacy child record holds no conversation to inherit")]
     EmptySource,
+    /// The source is gone or was never here: a main chat that is no longer
+    /// registered (deleted, or never created). Distinct from an empty
+    /// source — there is nothing to capture FROM, let alone inherit.
+    #[error("the main chat {0} is not registered; its context cannot be inherited")]
+    SourceGone(String),
+    /// A main chat holds no conversation yet: a side chat opened before the
+    /// first message would be a blank task wearing the chat's context, so
+    /// it refuses instead of starting one silently.
+    #[error("the main chat {0} holds no conversation to inherit yet")]
+    EmptyRoot(String),
     /// The background document could not be encoded. Not reachable with
     /// the owned types; carried so the caller sees a real error shape.
     #[error("the background document could not be encoded: {0}")]
@@ -90,11 +100,6 @@ pub enum CaptureError {
 /// chat is only read; a deleted chat reads empty (deleting a root with a
 /// live collection is fenced in the lifecycle slice's `fence_root`, not
 /// here).
-// No production caller yet: the legacy continuation captures through
-// `capture_legacy_child`; this main-chat capture waits for the task-source
-// slice (task 25), which needs the driver's History-write discipline —
-// only the tests reach it until then.
-#[allow(dead_code)]
 pub(crate) fn capture_chat(chat: &ChatRuntime) -> Result<Vec<AgentMessage>, CaptureError> {
     chat.capture_history()
         .map_err(|reason| CaptureError::Unreadable {
@@ -163,6 +168,37 @@ pub(crate) fn legacy_background(
         doc_id: doc_id.to_owned(),
     };
     extract(captured, source, context_window)
+        .to_json()
+        .map_err(CaptureError::Encode)
+}
+
+/// The immutable background bytes of a root-source side chat
+/// (dynamic-orchestration task 13): capture the main chat's effective
+/// History under its persistence lock, extract the reusable context, and
+/// encode it for [`crate::orchestration::store::TaskCollection::create_task`]'s
+/// `background` argument. The main chat is only ever read — a Turn
+/// running while this captures contributes everything completed so far
+/// and none of what is in flight (the pairing drops an unanswered call
+/// and notes it, so no suspended command is ever replayed). The three
+/// refusals stay distinct for the caller: the source is gone
+/// ([`CaptureError::SourceGone`]), the source holds no conversation yet
+/// ([`CaptureError::EmptyRoot`]), or the record could not be replayed.
+pub(crate) fn root_background(
+    runtime: &AgentRuntime,
+    root_chat_id: &str,
+    context_window: u64,
+) -> Result<Vec<u8>, CaptureError> {
+    // live_chat, never chat: the registry check sits inside the cache
+    // lock, so an unregistered or deleted root resolves to nothing
+    // without a runtime being inserted for it.
+    let Some(chat) = runtime.live_chat(root_chat_id) else {
+        return Err(CaptureError::SourceGone(root_chat_id.to_owned()));
+    };
+    let captured = capture_chat(&chat)?;
+    if captured.is_empty() {
+        return Err(CaptureError::EmptyRoot(root_chat_id.to_owned()));
+    }
+    extract(captured, TaskSource::Root, context_window)
         .to_json()
         .map_err(CaptureError::Encode)
 }

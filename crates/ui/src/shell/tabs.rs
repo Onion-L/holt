@@ -214,6 +214,27 @@ impl Shell {
         let show_chat_controls = !on_canvas
             && self.chat_controls_available(cx)
             && self.state.read(cx).selected_chat_row().is_some();
+        // Side chats (dynamic-orchestration task 14): offered on an
+        // existing chat the engine answered for — never the canvas, never
+        // an old backend. The badge is the task list's attention count
+        // (task 15), visible with every panel closed.
+        let show_side_chats = !on_canvas && {
+            let state = self.state.read(cx);
+            state
+                .selected_chat
+                .as_deref()
+                .is_some_and(|chat_id| state.tasks.side_chats_supported(chat_id))
+        };
+        let side_attention = if show_side_chats {
+            let state = self.state.read(cx);
+            state
+                .selected_chat
+                .as_deref()
+                .and_then(|chat_id| state.tasks.attention_count(chat_id))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         // Glyph morph progress rides the pane's own width tween (same clock
         // as the width). Expand/un-expand tweens move between two nonzero
         // widths — the pane is open throughout, so the glyph stays put.
@@ -235,6 +256,9 @@ impl Shell {
                 cfg!(target_os = "macos") && !self.external_apps.is_empty(),
                 |el| el.child(self.render_external_app_picker(cx)),
             )
+            .when(show_side_chats, |cluster| {
+                cluster.child(self.render_side_chat_trigger(theme, side_attention, cx))
+            })
             .when(show_chat_controls, |cluster| {
                 cluster.child(self.render_chat_controls_trigger(theme, cx))
             })
@@ -298,6 +322,76 @@ impl Shell {
                 }),
             )
             .into_any_element()
+    }
+
+    /// The side-chat trigger (dynamic-orchestration task 14): the chat
+    /// header's entry to a NEW side-chat draft. Its badge carries the task
+    /// list's attention count — running and waiting tasks and unread
+    /// results — so the number stays visible with every panel closed
+    /// (task 15). A click opens a fresh draft; nothing is sent until the
+    /// user types (空白草稿不产生模型请求).
+    pub(super) fn render_side_chat_trigger(
+        &mut self,
+        theme: &Theme,
+        attention: u32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tooltip: SharedString = t!("shell_chrome.titlebar.tooltip_side_chats").into();
+        let glyph = div()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                icon(icons::CHAT_ROUND_LINE)
+                    .size(px(16.0))
+                    .text_color(theme.text_muted),
+            )
+            .when(attention > 0, |glyph| {
+                let label: SharedString = if attention > 99 {
+                    "99+".into()
+                } else {
+                    attention.to_string().into()
+                };
+                glyph.child(
+                    div()
+                        .debug_selector(|| "side-chats-badge".into())
+                        .absolute()
+                        .top(px(-5.0))
+                        .right(px(-7.0))
+                        .flex_none()
+                        .h(px(14.0))
+                        .min_w(px(14.0))
+                        .px(px(3.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(theme.text)
+                        .text_color(theme.on_solid)
+                        .text_size(crate::typography::ui_rems(9.5))
+                        .child(label),
+                )
+            })
+            .into_any_element();
+        header_icon_button_with(
+            "side-chats-trigger",
+            glyph,
+            theme,
+            cx.listener(|this, _, _, cx| {
+                if let Some(chat_id) = this.state.read(cx).selected_chat.clone() {
+                    this.add_side_surface(chat_id, None, cx);
+                }
+            }),
+        )
+        .role(gpui::Role::Button)
+        .aria_label(tooltip.clone())
+        .debug_selector(|| "side-chats-trigger".into())
+        .tooltip(move |_, cx| {
+            cx.new(|_| crate::popover::TextTooltip(tooltip.clone()))
+                .into()
+        })
+        .into_any_element()
     }
 
     /// The session title bar on Windows (Kimi-desktop layout): a normal FLOW

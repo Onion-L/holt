@@ -1,6 +1,14 @@
-//! The right-pane task tab (dynamic-orchestration task 12): one continued
-//! conversation per finished child record, opened from the Subagent tab's
-//! engine-verified continue entry.
+//! The right-pane task tab (dynamic-orchestration task 12): one tab per
+//! task — a continued conversation per finished child record, opened from
+//! the Subagent tab's engine-verified continue entry, or a side chat the
+//! user opens from the main chat (task 14: the header's button and
+//! `/side`, each a draft tab until its first send mints the task).
+//!
+//! The tab is also where the task's other user-facing surfaces live: the
+//! share sheet that hands an edited conclusion to the main chat (task 16),
+//! the controls strip for the task's waits on the user (task 23, in
+//! `super::task_controls`), and the managed-development contract with the
+//! user's check (task 24).
 //!
 //! The tab is the conversation's home across the whole flow: before the
 //! first follow-up it shows the finished record's transcript as the
@@ -26,7 +34,8 @@
 //!   the Subagent tab stays read-only.
 
 use gpui::{
-    App, Context, Entity, EventEmitter, Render, SharedString, Subscription, div, prelude::*, px,
+    App, Context, Entity, EventEmitter, Focusable, Render, SharedString, Subscription, div,
+    prelude::*, px,
 };
 
 use holt_proto::{TaskAccess, TaskOutcome, TaskPhase, TaskWaitReason};
@@ -41,6 +50,7 @@ use crate::transcript::Transcript;
 
 use super::RightSurface;
 use super::Shell;
+use super::task_controls::{Decision, TaskControls};
 
 /// What a task tab asked the shell to do; the shell owns the RPC (it
 /// resolves the model pieces the way a send does) and the tab state that
@@ -59,6 +69,20 @@ pub(super) enum TaskTabEvent {
     /// under the SAME requestId — the engine replays the original receipt
     /// instead of delivering it twice.
     Resend,
+    /// The share sheet's confirm (task 16): the EDITED conclusion goes to
+    /// the main chat and nothing else does.
+    Share { text: String },
+    /// The share sheet's cancel: nothing is sent, the sheet closes, and
+    /// the main composer's draft stays as it was.
+    ShareCancel,
+    /// A verdict off the tab's controls strip (task 23): an approval, a
+    /// question's answers, or a conflict ruling — each naming the item it
+    /// was pressed on.
+    Decide { decision: Decision },
+    /// The "Confirm done" button of a finished managed task (task 24): the
+    /// user's check accepts the work. The other half of the check is the
+    /// input itself — a message typed at the check sends the work back.
+    Accept,
 }
 
 /// The in-flight first message or follow-up a retry must resend verbatim:
@@ -85,22 +109,58 @@ impl TaskPending {
     }
 }
 
+/// Where a task tab came from before (and after) its first send — the two
+/// tab identities the right pane holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TaskTabOrigin {
+    /// A finished child record's continuation: the document is the tab's
+    /// identity for good, and the read-only prefix's source.
+    Legacy { doc_id: String },
+    /// A side chat opened from the main chat (task 14): a LOCAL draft
+    /// identity isolates unsent tabs from one another until the first send
+    /// binds the engine's task id; the draft carries its own input,
+    /// references, and reading position.
+    Draft { draft_id: String },
+}
+
+impl TaskTabOrigin {
+    /// The `CreateChatTask` source the first send names.
+    fn source(&self) -> holt_proto::TaskSource {
+        match self {
+            Self::Legacy { doc_id } => holt_proto::TaskSource::LegacyChild {
+                doc_id: doc_id.clone(),
+            },
+            Self::Draft { .. } => holt_proto::TaskSource::Root,
+        }
+    }
+
+    /// The finished child document, for a continued record.
+    pub(super) fn doc_id(&self) -> Option<&str> {
+        match self {
+            Self::Legacy { doc_id } => Some(doc_id.as_str()),
+            Self::Draft { .. } => None,
+        }
+    }
+}
+
 /// One task tab. An entity: it owns the follow-up input and the transcript
 /// and emits the intents; the shell holds the map (like `subagent_tabs`)
 /// and the RPC paths.
 pub(super) struct TaskTab {
-    state: Entity<AppState>,
+    pub(super) state: Entity<AppState>,
     /// The root chat whose collection owns the task.
     pub(super) chat_id: String,
-    /// The finished child document the task continues — the tab's identity
-    /// until the first bind and the prefix's source either way.
-    pub(super) doc_id: String,
+    pub(super) origin: TaskTabOrigin,
     /// The bound task — `None` until the first follow-up created it.
     pub(super) task_id: Option<String>,
     pub(super) title: SharedString,
     /// The tab's own input target: Enter here sends the task's message and
     /// nothing else. Never the main composer.
     pub(super) input: Entity<ComposerInput>,
+    /// The tab's own staged path references — pasted or dropped paths that
+    /// ride the next send as plain prompt text. Per tab, never shared with
+    /// the main composer or another tab's draft.
+    pub(super) staged_refs: Vec<crate::path_refs::PathRef>,
     transcript: Entity<Transcript>,
     /// A create/send/stop/continue RPC is in flight.
     pub(super) sending: bool,
@@ -108,16 +168,47 @@ pub(super) struct TaskTab {
     /// attempt carried a first message (`pending`).
     pub(super) failure: Option<SharedString>,
     pub(super) pending: Option<TaskPending>,
+    /// The share sheet (task 16): `Some` while the user edits a conclusion
+    /// to hand the main agent. Holds the editable text; `None` once sent
+    /// or cancelled.
+    pub(super) share: Option<ShareSheet>,
+    /// A freshly opened empty draft takes the keyboard focus on its first
+    /// render (the window is in reach there, not at construction).
+    focus_pending: bool,
+    /// The event id this tab last reported read (task 15): a rendered,
+    /// visible tab reads its task's latest event once, never per frame.
+    read_marked: Option<String>,
+    /// The controls strip (task 23): the task's pending approval,
+    /// question, and conflicts, handled here.
+    pub(super) controls: TaskControls,
     _input_events: Subscription,
+}
+
+/// The share sheet's editable draft (task 16): the conclusion the user is
+/// about to hand the main agent, and whether the send is in flight.
+pub(super) struct ShareSheet {
+    pub(super) text: String,
+    pub(super) sending: bool,
+    pub(super) failure: Option<SharedString>,
+    /// The requestId a retried share rides — the engine replays the
+    /// original delivery under it instead of sending twice.
+    pub(super) request_id: String,
+    /// The sheet's own editable input.
+    pub(super) input: Entity<ComposerInput>,
+    /// The sheet's events (confirm on Enter, repaint on edit).
+    pub(super) subscription: Option<Subscription>,
 }
 
 impl EventEmitter<TaskTabEvent> for TaskTab {}
 
 impl TaskTab {
+    /// Open a tab for a finished child record's conversation — bound when
+    /// the record already continues, unbound otherwise.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         state: Entity<AppState>,
         chat_id: String,
-        doc_id: String,
+        origin: TaskTabOrigin,
         task_id: Option<String>,
         title: String,
         cx: &mut Context<Self>,
@@ -136,6 +227,10 @@ impl TaskTab {
                         let text = this.input.read(cx).text().trim().to_string();
                         cx.emit(TaskTabEvent::Followup { text });
                     }
+                    // Paths pasted into the tab's input stage on THIS tab.
+                    ComposerInputEvent::PastedPaths(paths) => {
+                        this.add_paths(paths.clone(), cx);
+                    }
                     // The send button's enabled state reads the draft — a
                     // keystroke must repaint the footer or the button would
                     // stay a dead (listener-less) chip.
@@ -147,24 +242,42 @@ impl TaskTab {
         // The transcript source follows the bind state: the finished
         // document's own copy until the task exists (the record is ENDED —
         // eligibility is a precondition of the entry, so a frozen read is
-        // exact), then the merged task view (prefix + own turns).
-        let transcript = match &task_id {
-            Some(task_id) => cx.new(|cx| {
+        // exact), then the merged task view (prefix + own turns). A draft
+        // has neither yet: its view key names a task no view holds, so it
+        // renders empty until the first send binds the real one.
+        let transcript = match (&origin, &task_id) {
+            (_, Some(task_id)) => cx.new(|cx| {
                 Transcript::for_task(state.clone(), chat_id.clone(), task_id.clone(), true, cx)
             }),
-            None => cx.new(|cx| Transcript::for_doc(state.clone(), doc_id.clone(), false, cx)),
+            (TaskTabOrigin::Legacy { doc_id }, None) => {
+                cx.new(|cx| Transcript::for_doc(state.clone(), doc_id.clone(), false, cx))
+            }
+            (TaskTabOrigin::Draft { draft_id }, None) => cx.new(|cx| {
+                Transcript::for_task(
+                    state.clone(),
+                    chat_id.clone(),
+                    format!("draft-{draft_id}"),
+                    true,
+                    cx,
+                )
+            }),
         };
         Self {
             state,
             chat_id,
-            doc_id,
+            origin,
             task_id,
             title: title.into(),
             input,
+            staged_refs: Vec::new(),
             transcript,
             sending: false,
             failure: None,
             pending: None,
+            share: None,
+            focus_pending: false,
+            read_marked: None,
+            controls: TaskControls::new(cx),
             _input_events: input_events,
         }
     }
@@ -172,6 +285,41 @@ impl TaskTab {
     /// The transcript body the right pane renders.
     pub(super) fn transcript(&self) -> Entity<Transcript> {
         self.transcript.clone()
+    }
+
+    /// Whether this tab is a side-chat draft that no send has bound yet.
+    pub(super) fn is_unbound_draft(&self) -> bool {
+        matches!(self.origin, TaskTabOrigin::Draft { .. }) && self.task_id.is_none()
+    }
+
+    /// Stage pasted or dropped paths on THIS tab (deduplicated, bound the
+    /// way the composer binds them). They ride the next send as plain text.
+    pub(super) fn add_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        for path in paths {
+            match crate::path_refs::bind(&path) {
+                Ok(reference) => {
+                    crate::path_refs::push_unique(&mut self.staged_refs, reference);
+                }
+                Err(error) => {
+                    tracing::debug!(path = %path.display(), %error, "a path dropped from a task tab")
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Drop one staged reference by its path.
+    pub(super) fn unstage_ref(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.staged_refs
+            .retain(|reference| reference.full_path() != path);
+        cx.notify();
+    }
+
+    /// The message a send carries: the typed text with the staged
+    /// references appended, the composer's own format.
+    fn outbound_message(&self, cx: &App) -> String {
+        let text = self.input.read(cx).text().trim().to_string();
+        crate::path_refs::append_references(&text, &self.staged_refs)
     }
 
     /// The first follow-up created the task: re-key the tab, swap the
@@ -191,8 +339,78 @@ impl TaskTab {
         cx.notify();
     }
 
+    /// Retitle the tab (the first send of a draft names it).
+    pub(super) fn set_title(&mut self, title: String, cx: &mut Context<Self>) {
+        self.title = title.into();
+        cx.notify();
+    }
+
+    /// Open the share sheet (task 16) on the task's latest reply — the
+    /// editable conclusion. Only what the user confirms leaves the task.
+    pub(super) fn open_share_sheet(&mut self, cx: &mut Context<Self>) {
+        let latest = self
+            .state
+            .read(cx)
+            .tasks
+            .task_view(&self.chat_id, self.task_id.as_deref().unwrap_or_default())
+            .map(|view| latest_reply_text(view.entries()))
+            .unwrap_or_default();
+        let input =
+            cx.new(|cx| ComposerInput::new(t!("terminal_panel.task.share_placeholder"), cx));
+        input.update(cx, |input, cx| input.set_text(&latest, cx));
+        let subscription = cx.subscribe(
+            &input,
+            |this: &mut Self, _, event: &ComposerInputEvent, cx| match event {
+                ComposerInputEvent::Submitted => {
+                    let text = this.share.as_ref().map(|share| share.text.clone());
+                    if let Some(text) = text {
+                        cx.emit(TaskTabEvent::Share { text });
+                    }
+                }
+                ComposerInputEvent::Edited => {
+                    let text = this.share_input_text(cx);
+                    if let Some(share) = this.share.as_mut() {
+                        share.text = text;
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        self.share = Some(ShareSheet {
+            text: latest,
+            sending: false,
+            failure: None,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            input,
+            subscription: Some(subscription),
+        });
+        cx.notify();
+    }
+
+    fn share_input_text(&self, cx: &App) -> String {
+        self.share
+            .as_ref()
+            .map(|share| share.input.read(cx).text().trim().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Close the share sheet. `sent` clears the main composer's matching
+    /// draft only when the sheet's send succeeded; a cancel leaves it.
+    pub(super) fn close_share_sheet(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut share) = self.share.take() {
+            share.subscription.take();
+        }
+        self.sending = false;
+        cx.notify();
+    }
+
     fn fail(&mut self, message: SharedString, cx: &mut Context<Self>) {
         self.sending = false;
+        if let Some(share) = self.share.as_mut() {
+            share.sending = false;
+            share.failure = Some(message.clone());
+        }
         self.failure = Some(message);
         cx.notify();
     }
@@ -210,9 +428,11 @@ impl TaskTab {
             .map(|attempt| attempt.text().to_string());
         let clear = sent
             .as_ref()
-            .is_some_and(|sent| self.input.read(cx).text().trim() == sent.as_str());
+            .is_some_and(|sent| self.outbound_message(cx).trim() == sent.trim());
         if clear {
             self.input.update(cx, |input, cx| input.set_text("", cx));
+            // The references rode the message that just left.
+            self.staged_refs.clear();
         }
         cx.notify();
     }
@@ -222,7 +442,10 @@ impl Render for TaskTab {
     /// The tab's footer: status line (phase / waiting reason / failure /
     /// the read-only note) over the input row (input · continue · stop ·
     /// send). The transcript above is rendered by the shell's surface arm.
-    fn render(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_pending) {
+            window.focus(&self.input.focus_handle(cx), cx);
+        }
         let theme = Theme::of(cx).clone();
         let view_supported = self.task_id.as_ref().is_none_or(|task_id| {
             self.state
@@ -231,10 +454,48 @@ impl Render for TaskTab {
                 .task_view(&self.chat_id, task_id)
                 .is_none_or(|view| !view.is_unsupported())
         });
-        let row = self
-            .task_id
-            .as_ref()
-            .and_then(|task_id| self.state.read(cx).tasks.task_row(&self.chat_id, task_id));
+        let row = self.task_id.as_ref().and_then(|task_id| {
+            self.state
+                .read(cx)
+                .tasks
+                .task_row(&self.chat_id, task_id)
+                .cloned()
+        });
+        // A rendered tab IS the user reading the task: its latest event
+        // reports read once per event (task 15). The command is
+        // fire-and-forget; the frame it produces clears the unread dot.
+        if let Some(row) = &row
+            && row.summary.is_unread()
+            && let Some(event) = &row.summary.event
+            && self.read_marked.as_deref() != Some(event.id.as_str())
+        {
+            self.read_marked = Some(event.id.clone());
+            let event_id = event.id.clone();
+            let task_id = row.summary.task_id.clone();
+            if let Some(engine) = self.state.read(cx).engine().cloned() {
+                let chat_id = self.chat_id.clone();
+                cx.spawn(async move |_, cx| {
+                    let result = engine
+                        .client()
+                        .call(
+                            methods::COMMAND_CHAT_TASK,
+                            serde_json::json!({
+                                "chatId": chat_id,
+                                "requestId": uuid::Uuid::new_v4().to_string(),
+                                "kind": "markRead",
+                                "taskId": task_id,
+                                "eventId": event_id,
+                            }),
+                        )
+                        .await;
+                    if let Err(error) = result {
+                        tracing::debug!(%error, "a task's read cursor could not advance");
+                    }
+                    let _ = cx;
+                })
+                .detach();
+            }
+        }
         let list_error = self.task_id.as_ref().and_then(|_| {
             let list = self.state.read(cx).tasks.root_list(&self.chat_id)?;
             match list.status() {
@@ -242,6 +503,10 @@ impl Render for TaskTab {
                 _ => None,
             }
         });
+        // The controls strip reads the same frame (task 23): what the
+        // task waits on the user for, and what is left of it.
+        self.reconcile_controls(cx);
+        self.settle_controls_focus(window, cx);
 
         let mut footer = div()
             .debug_selector(|| "task-tab-footer".into())
@@ -303,7 +568,7 @@ impl Render for TaskTab {
 
         // The status line: the record's phase while bound, the read-only
         // note before the first follow-up mints the task.
-        let status = match (&self.task_id, row) {
+        let status = match (&self.task_id, row.as_ref()) {
             (Some(_), Some(row)) => Some(status_line(row, list_error.as_deref(), &theme)),
             (Some(_), None) => {
                 // No row yet: the honest state is the list's own posture —
@@ -340,11 +605,188 @@ impl Render for TaskTab {
                     .gap(px(6.0))
                     .text_size(crate::typography::ui_rems(11.0))
                     .text_color(theme.text_faint)
-                    .child(t!("terminal_panel.task.readonly_prefix"))
+                    .child(if self.is_unbound_draft() {
+                        SharedString::from(t!("terminal_panel.task.draft_note").into_owned())
+                    } else {
+                        SharedString::from(t!("terminal_panel.task.readonly_prefix").into_owned())
+                    })
                     .into_any_element(),
             ),
         };
         footer = footer.children(status);
+
+        // The supplement status (task 23): what the user sent that no run
+        // has read yet — a send is acknowledged as delivered before the
+        // task reads it.
+        footer = footer.children(row.as_ref().and_then(|row| supplement_line(row, &theme)));
+
+        // The managed summary (task 24): what a managed task is to do and
+        // how the user's check judges it — the one piece of task text the
+        // list publishes. An independent discussion shows none.
+        if let Some(summary) = row
+            .as_ref()
+            .and_then(|row| row.summary.managed_summary.as_ref())
+        {
+            footer = footer.child(managed_summary(summary, &theme));
+        }
+
+        // The controls strip (task 23): the task's pending gate, question,
+        // or conflict, answered here — never through the main composer.
+        footer = footer.children(self.render_task_controls(window, cx));
+
+        // The share sheet (task 16): a cancelable, editable preview of the
+        // conclusion. Only the confirmed text leaves the task — never the
+        // discussion behind it — and a cancel changes nothing.
+        let sheet_state = self.share.as_ref().map(|share| {
+            (
+                share.input.clone(),
+                share.sending,
+                share.failure.clone(),
+                !share.text.trim().is_empty(),
+            )
+        });
+        if let Some((share_input, share_sending, share_failure, share_has_text)) = sheet_state {
+            let can_share = !share_sending && share_has_text;
+            let mut sheet = div()
+                .debug_selector(|| "task-share-sheet".into())
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(crate::theme::ink(0.02))
+                .px(px(8.0))
+                .py(px(6.0))
+                .child(
+                    div()
+                        .text_size(crate::typography::ui_rems(11.0))
+                        .text_color(theme.text_muted)
+                        .child(t!("terminal_panel.task.share_title")),
+                )
+                .child(
+                    div()
+                        .id("task-share-input")
+                        .debug_selector(|| "task-share-input".into())
+                        .w_full()
+                        .min_h(px(56.0))
+                        .max_h(px(160.0))
+                        .overflow_hidden()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(crate::theme::flatten(theme.input_glass_bg(), theme.bg))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .child(share_input.clone()),
+                );
+            if let Some(error) = share_failure {
+                sheet = sheet.child(
+                    div()
+                        .debug_selector(|| "task-share-error".into())
+                        .text_size(crate::typography::ui_rems(11.0))
+                        .text_color(theme.danger_muted.opacity(0.9))
+                        .child(error),
+                );
+            }
+            sheet = sheet.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("task-share-cancel")
+                            .debug_selector(|| "task-share-cancel".into())
+                            .rounded(px(8.0))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .cursor_pointer()
+                            .text_size(crate::typography::ui_rems(11.5))
+                            .text_color(theme.text_muted)
+                            .hover(|s| s.bg(crate::theme::ink(0.06)).text_color(theme.text))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(TaskTabEvent::ShareCancel);
+                            }))
+                            .child(t!("terminal_panel.task.share_cancel")),
+                    )
+                    .child(
+                        div()
+                            .id("task-share-confirm")
+                            .debug_selector(|| "task-share-confirm".into())
+                            .rounded(px(8.0))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .text_size(crate::typography::ui_rems(11.5))
+                            .map(|btn| {
+                                if can_share {
+                                    btn.bg(theme.text)
+                                        .text_color(theme.on_solid)
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                } else {
+                                    btn.bg(crate::theme::ink(0.05)).text_color(theme.text_faint)
+                                }
+                            })
+                            .when(can_share, |btn| {
+                                btn.on_click(cx.listener(|this: &mut Self, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let text = this
+                                        .share
+                                        .as_ref()
+                                        .map(|share| share.text.clone())
+                                        .unwrap_or_default();
+                                    cx.emit(TaskTabEvent::Share { text });
+                                }))
+                            })
+                            .child(t!("terminal_panel.task.share_confirm")),
+                    ),
+            );
+            footer = footer.child(sheet);
+        }
+
+        // The staged references ride the next send; each is this tab's own.
+        if !self.staged_refs.is_empty() {
+            let refs = self.staged_refs.clone();
+            footer = footer.child(
+                div()
+                    .debug_selector(|| "task-tab-refs".into())
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .children(refs.iter().enumerate().map(|(index, reference)| {
+                        let path = reference.full_path();
+                        div()
+                            .id(("task-tab-ref", index))
+                            .debug_selector(move || format!("task-tab-ref-{index}"))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .text_size(crate::typography::ui_rems(10.5))
+                            .text_color(theme.text_muted)
+                            .child(reference.name())
+                            .child(
+                                div()
+                                    .id(("task-tab-ref-remove", index))
+                                    .cursor_pointer()
+                                    .text_color(theme.text_faint)
+                                    .hover(|s| s.text_color(theme.danger_muted))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.unstage_ref(&path, cx);
+                                    }))
+                                    .child("×"),
+                            )
+                    })),
+            );
+        }
 
         // The message watch's standing failure (the list side has its own
         // line above): the state layer keeps the rows readable beside it,
@@ -375,9 +817,34 @@ impl Render for TaskTab {
         if !view_supported {
             return footer.into_any_element();
         }
-        let can_send = !self.sending && !self.input.read(cx).text().trim().is_empty();
-        let can_stop = row.is_some_and(|row| stop_offered(row.summary.phase));
-        let can_continue = row.is_some_and(|row| continue_offered(row.summary.phase));
+        let can_send = !self.sending && !self.outbound_message(cx).trim().is_empty();
+        // A finished managed task waits for the user's check (task 24):
+        // the input is "keep revising" (its send queues a rework pass) and
+        // the button is "confirm done".
+        let at_check = row
+            .as_ref()
+            .is_some_and(|row| row.summary.phase == TaskPhase::PendingCheck);
+        if row.is_some() {
+            let wanted: SharedString = if at_check {
+                t!("terminal_panel.task.rework_placeholder").into()
+            } else {
+                t!("terminal_panel.task.input_placeholder").into()
+            };
+            self.input.update(cx, |input, cx| {
+                if input.placeholder() != &wanted {
+                    input.set_placeholder(wanted.clone(), cx);
+                }
+            });
+        }
+        let can_stop = row
+            .as_ref()
+            .is_some_and(|row| stop_offered(row.summary.phase));
+        let can_continue = row
+            .as_ref()
+            .is_some_and(|row| continue_offered(row.summary.phase));
+        // The share entry (task 16): a bound task's conclusion can be
+        // handed to the main agent through the editable sheet.
+        let can_share = self.task_id.is_some() && self.share.is_none() && !self.sending;
         footer = footer.child(
             div()
                 .flex()
@@ -399,6 +866,35 @@ impl Render for TaskTab {
                         .py(px(4.0))
                         .child(self.input.clone()),
                 )
+                .when(can_share, |row| {
+                    row.child(
+                        div()
+                            .id("task-tab-share")
+                            .debug_selector(|| "task-tab-share".into())
+                            .flex_none()
+                            .size(px(28.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .text_color(theme.text_muted)
+                            .hover(|s| s.bg(crate::theme::ink(0.08)).text_color(theme.text))
+                            .tooltip(|_, cx| {
+                                cx.new(|_| {
+                                    crate::popover::TextTooltip(
+                                        t!("terminal_panel.task.share_entry").into(),
+                                    )
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_share_sheet(cx);
+                            }))
+                            .child(crate::icons::icon(crate::icons::ARROW_UP_RIGHT).size(px(14.0))),
+                    )
+                })
                 .when(can_continue, |row| {
                     row.child(
                         div()
@@ -426,6 +922,37 @@ impl Render for TaskTab {
                                 cx.emit(TaskTabEvent::Continue);
                             }))
                             .child(crate::icons::icon(crate::icons::PLAY).size(px(14.0))),
+                    )
+                })
+                .when(at_check && !self.sending, |row| {
+                    row.child(
+                        div()
+                            .id("task-tab-accept")
+                            .debug_selector(|| "task-tab-accept".into())
+                            .flex_none()
+                            .h(px(28.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(8.0))
+                            .px(px(10.0))
+                            .bg(theme.text)
+                            .text_color(theme.on_solid)
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .text_size(crate::typography::ui_rems(11.5))
+                            .tooltip(|_, cx| {
+                                cx.new(|_| {
+                                    crate::popover::TextTooltip(
+                                        t!("terminal_panel.task.accept_tooltip").into(),
+                                    )
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(TaskTabEvent::Accept);
+                            }))
+                            .child(t!("terminal_panel.task.accept")),
                     )
                 })
                 .when(can_stop, |row| {
@@ -539,20 +1066,31 @@ fn status_line(row: &TaskListTask, list_error: Option<&str>, theme: &Theme) -> g
         .text_size(crate::typography::ui_rems(11.0));
     // The access ceiling is part of the contract the tab renders: an
     // investigation task stays read-only, and the chip says so.
+    // A managed development task says so (task 24): its writes wait on the
+    // permission gate and its finished work waits for the user's check.
+    let chip = |selector: &'static str, text: SharedString| {
+        div()
+            .debug_selector(move || selector.into())
+            .flex_none()
+            .rounded(px(5.0))
+            .px(px(5.0))
+            .py(px(1.0))
+            .text_size(crate::typography::ui_rems(10.0))
+            .text_color(theme.text_faint)
+            .border_1()
+            .border_color(theme.border)
+            .child(text)
+    };
     if summary.access == TaskAccess::Investigation {
-        line = line.child(
-            div()
-                .debug_selector(|| "task-tab-readonly-chip".into())
-                .flex_none()
-                .rounded(px(5.0))
-                .px(px(5.0))
-                .py(px(1.0))
-                .text_size(crate::typography::ui_rems(10.0))
-                .text_color(theme.text_faint)
-                .border_1()
-                .border_color(theme.border)
-                .child(t!("terminal_panel.task.readonly")),
-        );
+        line = line.child(chip(
+            "task-tab-readonly-chip",
+            t!("terminal_panel.task.readonly").into(),
+        ));
+    } else if summary.managed {
+        line = line.child(chip(
+            "task-tab-managed-chip",
+            t!("terminal_panel.task.managed").into(),
+        ));
     }
     let (text, tone) = phase_copy(
         summary.phase,
@@ -591,16 +1129,83 @@ fn status_line(row: &TaskListTask, list_error: Option<&str>, theme: &Theme) -> g
     line.into_any_element()
 }
 
+/// The task's supplement status (task 23: 查看补充状态): how many of the
+/// user's sends stand delivered — acknowledged, persisted, and not yet read
+/// by a run, which takes them at its next complete tool round or in the
+/// follow-up turn. Nothing shows once every send was read.
+fn supplement_line(row: &TaskListTask, theme: &Theme) -> Option<gpui::AnyElement> {
+    let waiting = row.summary.inbox.delivered;
+    (waiting > 0).then(|| {
+        div()
+            .debug_selector(|| "task-tab-supplements".into())
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_size(crate::typography::ui_rems(11.0))
+            .text_color(theme.text_faint)
+            .child(SharedString::from(
+                t!("terminal_panel.task.supplements_waiting", count = waiting).into_owned(),
+            ))
+            .into_any_element()
+    })
+}
+
+/// A managed task's published contract (task 24): the objective and the
+/// acceptance criteria the user's check judges by.
+fn managed_summary(summary: &holt_proto::ManagedSummary, theme: &Theme) -> gpui::AnyElement {
+    div()
+        .debug_selector(|| "task-tab-contract".into())
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(crate::theme::ink(0.02))
+        .px(px(8.0))
+        .py(px(6.0))
+        .child(
+            div()
+                .text_size(crate::typography::ui_rems(11.0))
+                .line_height(px(15.0))
+                .text_color(theme.text_muted)
+                .child(t!(
+                    "terminal_panel.task.contract_objective",
+                    objective = summary.objective.as_str()
+                )),
+        )
+        .when(!summary.criteria.is_empty(), |block| {
+            block
+                .child(
+                    div()
+                        .text_size(crate::typography::ui_rems(10.0))
+                        .text_color(theme.text_faint)
+                        .child(t!("terminal_panel.task.contract_criteria")),
+                )
+                .children(summary.criteria.iter().enumerate().map(|(ix, criterion)| {
+                    div()
+                        .debug_selector(move || format!("task-tab-criterion-{ix}"))
+                        .text_size(crate::typography::ui_rems(10.5))
+                        .line_height(px(14.0))
+                        .text_color(theme.text_faint)
+                        .child(SharedString::from(format!("· {criterion}")))
+                }))
+        })
+        .into_any_element()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tone {
+pub(super) enum Tone {
     Muted,
     Active,
     Good,
     Bad,
 }
 
-/// The phase's copy and tone; every waiting reason names itself.
-fn phase_copy(
+/// The phase's copy and tone; every waiting reason names itself. Shared
+/// with the task list section (task 15), so a row and its tab never
+/// disagree about what a phase reads as.
+pub(super) fn phase_copy(
     phase: TaskPhase,
     waiting_for: Option<&TaskWaitReason>,
     outcome: Option<&TaskOutcome>,
@@ -625,6 +1230,14 @@ fn phase_copy(
                     .into_owned()
                     .into(),
                 Some(TaskWaitReason::Conflict) => t!("terminal_panel.task.waiting.conflict")
+                    .into_owned()
+                    .into(),
+                Some(TaskWaitReason::File { path }) => {
+                    t!("terminal_panel.task.waiting.file", path = path.as_str())
+                        .into_owned()
+                        .into()
+                }
+                Some(TaskWaitReason::Question { .. }) => t!("terminal_panel.task.waiting.question")
                     .into_owned()
                     .into(),
                 Some(TaskWaitReason::User) => {
@@ -818,7 +1431,7 @@ impl Shell {
         if let Some((&id, existing)) = self
             .task_tabs
             .iter()
-            .find(|(_, tab)| tab.read(cx).doc_id == doc_id)
+            .find(|(_, tab)| tab.read(cx).origin.doc_id() == Some(doc_id.as_str()))
         {
             let needs_bind = existing.read(cx).task_id.is_none() && bound_task.is_some();
             self.set_right_active(RightSurface::Task(id), cx);
@@ -830,16 +1443,151 @@ impl Shell {
         self.task_seq += 1;
         let id = self.task_seq;
         let state = self.state.clone();
+        let doc_id_for_tab = doc_id.clone();
         let tab = cx.new(|cx| {
             TaskTab::new(
                 state,
                 chat_id.clone(),
-                doc_id.clone(),
+                TaskTabOrigin::Legacy {
+                    doc_id: doc_id_for_tab.clone(),
+                },
                 bound_task.clone(),
                 title.clone(),
                 cx,
             )
         });
+        self.register_task_tab(id, tab, cx);
+        match bound_task {
+            Some(task_id) => self.bind_task_tab(id, task_id, cx),
+            None => {
+                // The unbound stage reads the finished document's own copy;
+                // make sure a feed is alive (single-flight — the Subagent
+                // tab usually holds it already; the frozen blob path is
+                // superseded by a live replay of the same ended record).
+                self.state
+                    .update(cx, |s, cx| s.watch_subagent_doc(doc_id.clone(), cx));
+            }
+        }
+        self.set_right_active(RightSurface::Task(id), cx);
+    }
+
+    /// Open a NEW side-chat draft from the main chat (task 14): every call
+    /// is another peer tab — a local draft identity keeps unsent tabs
+    /// apart until the first send binds the engine's task. With `initial`,
+    /// the text (a `/side <content>` directive's body) seeds the draft and
+    /// submits at once; without it, an empty draft opens and nothing is
+    /// sent (空白草稿不产生模型请求). Returns the surface id.
+    pub(super) fn add_side_surface(
+        &mut self,
+        chat_id: String,
+        initial: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        if !self.right_pane_open(cx) {
+            self.toggle_right_pane(cx);
+        }
+        self.task_seq += 1;
+        let id = self.task_seq;
+        let state = self.state.clone();
+        let draft_id = uuid::Uuid::new_v4().to_string();
+        let title = t!("terminal_panel.task.side_chat_title").into_owned();
+        let tab = cx.new(|cx| {
+            TaskTab::new(
+                state,
+                chat_id,
+                TaskTabOrigin::Draft { draft_id },
+                None,
+                title,
+                cx,
+            )
+        });
+        self.register_task_tab(id, tab.clone(), cx);
+        self.set_right_active(RightSurface::Task(id), cx);
+        // An empty draft opens focused and ready to type (on its first
+        // render, when a window is in reach); a seeded one submits at once.
+        tab.update(cx, |tab, cx| match initial.clone() {
+            Some(initial) => {
+                tab.input
+                    .update(cx, |input, cx| input.set_text(&initial, cx));
+                cx.emit(TaskTabEvent::Followup { text: initial });
+            }
+            None => tab.focus_pending = true,
+        });
+        id
+    }
+
+    /// The tab already showing `task_id` under `chat_id`, when one is open.
+    pub(super) fn task_tab_for(
+        &self,
+        chat_id: &str,
+        task_id: &str,
+        cx: &App,
+    ) -> Option<(u64, Entity<TaskTab>)> {
+        self.task_tabs.iter().find_map(|(id, tab)| {
+            let tab_ref = tab.read(cx);
+            (tab_ref.chat_id == chat_id && tab_ref.task_id.as_deref() == Some(task_id))
+                .then(|| (*id, tab.clone()))
+        })
+    }
+
+    /// Open (or return to) the tab of an existing task — the task list's
+    /// "locate" path. Locating never steals the keyboard focus
+    /// (点击定位原标签，不抢焦点): the tab activates in the pane and the
+    /// pane opens, but whoever holds the focus keeps it.
+    pub(super) fn locate_task_surface(
+        &mut self,
+        chat_id: String,
+        task_id: String,
+        title: String,
+        access: holt_proto::TaskAccess,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = access;
+        if let Some((id, _)) = self.task_tab_for(&chat_id, &task_id, cx) {
+            if !self.right_pane_open(cx) {
+                self.toggle_right_pane(cx);
+            }
+            self.set_right_active(RightSurface::Task(id), cx);
+            return;
+        }
+        if !self.right_pane_open(cx) {
+            self.toggle_right_pane(cx);
+        }
+        self.task_seq += 1;
+        let id = self.task_seq;
+        let state = self.state.clone();
+        // A legacy continuation's prefix rides its document; a side chat's
+        // view is its own turns alone.
+        let doc_id = self
+            .state
+            .read(cx)
+            .tasks
+            .task_row(&chat_id, &task_id)
+            .and_then(|row| match &row.summary.source {
+                holt_proto::TaskSource::LegacyChild { doc_id } => Some(doc_id.clone()),
+                _ => None,
+            });
+        let origin = match &doc_id {
+            Some(doc_id) => TaskTabOrigin::Legacy {
+                doc_id: doc_id.clone(),
+            },
+            None => TaskTabOrigin::Draft {
+                draft_id: uuid::Uuid::new_v4().to_string(),
+            },
+        };
+        let tab = cx.new(|cx| TaskTab::new(state, chat_id, origin, Some(task_id), title, cx));
+        self.register_task_tab(id, tab, cx);
+        self.set_right_active(RightSurface::Task(id), cx);
+        let task_id = self.task_tabs[&id]
+            .read(cx)
+            .task_id
+            .clone()
+            .expect("bound above");
+        self.bind_task_tab(id, task_id, cx);
+    }
+
+    /// Wire a freshly built tab into the shell's maps and the strip.
+    fn register_task_tab(&mut self, id: u64, tab: Entity<TaskTab>, cx: &mut Context<Self>) {
         let events = cx.subscribe(
             &tab,
             |this: &mut Self, tab: Entity<TaskTab>, event: &TaskTabEvent, cx| {
@@ -862,19 +1610,6 @@ impl Shell {
             .entry(key)
             .or_default()
             .push(RightSurface::Task(id));
-        match bound_task {
-            Some(task_id) => self.bind_task_tab(id, task_id, cx),
-            None => {
-                // The unbound stage reads the finished document's own copy;
-                // make sure a feed is alive (single-flight — the Subagent
-                // tab usually holds it already; the frozen blob path is
-                // superseded by a live replay of the same ended record).
-                let doc_id = doc_id.clone();
-                self.state
-                    .update(cx, |s, cx| s.watch_subagent_doc(doc_id, cx));
-            }
-        }
-        self.set_right_active(RightSurface::Task(id), cx);
     }
 
     /// Re-key a tab onto its task: pin the merged message view, swap the
@@ -885,13 +1620,15 @@ impl Shell {
         };
         let (chat_id, doc_id) = {
             let tab = tab.read(cx);
-            (tab.chat_id.clone(), tab.doc_id.clone())
+            (tab.chat_id.clone(), tab.origin.doc_id().map(str::to_owned))
         };
         self.state.update(cx, |s, cx| {
             s.watch_task_view(chat_id.clone(), task_id.clone(), cx)
         });
         tab.update(cx, |tab, cx| tab.bind_task(task_id, cx));
-        self.release_doc_feed(&doc_id, cx);
+        if let Some(doc_id) = doc_id {
+            self.release_doc_feed(&doc_id, cx);
+        }
         cx.notify();
     }
 
@@ -903,7 +1640,7 @@ impl Shell {
         self.subagent_tabs.values().any(|tab| tab.doc_id == doc_id)
             || self.task_tabs.iter().any(|(_, tab)| {
                 let tab = tab.read(cx);
-                tab.doc_id == doc_id && tab.task_id.is_none()
+                tab.origin.doc_id() == Some(doc_id) && tab.task_id.is_none()
             })
     }
 
@@ -924,7 +1661,85 @@ impl Shell {
             TaskTabEvent::Stop => self.stop_task_tab(id, cx),
             TaskTabEvent::Continue => self.continue_task_tab(id, cx),
             TaskTabEvent::Resend => self.resend_task(id, cx),
+            TaskTabEvent::Share { text } => self.share_task_conclusion(id, text.clone(), cx),
+            TaskTabEvent::ShareCancel => {
+                if let Some(tab) = self.task_tabs.get(&id).cloned() {
+                    tab.update(cx, |tab, cx| tab.close_share_sheet(cx));
+                }
+            }
+            TaskTabEvent::Decide { decision } => {
+                self.decide_task(id, decision.clone(), cx);
+            }
+            TaskTabEvent::Accept => self.run_task_command(id, "acceptCheck", None, cx),
         }
+    }
+
+    /// A verdict off a task tab's controls strip (task 23): ONE request
+    /// naming THIS task — and, for an approval, its current run — sent
+    /// only while the strip still shows the item it was pressed on (a
+    /// spent card sends nothing). The reply lands on the strip only if it
+    /// still shows that item: one that outlived its item is dropped, so
+    /// it can neither settle nor fail whatever the strip shows now.
+    fn decide_task(&mut self, id: u64, decision: Decision, cx: &mut Context<Self>) {
+        let Some(tab) = self.task_tabs.get(&id).cloned() else {
+            return;
+        };
+        let (chat_id, task_id) = {
+            let tab = tab.read(cx);
+            if !tab.shows_decision(&decision) {
+                return;
+            }
+            (tab.chat_id.clone(), tab.task_id.clone())
+        };
+        let Some(task_id) = task_id else {
+            return;
+        };
+        let engine = match self.task_engine(cx) {
+            Ok(engine) => engine,
+            Err(message) => {
+                tab.update(cx, |tab, cx| tab.controls_fail(message, cx));
+                return;
+            }
+        };
+        let Some(row) = self.state.read(cx).tasks.task_row(&chat_id, &task_id) else {
+            tab.update(cx, |tab, cx| {
+                tab.controls_fail(
+                    SharedString::from(t!("terminal_panel.task.list_not_ready")),
+                    cx,
+                )
+            });
+            return;
+        };
+        let target = super::task_controls::Target {
+            chat_id,
+            task_id,
+            run_id: row.summary.run_id.clone(),
+            revision: row.summary.revision,
+        };
+        let (method, params) = super::task_controls::decision_params(
+            &decision,
+            &target,
+            &uuid::Uuid::new_v4().to_string(),
+        );
+        tab.update(cx, |tab, cx| {
+            tab.controls.sending = true;
+            cx.notify();
+        });
+        cx.spawn(async move |this, cx| {
+            let settled = engine
+                .client()
+                .call(method, params)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            let _ = this.update(cx, |this, cx| {
+                if let Some(tab) = this.task_tabs.get(&id).cloned() {
+                    tab.update(cx, |tab, cx| tab.controls_settled(&decision, settled, cx));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The model pieces a task send rides, resolved the way a turn send
@@ -953,14 +1768,25 @@ impl Shell {
             .ok_or_else(|| SharedString::from(crate::state::engine_not_connected().into_owned()))
     }
 
-    /// The follow-up submit: unbound, the first message CREATES the task;
-    /// bound, a deduplicated supplement. Both keep the draft until the
-    /// RPC settles and store the attempt for the verbatim retry.
-    fn send_task_followup(&mut self, id: u64, text: String, cx: &mut Context<Self>) {
+    /// The follow-up submit: unbound, the first message CREATES the task
+    /// (a continued record or a side-chat draft — the source follows the
+    /// tab's origin); bound, a deduplicated supplement. Both keep the draft
+    /// until the RPC settles and store the attempt for the verbatim retry.
+    fn send_task_followup(&mut self, id: u64, _text: String, cx: &mut Context<Self>) {
         let Some(tab) = self.task_tabs.get(&id).cloned() else {
             return;
         };
-        if text.is_empty() || tab.read(cx).sending {
+        let (text, origin, chat_id, title, task_id) = {
+            let tab = tab.read(cx);
+            (
+                tab.outbound_message(cx),
+                tab.origin.clone(),
+                tab.chat_id.clone(),
+                tab.title.to_string(),
+                tab.task_id.clone(),
+            )
+        };
+        if text.trim().is_empty() || tab.read(cx).sending {
             return;
         }
         let engine = match self.task_engine(cx) {
@@ -977,17 +1803,19 @@ impl Shell {
                 return;
             }
         };
-        let (chat_id, doc_id, title) = {
-            let tab = tab.read(cx);
-            (
-                tab.chat_id.clone(),
-                tab.doc_id.clone(),
-                tab.title.to_string(),
-            )
-        };
         let request_id = uuid::Uuid::new_v4().to_string();
-        match tab.read(cx).task_id.clone() {
+        match task_id {
             None => {
+                // A side-chat draft takes its name from its first message;
+                // a continued record keeps the finished child's title.
+                let title = match &origin {
+                    TaskTabOrigin::Draft { .. } => {
+                        let derived = title_from_message(&text);
+                        tab.update(cx, |tab, cx| tab.set_title(derived.clone(), cx));
+                        derived
+                    }
+                    TaskTabOrigin::Legacy { .. } => title,
+                };
                 tab.update(cx, |tab, _| {
                     tab.sending = true;
                     tab.pending = Some(TaskPending::Create {
@@ -995,7 +1823,7 @@ impl Shell {
                         text: text.clone(),
                     });
                 });
-                let params = create_params(&chat_id, &request_id, &doc_id, &title, &text, &pieces);
+                let params = create_params(&chat_id, &request_id, &origin, &title, &text, &pieces);
                 self.dispatch_task_rpc(id, engine, methods::CREATE_CHAT_TASK, params, true, cx);
             }
             Some(task_id) => {
@@ -1059,24 +1887,24 @@ impl Shell {
         };
         let request_id = pending.request_id().to_string();
         let text = pending.text().to_string();
+        let pieces = match self.task_model_pieces(cx) {
+            Ok(pieces) => pieces,
+            Err(message) => {
+                tab.update(cx, |tab, cx| tab.fail(message, cx));
+                return;
+            }
+        };
         match pending {
             TaskPending::Create { .. } => {
-                let (chat_id, doc_id, title) = {
+                let (chat_id, origin, title) = {
                     let tab = tab.read(cx);
                     (
                         tab.chat_id.clone(),
-                        tab.doc_id.clone(),
+                        tab.origin.clone(),
                         tab.title.to_string(),
                     )
                 };
-                let pieces = match self.task_model_pieces(cx) {
-                    Ok(pieces) => pieces,
-                    Err(message) => {
-                        tab.update(cx, |tab, cx| tab.fail(message, cx));
-                        return;
-                    }
-                };
-                let params = create_params(&chat_id, &request_id, &doc_id, &title, &text, &pieces);
+                let params = create_params(&chat_id, &request_id, &origin, &title, &text, &pieces);
                 self.dispatch_task_rpc(id, engine, methods::CREATE_CHAT_TASK, params, true, cx);
             }
             TaskPending::Send { .. } => {
@@ -1099,13 +1927,6 @@ impl Shell {
                     });
                     return;
                 };
-                let pieces = match self.task_model_pieces(cx) {
-                    Ok(pieces) => pieces,
-                    Err(message) => {
-                        tab.update(cx, |tab, cx| tab.fail(message, cx));
-                        return;
-                    }
-                };
                 let params = command_params(
                     &chat_id,
                     &request_id,
@@ -1119,6 +1940,77 @@ impl Shell {
                 self.dispatch_task_rpc(id, engine, methods::COMMAND_CHAT_TASK, params, false, cx);
             }
         }
+    }
+
+    /// The share sheet's confirm (task 16): ONE `share` command naming
+    /// THIS task and the edited text. The attempt keeps its requestId, so a
+    /// retry after a lost reply replays the engine's original delivery
+    /// instead of sending the conclusion twice. The main composer's draft
+    /// is never touched.
+    fn share_task_conclusion(&mut self, id: u64, text: String, cx: &mut Context<Self>) {
+        let Some(tab) = self.task_tabs.get(&id).cloned() else {
+            return;
+        };
+        let Some(task_id) = tab.read(cx).task_id.clone() else {
+            return;
+        };
+        let sending = tab
+            .read(cx)
+            .share
+            .as_ref()
+            .is_none_or(|share| share.sending);
+        if sending || text.trim().is_empty() {
+            return;
+        }
+        let engine = match self.task_engine(cx) {
+            Ok(engine) => engine,
+            Err(message) => {
+                tab.update(cx, |tab, cx| tab.fail(message, cx));
+                return;
+            }
+        };
+        // The main chat's own configuration sends the conclusion — no
+        // model pieces ride the share.
+        let chat_id = tab.read(cx).chat_id.clone();
+        let Some(revision) = self
+            .state
+            .read(cx)
+            .tasks
+            .task_row(&chat_id, &task_id)
+            .map(|row| row.summary.revision)
+        else {
+            tab.update(cx, |tab, cx| {
+                tab.fail(
+                    SharedString::from(t!("terminal_panel.task.list_not_ready")),
+                    cx,
+                )
+            });
+            return;
+        };
+        let request_id = tab
+            .read(cx)
+            .share
+            .as_ref()
+            .map(|share| share.request_id.clone())
+            .unwrap_or_default();
+        tab.update(cx, |tab, _| {
+            tab.sending = true;
+            if let Some(share) = tab.share.as_mut() {
+                share.sending = true;
+                share.failure = None;
+                share.text = text.clone();
+            }
+        });
+        let params = command_params(
+            &chat_id,
+            &request_id,
+            "share",
+            &task_id,
+            revision,
+            None,
+            Some(&text),
+        );
+        self.dispatch_task_rpc(id, engine, methods::COMMAND_CHAT_TASK, params, false, cx);
     }
 
     /// The tab's stop: ONE command naming THIS task. Closing the tab or
@@ -1235,7 +2127,15 @@ impl Shell {
                             };
                             this.bind_task_tab(id, task_id, cx);
                         }
-                        tab.update(cx, |tab, cx| tab.succeed(cx));
+                        tab.update(cx, |tab, cx| {
+                            let share_sent = tab.share.as_ref().is_some_and(|share| share.sending);
+                            tab.succeed(cx);
+                            // A share that landed closes its sheet; the
+                            // message it sent is the main chat's now.
+                            if share_sent {
+                                tab.close_share_sheet(cx);
+                            }
+                        });
                     }
                     Err(error) => {
                         let message: SharedString = error.to_string().into();
@@ -1270,12 +2170,51 @@ impl ModelPieces {
     }
 }
 
-/// One `CreateChatTask` params object: the `legacyChild` source, the first
-/// message, and the model pieces.
+/// The latest assistant reply of a task view — the conclusion the share
+/// sheet opens on (the user edits it before anything leaves the task).
+pub(super) fn latest_reply_text(entries: &[holt_doc::SessionMessageEntry]) -> String {
+    entries
+        .iter()
+        .rev()
+        .find(|entry| entry.role == holt_doc::MessageRole::Assistant)
+        .map(|entry| {
+            entry
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    holt_doc::MessagePart::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// The list label a first send gives a side-chat draft: its first
+/// non-empty line, bounded — the title the strip and the task list show.
+pub(super) fn title_from_message(message: &str) -> String {
+    let line = message
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let mut chars = line.chars();
+    let title: String = chars.by_ref().take(48).collect();
+    if chars.next().is_some() {
+        format!("{title}…")
+    } else {
+        title
+    }
+}
+
+/// One `CreateChatTask` params object: the source the tab's origin names
+/// (`legacyChild` for a continued record, `root` for a side-chat draft),
+/// the first message, and the model pieces.
 fn create_params(
     chat_id: &str,
     request_id: &str,
-    doc_id: &str,
+    origin: &TaskTabOrigin,
     title: &str,
     message: &str,
     pieces: &ModelPieces,
@@ -1283,7 +2222,7 @@ fn create_params(
     let mut params = serde_json::json!({
         "chatId": chat_id,
         "requestId": request_id,
-        "source": {"kind": "legacyChild", "docId": doc_id},
+        "source": serde_json::to_value(origin.source()).expect("a task source serializes"),
         "message": message,
         "title": title,
         "criteria": [],
@@ -1323,422 +2262,15 @@ fn command_params(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::EngineBootConfig;
-    use crate::settings::UiSettings;
-    use crate::shell::task_state::TaskViewKey;
-    use crate::theme::Theme;
-    use futures::StreamExt as _;
-    use gpui::{App, TestAppContext, VisualTestContext};
     use std::time::Duration;
 
+    use crate::shell::task_state::TaskViewKey;
     use crate::watch_coordinator::WatchCoordinator;
-    use holt_doc::{MessagePart, MessageRole, SessionMessageEntry, TranscriptFrame};
-    use holt_proto::{TaskAccess, TaskCreator, TaskPhase, TaskSource, TaskSummary};
-    use holt_rpc::orchestration::{
-        ContinuableLegacyDoc as WireContinuable, TaskListFrame, TaskListTask, TaskUsageSummary,
-    };
-    use holt_rpc::{RpcError, RpcReply, RpcService, memory_client, methods};
-    use std::collections::{HashMap, VecDeque};
-    use std::sync::{Arc, Mutex};
-    use tokio::sync::mpsc;
+    use gpui::App;
+    use holt_doc::{MessageRole, TranscriptFrame};
+    use holt_proto::TaskPhase;
 
-    const CHAT: &str = "chat-1";
-    const DOC: &str = "chat-1--sub--1";
-    const TASK: &str = "task-1";
-
-    // ------------------------------------------------------------------
-    // Fake engine: the orchestration methods (list, messages, create,
-    // command) with captured senders and a call log; the subagent doc
-    // watch (parent transcript included) as pushable streams; everything
-    // else parks so the standing watches idle quietly.
-    // ------------------------------------------------------------------
-
-    #[derive(Default)]
-    struct FakeEngine {
-        calls: Mutex<Vec<(String, serde_json::Value)>>,
-        list_streams: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<serde_json::Value>>>>,
-        message_streams: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<serde_json::Value>>>>,
-        doc_streams: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<serde_json::Value>>>>,
-        opens: Mutex<HashMap<String, u32>>,
-        /// Scripted replies; `Err(text)` fails the call the way a real
-        /// engine's refusal arrives (`RpcError::Failed`). Empty → the
-        /// default success reply.
-        create_replies: Mutex<VecDeque<Result<serde_json::Value, String>>>,
-        command_replies: Mutex<VecDeque<Result<serde_json::Value, String>>>,
-        list_unknown: Mutex<bool>,
-        /// When set, WATCH_TASK_MESSAGES subscribes fail with this text —
-        /// the wire shape of a real storage failure.
-        message_error: Mutex<Option<String>>,
-    }
-
-    impl FakeEngine {
-        fn calls(&self) -> Vec<(String, serde_json::Value)> {
-            self.calls.lock().unwrap().clone()
-        }
-
-        fn calls_of(&self, method: &str) -> Vec<serde_json::Value> {
-            self.calls()
-                .into_iter()
-                .filter(|(called, _)| called == method)
-                .map(|(_, params)| params)
-                .collect()
-        }
-
-        fn opens(&self, key: &str) -> u32 {
-            self.opens.lock().unwrap().get(key).copied().unwrap_or(0)
-        }
-
-        fn push_list(&self, chat_id: &str, frame: &TaskListFrame) {
-            let value = serde_json::to_value(frame).unwrap();
-            self.push(&self.list_streams, chat_id, value);
-        }
-
-        fn push_message(&self, chat_id: &str, task_id: &str, value: serde_json::Value) {
-            let label = format!("{chat_id}\u{0}{task_id}");
-            self.push(&self.message_streams, &label, value);
-        }
-
-        fn push_doc(&self, chat_id: &str, value: serde_json::Value) {
-            self.push(&self.doc_streams, chat_id, value);
-        }
-
-        fn push(
-            &self,
-            streams: &Mutex<HashMap<String, Vec<mpsc::UnboundedSender<serde_json::Value>>>>,
-            label: &str,
-            value: serde_json::Value,
-        ) {
-            streams.lock().unwrap().retain(|key, senders| {
-                key != label || {
-                    senders.retain(|sender| sender.send(value.clone()).is_ok());
-                    !senders.is_empty()
-                }
-            });
-        }
-
-        fn stream_sender(
-            &self,
-            streams: &Mutex<HashMap<String, Vec<mpsc::UnboundedSender<serde_json::Value>>>>,
-            label: &str,
-        ) -> Option<mpsc::UnboundedSender<serde_json::Value>> {
-            streams
-                .lock()
-                .unwrap()
-                .get(label)
-                .and_then(|senders| senders.first().cloned())
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl RpcService for FakeEngine {
-        async fn handle(
-            &self,
-            method: &str,
-            params: serde_json::Value,
-        ) -> Result<RpcReply, RpcError> {
-            if let Ok(mut calls) = self.calls.lock() {
-                // Only the methods a test can name statically are logged.
-                if matches!(
-                    method,
-                    methods::CREATE_CHAT_TASK | methods::COMMAND_CHAT_TASK | methods::QUEUE_COMMAND
-                ) {
-                    calls.push((method.to_string(), params.clone()));
-                }
-            }
-            match method {
-                methods::WATCH_CHAT_TASKS => {
-                    if *self.list_unknown.lock().unwrap() {
-                        return Err(RpcError::UnknownMethod(method.to_string()));
-                    }
-                    let label = params["chatId"].as_str().unwrap_or("").to_string();
-                    self.register(&self.list_streams, &label)
-                }
-                methods::WATCH_TASK_MESSAGES => {
-                    if let Some(text) = self.message_error.lock().unwrap().clone() {
-                        return Err(RpcError::Failed(text));
-                    }
-                    let label = format!(
-                        "{}\u{0}{}",
-                        params["chatId"].as_str().unwrap_or(""),
-                        params["taskId"].as_str().unwrap_or("")
-                    );
-                    self.register(&self.message_streams, &label)
-                }
-                methods::WATCH_DOC_MESSAGES => {
-                    let label = params["chatId"].as_str().unwrap_or("").to_string();
-                    self.register(&self.doc_streams, &label)
-                }
-                methods::FETCH_TOOL_BLOB => Err(RpcError::Failed("no blob for this doc".into())),
-                methods::CREATE_CHAT_TASK => {
-                    let reply = self
-                        .create_replies
-                        .lock()
-                        .unwrap()
-                        .pop_front()
-                        .unwrap_or_else(|| {
-                            Ok(serde_json::json!({
-                                "taskId": TASK, "created": true, "revision": 1,
-                                "sourceBoundary": {"source": {"kind": "legacyChild", "docId": DOC},
-                                                   "capturedAt": 0, "sourceMessages": 2}
-                            }))
-                        });
-                    match reply {
-                        Ok(reply) => RpcReply::value(&reply),
-                        Err(text) => Err(RpcError::Failed(text)),
-                    }
-                }
-                methods::COMMAND_CHAT_TASK => {
-                    let reply = self
-                        .command_replies
-                        .lock()
-                        .unwrap()
-                        .pop_front()
-                        .unwrap_or_else(|| {
-                            Ok(serde_json::json!({
-                                "task": {"taskId": TASK, "phase": "idle", "revision": 1},
-                            }))
-                        });
-                    match reply {
-                        Ok(reply) => RpcReply::value(&reply),
-                        Err(text) => Err(RpcError::Failed(text)),
-                    }
-                }
-                _ => Ok(RpcReply::Stream(futures::stream::pending().boxed())),
-            }
-        }
-    }
-
-    impl FakeEngine {
-        fn register(
-            &self,
-            streams: &Mutex<HashMap<String, Vec<mpsc::UnboundedSender<serde_json::Value>>>>,
-            label: &str,
-        ) -> Result<RpcReply, RpcError> {
-            *self
-                .opens
-                .lock()
-                .unwrap()
-                .entry(label.to_string())
-                .or_default() += 1;
-            let (tx, rx) = mpsc::unbounded_channel();
-            streams
-                .lock()
-                .unwrap()
-                .entry(label.to_string())
-                .or_default()
-                .push(tx.clone());
-            Ok(RpcReply::Stream(
-                futures::stream::unfold(rx, |mut rx| async move {
-                    rx.recv().await.map(|value| (value, rx))
-                })
-                .boxed(),
-            ))
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Harness: full Shell over the fake engine, RPC dispatch on a
-    // current-thread runtime pumped from the test thread. The chat row
-    // carries a provider/model config so `task_model_pieces` resolves
-    // without a loaded catalog.
-    // ------------------------------------------------------------------
-
-    struct Harness {
-        shell: gpui::Entity<crate::shell::Shell>,
-        state: gpui::Entity<AppState>,
-        engine: Arc<FakeEngine>,
-        runtime: tokio::runtime::Runtime,
-        _data_dir: tempfile::TempDir,
-    }
-
-    fn pump(harness: &Harness, cx: &mut VisualTestContext) {
-        for _ in 0..20 {
-            harness
-                .runtime
-                .block_on(async { tokio::task::yield_now().await });
-            cx.run_until_parked();
-        }
-    }
-
-    /// Walk the background executor's clock past a retry delay (the retry
-    /// timer is the only fixed schedule here; everything else waits on
-    /// frames).
-    fn advance_clock(cx: &mut VisualTestContext, duration: Duration) {
-        cx.background_executor.advance_clock(duration);
-    }
-
-    fn with_harness(cx: &mut TestAppContext, body: impl FnOnce(&Harness, &mut VisualTestContext)) {
-        let _locale = crate::i18n::tests::locale_lock();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let engine = Arc::new(FakeEngine::default());
-        let client = {
-            let _enter = runtime.enter();
-            memory_client(engine.clone())
-        };
-        let data_dir = tempfile::tempdir().unwrap();
-        cx.update(|cx| {
-            cx.set_global(Theme::default());
-            // Deterministic layout: pane tweens snap to their targets, so a
-            // click can never chase a mid-flight width animation.
-            crate::motion::set_reduced_motion(cx, true);
-            crate::settings::init(UiSettings::default(), data_dir.path(), cx);
-        });
-        let state = cx.new(|_| {
-            let mut state = AppState::new();
-            state.chats.push(
-                serde_json::from_value(serde_json::json!({
-                    "id": CHAT, "deviceId": "test-device", "archived": false,
-                    "cwd": "/tmp", "createdAt": "2026-12-01T00:00:00Z",
-                    "config": {"provider": "openai", "model": "openai/gpt-5.4"}
-                }))
-                .unwrap(),
-            );
-            state.selected_chat = Some(CHAT.into());
-            state
-        });
-        let (shell, cx) = cx.add_window_view(|_, cx| {
-            Shell::new(
-                state.clone(),
-                EngineBootConfig {
-                    data_dir: std::env::temp_dir(),
-                },
-                cx,
-            )
-        });
-        let harness = Harness {
-            shell,
-            state,
-            engine,
-            runtime,
-            _data_dir: data_dir,
-        };
-        harness
-            .state
-            .update(cx, |state, cx| state.attach_test_engine(client, cx));
-        pump(&harness, cx);
-        body(&harness, cx);
-    }
-
-    // ------------------------------------------------------------------
-    // Frame builders
-    // ------------------------------------------------------------------
-
-    fn entry(id: &str, role: MessageRole, text: &str) -> SessionMessageEntry {
-        SessionMessageEntry {
-            id: id.into(),
-            role,
-            parts: vec![MessagePart::Text {
-                id: format!("{id}-t0"),
-                text: text.into(),
-            }],
-            created_at: 0,
-            device_id: "dev".into(),
-            status: None,
-            continuation_of: None,
-        }
-    }
-
-    fn task_row(
-        chat_id: &str,
-        task_id: &str,
-        phase: TaskPhase,
-        revision: u32,
-        doc: &str,
-    ) -> TaskListTask {
-        TaskListTask {
-            summary: TaskSummary {
-                root_chat_id: chat_id.into(),
-                task_id: task_id.into(),
-                title: "Inspect module".into(),
-                source: TaskSource::LegacyChild { doc_id: doc.into() },
-                created_by: TaskCreator::User,
-                access: TaskAccess::Investigation,
-                managed: false,
-                revision,
-                attempt: 0,
-                phase,
-                waiting_for: None,
-                run_id: None,
-                archived: false,
-                inbox: Default::default(),
-                outcome: None,
-                review: None,
-                report_id: None,
-            },
-            usage: TaskUsageSummary::default(),
-        }
-    }
-
-    fn list_frame(
-        chat_id: &str,
-        seq: u64,
-        tasks: Vec<TaskListTask>,
-        continuable: Vec<WireContinuable>,
-    ) -> TaskListFrame {
-        TaskListFrame {
-            chat_id: chat_id.into(),
-            seq,
-            collection_version: seq,
-            parallel_runs: 3,
-            tasks,
-            continuable,
-        }
-    }
-
-    fn reset_frame(entries: Vec<SessionMessageEntry>) -> serde_json::Value {
-        serde_json::to_value(&TranscriptFrame::Reset { reset: entries }).unwrap()
-    }
-
-    fn view_ids(harness: &Harness, cx: &VisualTestContext) -> Vec<String> {
-        cx.read(|cx| {
-            harness
-                .state
-                .read(cx)
-                .tasks
-                .task_view(CHAT, TASK)
-                .map(|view| {
-                    view.entries()
-                        .iter()
-                        .map(|entry| entry.id.clone())
-                        .collect()
-                })
-                .unwrap_or_default()
-        })
-    }
-
-    fn parent_ids(harness: &Harness, cx: &VisualTestContext) -> Vec<String> {
-        cx.read(|cx| {
-            harness
-                .state
-                .read(cx)
-                .transcript
-                .iter()
-                .map(|entry| entry.id.clone())
-                .collect()
-        })
-    }
-
-    fn unbound_continuable(doc: &str) -> WireContinuable {
-        WireContinuable {
-            doc_id: doc.into(),
-            role: Some("explorer".into()),
-            access: TaskAccess::Investigation,
-            task_id: None,
-        }
-    }
-
-    fn bound_continuable(doc: &str, task_id: &str) -> WireContinuable {
-        WireContinuable {
-            doc_id: doc.into(),
-            role: None,
-            access: TaskAccess::Investigation,
-            task_id: Some(task_id.into()),
-        }
-    }
-
+    pub(super) use crate::shell::task_test_support::support::*;
     // ------------------------------------------------------------------
     // AC-1: two follow-ups, close the last tab, reopen — the original
     // investigation and both follow-ups come back on the same tab, and the
@@ -1828,7 +2360,7 @@ mod tests {
                 let (&id, _) = shell
                     .task_tabs
                     .iter()
-                    .find(|(_, tab)| tab.read(cx).doc_id == DOC)
+                    .find(|(_, tab)| tab.read(cx).origin.doc_id() == Some(DOC))
                     .expect("the task tab exists");
                 let input = shell.task_tabs[&id].read(cx).input.clone();
                 input.update(cx, |input, cx| {
@@ -2384,7 +2916,7 @@ mod tests {
                 let (&id, _) = shell
                     .task_tabs
                     .iter()
-                    .find(|(_, tab)| tab.read(cx).doc_id == DOC)
+                    .find(|(_, tab)| tab.read(cx).origin.doc_id() == Some(DOC))
                     .expect("the task tab");
                 let input = shell.task_tabs[&id].read(cx).input.clone();
                 input.update(cx, |input, cx| input.set_text("First follow-up", cx));
@@ -2456,7 +2988,7 @@ mod tests {
                 let (&id, _) = shell
                     .task_tabs
                     .iter()
-                    .find(|(_, tab)| tab.read(cx).doc_id == DOC)
+                    .find(|(_, tab)| tab.read(cx).origin.doc_id() == Some(DOC))
                     .expect("the task tab");
                 let input = shell.task_tabs[&id].read(cx).input.clone();
                 input.update(cx, |input, cx| {
@@ -2471,7 +3003,7 @@ mod tests {
                 let (&id, tab) = shell
                     .task_tabs
                     .iter()
-                    .find(|(_, tab)| tab.read(cx).doc_id == DOC)
+                    .find(|(_, tab)| tab.read(cx).origin.doc_id() == Some(DOC))
                     .expect("the task tab");
                 let tab = tab.read(cx);
                 assert_eq!(
@@ -2745,5 +3277,1086 @@ mod tests {
                 "an old backend hides the continue entry; the plain tab stands"
             );
         });
+    }
+
+    // ------------------------------------------------------------------
+    // Task 14: the side-chat entry — the header button and `/side` open
+    // isolated drafts; nothing is sent until the user does.
+    // ------------------------------------------------------------------
+
+    /// Type into the MAIN composer and press Enter — the way a user
+    /// submits a directive.
+    fn submit_main_composer(harness: &Harness, text: &str, cx: &mut VisualTestContext) {
+        harness.shell.update(cx, |shell, cx| {
+            shell
+                .composer
+                .update(cx, |composer, cx| composer.test_set_draft(text, cx))
+        });
+        cx.update(|window, cx| {
+            let handle = harness.shell.read(cx).composer.focus_handle(cx);
+            window.focus(&handle, cx);
+        });
+        cx.simulate_keystrokes("enter");
+        pump(harness, cx);
+    }
+
+    /// The most recently opened task tab's surface id.
+    fn draft_tab_id(shell: &Shell) -> u64 {
+        shell
+            .task_tabs
+            .keys()
+            .copied()
+            .max()
+            .expect("a task tab exists")
+    }
+
+    #[gpui::test]
+    fn orchestration_side_entry_button_and_command_open_isolated_drafts(cx: &mut TestAppContext) {
+        with_harness(cx, |harness, cx| {
+            // The engine answered for the chat's task list: the trigger
+            // and the directive are both offered.
+            harness
+                .engine
+                .push_list(CHAT, &list_frame(CHAT, 0, vec![], vec![]));
+            pump(harness, cx);
+            let trigger = cx
+                .debug_bounds("side-chats-trigger")
+                .expect("the side-chat trigger renders once the engine answered");
+
+            // The button opens an empty draft: nothing is created, nothing
+            // is queued, no message watch opens.
+            cx.simulate_click(trigger.center(), Default::default());
+            pump(harness, cx);
+            let first = harness.shell.update(cx, |shell, cx| {
+                assert_eq!(shell.task_tabs.len(), 1);
+                let (id, _) = shell.task_tabs.iter().next().expect("the draft tab");
+                let tab = shell.task_tabs[id].read(cx);
+                assert!(tab.is_unbound_draft(), "a fresh side-chat draft");
+                assert!(tab.task_id.is_none());
+                assert!(matches!(tab.origin, TaskTabOrigin::Draft { .. }));
+                *id
+            });
+            assert!(
+                harness
+                    .engine
+                    .calls_of(methods::CREATE_CHAT_TASK)
+                    .is_empty(),
+                "an empty draft creates nothing: {:?}",
+                harness.engine.calls()
+            );
+            assert!(
+                harness.engine.calls_of(methods::QUEUE_COMMAND).is_empty(),
+                "the button never touches the main chat's queue"
+            );
+            pump(harness, cx);
+            assert!(
+                harness
+                    .engine
+                    .calls_of(methods::CREATE_CHAT_TASK)
+                    .is_empty(),
+                "a draft that stays empty makes no model request"
+            );
+
+            // Draft one gets text and a reference of its own (references bind
+            // only to targets that exist).
+            let scratch = tempfile::tempdir().expect("a scratch directory");
+            let notes = scratch.path().join("notes.txt");
+            std::fs::write(&notes, "draft one's own notes").expect("the notes file");
+            harness.shell.update(cx, |shell, cx| {
+                let tab = shell.task_tabs[&first].read(cx).input.clone();
+                tab.update(cx, |input, cx| input.set_text("draft one", cx));
+                shell.task_tabs[&first]
+                    .update(cx, |tab, cx| tab.add_paths(vec![notes.clone()], cx));
+            });
+            pump(harness, cx);
+
+            // The button again: a SECOND, independent draft.
+            let trigger = cx.debug_bounds("side-chats-trigger").expect("the trigger");
+            cx.simulate_click(trigger.center(), Default::default());
+            pump(harness, cx);
+            let second = harness.shell.update(cx, |shell, cx| {
+                assert_eq!(
+                    shell.task_tabs.len(),
+                    2,
+                    "every click is another peer draft"
+                );
+                let id = shell
+                    .task_tabs
+                    .iter()
+                    .find(|(id, _)| **id != first)
+                    .map(|(id, _)| *id)
+                    .expect("the second draft");
+                let tab = shell.task_tabs[&id].read(cx);
+                assert_eq!(
+                    tab.input.read(cx).text(),
+                    "",
+                    "the second draft starts empty"
+                );
+                assert!(tab.staged_refs.is_empty(), "references never cross drafts");
+                id
+            });
+
+            // Switching back: draft one keeps its text and its reference.
+            harness.shell.update(cx, |shell, cx| {
+                shell.set_right_active(RightSurface::Task(first), cx);
+                let tab = shell.task_tabs[&first].read(cx);
+                assert_eq!(tab.input.read(cx).text(), "draft one");
+                assert_eq!(tab.staged_refs.len(), 1);
+            });
+            pump(harness, cx);
+            harness.shell.update(cx, |shell, cx| {
+                shell.set_right_active(RightSurface::Task(second), cx);
+                let tab = shell.task_tabs[&second].read(cx);
+                assert_eq!(tab.input.read(cx).text(), "");
+                assert!(tab.staged_refs.is_empty());
+            });
+
+            // `/side` in the main composer while nothing else changed: a
+            // third empty draft, the directive gone, the queue untouched.
+            submit_main_composer(harness, "/side", cx);
+            harness.shell.update(cx, |shell, cx| {
+                assert_eq!(
+                    shell.task_tabs.len(),
+                    3,
+                    "a bare /side opens one more draft"
+                );
+                assert_eq!(
+                    shell.composer.read(cx).test_draft(cx),
+                    "",
+                    "the directive left the composer"
+                );
+                let latest = draft_tab_id(shell);
+                assert!(shell.task_tabs[&latest].read(cx).is_unbound_draft());
+            });
+            assert!(
+                harness.engine.calls_of(methods::QUEUE_COMMAND).is_empty(),
+                "the directive never reaches the queue, as a send or a Steer: {:?}",
+                harness.engine.calls()
+            );
+            assert!(
+                harness
+                    .engine
+                    .calls_of(methods::CREATE_CHAT_TASK)
+                    .is_empty()
+            );
+
+            // `/side <content>` seeds a draft and submits it exactly once,
+            // as a root-source create — never as a queued main message.
+            submit_main_composer(harness, "/side where should the search box go?", cx);
+            let creates = harness.engine.calls_of(methods::CREATE_CHAT_TASK);
+            assert_eq!(creates.len(), 1, "{:?}", harness.engine.calls());
+            assert_eq!(creates[0]["chatId"], CHAT);
+            assert_eq!(creates[0]["source"]["kind"], "root");
+            assert_eq!(creates[0]["message"], "where should the search box go?");
+            assert_eq!(creates[0]["title"], "where should the search box go?");
+            assert_eq!(creates[0]["provider"], "openai");
+            assert_eq!(creates[0]["model"], "openai/gpt-5.4");
+            assert!(
+                harness.engine.calls_of(methods::QUEUE_COMMAND).is_empty(),
+                "a seeded side chat is never a queued main message"
+            );
+            pump(harness, cx);
+            harness.shell.update(cx, |shell, cx| {
+                assert_eq!(shell.task_tabs.len(), 4);
+                assert_eq!(shell.composer.read(cx).test_draft(cx), "");
+                // The seeded draft bound to the engine's task; the empty
+                // drafts stay unbound.
+                let bound = shell
+                    .task_tabs
+                    .iter()
+                    .filter(|(_, tab)| tab.read(cx).task_id.is_some())
+                    .count();
+                assert_eq!(bound, 1);
+            });
+            assert_eq!(
+                harness.engine.calls_of(methods::CREATE_CHAT_TASK).len(),
+                1,
+                "the seeded send happened once"
+            );
+        });
+    }
+
+    /// A first send that fails keeps its draft and retries under the SAME
+    /// requestId — the engine replays the original receipt instead of
+    /// minting a second task.
+    #[gpui::test]
+    fn orchestration_side_entry_a_failed_first_send_retries_under_the_same_request_id(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            harness
+                .engine
+                .push_list(CHAT, &list_frame(CHAT, 0, vec![], vec![]));
+            harness
+                .engine
+                .create_replies
+                .lock()
+                .unwrap()
+                .push_back(Err("the task's documents could not be saved".into()));
+            pump(harness, cx);
+            let trigger = cx.debug_bounds("side-chats-trigger").expect("the trigger");
+            cx.simulate_click(trigger.center(), Default::default());
+            pump(harness, cx);
+            let id = cx.read(|cx| draft_tab_id(harness.shell.read(cx)));
+            harness.shell.update(cx, |shell, cx| {
+                let tab = shell.task_tabs[&id].read(cx).input.clone();
+                tab.update(cx, |input, cx| input.set_text("first ask", cx));
+                shell.set_right_active(RightSurface::Task(id), cx);
+            });
+            let input = cx
+                .debug_bounds("task-tab-input")
+                .expect("the draft's input");
+            cx.simulate_click(input.center(), Default::default());
+            cx.simulate_keystrokes("enter");
+            pump(harness, cx);
+            let creates = harness.engine.calls_of(methods::CREATE_CHAT_TASK);
+            assert_eq!(creates.len(), 1);
+            let request_id = creates[0]["requestId"].as_str().unwrap().to_owned();
+            assert_eq!(creates[0]["message"], "first ask");
+            assert_eq!(
+                creates[0]["title"], "first ask",
+                "the draft takes its name from the first message"
+            );
+            harness.shell.update(cx, |shell, cx| {
+                let tab = shell.task_tabs[&id].read(cx);
+                assert!(tab.task_id.is_none(), "a failed create binds nothing");
+                assert_eq!(
+                    tab.input.read(cx).text(),
+                    "first ask",
+                    "the draft survives the failure"
+                );
+                assert!(tab.failure.is_some());
+            });
+            let retry = cx
+                .debug_bounds("task-tab-retry")
+                .expect("the retry beside the failure");
+            cx.simulate_click(retry.center(), Default::default());
+            pump(harness, cx);
+            let creates = harness.engine.calls_of(methods::CREATE_CHAT_TASK);
+            assert_eq!(creates.len(), 2);
+            assert_eq!(
+                creates[1]["requestId"],
+                request_id.as_str(),
+                "the retry rides the original requestId"
+            );
+            assert_eq!(creates[1]["message"], "first ask");
+            harness.shell.update(cx, |shell, cx| {
+                let tab = shell.task_tabs[&id].read(cx);
+                assert_eq!(
+                    tab.task_id.as_deref(),
+                    Some(TASK),
+                    "the retry bound the tab"
+                );
+                assert!(tab.failure.is_none());
+                assert_eq!(tab.input.read(cx).text(), "", "the sent draft cleared");
+            });
+        });
+    }
+
+    /// A live main Turn is no reason to queue: `/side <content>` typed
+    /// while the main chat runs opens its side chat exactly once, the main
+    /// queue is never touched — as a queued message, a Steer, or an
+    /// interrupt — and the Turn is still running afterwards.
+    #[gpui::test]
+    fn orchestration_side_entry_a_live_main_turn_keeps_running_while_a_side_chat_opens(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            harness
+                .engine
+                .push_list(CHAT, &list_frame(CHAT, 0, vec![], vec![]));
+            // The main chat's Turn is live: the queue holds an active message.
+            harness.shell.update(cx, |shell, cx| {
+                shell.state.update(cx, |state, _| {
+                    state.message_queue = Some(
+                        serde_json::from_value(serde_json::json!({
+                            "pending": [],
+                            "paused": false,
+                            "activeMessageId": "m-live",
+                        }))
+                        .unwrap(),
+                    );
+                });
+            });
+            pump(harness, cx);
+
+            submit_main_composer(harness, "/side where should the search box go?", cx);
+            let creates = harness.engine.calls_of(methods::CREATE_CHAT_TASK);
+            assert_eq!(creates.len(), 1, "{:?}", harness.engine.calls());
+            assert_eq!(creates[0]["source"]["kind"], "root");
+            assert_eq!(creates[0]["message"], "where should the search box go?");
+            assert!(
+                harness.engine.calls_of(methods::QUEUE_COMMAND).is_empty(),
+                "a side chat is never queued, steered, or interrupted past a live Turn: {:?}",
+                harness.engine.calls()
+            );
+            let running = cx.read(|cx| {
+                harness
+                    .shell
+                    .read(cx)
+                    .state
+                    .read(cx)
+                    .message_queue
+                    .as_ref()
+                    .and_then(|queue| queue.active_message_id.clone())
+            });
+            assert_eq!(
+                running.as_deref(),
+                Some("m-live"),
+                "the main chat's Turn still runs"
+            );
+        });
+    }
+
+    /// An old backend: no trigger, and `/side` stays an ordinary message —
+    /// the send is never intercepted on a promise the engine cannot keep.
+    #[gpui::test]
+    fn orchestration_side_entry_an_old_backend_leaves_side_as_an_ordinary_message(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            *harness.engine.list_unknown.lock().unwrap() = true;
+            harness
+                .state
+                .update(cx, |state, cx| state.select_chat(Some(CHAT.into()), cx));
+            pump(harness, cx);
+            assert!(
+                cx.debug_bounds("side-chats-trigger").is_none(),
+                "an old backend hides the side-chat entry"
+            );
+            submit_main_composer(harness, "/side hello", cx);
+            let queued = harness.engine.calls_of(methods::QUEUE_COMMAND);
+            assert_eq!(queued.len(), 1, "{:?}", harness.engine.calls());
+            assert_eq!(queued[0]["chatId"], CHAT);
+            assert_eq!(queued[0]["command"]["request"]["prompt"], "/side hello");
+            assert!(
+                harness
+                    .engine
+                    .calls_of(methods::CREATE_CHAT_TASK)
+                    .is_empty()
+            );
+            harness.shell.update(cx, |shell, _| {
+                assert!(
+                    shell.task_tabs.is_empty(),
+                    "no side-chat tab opened on an old backend"
+                );
+            });
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Task 16 (AC-03): the share sheet — an editable, cancelable preview of
+    // the conclusion. Only the confirmed text leaves the task; cancel, a
+    // focus change, a retry, and a selection change never mis-send or
+    // double-send, and the main composer's draft is never touched.
+    // ------------------------------------------------------------------
+
+    const REPLY_TEXT: &str = "Put it in the sidebar; MARKER-side-only-9c1e is the trade-off.";
+    const EDITED: &str = "Conclusion: sidebar on narrow screens only.";
+
+    /// A bound task tab whose view holds one finished exchange, the main
+    /// composer holding a draft of its own. Returns the surface id.
+    fn bound_tab_with_discussion(harness: &Harness, cx: &mut VisualTestContext) -> u64 {
+        harness.engine.push_list(
+            CHAT,
+            &list_frame(
+                CHAT,
+                0,
+                vec![task_row(CHAT, TASK, TaskPhase::Idle, 3, DOC)],
+                vec![bound_continuable(DOC, TASK)],
+            ),
+        );
+        pump(harness, cx);
+        harness.shell.update(cx, |shell, cx| {
+            shell.add_task_surface(
+                CHAT.into(),
+                DOC.into(),
+                Some(TASK.into()),
+                "Search box".into(),
+                cx,
+            );
+            shell.composer.update(cx, |composer, cx| {
+                composer.test_set_draft("the main draft stays", cx)
+            });
+        });
+        pump(harness, cx);
+        harness.engine.push_message(
+            CHAT,
+            TASK,
+            reset_frame(vec![
+                entry("u1", MessageRole::User, "Where should the search go?"),
+                entry("a1", MessageRole::Assistant, REPLY_TEXT),
+            ]),
+        );
+        pump(harness, cx);
+        cx.read(|cx| tab_id_for(harness.shell.read(cx), TASK, cx))
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} renders"));
+        cx.simulate_click(bounds.center(), Default::default());
+    }
+
+    fn shares(harness: &Harness) -> Vec<serde_json::Value> {
+        harness
+            .engine
+            .calls_of(methods::COMMAND_CHAT_TASK)
+            .into_iter()
+            .filter(|params| params["kind"] == "share")
+            .collect()
+    }
+
+    /// Open the sheet through its entry and return the sheet's input.
+    fn open_share(
+        harness: &Harness,
+        cx: &mut VisualTestContext,
+        id: u64,
+    ) -> gpui::Entity<ComposerInput> {
+        click(cx, "task-tab-share");
+        pump(harness, cx);
+        assert!(
+            cx.debug_bounds("task-share-sheet").is_some(),
+            "the sheet opens"
+        );
+        harness.shell.update(cx, |shell, cx| {
+            shell.task_tabs[&id]
+                .read(cx)
+                .share
+                .as_ref()
+                .unwrap()
+                .input
+                .clone()
+        })
+    }
+
+    /// The sheet opens on the task's latest reply as an editable preview;
+    /// confirm sends ONE `share` carrying exactly the edited text — no
+    /// model pieces, never a queued main message — and leaves the main
+    /// draft and the tab as they were.
+    #[gpui::test]
+    fn orchestration_share_the_sheet_previews_the_latest_reply_and_shares_only_the_edited_text(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            let id = bound_tab_with_discussion(harness, cx);
+            assert!(
+                cx.debug_bounds("task-share-sheet").is_none(),
+                "nothing opens until the entry is used"
+            );
+            let input = open_share(harness, cx, id);
+            assert_eq!(
+                cx.read(|cx| input.read(cx).text().to_string()),
+                REPLY_TEXT,
+                "the preview is the latest reply, verbatim"
+            );
+
+            // The user edits the conclusion down; only that text is shared.
+            input.update(cx, |input, cx| input.set_text(EDITED, cx));
+            pump(harness, cx);
+            click(cx, "task-share-confirm");
+            pump(harness, cx);
+
+            let sent = shares(harness);
+            assert_eq!(sent.len(), 1, "{:?}", harness.engine.calls());
+            assert_eq!(sent[0]["kind"], "share");
+            assert_eq!(sent[0]["chatId"], CHAT);
+            assert_eq!(sent[0]["taskId"], TASK);
+            assert_eq!(
+                sent[0]["targetRevision"], 3,
+                "the row's revision rides the command"
+            );
+            assert_eq!(
+                sent[0]["payload"], EDITED,
+                "the confirmed body, nothing else"
+            );
+            for absent in ["provider", "model", "reasoning"] {
+                assert!(
+                    sent[0].get(absent).is_none(),
+                    "no model pieces ride the share: {absent} in {sent:?}"
+                );
+            }
+            assert!(
+                sent[0]["payload"]
+                    .as_str()
+                    .is_none_or(|payload| !payload.contains("MARKER-side-only-9c1e")),
+                "the discussion's own words never leave the task"
+            );
+            assert!(
+                harness.engine.calls_of(methods::QUEUE_COMMAND).is_empty(),
+                "a share is never a queued main message from the UI"
+            );
+            assert!(
+                harness
+                    .engine
+                    .calls_of(methods::CREATE_CHAT_TASK)
+                    .is_empty()
+            );
+
+            // The sheet closed on the landed share; the tab and the main
+            // draft stand.
+            assert!(cx.debug_bounds("task-share-sheet").is_none());
+            harness.shell.update(cx, |shell, cx| {
+                let tab = shell.task_tabs[&id].read(cx);
+                assert!(tab.share.is_none(), "a landed share closes its sheet");
+                assert_eq!(tab.task_id.as_deref(), Some(TASK));
+                assert_eq!(
+                    tab.input.read(cx).text(),
+                    "",
+                    "the tab's own draft is untouched"
+                );
+                assert_eq!(
+                    shell.composer.read(cx).test_draft(cx),
+                    "the main draft stays",
+                    "the main composer is never touched"
+                );
+            });
+            assert_eq!(
+                shares(harness).len(),
+                1,
+                "nothing else was sent on the share's behalf"
+            );
+        });
+    }
+
+    /// Cancel sends nothing and changes nothing; a focus change neither
+    /// closes the sheet nor sends — the conclusion leaves only on confirm.
+    #[gpui::test]
+    fn orchestration_share_cancel_and_a_focus_change_send_nothing(cx: &mut TestAppContext) {
+        with_harness(cx, |harness, cx| {
+            let id = bound_tab_with_discussion(harness, cx);
+            let input = open_share(harness, cx, id);
+            input.update(cx, |input, cx| input.set_text(EDITED, cx));
+            pump(harness, cx);
+
+            // Focus moves to the main composer while the sheet is open.
+            cx.update(|window, cx| {
+                let handle = harness.shell.read(cx).composer.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            });
+            cx.run_until_parked();
+            assert!(
+                cx.debug_bounds("task-share-sheet").is_some(),
+                "a focus change leaves the sheet open"
+            );
+            assert!(shares(harness).is_empty(), "nothing was sent");
+
+            // Cancel: the sheet goes, the task and the tab stay as they
+            // were, the entry is back, and no command was issued.
+            click(cx, "task-share-cancel");
+            pump(harness, cx);
+            assert!(cx.debug_bounds("task-share-sheet").is_none());
+            assert!(
+                cx.debug_bounds("task-tab-share").is_some(),
+                "the entry returns"
+            );
+            assert!(
+                harness
+                    .engine
+                    .calls_of(methods::COMMAND_CHAT_TASK)
+                    .is_empty(),
+                "{:?}",
+                harness.engine.calls()
+            );
+            harness.shell.update(cx, |shell, cx| {
+                let tab = shell.task_tabs[&id].read(cx);
+                assert!(tab.share.is_none());
+                assert_eq!(tab.task_id.as_deref(), Some(TASK));
+                assert!(tab.failure.is_none(), "a cancel is not a failure");
+                assert_eq!(
+                    shell.composer.read(cx).test_draft(cx),
+                    "the main draft stays"
+                );
+                // The discussion itself is untouched — the reply still
+                // reads as it did.
+                let view = shell.state.read(cx).tasks.task_view(CHAT, TASK).unwrap();
+                assert_eq!(view.entries().len(), 2);
+            });
+        });
+    }
+
+    /// A share the engine refused keeps the sheet and the edited text with
+    /// the reason beside it; the retry rides the SAME requestId, so a lost
+    /// reply can never deliver the conclusion twice, and the landed retry
+    /// closes the sheet.
+    #[gpui::test]
+    fn orchestration_share_a_refused_share_keeps_its_text_and_retries_under_the_same_request_id(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            harness
+                .engine
+                .command_replies
+                .lock()
+                .unwrap()
+                .push_back(Err("the collection's frame is unreadable".into()));
+            let id = bound_tab_with_discussion(harness, cx);
+            let input = open_share(harness, cx, id);
+            input.update(cx, |input, cx| input.set_text(EDITED, cx));
+            pump(harness, cx);
+
+            click(cx, "task-share-confirm");
+            pump(harness, cx);
+            let first = shares(harness);
+            assert_eq!(first.len(), 1, "{:?}", harness.engine.calls());
+            let request_id = first[0]["requestId"].as_str().unwrap().to_owned();
+            assert!(
+                cx.debug_bounds("task-share-sheet").is_some(),
+                "the sheet stays"
+            );
+            assert!(
+                cx.debug_bounds("task-share-error").is_some(),
+                "the reason shows"
+            );
+            assert_eq!(
+                cx.read(|cx| input.read(cx).text().to_string()),
+                EDITED,
+                "the edited text survives"
+            );
+
+            // The retry: same request, same body.
+            click(cx, "task-share-confirm");
+            pump(harness, cx);
+            let retried = shares(harness);
+            assert_eq!(retried.len(), 2);
+            assert_eq!(retried[1]["requestId"], request_id.as_str());
+            assert_eq!(retried[1]["payload"], EDITED);
+            assert!(
+                cx.debug_bounds("task-share-sheet").is_none(),
+                "the landed retry closes"
+            );
+            assert!(cx.debug_bounds("task-share-error").is_none());
+            harness.shell.update(cx, |shell, cx| {
+                assert!(shell.task_tabs[&id].read(cx).share.is_none());
+                assert!(shell.task_tabs[&id].read(cx).failure.is_none());
+            });
+        });
+    }
+
+    /// The share targets the task's OWN root: however the selection moves
+    /// while the sheet is open, confirm names the root the task belongs
+    /// to — never the chat the user switched to — and a confirm while one
+    /// is in flight sends nothing more.
+    #[gpui::test]
+    fn orchestration_share_targets_the_tasks_root_however_the_selection_moves(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            let id = bound_tab_with_discussion(harness, cx);
+            let input = open_share(harness, cx, id);
+            input.update(cx, |input, cx| input.set_text(EDITED, cx));
+            pump(harness, cx);
+
+            // The user switches to another main chat with the sheet open.
+            harness.state.update(cx, |state, cx| {
+                state.chats.push(
+                    serde_json::from_value(serde_json::json!({
+                        "id": "chat-2", "deviceId": "test-device", "archived": false,
+                        "cwd": "/tmp", "createdAt": "2026-12-01T00:00:00Z",
+                        "config": {"provider": "openai", "model": "openai/gpt-5.4"}
+                    }))
+                    .unwrap(),
+                );
+                state.select_chat(Some("chat-2".into()), cx);
+            });
+            pump(harness, cx);
+            assert!(shares(harness).is_empty(), "switching sends nothing");
+
+            // Confirm from the still-open sheet: the task's root, not the
+            // new selection. (The confirm button emits this very event.)
+            let tab = harness
+                .shell
+                .update(cx, |shell, _| shell.task_tabs[&id].clone());
+            tab.update(cx, |tab, cx| {
+                assert!(
+                    tab.share.is_some(),
+                    "the sheet outlives the selection change"
+                );
+                cx.emit(TaskTabEvent::Share {
+                    text: tab.share.as_ref().unwrap().text.clone(),
+                })
+            });
+            pump(harness, cx);
+            let sent = shares(harness);
+            assert_eq!(sent.len(), 1, "{:?}", harness.engine.calls());
+            assert_eq!(sent[0]["chatId"], CHAT, "never the newly selected chat");
+            assert_eq!(sent[0]["taskId"], TASK);
+            assert_eq!(sent[0]["payload"], EDITED);
+            assert!(
+                harness.engine.calls_of(methods::QUEUE_COMMAND).is_empty(),
+                "nothing reached the new chat's queue either"
+            );
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Task 24: managed development from the same conversation
+    // ------------------------------------------------------------------
+
+    /// AC-02 (完整 Shell 关闭面板时 B 完成，A 仍等审批): two development
+    /// tasks, A's tab active; the pane closes; while it is closed B's work
+    /// finishes and A is still waiting on its approval. Reopened, the same
+    /// tab is active with the same approval waiting, and B's tab offers the
+    /// check's two commands — "keep revising" through the input, "confirm
+    /// done" through the button — each naming B alone.
+    #[gpui::test]
+    fn orchestration_development_with_the_pane_closed_b_finishes_while_a_waits_for_approval(
+        cx: &mut TestAppContext,
+    ) {
+        const TASK_B: &str = "task-2";
+        const DOC_B: &str = "chat-1--sub--2";
+        with_harness(cx, |harness, cx| {
+            let waiting_a = || {
+                let mut row = managed_row(CHAT, TASK, TaskPhase::Waiting, 2, "run-a");
+                row.summary.waiting_for = Some(holt_proto::TaskWaitReason::Approval);
+                row
+            };
+            harness.engine.push_list(
+                CHAT,
+                &list_frame(
+                    CHAT,
+                    0,
+                    vec![
+                        waiting_a(),
+                        managed_row(CHAT, TASK_B, TaskPhase::Running, 2, "run-b"),
+                    ],
+                    vec![
+                        bound_continuable(DOC, TASK),
+                        bound_continuable(DOC_B, TASK_B),
+                    ],
+                ),
+            );
+            pump(harness, cx);
+            harness.shell.update(cx, |shell, cx| {
+                shell.add_task_surface(CHAT.into(), DOC.into(), Some(TASK.into()), "A".into(), cx);
+                shell.add_task_surface(
+                    CHAT.into(),
+                    DOC_B.into(),
+                    Some(TASK_B.into()),
+                    "B".into(),
+                    cx,
+                );
+            });
+            pump(harness, cx);
+            let first = harness.shell.update(cx, |shell, cx| {
+                let id = tab_id_for(shell, TASK, cx);
+                shell.set_right_active(RightSurface::Task(id), cx);
+                id
+            });
+            let second = cx.read(|cx| tab_id_for(harness.shell.read(cx), TASK_B, cx));
+            harness.engine.push_message(
+                CHAT,
+                TASK,
+                reset_frame(vec![gated_entry("w-1", "/work/a.rs")]),
+            );
+            pump(harness, cx);
+            assert!(
+                cx.debug_bounds("task-controls").is_some(),
+                "A waits on its approval"
+            );
+            assert!(cx.debug_bounds("task-tab-managed-chip").is_some());
+            assert!(
+                cx.debug_bounds("task-tab-accept").is_none(),
+                "A is still working"
+            );
+
+            // The pane closes: nothing is sent.
+            harness.shell.update(cx, |shell, cx| {
+                shell.toggle_right_pane(cx);
+                assert!(!shell.right_pane_open(cx));
+            });
+            pump(harness, cx);
+            assert!(cx.debug_bounds("task-controls").is_none());
+
+            // While it is closed, B finishes — its work waits for the
+            // user's check — and A is still waiting on its approval.
+            harness.engine.push_list(
+                CHAT,
+                &list_frame(
+                    CHAT,
+                    1,
+                    vec![
+                        waiting_a(),
+                        managed_row(CHAT, TASK_B, TaskPhase::PendingCheck, 3, "run-b"),
+                    ],
+                    vec![
+                        bound_continuable(DOC, TASK),
+                        bound_continuable(DOC_B, TASK_B),
+                    ],
+                ),
+            );
+            pump(harness, cx);
+            assert!(
+                harness
+                    .engine
+                    .calls_of(methods::COMMAND_CHAT_TASK)
+                    .is_empty(),
+                "a closed pane sends nothing: {:?}",
+                harness.engine.calls()
+            );
+
+            // Reopened: the same tab, the same approval.
+            harness.shell.update(cx, |shell, cx| {
+                shell.toggle_right_pane(cx);
+                assert!(matches!(
+                    shell.resolved_right_active(cx),
+                    RightSurface::Task(id) if id == first
+                ));
+            });
+            pump(harness, cx);
+            assert!(
+                cx.debug_bounds("task-controls").is_some(),
+                "A's approval still waits"
+            );
+            assert!(cx.debug_bounds("task-tab-managed-chip").is_some());
+            assert!(cx.debug_bounds("task-tab-accept").is_none());
+
+            // B's tab: the finished work waits for the check, with both
+            // commands and the contract it is judged by.
+            harness.shell.update(cx, |shell, cx| {
+                shell.set_right_active(RightSurface::Task(second), cx);
+            });
+            pump(harness, cx);
+            assert!(
+                cx.debug_bounds("task-tab-accept").is_some(),
+                "B awaits the check"
+            );
+            assert!(
+                cx.debug_bounds("task-controls").is_none(),
+                "nothing else waits on B"
+            );
+            assert!(cx.debug_bounds("task-tab-managed-chip").is_some());
+            assert!(cx.debug_bounds("task-tab-readonly-chip").is_none());
+            assert!(cx.debug_bounds("task-tab-contract").is_some());
+            assert!(cx.debug_bounds("task-tab-criterion-0").is_some());
+            assert!(cx.debug_bounds("task-tab-criterion-1").is_some());
+
+            // "Keep revising": the typed note goes out as B's send.
+            harness.shell.update(cx, |shell, cx| {
+                let input = shell.task_tabs[&second].read(cx).input.clone();
+                input.update(cx, |input, cx| {
+                    input.set_text("Tighten the empty state", cx)
+                });
+            });
+            pump(harness, cx);
+            click(cx, "task-tab-send");
+            pump(harness, cx);
+            let sends: Vec<serde_json::Value> = harness
+                .engine
+                .calls_of(methods::COMMAND_CHAT_TASK)
+                .into_iter()
+                .filter(|params| params["kind"] == "send")
+                .collect();
+            assert_eq!(sends.len(), 1, "{:?}", harness.engine.calls());
+            assert_eq!(sends[0]["taskId"], TASK_B);
+            assert_eq!(sends[0]["targetRevision"], 3);
+            assert_eq!(sends[0]["payload"], "Tighten the empty state");
+
+            // "Confirm done": one acceptance, for B at its revision.
+            click(cx, "task-tab-accept");
+            pump(harness, cx);
+            let accepts: Vec<serde_json::Value> = harness
+                .engine
+                .calls_of(methods::COMMAND_CHAT_TASK)
+                .into_iter()
+                .filter(|params| params["kind"] == "acceptCheck")
+                .collect();
+            assert_eq!(accepts.len(), 1, "{:?}", harness.engine.calls());
+            assert_eq!(accepts[0]["taskId"], TASK_B);
+            assert_eq!(accepts[0]["targetRevision"], 3);
+            assert_eq!(accepts[0]["chatId"], CHAT);
+
+            // A was never touched: no command named it, and its approval
+            // is still what its tab shows.
+            assert!(
+                harness
+                    .engine
+                    .calls_of(methods::COMMAND_CHAT_TASK)
+                    .iter()
+                    .all(|params| params["taskId"] != TASK),
+                "{:?}",
+                harness.engine.calls()
+            );
+            harness.shell.update(cx, |shell, cx| {
+                shell.set_right_active(RightSurface::Task(first), cx);
+            });
+            pump(harness, cx);
+            assert!(cx.debug_bounds("task-controls").is_some());
+            assert!(cx.debug_bounds("task-tab-accept").is_none());
+        });
+    }
+
+    /// AC-04 (直接开发、讨论转开发和旧调查只读): the three paths read
+    /// differently. A task that is managed from the start shows its
+    /// contract and no read-only chip; an independent discussion shows the
+    /// read-only chip and no contract until the frame says it turned —
+    /// then the chip changes and the contract appears; a continued
+    /// investigation keeps the chip and never gains a contract.
+    #[gpui::test]
+    fn orchestration_development_direct_discussion_and_old_investigation_read_differently(
+        cx: &mut TestAppContext,
+    ) {
+        const TASK_2: &str = "task-2";
+        const DOC_2: &str = "chat-1--sub--2";
+        const DISCUSSION: &str = "task-3";
+        const DOC_3: &str = "chat-1--sub--3";
+        with_harness(cx, |harness, cx| {
+            // Direct development, and an old investigation.
+            harness.engine.push_list(
+                CHAT,
+                &list_frame(
+                    CHAT,
+                    0,
+                    vec![
+                        managed_row(CHAT, TASK, TaskPhase::Running, 2, "run-1"),
+                        investigation_row(CHAT, TASK_2, TaskPhase::Idle, 1),
+                    ],
+                    vec![
+                        bound_continuable(DOC, TASK),
+                        bound_continuable(DOC_2, TASK_2),
+                    ],
+                ),
+            );
+            pump(harness, cx);
+            let open = |harness: &Harness, cx: &mut VisualTestContext, task: &str, doc: &str| {
+                harness.shell.update(cx, |shell, cx| {
+                    shell.add_task_surface(
+                        CHAT.into(),
+                        doc.into(),
+                        Some(task.into()),
+                        task.into(),
+                        cx,
+                    );
+                    tab_id_for(shell, task, cx)
+                })
+            };
+            let direct = open(harness, cx, TASK, DOC);
+            let old = open(harness, cx, TASK_2, DOC_2);
+            pump(harness, cx);
+
+            // An independent discussion, before it turns.
+            harness.engine.push_list(
+                CHAT,
+                &list_frame(
+                    CHAT,
+                    1,
+                    vec![
+                        managed_row(CHAT, TASK, TaskPhase::Running, 2, "run-1"),
+                        investigation_row(CHAT, TASK_2, TaskPhase::Idle, 1),
+                        task_row(CHAT, DISCUSSION, TaskPhase::Idle, 1, DOC_3),
+                    ],
+                    vec![
+                        bound_continuable(DOC, TASK),
+                        bound_continuable(DOC_2, TASK_2),
+                        bound_continuable(DOC_3, DISCUSSION),
+                    ],
+                ),
+            );
+            pump(harness, cx);
+            let discussion = open(harness, cx, DISCUSSION, DOC_3);
+            pump(harness, cx);
+            let activate = |harness: &Harness, cx: &mut VisualTestContext, id: u64| {
+                harness.shell.update(cx, |shell, cx| {
+                    shell.set_right_active(RightSurface::Task(id), cx);
+                });
+                pump(harness, cx);
+            };
+
+            // Direct development: the contract, the managed chip, no
+            // read-only chip.
+            activate(harness, cx, direct);
+            assert!(cx.debug_bounds("task-tab-managed-chip").is_some());
+            assert!(cx.debug_bounds("task-tab-contract").is_some());
+            assert!(cx.debug_bounds("task-tab-readonly-chip").is_none());
+            assert!(
+                cx.debug_bounds("task-tab-accept").is_none(),
+                "still working"
+            );
+
+            // The old investigation: read-only for good, nothing published.
+            activate(harness, cx, old);
+            assert!(cx.debug_bounds("task-tab-readonly-chip").is_some());
+            assert!(cx.debug_bounds("task-tab-managed-chip").is_none());
+            assert!(cx.debug_bounds("task-tab-contract").is_none());
+            assert!(cx.debug_bounds("task-tab-accept").is_none());
+
+            // The discussion before it turns: read-only, nothing published.
+            activate(harness, cx, discussion);
+            assert!(cx.debug_bounds("task-tab-readonly-chip").is_some());
+            assert!(cx.debug_bounds("task-tab-contract").is_none());
+
+            // The frame says it turned: the same tab, now managed
+            // development with its contract.
+            harness.engine.push_list(
+                CHAT,
+                &list_frame(
+                    CHAT,
+                    2,
+                    vec![
+                        managed_row(CHAT, TASK, TaskPhase::Running, 2, "run-1"),
+                        investigation_row(CHAT, TASK_2, TaskPhase::Idle, 1),
+                        managed_row(CHAT, DISCUSSION, TaskPhase::Running, 2, "run-2"),
+                    ],
+                    vec![
+                        bound_continuable(DOC, TASK),
+                        bound_continuable(DOC_2, TASK_2),
+                        bound_continuable(DOC_3, DISCUSSION),
+                    ],
+                ),
+            );
+            pump(harness, cx);
+            assert!(
+                cx.debug_bounds("task-tab-readonly-chip").is_none(),
+                "it is no longer read-only"
+            );
+            assert!(cx.debug_bounds("task-tab-managed-chip").is_some());
+            assert!(cx.debug_bounds("task-tab-contract").is_some());
+            assert!(cx.debug_bounds("task-tab-criterion-0").is_some());
+            assert!(
+                harness
+                    .engine
+                    .calls_of(methods::COMMAND_CHAT_TASK)
+                    .is_empty(),
+                "reading the tab sends nothing"
+            );
+        });
+    }
+
+    /// The managed-summary copy exists in both languages (task 24).
+    #[test]
+    fn orchestration_development_the_check_copy_exists_in_both_languages() {
+        let _locale = crate::i18n::tests::locale_lock();
+        assert_eq!(t!("terminal_panel.task.managed"), "Managed development");
+        assert_eq!(t!("terminal_panel.task.accept"), "Confirm done");
+        assert_eq!(
+            t!("terminal_panel.task.phase.pending_check"),
+            "Finished — waiting for your check"
+        );
+        assert_eq!(
+            t!(
+                "terminal_panel.task.contract_objective",
+                objective = "Implement it"
+            ),
+            "Objective: Implement it"
+        );
+        rust_i18n::set_locale("zh-CN");
+        assert_eq!(t!("terminal_panel.task.managed"), "受管开发");
+        assert_eq!(t!("terminal_panel.task.accept"), "确认结束");
+        assert_eq!(
+            t!("terminal_panel.task.rework_placeholder"),
+            "说明要修改什么…"
+        );
+        assert_eq!(
+            t!("terminal_panel.task.phase.pending_check"),
+            "已完成——等待你的检查"
+        );
+        assert_eq!(
+            t!(
+                "terminal_panel.task.contract_objective",
+                objective = "实现它"
+            ),
+            "目标：实现它"
+        );
     }
 }

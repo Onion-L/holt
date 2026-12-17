@@ -16,12 +16,40 @@ terminal_panel:
     show_file_sidebar:
       en-US: Show file sidebar
   task:
+    side_chat_title:
+      en-US: "Side chat"
+    draft_note:
+      en-US: "A side-chat draft. It picks up this chat's context at the first message — nothing is sent until you do."
+    share_title:
+      en-US: "Send the conclusion to the main agent"
+    share_placeholder:
+      en-US: "Edit the conclusion before sending…"
+    share_cancel:
+      en-US: "Cancel"
+    share_confirm:
+      en-US: "Send to main chat"
+    share_entry:
+      en-US: "Send the conclusion to the main agent"
     continue_entry:
       en-US: Continue conversation
     readonly:
       en-US: Read-only
     readonly_prefix:
       en-US: Continuing the finished record — everything above stays read-only.
+    managed:
+      en-US: Managed development
+    contract_objective:
+      en-US: "Objective: %{objective}"
+    contract_criteria:
+      en-US: Criteria
+    rework_placeholder:
+      en-US: Describe what to change…
+    accept:
+      en-US: Confirm done
+    accept_tooltip:
+      en-US: Accept the work as finished
+    supplements_waiting:
+      en-US: "Delivered, not read yet: %{count}"
     input_placeholder:
       en-US: Follow up on this task…
     opening_placeholder:
@@ -52,7 +80,7 @@ terminal_panel:
       interrupted:
         en-US: Interrupted — continue to resume
       pending_check:
-        en-US: Awaiting review
+        en-US: Finished — waiting for your check
       reviewing:
         en-US: Under review
       reworking:
@@ -64,6 +92,10 @@ terminal_panel:
       failed_reason:
         en-US: "Failed: %{reason}"
     waiting:
+      file:
+        en-US: "Waiting for %{path} to be released"
+      question:
+        en-US: "Waiting for your answer"
       slot:
         en-US: Waiting for a slot
       prerequisite:
@@ -76,6 +108,27 @@ terminal_panel:
         en-US: Waiting for you
       unnamed:
         en-US: Waiting
+    controls:
+      conflict_title:
+        en-US: Two changes on the same lines
+      conflict_mine:
+        en-US: "This task: %{change}"
+      conflict_theirs:
+        en-US: "%{label}: %{change}"
+      conflict_theirs_unknown:
+        en-US: "Outside this app: %{change}"
+      conflict_where:
+        en-US: "%{path} — %{lines}"
+      conflict_keep:
+        en-US: Keep the other change
+      conflict_take:
+        en-US: Apply this task's change
+      conflict_note_placeholder:
+        en-US: "Add a note for the task…"
+      sending:
+        en-US: Sending…
+      failure:
+        en-US: "Couldn't send: %{reason}"
   drawer:
     no_terminals:
       en-US: No terminals

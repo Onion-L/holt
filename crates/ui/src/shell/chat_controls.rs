@@ -69,12 +69,12 @@ const CHANGES_TITLE_INDENT: f32 = 7.0;
 const CHANGES_ROW_HEIGHT: f32 = 28.0;
 const CHANGES_ROW_LINE_HEIGHT: f32 = 18.0;
 const BG_ROW_HEIGHT: f32 = 28.0;
-const BG_ROW_GAP: f32 = 6.0;
+pub(super) const BG_ROW_GAP: f32 = 6.0;
 const TODO_ROW_MIN_HEIGHT: f32 = 24.0;
 /// Minimum rows kept unclipped when another section overflows on a normal window.
-const SCROLL_LIST_FLOOR_ROWS: usize = 3;
+pub(super) const SCROLL_LIST_FLOOR_ROWS: usize = 3;
 /// Below this body budget, floors relax to 0 so tight windows never clip headers.
-const MIN_BODY_FOR_LIST_FLOOR: f32 = 240.0;
+pub(super) const MIN_BODY_FOR_LIST_FLOOR: f32 = 240.0;
 
 /// What the Mode section shows and does for one active mode. Plan wins when
 /// both flags are somehow set; the engine keeps them mutually exclusive.
@@ -173,7 +173,7 @@ fn chat_controls_zone(zone: &'static str, sections: Vec<AnyElement>, theme: &The
 
 /// Inner scroll viewport shared by Background and Todo lists so only the
 /// overflowing list scrolls while panel headers and fixed sections stay pinned.
-fn scrollable_section_list(
+pub(super) fn scrollable_section_list(
     id: &'static str,
     min_h: f32,
     scroll: &gpui::ScrollHandle,
@@ -654,9 +654,10 @@ impl Shell {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // Three zones, top to bottom: the checkout's Changes, the chat's
-        // Background work, then the conversation's own state (Mode, Goal,
-        // Todo). An empty zone is not rendered and leaves no rule behind.
+        // The zones, top to bottom: the checkout's Changes, the chat's
+        // Background work, its side chats and continued records, then the
+        // conversation's own state (Mode, Goal, Todo). An empty zone is
+        // not rendered and leaves no rule behind.
         let space_git = {
             let state = self.state.read(cx);
             chat_space_git(chat, state)
@@ -673,6 +674,12 @@ impl Shell {
             self.chat_controls_background_section(layout.body_max_height, theme, cx)
         {
             zones.push(("background", vec![background]));
+        }
+        // The chat's side chats and continued records (dynamic-orchestration
+        // task 15): the persistent entry the header's badge counts come
+        // from. Hidden until the engine answers for the root's list.
+        if let Some(tasks) = self.chat_controls_tasks_section(layout.body_max_height, theme, cx) {
+            zones.push(("tasks", vec![tasks]));
         }
         // Mode and a Goal never share a chat — the engine refuses a goal
         // under Plan / Provider Mode — but a Todo list may sit under either,

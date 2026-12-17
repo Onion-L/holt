@@ -10,24 +10,33 @@
 //!   the message sent exactly once. Concurrency-safe by construction: two
 //!   first creates race the store's unique `(rootChatId, legacyDocId)`
 //!   index, and both then dedupe their identical first send on the
-//!   requestId.
+//!   requestId. A `root` source (task 13) is a side chat opened from the
+//!   main chat: the chat's working directory is prepared first (through
+//!   the same once-only worktree preparation the main Turn's admission
+//!   uses), its effective History becomes the background, and the
+//!   per-requestId creation lock keeps one send from minting two tasks.
 //! - **Command** validates root ownership and the target revision before
-//!   anything moves, then routes to the lifecycle slice's stop and continue
-//!   or the delivery path. The tagged action keeps task-level and
-//!   collection-level targets distinct; the collection-level actions are
-//!   refused as unsupported until their slices.
+//!   anything moves, then routes to the lifecycle slice's stop and
+//!   continue, the delivery path, or the record's own bookkeeping. The
+//!   tagged action keeps task-level and collection-level targets distinct.
+//!   Served on one task: `send`, `stop`, `continue`, `archive`/`unarchive`,
+//!   `markRead`, `share`, `resolveConflict`, `acceptCheck`; on the
+//!   collection: `setParallelRuns`. `overallCheck` is the one action
+//!   refused as unsupported until its slice.
 //! - **Watches** are strictly read-only — dropping one cancels nothing
-//!   that runs. The task list publishes on the collection's commit watch
-//!   and the chat's transcript watch; the task messages re-read the task's
-//!   transcript document and diff it per subscriber, with a continued
-//!   legacy child's finished document spliced ahead as the read-only
-//!   prefix.
+//!   that runs. The task list publishes on the collection's commit watch,
+//!   the chat's transcript watch, and the root's conflict ledger; the task
+//!   messages re-read the task's transcript document and diff it per
+//!   subscriber, with a continued legacy child's finished document spliced
+//!   ahead as the read-only prefix.
 //!
 //! Error kinds a client can branch on: an expired `targetRevision` carries
-//! [`RpcErrorCode::StaleTask`]; a declared-but-unserved action carries
-//! [`RpcErrorCode::UnsupportedAction`]; storage failures and refusals
-//! (unknown root or task, an unverified legacy record, an unconfigured
-//! provider) surface as plain failures carrying the engine's own message.
+//! [`RpcErrorCode::StaleTask`]; the unserved `overallCheck` action and the
+//! same-root-task source carry [`RpcErrorCode::UnsupportedAction`]; storage
+//! failures and refusals (unknown root or task, an unverified legacy
+//! record, an unconfigured provider, a source chat with nothing to
+//! inherit, a refused development request) surface as plain failures
+//! carrying the engine's own message.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -43,8 +52,8 @@ use holt_doc::{
 use holt_proto::{ReasoningLevel, TaskSource};
 use holt_rpc::orchestration::{
     ChatTaskAction, ChatTaskCommandReply, ChatTaskCommandRequest, ContinuableLegacyDoc,
-    CreateChatTaskReply, CreateChatTaskRequest, TaskListFrame, TaskListTask, TaskSourceBoundary,
-    TaskUsageSummary, WatchChatTasksRequest, WatchTaskMessagesRequest,
+    CreateChatTaskReply, CreateChatTaskRequest, TaskCounts, TaskListFrame, TaskListTask,
+    TaskSourceBoundary, TaskUsageSummary, WatchChatTasksRequest, WatchTaskMessagesRequest,
 };
 use holt_rpc::{RpcError, RpcErrorCode, RpcReply, parse_params};
 
@@ -77,35 +86,49 @@ impl EngineService {
         if request_id.is_empty() {
             return Err(RpcError::BadParams("requestId is required".into()));
         }
-        // This slice serves the legacy continuation; the other sources
-        // arrive with the side-chat slices and are refused rather than
-        // half-served.
-        let doc_id = match &request.source {
-            TaskSource::LegacyChild { doc_id } => doc_id.clone(),
-            other => {
-                return Err(RpcError::Coded {
-                    code: RpcErrorCode::UnsupportedAction,
-                    message: format!(
-                        "only the legacyChild source is served; {other:?} arrives with the \
-                         side-chat slices"
-                    ),
-                });
-            }
-        };
         let runtime = self.runtime.clone();
         let collection = self.task_collection(&request.chat_id)?;
-        // The index first, exactly like the eligibility listing's bound
-        // branch and the continuation's own find-first: a document already
-        // bound to a task RETURNS to that task — a repeat query and a
-        // re-clicked entry stand on the index whatever its records look
-        // like now (§3.1: 再点原入口回到同一任务). Verification gates
-        // creation only, so it runs for a still-unbound document — where a
-        // cross-root, running, scripted, structured, or unprovable record
-        // is refused with its own reason, not with a context-shaped one.
-        let indexed = crate::orchestration::legacy::indexed_task(&collection, &doc_id);
-        if indexed.is_none() {
-            crate::orchestration::legacy::verify(&runtime, &request.chat_id, &doc_id)
-                .map_err(|error| RpcError::Failed(error.to_string()))?;
+        // One create per requestId at a time: a create submitted twice
+        // under one id waits here, so the second arrival takes the receipt
+        // path below instead of racing a second task into the collection.
+        let _creating = self.task_create_locks.hold(&request_id).await;
+        // The request-level replay comes first: a create retried under a
+        // requestId the collection already answered returns the task that
+        // attempt minted — whatever its source resolves to now — and never
+        // mints another. The same id with a different first message is
+        // refused: the original receipt stands.
+        if let Some(receipt) = collection.receipt(&request_id) {
+            if receipt.fingerprint
+                != crate::orchestration::store::payload_fingerprint(&request.message)
+            {
+                return Err(RpcError::Failed(
+                    crate::orchestration::store::StoreError::RequestConflict(request_id)
+                        .to_string(),
+                ));
+            }
+            let record = collection
+                .snapshot()
+                .tasks
+                .into_iter()
+                .find(|task| task.task_id == receipt.task_id)
+                .ok_or_else(|| {
+                    RpcError::Failed(format!(
+                        "request {request_id} was answered for task {}, which the collection no \
+                         longer holds",
+                        receipt.task_id
+                    ))
+                })?;
+            let boundary = stored_source_boundary(
+                collection
+                    .task_background(&record.task_id)
+                    .map_err(|error| RpcError::Failed(error.to_string()))?,
+            )?;
+            return RpcReply::value(&CreateChatTaskReply {
+                task_id: record.task_id,
+                created: false,
+                revision: record.revision,
+                source_boundary: boundary,
+            });
         }
         // The executor model resolves next: its context window bounds how
         // much of the inherited background a NEW task starts with (an
@@ -113,42 +136,122 @@ impl EngineService {
         let run_params = self
             .resolve_task_params(&request.provider, &request.model, request.reasoning)
             .await?;
-        let background = if indexed.is_none() {
-            crate::orchestration::snapshot::legacy_background(
-                &runtime,
-                &request.chat_id,
-                &doc_id,
-                run_params.model.context_window,
-            )
-            .map_err(|error| RpcError::Failed(error.to_string()))?
-        } else {
-            Vec::new()
+        // Per source: what the task is minted from and how it is created.
+        // A root source (task 13) is a side chat opened from the main
+        // chat — its working directory is prepared first (a preparation
+        // failure is its own reason), then the main chat's effective
+        // History is captured as the immutable background. A legacy source
+        // is the index-first continuation. A same-root-task source arrives
+        // with the task-source slice (task 25).
+        let (task, created) = match &request.source {
+            TaskSource::Root => {
+                self.resolve_task_cwd(&request.chat_id).await?;
+                let background = crate::orchestration::snapshot::root_background(
+                    &runtime,
+                    &request.chat_id,
+                    run_params.model.context_window,
+                )
+                .map_err(|error| RpcError::Failed(error.to_string()))?;
+                let title = request
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "Side conversation".into());
+                let objective = request
+                    .objective
+                    .clone()
+                    .unwrap_or_else(|| bounded_objective(&request.message));
+                // An independent, read-only discussion by default
+                // (REQ-04: 手动侧聊默认独立): user-created, unmanaged.
+                let task = collection
+                    .create_task(
+                        holt_proto::TaskSeed {
+                            title,
+                            source: TaskSource::Root,
+                            // The main chat itself is the frozen boundary;
+                            // no source-side revision applies.
+                            source_revision: 0,
+                            created_by: holt_proto::TaskCreator::User,
+                            access: holt_proto::TaskAccess::Investigation,
+                            managed: false,
+                            objective,
+                            criteria: request.criteria.clone(),
+                            depends_on: Vec::new(),
+                        },
+                        &background,
+                    )
+                    .map_err(|error| RpcError::Failed(error.to_string()))?;
+                // A side chat is a fresh task by construction: the
+                // request-level lock and the receipt path above are what
+                // keep one requestId from minting two.
+                (task, true)
+            }
+            TaskSource::LegacyChild { doc_id } => {
+                let doc_id = doc_id.clone();
+                // The index first, exactly like the eligibility listing's
+                // bound branch and the continuation's own find-first: a
+                // document already bound to a task RETURNS to that task —
+                // a repeat query and a re-clicked entry stand on the index
+                // whatever its records look like now (§3.1: 再点原入口回到
+                // 同一任务). Verification gates creation only, so it runs
+                // for a still-unbound document — where a cross-root,
+                // running, scripted, structured, or unprovable record is
+                // refused with its own reason, not with a context-shaped
+                // one.
+                let indexed = crate::orchestration::legacy::indexed_task(&collection, &doc_id);
+                if indexed.is_none() {
+                    crate::orchestration::legacy::verify(&runtime, &request.chat_id, &doc_id)
+                        .map_err(|error| RpcError::Failed(error.to_string()))?;
+                }
+                let background = if indexed.is_none() {
+                    crate::orchestration::snapshot::legacy_background(
+                        &runtime,
+                        &request.chat_id,
+                        &doc_id,
+                        run_params.model.context_window,
+                    )
+                    .map_err(|error| RpcError::Failed(error.to_string()))?
+                } else {
+                    Vec::new()
+                };
+                let title = request
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "Continued conversation".into());
+                let objective = request
+                    .objective
+                    .clone()
+                    .unwrap_or_else(|| bounded_objective(&request.message));
+                let continuation = crate::orchestration::legacy::continue_child(
+                    &runtime,
+                    &request.chat_id,
+                    &doc_id,
+                    crate::orchestration::legacy::LegacySeed {
+                        title,
+                        objective,
+                        criteria: request.criteria.clone(),
+                        background,
+                    },
+                )
+                .map_err(|error| RpcError::Failed(error.to_string()))?;
+                (continuation.task, continuation.created)
+            }
+            other => {
+                return Err(RpcError::Coded {
+                    code: RpcErrorCode::UnsupportedAction,
+                    message: format!(
+                        "the {other:?} source arrives with the task-source slice; this surface \
+                         serves the legacyChild continuation and the root side chat"
+                    ),
+                });
+            }
         };
-        let title = request
-            .title
-            .unwrap_or_else(|| "Continued conversation".into());
-        let objective = request
-            .objective
-            .unwrap_or_else(|| bounded_objective(&request.message));
-        let continuation = crate::orchestration::legacy::continue_child(
-            &runtime,
-            &request.chat_id,
-            &doc_id,
-            crate::orchestration::legacy::LegacySeed {
-                title,
-                objective,
-                criteria: request.criteria,
-                background,
-            },
-        )
-        .map_err(|error| RpcError::Failed(error.to_string()))?;
         // The reply reports the cut the task's STORED background holds:
         // the fresh capture on a created task (the bytes just written),
         // the original cut on a found one — a repeat query must not move
         // the boundary a previous create reported.
         let source_boundary = stored_source_boundary(
             collection
-                .task_background(&continuation.task.task_id)
+                .task_background(&task.task_id)
                 .map_err(|error| RpcError::Failed(error.to_string()))?,
         )?;
         // The first send rides the deduplicated delivery path: a concurrent
@@ -158,7 +261,7 @@ impl EngineService {
         crate::orchestration::inbox::deliver_supplement(
             &runtime,
             &request.chat_id,
-            &continuation.task.task_id,
+            &task.task_id,
             &request_id,
             &request.message,
             run_params,
@@ -166,9 +269,9 @@ impl EngineService {
         .await
         .map_err(RpcError::Failed)?;
         RpcReply::value(&CreateChatTaskReply {
-            task_id: continuation.task.task_id,
-            created: continuation.created,
-            revision: continuation.task.revision,
+            task_id: task.task_id,
+            created,
+            revision: task.revision,
             source_boundary,
         })
     }
@@ -182,6 +285,14 @@ impl EngineService {
             return Err(RpcError::BadParams("requestId is required".into()));
         }
         let runtime = self.runtime.clone();
+        let collection = self.task_collection(&request.chat_id)?;
+        // The live table follows the stored limit: a table opened after a
+        // restart starts at the default, and the collection remembers what
+        // the user set.
+        self.sync_parallel_limit(&request.chat_id, &collection)?;
+        let archiving = matches!(request.action, ChatTaskAction::Archive { .. });
+        let request_id = request.request_id.clone();
+        let chat_id = request.chat_id.clone();
         match request.action {
             ChatTaskAction::Send {
                 task_id,
@@ -206,10 +317,24 @@ impl EngineService {
                 )
                 .await
                 .map_err(RpcError::Failed)?;
+                // A send on a task waiting for the user's check is the
+                // user's "keep revising" (task 24): the drain turn queued
+                // by the delivery needs a phase a run may begin from, so
+                // the rework pass is queued here, on the same objective.
+                if record.phase == holt_proto::TaskPhase::PendingCheck {
+                    collection
+                        .apply_task_action(
+                            &task_id,
+                            crate::orchestration::model::TaskAction::SendRework,
+                        )
+                        .map_err(|error| RpcError::Failed(error.to_string()))?;
+                }
                 let record = self.task_record(&request.chat_id, &task_id)?;
                 RpcReply::value(&ChatTaskCommandReply {
                     task: record.summary(),
                     input_id: Some(receipt.input_id),
+                    shared: None,
+                    ruled: None,
                 })
             }
             ChatTaskAction::Stop {
@@ -228,6 +353,8 @@ impl EngineService {
                 RpcReply::value(&ChatTaskCommandReply {
                     task: stopped.summary(),
                     input_id: None,
+                    shared: None,
+                    ruled: None,
                 })
             }
             ChatTaskAction::Continue {
@@ -253,18 +380,264 @@ impl EngineService {
                 RpcReply::value(&ChatTaskCommandReply {
                     task: reopened.summary(),
                     input_id: None,
+                    shared: None,
+                    ruled: None,
                 })
             }
-            ChatTaskAction::SetParallelRuns { .. } | ChatTaskAction::OverallCheck {} => {
-                Err(RpcError::Coded {
-                    code: RpcErrorCode::UnsupportedAction,
-                    message: "the collection-level actions arrive with the task-list and \
-                              review slices; this surface serves the per-task send, stop, \
-                              and continue"
-                        .into(),
+            ChatTaskAction::SetParallelRuns { runs } => {
+                // 1–8, this root's alone (task 15). The limit lands in the
+                // collection first — it survives a restart — then moves the
+                // live table; lowering never kills a running task (admitted
+                // turns keep their permits).
+                collection
+                    .set_parallel_runs(runs)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                let table = self
+                    .runtime
+                    .task_driver(&request.chat_id)
+                    .map_err(|error| RpcError::Failed(error.to_string()))?;
+                table.set_parallel_limit(runs);
+                RpcReply::value(&serde_json::json!({ "parallelRuns": table.parallel_limit() }))
+            }
+            ChatTaskAction::Archive {
+                task_id,
+                target_revision,
+            }
+            | ChatTaskAction::Unarchive {
+                task_id,
+                target_revision,
+            } => {
+                let archive = archiving;
+                let record = self.task_record(&chat_id, &task_id)?;
+                Self::require_current_revision(&record, target_revision)?;
+                let record = collection
+                    .set_archived(&task_id, archive)
+                    .map_err(|error| RpcError::Failed(error.to_string()))?;
+                RpcReply::value(&ChatTaskCommandReply {
+                    task: record.summary(),
+                    input_id: None,
+                    shared: None,
+                    ruled: None,
                 })
             }
+            ChatTaskAction::MarkRead { task_id, event_id } => {
+                // The read cursor is bookkeeping on the caller's view, not
+                // a state change: no revision binding, and an id from an
+                // older frame than the task's latest event is a no-op.
+                let record = collection
+                    .mark_read(&task_id, &event_id)
+                    .map_err(|error| RpcError::Failed(error.to_string()))?;
+                RpcReply::value(&ChatTaskCommandReply {
+                    task: record.summary(),
+                    input_id: None,
+                    shared: None,
+                    ruled: None,
+                })
+            }
+            ChatTaskAction::Share {
+                task_id,
+                target_revision,
+                payload,
+            } => {
+                let shared = self
+                    .share_task_conclusion(
+                        &chat_id,
+                        &request_id,
+                        &collection,
+                        &task_id,
+                        target_revision,
+                        &payload,
+                    )
+                    .await?;
+                let record = self.task_record(&chat_id, &task_id)?;
+                RpcReply::value(&ChatTaskCommandReply {
+                    task: record.summary(),
+                    input_id: None,
+                    shared: Some(shared),
+                    ruled: None,
+                })
+            }
+            ChatTaskAction::AcceptCheck {
+                task_id,
+                target_revision,
+            } => {
+                let record = self.task_record(&chat_id, &task_id)?;
+                Self::require_current_revision(&record, target_revision)?;
+                let record = collection
+                    .apply_task_action(
+                        &task_id,
+                        crate::orchestration::model::TaskAction::AcceptCheck,
+                    )
+                    .map_err(|error| RpcError::Failed(error.to_string()))?;
+                RpcReply::value(&ChatTaskCommandReply {
+                    task: record.summary(),
+                    input_id: None,
+                    shared: None,
+                    ruled: None,
+                })
+            }
+            ChatTaskAction::ResolveConflict {
+                task_id,
+                target_revision,
+                conflict_id,
+                ruling,
+                note,
+            } => {
+                let record = self.task_record(&chat_id, &task_id)?;
+                Self::require_current_revision(&record, target_revision)?;
+                let ruled = self
+                    .rule_conflict(&chat_id, &task_id, &conflict_id, ruling, note, &request_id)
+                    .await?;
+                let record = self.task_record(&chat_id, &task_id)?;
+                RpcReply::value(&ChatTaskCommandReply {
+                    task: record.summary(),
+                    input_id: None,
+                    shared: None,
+                    ruled: Some(ruled),
+                })
+            }
+            ChatTaskAction::OverallCheck {} => Err(RpcError::Coded {
+                code: RpcErrorCode::UnsupportedAction,
+                message: "the overall check arrives with the review slice; this surface serves \
+                          the per-task send, stop, continue, archive, share, a conflict ruling, \
+                          and the parallel limit"
+                    .into(),
+            }),
         }
+    }
+
+    /// Rule on one of a task's write conflicts (task 22, REQ-05: 要求互斥时
+    /// 向用户说明冲突和选择). The record must be an undecided conflict THIS
+    /// task's write was refused into; "take mine" is checked against the
+    /// file under the write locks before anything moves — one that moved
+    /// since the conflict was recorded applies nothing. A ruling applies
+    /// once: a replay of the request reports the first outcome, and any
+    /// other answer for a decided conflict is refused.
+    async fn rule_conflict(
+        &self,
+        chat_id: &str,
+        task_id: &str,
+        conflict_id: &str,
+        ruling: holt_rpc::orchestration::ConflictRuling,
+        note: Option<String>,
+        request_id: &str,
+    ) -> Result<holt_rpc::orchestration::ConflictReceipt, RpcError> {
+        let ledger = self.runtime.conflict_ledger(chat_id).ok_or_else(|| {
+            RpcError::Failed(format!(
+                "chat {chat_id} has no conflict ledger to rule under"
+            ))
+        })?;
+        let note = note
+            .map(|note| note.trim().to_owned())
+            .filter(|note| !note.is_empty());
+        let (_, applied) = ledger
+            .rule(
+                &crate::orchestration::writes::coordinator(),
+                task_id,
+                conflict_id,
+                match ruling {
+                    holt_rpc::orchestration::ConflictRuling::KeepTheirs => {
+                        crate::orchestration::conflicts::Ruling::KeepTheirs
+                    }
+                    holt_rpc::orchestration::ConflictRuling::TakeMine => {
+                        crate::orchestration::conflicts::Ruling::TakeMine
+                    }
+                },
+                note,
+                request_id.trim(),
+            )
+            .await
+            .map_err(RpcError::Failed)?;
+        Ok(holt_rpc::orchestration::ConflictReceipt {
+            conflict_id: conflict_id.to_owned(),
+            ruling,
+            applied,
+        })
+    }
+
+    /// Hand a user-confirmed conclusion from a task to its main chat
+    /// (task 16, REQ-03: 把结论发给主 Agent). ONLY `payload` goes — the
+    /// text the user edited and confirmed, verbatim, nothing added — as
+    /// one ordinary message on the main chat's queue through the same
+    /// entry every send takes (so a
+    /// live Turn queues it the way any send does, and it carries no script
+    /// authorization). The send is deduplicated by requestId: a retry
+    /// replays the message id and queues nothing twice, and the same id
+    /// with a different payload is refused. Root ownership and the target
+    /// revision are checked before anything moves. The task itself is left
+    /// exactly as it was — no management change, no state change.
+    async fn share_task_conclusion(
+        &self,
+        chat_id: &str,
+        request_id: &str,
+        collection: &Arc<TaskCollection>,
+        task_id: &str,
+        target_revision: u32,
+        payload: &str,
+    ) -> Result<holt_rpc::orchestration::SharedReceipt, RpcError> {
+        let payload = payload.trim();
+        if payload.is_empty() {
+            return Err(RpcError::BadParams(
+                "a share needs the confirmed conclusion text".into(),
+            ));
+        }
+        let record = self.task_record(chat_id, task_id)?;
+        Self::require_current_revision(&record, target_revision)?;
+        let fingerprint = crate::orchestration::store::payload_fingerprint(payload);
+        // The request-level replay: a share retried under its requestId
+        // reports the message the first attempt queued.
+        if let Some(receipt) = collection.share_receipt(request_id) {
+            if receipt.fingerprint != fingerprint || receipt.task_id != task_id {
+                return Err(RpcError::Failed(
+                    crate::orchestration::store::StoreError::RequestConflict(
+                        request_id.to_string(),
+                    )
+                    .to_string(),
+                ));
+            }
+            return Ok(holt_rpc::orchestration::SharedReceipt {
+                message_id: receipt.message_id,
+            });
+        }
+        let chat = self
+            .runtime
+            .live_chat(chat_id)
+            .ok_or_else(|| RpcError::Failed(format!("chat {chat_id} is not registered")))?;
+        // The main chat's own stored configuration builds the message —
+        // provider and key as one version of the pair, the way an
+        // engine-side enqueue always does; the request's model fields name
+        // the executor's, which the main chat does not ride.
+        let config = {
+            let chats = self
+                .runtime
+                .chats
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            chats
+                .iter()
+                .find(|row| row.id == chat_id)
+                .and_then(|row| row.config.clone())
+        };
+        let Some(config) = config else {
+            return Err(RpcError::BadParams(format!(
+                "chat {chat_id} has no model configuration to send the conclusion under"
+            )));
+        };
+        let cwd = self.resolve_task_cwd(chat_id).await?;
+        // The message is the confirmed body VERBATIM — the sheet previewed
+        // exactly this text, so nothing else is added: no title, no framing
+        // line, nothing copied from the private discussion.
+        let run_request = Self::queued_run_request(&config, payload, cwd);
+        let message_id = format!("share-{}", uuid::Uuid::new_v4());
+        // The ordinary send entry: attended-send semantics, the durable
+        // queue, the admission's own model resolution.
+        self.enqueue_run(chat, run_request, message_id.clone())?;
+        let receipt = collection
+            .record_share(request_id, &fingerprint, task_id, &message_id)
+            .map_err(|error| RpcError::Failed(error.to_string()))?;
+        Ok(holt_rpc::orchestration::SharedReceipt {
+            message_id: receipt.message_id,
+        })
     }
 
     pub(super) fn watch_chat_tasks(&self, params: serde_json::Value) -> Result<RpcReply, RpcError> {
@@ -277,6 +650,20 @@ impl EngineService {
             .runtime
             .task_driver(&request.chat_id)
             .map_err(|error| RpcError::Failed(error.to_string()))?;
+        // A table opened after a restart follows the limit the collection
+        // stored, so the first frame reports the user's setting.
+        self.sync_parallel_limit(&request.chat_id, &collection)?;
+        // The root's conflict ledger is part of the frame (task 22): a
+        // conflict recorded, ruled, or retired republishes it like a
+        // collection change. Opened here, so a frame never misses a ledger
+        // that did not exist when the watch started.
+        let conflict_rx = self
+            .runtime
+            .conflict_ledger(&request.chat_id)
+            .map(|ledger| ledger.subscribe())
+            .unwrap_or_else(|| watch::channel(0).1);
+        // The subscription itself is not a change.
+        let _ = conflict_rx.has_changed();
         let watch = TaskListWatch {
             runtime: self.runtime.clone(),
             collection: collection.clone(),
@@ -286,6 +673,7 @@ impl EngineService {
             seq: 0,
             collection_rx: collection.subscribe(),
             transcript_rx: chat.transcript_tx.subscribe(),
+            conflict_rx,
             opening: true,
         };
         let stream = futures::stream::unfold(watch, |mut watch| async move {
@@ -379,10 +767,31 @@ impl EngineService {
         Ok(())
     }
 
+    /// Move the root's live parallel limit to the one its collection
+    /// stores, when a user set one (task 15). Clamped by the table to the
+    /// engine-wide bound; lowering never kills a running task.
+    fn sync_parallel_limit(
+        &self,
+        chat_id: &str,
+        collection: &TaskCollection,
+    ) -> Result<(), RpcError> {
+        let Some(runs) = collection.parallel_runs() else {
+            return Ok(());
+        };
+        let table = self
+            .runtime
+            .task_driver(chat_id)
+            .map_err(|error| RpcError::Failed(error.to_string()))?;
+        if table.parallel_limit() != runs.clamp(1, crate::subagents::MAX_RUNNING_CHILDREN) {
+            table.set_parallel_limit(runs);
+        }
+        Ok(())
+    }
+
     /// The send-time resolution of a task run's model pieces — the way
     /// Turn admission resolves its own: provider and key enter as one
     /// version of the pair.
-    async fn resolve_task_params(
+    pub(super) async fn resolve_task_params(
         &self,
         provider: &str,
         model: &str,
@@ -614,8 +1023,70 @@ fn bounded_objective(message: &str) -> String {
     bound
 }
 
-/// The `WatchChatTasks` subscription state: the collection's commit watch
-/// plus the chat's transcript watch, a frame per coalesced change.
+/// The root's undecided conflicts as the task list's decision cards
+/// (task 22): the ones a task of this root was refused into — the cards a
+/// task tab shows and a ruling addresses. Titles come from the frame's
+/// own snapshot and the chat list; a writer with no title keeps the
+/// engine's own name for it.
+fn conflict_cards(
+    runtime: &AgentRuntime,
+    snapshot: &CollectionSnapshot,
+    ledger: Option<&crate::orchestration::conflicts::RootConflicts>,
+) -> Vec<holt_rpc::orchestration::TaskConflict> {
+    use crate::orchestration::writes::Writer;
+    use holt_rpc::orchestration::{ConflictSide, TaskConflict};
+
+    let Some(ledger) = ledger else {
+        return Vec::new();
+    };
+    let undecided = ledger.undecided();
+    if undecided.is_empty() {
+        return Vec::new();
+    }
+    let chats = runtime
+        .chats
+        .read()
+        .unwrap_or_else(|error| error.into_inner());
+    let label = |writer: &Writer| match writer {
+        Writer::Task { task_id, .. } => snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id == *task_id)
+            .map(|task| task.title.clone())
+            .unwrap_or_else(|| writer.label()),
+        Writer::Main { chat_id } | Writer::Subagent { chat_id, .. } => chats
+            .iter()
+            .find(|chat| chat.id == *chat_id)
+            .and_then(|chat| chat.title.clone())
+            .unwrap_or_else(|| writer.label()),
+        Writer::Editor => writer.label(),
+    };
+    let side = |side: &crate::orchestration::conflicts::Side| ConflictSide {
+        label: label(&side.writer),
+        change: side.change.clone(),
+    };
+    undecided
+        .into_iter()
+        .filter(|conflict| matches!(conflict.mine.writer, Writer::Task { .. }))
+        .map(|conflict| TaskConflict {
+            id: conflict.id.clone(),
+            task_id: match &conflict.mine.writer {
+                Writer::Task { task_id, .. } => task_id.clone(),
+                _ => String::new(),
+            },
+            path: conflict.path.clone(),
+            mine: side(&conflict.mine),
+            theirs: conflict.theirs.as_ref().map(&side),
+            lines: conflict.region.display(),
+            waiting: ledger.is_waiting(&conflict.id),
+            at: conflict.at,
+        })
+        .collect()
+}
+
+/// The `WatchChatTasks` subscription state: the collection's commit watch,
+/// the chat's transcript watch, and the root's conflict ledger — a frame
+/// per coalesced change on any of them.
 struct TaskListWatch {
     runtime: Arc<AgentRuntime>,
     collection: Arc<TaskCollection>,
@@ -625,6 +1096,8 @@ struct TaskListWatch {
     seq: u64,
     collection_rx: watch::Receiver<CollectionSnapshot>,
     transcript_rx: watch::Receiver<Arc<Vec<SessionMessageEntry>>>,
+    /// The root's conflict ledger (task 22).
+    conflict_rx: watch::Receiver<u64>,
     opening: bool,
 }
 
@@ -639,6 +1112,9 @@ impl TaskListWatch {
             let changed = tokio::select! {
                 changed = self.collection_rx.changed() => changed,
                 changed = self.transcript_rx.changed() => changed,
+                // A conflict's ledger has no error channel: it only ends
+                // with the engine.
+                _ = self.conflict_rx.changed() => Ok(()),
             };
             changed.ok()?;
             // Collapse the burst: one quiet window, then absorb whatever
@@ -647,6 +1123,7 @@ impl TaskListWatch {
             tokio::time::sleep(COALESCE).await;
             let _ = self.collection_rx.has_changed();
             let _ = self.transcript_rx.has_changed();
+            let _ = self.conflict_rx.has_changed();
             self.seq += 1;
         }
         Some(self.frame())
@@ -655,7 +1132,7 @@ impl TaskListWatch {
     fn frame(&self) -> serde_json::Value {
         let snapshot = self.collection.snapshot();
         let totals = crate::usage::task_usage_totals(&self.data_dir, &self.chat_id);
-        let tasks = snapshot
+        let tasks: Vec<TaskListTask> = snapshot
             .tasks
             .iter()
             .map(|task| TaskListTask {
@@ -669,17 +1146,38 @@ impl TaskListWatch {
                     .unwrap_or_default(),
             })
             .collect();
+        let conflicts = conflict_cards(
+            &self.runtime,
+            &snapshot,
+            self.runtime
+                .cached_conflict_ledger(&self.chat_id)
+                .as_deref(),
+        );
+        let mut counts = TaskCounts::of(&tasks);
+        counts.conflicts = conflicts.len() as u32;
         let frame = TaskListFrame {
             chat_id: self.chat_id.clone(),
             seq: self.seq,
             collection_version: snapshot.version,
             parallel_runs: self.table.parallel_limit(),
+            counts,
+            // The root's task spend in total: the ledger's task-stamped
+            // records, summed the way the rows are.
+            usage: totals
+                .values()
+                .fold(TaskUsageSummary::default(), |sum, totals| {
+                    TaskUsageSummary {
+                        gross_tokens: sum.gross_tokens + totals.gross,
+                        records: sum.records + totals.records,
+                    }
+                }),
             tasks,
             continuable: EngineService::continuable_docs(
                 &self.runtime,
                 &self.chat_id,
                 &self.collection,
             ),
+            conflicts,
         };
         serde_json::to_value(&frame).unwrap_or_else(|error| {
             // The frame is engine-authored types; a serialization failure

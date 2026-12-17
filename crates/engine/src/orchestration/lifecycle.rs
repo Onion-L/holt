@@ -92,6 +92,15 @@ pub(crate) async fn stop_task(
         .map_err(|error| error.to_string())?;
     table.cancel_wait(task_id);
     let live = table.interrupt_turn(task_id);
+    // A question the task left open retires with the stop (task 21): an
+    // answer arriving afterwards finds nothing parked on it.
+    super::gates::retire_questions(runtime, root_chat_id, task_id);
+    // A conflict one of the task's writes was refused into retires with
+    // the stop (task 22): a ruling arriving afterwards applies to nothing,
+    // and the change is judged afresh when the task continues.
+    if let Some(ledger) = runtime.cached_conflict_ledger(root_chat_id) {
+        ledger.retire_task(task_id);
+    }
     if !live {
         // Nothing was in flight: the stop's cleanup is the trivially empty
         // gap after the flag, and it closes now. A driver racing between
@@ -299,6 +308,15 @@ fn recovery_action(collection: &TaskCollection, task: &ChatTask) -> Option<TaskA
         // interrupted (§3.2: 缺终态的审核标「已中断」). The pending check —
         // the work finished, only the check owed — is preserved above.
         TaskPhase::Reviewing => Some(TaskAction::MarkInterrupted),
+        // An approval lives only in the process's registry (task 21): a
+        // restart kept none, so a run parked on one can never resume — the
+        // honest mark is interrupted. A question wait survives a restart:
+        // its card is in the task's own documents.
+        TaskPhase::Waiting
+            if matches!(task.waiting_for, Some(holt_proto::TaskWaitReason::Approval)) =>
+        {
+            Some(TaskAction::MarkInterrupted)
+        }
         _ => None,
     }
 }

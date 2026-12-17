@@ -30,7 +30,6 @@ use std::sync::Arc;
 use holt_core::agent::types::AgentMessage;
 use holt_core::ai::types::{RoleUser, UserContent, UserMessage};
 use holt_doc::{MessagePart, MessageRole, SessionMessageEntry};
-use holt_proto::TaskAccess;
 
 use crate::agent::{AgentRuntime, ChatRuntime};
 use crate::orchestration::driver::TaskTurnRequest;
@@ -57,24 +56,16 @@ pub(crate) async fn deliver_supplement(
     let collection = runtime
         .task_collection(root_chat_id)
         .map_err(|error| error.to_string())?;
-    {
-        // Send-side checks before anything is written, mirroring the turn
-        // send: the task must be registered here and hold investigation
-        // access — development runs mount write tools only with the
-        // shared-write protection slice (§3.6).
-        let snapshot = collection.snapshot();
-        let task = snapshot
-            .tasks
-            .iter()
-            .find(|task| task.task_id == task_id)
-            .ok_or_else(|| format!("task {task_id} is not registered in this collection"))?;
-        if task.access != TaskAccess::Investigation {
-            return Err(format!(
-                "task {task_id} has development access; development runs mount write tools \
-                 only with the shared-write protection slice (dynamic-orchestration §3.6)"
-            ));
-        }
-    }
+    // Send-side check before anything is written: the task must be
+    // registered here. Its access is the record's business — a development
+    // run's writes land through the shared-write protection slice (§3.6)
+    // and wait on the permission gate.
+    collection
+        .snapshot()
+        .tasks
+        .iter()
+        .find(|task| task.task_id == task_id)
+        .ok_or_else(|| format!("task {task_id} is not registered in this collection"))?;
     let input_id = uuid::Uuid::new_v4().to_string();
     // The payload is the large object: it lands before the inbox entry
     // commits (§3.2), so a failure leaves at most an orphan file — never
@@ -292,7 +283,27 @@ pub(crate) fn compose_inbox_turn(
         .task_history(task_id)
         .map_err(|error| error.to_string())?
         .is_empty();
-    let instruction = if fresh {
+    // What the inputs are depends on what the task was doing when they
+    // arrived: the first ask opens the conversation, a message that lands
+    // on a conversation at rest continues it verbatim (nothing was working,
+    // so nothing is framed as a late supplement — the ordinary follow-up of
+    // a side chat), and only a run in flight has supplements to carry.
+    // A task parked on its own question is at rest for this purpose
+    // (task 21): nothing is working, so its answer — or a message typed
+    // instead of one — is the user's next turn, verbatim.
+    let at_rest = collection
+        .snapshot()
+        .tasks
+        .into_iter()
+        .find(|task| task.task_id == task_id)
+        .is_some_and(|task| {
+            task.phase.is_at_rest()
+                || matches!(
+                    task.waiting_for,
+                    Some(holt_proto::TaskWaitReason::Question { card_id: _ })
+                )
+        });
+    let instruction = if fresh || at_rest {
         opening_instruction(&drainable.payloads)
     } else {
         supplement_instruction(&drainable.payloads)
@@ -365,8 +376,9 @@ fn supplement_instruction(payloads: &[String]) -> String {
     text
 }
 
-/// The opening turn's prompt on a task that has never run: the first
-/// send's own text, verbatim — one ask is one ask, not a supplement note.
+/// The opening turn's prompt on a task that has never run — and the
+/// follow-up turn's on a conversation at rest: the send's own text,
+/// verbatim — one ask is one ask, not a supplement note.
 /// Several payloads (delivered before the first run admitted) ride in
 /// arrival order, separated, with no "arrived while working" framing —
 /// nothing was working.
@@ -809,12 +821,11 @@ mod tests {
         let task_dir = collection.task_dir_path(&task.task_id).unwrap();
         let mut task_chat =
             crate::agent::ChatRuntime::load(&task_dir, &task.task_id, &runtime.device_id);
-        task_chat.task = Some(Arc::new(crate::orchestration::runtime::TaskRunLink {
-            root_chat_id: ROOT.to_string(),
-            title: task.title.clone(),
-            objective: task.objective.clone(),
-            criteria: task.criteria.clone(),
-        }));
+        task_chat.task = Some(Arc::new(crate::orchestration::runtime::TaskRunLink::of(
+            &task,
+            ROOT.to_string(),
+            None,
+        )));
         let task_chat = Arc::new(task_chat);
         let (model, api_key) = engine
             .service
@@ -962,12 +973,11 @@ mod tests {
         let task_dir = collection.task_dir_path(&task.task_id).unwrap();
         let mut task_chat =
             crate::agent::ChatRuntime::load(&task_dir, &task.task_id, &runtime.device_id);
-        task_chat.task = Some(Arc::new(crate::orchestration::runtime::TaskRunLink {
-            root_chat_id: ROOT.to_string(),
-            title: task.title.clone(),
-            objective: task.objective.clone(),
-            criteria: task.criteria.clone(),
-        }));
+        task_chat.task = Some(Arc::new(crate::orchestration::runtime::TaskRunLink::of(
+            &task,
+            ROOT.to_string(),
+            None,
+        )));
         let task_chat = Arc::new(task_chat);
         let (model, api_key) = engine
             .service
@@ -1401,12 +1411,13 @@ mod tests {
         assert_eq!(resting.unprocessed_inputs(), 1, "{resting:?}");
         assert_no_new_requests(&provider, requests_before).await;
 
-        // Development access is refused at the send, before any payload
-        // lands (§3.6 slice owns development runs).
+        // Development access is the record's business (task 21): its sends
+        // are delivered like any other task's — the run's writes land
+        // through the shared-write guard and wait on the permission gate.
         let mut development = seed("Development task");
         development.access = TaskAccess::Development;
         let dev_task = collection(&engine).create_task(development, b"").unwrap();
-        let error = crate::orchestration::inbox::deliver_supplement(
+        crate::orchestration::inbox::deliver_supplement(
             &engine.service.runtime,
             ROOT,
             &dev_task.task_id,
@@ -1415,11 +1426,11 @@ mod tests {
             delivery_params(&engine).await,
         )
         .await
-        .unwrap_err();
-        assert!(error.contains("development access"), "{error}");
-        assert!(
-            task_record(&engine, &dev_task.task_id).inbox.is_empty(),
-            "a refused delivery must not enter the inbox"
+        .unwrap();
+        assert_eq!(
+            task_record(&engine, &dev_task.task_id).inbox.len(),
+            1,
+            "a development task's send enters its inbox"
         );
     }
 }

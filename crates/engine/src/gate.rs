@@ -271,8 +271,24 @@ pub(crate) fn file_path_matches(allowed: &str, path: &str) -> bool {
 /// removal IS the single-use guarantee. The UI-facing approval payload
 /// (tool identity, arguments) lives on the transcript's gate chip, not
 /// here.
-pub(crate) type ApprovalRegistry =
-    Mutex<HashMap<String, tokio::sync::oneshot::Sender<ApprovalVerdict>>>;
+/// Who opened an approval: a main chat's Turn, or a task run under a root
+/// chat — what a verdict naming a task or a run is checked against
+/// (dynamic-orchestration task 21), so an answer reaches exactly the run
+/// that asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ApprovalOpener {
+    pub(crate) task_id: String,
+    pub(crate) run_id: String,
+}
+
+pub(crate) struct OpenApproval {
+    pub(crate) resolve: tokio::sync::oneshot::Sender<ApprovalVerdict>,
+    /// `None` for a main chat's Turn: its approvals are keyed by the id
+    /// alone, as before.
+    pub(crate) opener: Option<ApprovalOpener>,
+}
+
+pub(crate) type ApprovalRegistry = Mutex<HashMap<String, OpenApproval>>;
 
 /// Stamp a gate onto the run's Tool chip — in the live transcript entry
 /// AND in the run's base parts. Both matter: later assistant messages of
@@ -502,6 +518,14 @@ pub(crate) struct GateWiring {
     /// The Routine store: a run Chat's record shows waiting while its
     /// Approval is open (ADR-routines-fire-in-process-and-coalesce-missed-fires).
     pub(crate) routines: Option<Arc<crate::routines::Routines>>,
+    /// A task run's handle for waiting on the user (task 21): the record
+    /// says the run waits on an approval, and the run's slots go back to
+    /// the root for the wait. `None` for a main chat's Turn.
+    pub(crate) user_wait: Option<Arc<crate::orchestration::driver::UserWait>>,
+    /// The task the gate runs for, when it is one: every approval it
+    /// opens is keyed to the task and the run, so a verdict naming either
+    /// is checked before it is consumed.
+    pub(crate) opener: Option<crate::orchestration::driver::TurnOpener>,
 }
 
 /// Build the gate's before-tool-call hook for one run. The mode is the
@@ -519,6 +543,8 @@ pub(crate) fn before_tool_call_hook(wiring: GateWiring) -> BeforeToolCallFn {
         review,
         cancel,
         routines,
+        user_wait,
+        opener,
     } = wiring;
     Arc::new(
         move |ctx: BeforeToolCallContext, signal: Option<CancellationToken>| {
@@ -529,6 +555,8 @@ pub(crate) fn before_tool_call_hook(wiring: GateWiring) -> BeforeToolCallFn {
             let cwd = cwd.clone();
             let review = review.clone();
             let routines = routines.clone();
+            let user_wait = user_wait.clone();
+            let opener = opener.clone();
             // The loop's own signal — a clone of the run token today, but
             // the hook must not assume that; fall back to the captured one.
             let cancel = signal.unwrap_or_else(|| cancel.clone());
@@ -654,7 +682,20 @@ pub(crate) fn before_tool_call_hook(wiring: GateWiring) -> BeforeToolCallFn {
                 approvals
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .insert(approval_id.clone(), resolve);
+                    .insert(
+                        approval_id.clone(),
+                        OpenApproval {
+                            resolve,
+                            opener: opener
+                                .as_ref()
+                                .map(crate::orchestration::driver::TurnOpener::approval),
+                        },
+                    );
+                // A task run gives its slots back for the wait (task 21):
+                // the root's ceiling counts working runs, not waiting ones.
+                if let Some(wait) = &user_wait {
+                    wait.enter(holt_proto::TaskWaitReason::Approval);
+                }
                 stamp_gate(
                     &chat,
                     &base_parts,
@@ -682,6 +723,13 @@ pub(crate) fn before_tool_call_hook(wiring: GateWiring) -> BeforeToolCallFn {
                     verdict = verdict_rx => verdict.ok(),
                     () = cancel.cancelled() => None,
                 };
+                // The slots first, then the record back to running — or,
+                // when the run was stopped while it waited or queued for
+                // them, nothing left to resume: the wait ends cancelled.
+                let resumed = match &user_wait {
+                    Some(wait) => wait.leave().await.is_ok(),
+                    None => true,
+                };
                 if let Some(routines) = &routines {
                     routines.move_run(&chat.chat_id, RunOutcome::Waiting, RunOutcome::Running);
                 }
@@ -689,7 +737,7 @@ pub(crate) fn before_tool_call_hook(wiring: GateWiring) -> BeforeToolCallFn {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .remove(&approval_id);
-                let Some(verdict) = verdict else {
+                let Some(verdict) = verdict.filter(|_| resumed) else {
                     // Interrupted (or the registry dropped the opening): the
                     // call settles as aborted and the loop's own cancellation
                     // check turns the tool result into an abort.

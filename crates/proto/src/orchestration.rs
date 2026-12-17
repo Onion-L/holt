@@ -135,9 +135,16 @@ pub enum TaskWaitReason {
     Approval,
     /// A write conflict needs the user to decide.
     Conflict,
-    /// The user must answer or decide (rework cap reached, evidence
-    /// insufficient, a question card waiting).
+    /// The user must decide (rework cap reached, evidence insufficient, a
+    /// conflict of requirements).
     User,
+    /// The run asked the user a question (task 21); the card names the
+    /// wait, so the answer reaches exactly the run that asked.
+    Question { card_id: String },
+    /// The shared-write guard holds this task's write until another
+    /// executor releases the workspace (a command window, a path lock) —
+    /// REQ-05: 等待原因可见. Names the path when the wait is for one.
+    File { path: String },
 }
 
 /// One supplement's handling state (`已送达 / 待处理 / 已处理`).
@@ -185,11 +192,79 @@ pub enum TaskOutcome {
     /// inbox first.
     Completed { run_id: String },
     /// The run failed; the reason is kept and the user may continue.
-    Failed { run_id: String, reason: String },
+    /// `failure` names what failed (REQ-06: 排队等待名额、模型请求失败、
+    /// 保存失败要有不同的提示); it defaults on read so every record
+    /// written before it existed replays as a model failure.
+    Failed {
+        run_id: String,
+        reason: String,
+        #[serde(default)]
+        failure: TaskFailureKind,
+    },
     /// The run was stopped at the user's request. Written work is kept;
     /// the run id names what was stopped (`None` when the stop landed on
     /// a task still waiting for its first run).
     Stopped { run_id: Option<String> },
+}
+
+/// What a failed run's failure was — the distinction the task list draws
+/// a different line for.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskFailureKind {
+    /// The model request failed, errored, or returned nothing usable.
+    #[default]
+    Model,
+    /// The task's documents could not be saved (§3.2: 保存失败要明确).
+    Storage,
+    /// The permission gate or the write guard refused the work.
+    Gate,
+    /// The working directory or session worktree could not be prepared.
+    Preparation,
+    /// The run could not start at all (no slot budget, an unconfigured
+    /// provider, a record that would not admit it).
+    Refused,
+}
+
+/// One stable task event the user may need to look at (task 15): what
+/// happened, when, and under which identity the read cursor is advanced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskEvent {
+    /// Stable within the task for good — `<task seq>`-derived, monotonic.
+    pub id: String,
+    pub kind: TaskEventKind,
+    /// The wall clock (UTC epoch milliseconds).
+    pub at: i64,
+}
+
+/// The kinds of task event worth a reminder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskEventKind {
+    /// An independent discussion answered; the result is unread until the
+    /// cursor passes it.
+    Answered,
+    /// Managed work finished and waits for the user's check (phase 2: the
+    /// user is the reviewer).
+    AwaitingCheck,
+    /// A permission approval of this task is pending.
+    Approval,
+    /// The task asked the user a question.
+    Question,
+    /// A write conflict waits for the user's decision.
+    Conflict,
+    /// The task waits on the user for another reason (a cap reached, a
+    /// decision needed).
+    Decision,
+    /// The run failed.
+    Failed,
+    /// The run was cut off (quit, crash) without terminal evidence.
+    Interrupted,
+    /// The run was stopped at the user's request.
+    Stopped,
+    /// The user confirmed the work done.
+    Passed,
 }
 
 impl TaskOutcome {
@@ -361,6 +436,26 @@ pub struct ChatTask {
     /// is read under. Full reports are fetched by it, never embedded here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_id: Option<String>,
+    /// The latest stable event worth the user's attention (task 15), or
+    /// `None` until the task has produced one. Never rewritten: a new
+    /// state mints a new event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<TaskEvent>,
+    /// The event id the user has read up to. The task is unread exactly
+    /// when `event` names a later one — a comparison of two persisted
+    /// values, so a reconnected first frame counts the same unread set as
+    /// the frame before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_cursor: Option<String>,
+    /// The per-task monotonic event counter; `event.id` embeds it.
+    #[serde(default)]
+    pub event_seq: u64,
+    /// The run whose own request opened development (task 24): it was
+    /// still a read-only turn, so its completion starts the managed run
+    /// instead of counting as the managed work's. Cleared when that run
+    /// begins; read only at the settlement of the run it names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub development_requested_in_run: Option<String>,
 }
 
 impl ChatTask {
@@ -390,6 +485,10 @@ impl ChatTask {
             evidence_refs: Vec::new(),
             review: None,
             report_id: None,
+            event: None,
+            read_cursor: None,
+            event_seq: 0,
+            development_requested_in_run: None,
         }
     }
 
@@ -424,7 +523,29 @@ impl ChatTask {
             outcome: self.outcome.clone(),
             review: self.review.clone(),
             report_id: self.report_id.clone(),
+            event: self.event.clone(),
+            read_cursor: self.read_cursor.clone(),
+            managed_summary: self.managed.then(|| ManagedSummary {
+                objective: self.objective.clone(),
+                criteria: self.criteria.clone(),
+            }),
         }
+    }
+
+    /// Whether the latest event sits past the read cursor.
+    pub fn is_unread(&self) -> bool {
+        match (&self.event, &self.read_cursor) {
+            (Some(event), _) => self.read_cursor.as_deref() != Some(event.id.as_str()),
+            (None, _) => false,
+        }
+    }
+
+    /// Whether archiving is open to this record (task 15): only a
+    /// conversation that has stopped, with no undecided action — at a
+    /// rest phase, nothing unprocessed in the inbox, nothing waiting on
+    /// the user, and no check owed.
+    pub fn is_archivable(&self) -> bool {
+        self.phase.is_at_rest() && self.unprocessed_inputs() == 0
     }
 }
 
@@ -457,6 +578,46 @@ pub struct TaskSummary {
     pub review: Option<TaskReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_id: Option<String>,
+    /// The latest event worth the user's attention, and the read cursor
+    /// it is compared against (task 15). Absent until the task produced
+    /// an event / the user read one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<TaskEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_cursor: Option<String>,
+    /// The managed summary (task 24, REQ-04/05; §3.5: 主 Agent 只接收已
+    /// 公开的受管摘要): the objective and its acceptance criteria — bounded
+    /// requirement metadata, the contract a development run works to and
+    /// the user's check judges, and the only task text the list publishes.
+    /// `None` for an independent discussion: what it discusses stays in its
+    /// own document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_summary: Option<ManagedSummary>,
+}
+
+/// A managed task's published contract: what it is to do and how that is
+/// judged. Requirement metadata, never message text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedSummary {
+    pub objective: String,
+    pub criteria: Vec<String>,
+}
+
+impl TaskSummary {
+    /// The summary's view of [`ChatTask::is_archivable`]: a rest phase
+    /// with no unprocessed supplement.
+    pub fn is_archivable(&self) -> bool {
+        self.phase.is_at_rest() && (self.inbox.pending + self.inbox.delivered) == 0
+    }
+
+    /// Whether the latest event sits past the read cursor.
+    pub fn is_unread(&self) -> bool {
+        match (&self.event, &self.read_cursor) {
+            (Some(event), _) => self.read_cursor.as_deref() != Some(event.id.as_str()),
+            (None, _) => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -512,9 +673,52 @@ mod tests {
         assert_eq!(object["source"]["taskId"], "peer-1");
         assert_eq!(object["createdBy"], "user");
         assert_eq!(object["phase"], "idle");
+        // Task 15's event bookkeeping: the counter always serializes; the
+        // event and the cursor only once one exists.
+        assert_eq!(object["eventSeq"], 0);
+        assert!(object.get("event").is_none());
+        assert!(object.get("readCursor").is_none());
+        assert!(
+            object["inbox"][0].get("appliedInRun").is_none(),
+            "an unabsorbed input carries no run"
+        );
 
         let round: ChatTask = serde_json::from_value(value).unwrap();
         assert_eq!(round, task);
+        assert!(!round.is_unread(), "no event, nothing unread");
+    }
+
+    /// A failed outcome written before `kind` existed replays as a model
+    /// failure, and a failure with a kind round-trips it.
+    #[test]
+    fn failed_outcome_defaults_its_kind_on_read() {
+        let legacy: TaskOutcome = serde_json::from_value(
+            serde_json::json!({"kind": "failed", "runId": "run-1", "reason": "boom"}),
+        )
+        .unwrap();
+        assert_eq!(
+            legacy,
+            TaskOutcome::Failed {
+                run_id: "run-1".into(),
+                reason: "boom".into(),
+                failure: TaskFailureKind::Model,
+            }
+        );
+        let storage = TaskOutcome::Failed {
+            run_id: "run-2".into(),
+            reason: "disk full".into(),
+            failure: TaskFailureKind::Storage,
+        };
+        let value = serde_json::to_value(&storage).unwrap();
+        assert_eq!(value["kind"], "failed");
+        assert_eq!(
+            value["failure"],
+            serde_json::to_value(TaskFailureKind::Storage).unwrap()
+        );
+        assert_eq!(
+            serde_json::from_value::<TaskOutcome>(value).unwrap(),
+            storage
+        );
     }
 
     /// A processed input serializes flattened into its entry, and the

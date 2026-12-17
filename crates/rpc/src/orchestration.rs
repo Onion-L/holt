@@ -10,13 +10,17 @@
 //! wire can express, and the engine refuses what it does not serve yet
 //! (`RpcErrorCode::UnsupportedAction`) rather than guessing.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
-/// `CreateChatTask` params: `chatId`、`requestId`、来源、首条内容. This
-/// slice serves the `legacyChild` continuation — the only source whose
-/// eligibility the engine can verify from finished records; the root and
-/// same-root-task sources arrive with the side-chat slices and are refused
-/// as unsupported until then.
+/// `CreateChatTask` params: `chatId`、`requestId`、来源、首条内容. Two
+/// sources are served: the `legacyChild` continuation (eligibility
+/// verified from finished records) and the `root` side chat (task 13: the
+/// main chat's own context, captured at first send). A `task` source
+/// arrives with the task-source slice and is refused as unsupported until
+/// then. No field names a working directory — the task follows the main
+/// chat's own, and a forged one has nothing to act on.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateChatTaskRequest {
@@ -94,6 +98,75 @@ pub struct TaskListFrame {
     /// each is already bound to. References only — never the old message
     /// bodies; the first send re-verifies the record.
     pub continuable: Vec<ContinuableLegacyDoc>,
+    /// The root's attention counts (task 15) — what the chat header's
+    /// badge and the task list's summary line render without re-deriving
+    /// them: work in flight, waits only the user can lift (an approval, a
+    /// question, a conflict, a check owed), queued work, failures, and
+    /// tasks with an unread result. Computed from the rows, so a
+    /// reconnected first frame counts exactly what the one before it did.
+    pub counts: TaskCounts,
+    /// The root's undecided write conflicts (task 22), oldest first —
+    /// the decision cards of the root's tasks. A ruling, or a stop of the
+    /// refused task, takes one out.
+    #[serde(default)]
+    pub conflicts: Vec<TaskConflict>,
+    /// The root's booked task spend in total — the ledger's task-stamped
+    /// records summed, the same figures the rows carry.
+    pub usage: TaskUsageSummary,
+}
+
+/// The root's attention counts (task 15).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCounts {
+    /// Tasks running, stopping, reworking, or under review.
+    pub running: u32,
+    /// Tasks waiting on the user: an approval, an answer, a conflict
+    /// decision, another decision, or a check owed.
+    pub waiting: u32,
+    /// Tasks waiting on the system: a slot, a prerequisite, a file lock.
+    pub queued: u32,
+    /// Tasks whose last run failed.
+    pub failed: u32,
+    /// Tasks whose latest event sits past the read cursor.
+    pub unread: u32,
+    /// Undecided write conflicts of the root's tasks (task 22) — the
+    /// decision cards a frame carries.
+    pub conflicts: u32,
+}
+
+impl TaskCounts {
+    /// Count a frame's unarchived rows. The same classification the UI's
+    /// badge applies, owned by the engine so both ends agree.
+    pub fn of(tasks: &[TaskListTask]) -> Self {
+        use holt_proto::{TaskPhase, TaskWaitReason};
+        let mut counts = Self::default();
+        for row in tasks.iter().filter(|row| !row.summary.archived) {
+            let summary = &row.summary;
+            match summary.phase {
+                TaskPhase::Running
+                | TaskPhase::Stopping
+                | TaskPhase::Reworking
+                | TaskPhase::Reviewing => counts.running += 1,
+                TaskPhase::PendingCheck => counts.waiting += 1,
+                TaskPhase::Waiting => match summary.waiting_for.as_ref() {
+                    Some(
+                        TaskWaitReason::Approval
+                        | TaskWaitReason::Question { .. }
+                        | TaskWaitReason::Conflict
+                        | TaskWaitReason::User,
+                    ) => counts.waiting += 1,
+                    _ => counts.queued += 1,
+                },
+                TaskPhase::Failed => counts.failed += 1,
+                _ => {}
+            }
+            if summary.is_unread() {
+                counts.unread += 1;
+            }
+        }
+        counts
+    }
 }
 
 /// One task row: the record's summary plus the spend the root ledger
@@ -160,7 +233,9 @@ pub struct ChatTaskCommandRequest {
 pub enum ChatTaskAction {
     /// Deliver a supplement to a working or queued task. Deduplicated by
     /// `requestId` in [`ChatTaskCommandRequest`]: a replay returns the
-    /// original receipt.
+    /// original receipt. On a task waiting for the user's check (task 24)
+    /// the send IS the user's "keep revising": the note goes in as a
+    /// supplement and a rework pass on the same objective is queued.
     Send {
         task_id: String,
         target_revision: u32,
@@ -189,17 +264,83 @@ pub enum ChatTaskAction {
         #[serde(default)]
         reasoning: Option<holt_proto::ReasoningLevel>,
     },
-    /// The collection's parallel limit (dynamic-orchestration §3.5).
-    /// Declared here so the target kinds stay distinct on the wire; the
-    /// engine refuses it until the task-list slice serves it.
+    /// The collection's parallel limit (dynamic-orchestration §3.5, task
+    /// 15): 1–8, clamped by the engine — an out-of-range value is refused
+    /// with nothing changed. Lowering never kills a running task; the
+    /// limit is this root's alone.
     SetParallelRuns { runs: usize },
+    /// Archive a task (task 15): hide a stopped, undecided-nothing
+    /// conversation from the list. Open only to a record at rest with no
+    /// unprocessed supplements and no check owed; never deletes history.
+    Archive {
+        task_id: String,
+        target_revision: u32,
+    },
+    /// Bring an archived task back to the list.
+    Unarchive {
+        task_id: String,
+        target_revision: u32,
+    },
+    /// Advance the user's read cursor to the task's current event (task
+    /// 15). An id from an older frame than the task's latest event is a
+    /// no-op — the newer event stays unread.
+    MarkRead { task_id: String, event_id: String },
+    /// Hand a user-confirmed conclusion to the main chat (task 16): ONLY
+    /// `payload` — the text the user edited and confirmed — goes, as an
+    /// ordinary message on the main chat's queue (it queues behind a live
+    /// Turn the way any send does). Nothing else leaves the task: no
+    /// discussion text, no approvals, no attachments, and the task's
+    /// management never changes. The MAIN chat's own stored configuration
+    /// sends it — no model fields ride the action. Deduplicated by
+    /// `requestId`.
+    Share {
+        task_id: String,
+        target_revision: u32,
+        payload: String,
+    },
+    /// Rule on one of the task's write conflicts (task 22): the refused
+    /// change is applied onto the current content (`takeMine`) or dropped
+    /// for good (`keepTheirs`, with an optional note the task reads).
+    /// `targetRevision` is the task's requirements version and
+    /// `conflictId` names the card; a conflict is decided once — a replay
+    /// of the same `requestId` reports the first outcome, and any other
+    /// answer for a decided conflict is refused. A "take mine" is checked
+    /// against the file first: one that moved since the conflict was
+    /// recorded is refused with nothing written.
+    ResolveConflict {
+        task_id: String,
+        target_revision: u32,
+        conflict_id: String,
+        ruling: ConflictRuling,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /// Accept the finished work of a managed task waiting for the user's
+    /// check (task 24): the check closes as passed at the revision the
+    /// user saw. Refused anywhere else — a task still working, or one
+    /// with supplements no run read yet.
+    AcceptCheck {
+        task_id: String,
+        target_revision: u32,
+    },
     /// The root's overall check (dynamic-orchestration §3.7). Refused
     /// until the review slice serves it.
     OverallCheck {},
 }
 
+/// The user's decision on a write conflict (task 22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConflictRuling {
+    /// The change on disk stays; the refused change is not made.
+    KeepTheirs,
+    /// The refused change is made — onto the current content.
+    TakeMine,
+}
+
 /// `CommandChatTask` reply: the record as the action left it, plus the
-/// acknowledged input for a send.
+/// acknowledged input for a send, plus the share's landing for a share,
+/// plus what a conflict ruling did.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatTaskCommandReply {
@@ -208,6 +349,68 @@ pub struct ChatTaskCommandReply {
     /// absent on the other actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_id: Option<String>,
+    /// A share's landing (task 16): the main-chat message id the
+    /// conclusion was queued under — the identity a replay reports.
+    /// Absent on the other actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<SharedReceipt>,
+    /// A ruling's outcome (task 22). Absent on the other actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruled: Option<ConflictReceipt>,
+}
+
+/// What a conflict ruling did (task 22): whether "take mine" was written.
+/// A parked write it woke may still be landing its change when `applied`
+/// reads false — the ruling waited for it and it did not report in time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictReceipt {
+    pub conflict_id: String,
+    pub ruling: ConflictRuling,
+    pub applied: bool,
+}
+
+/// One side of a write conflict as a decision card shows it (task 22).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictSide {
+    /// Who: a task's or a chat's title, or the writer the engine knows.
+    pub label: String,
+    /// What the side meant to change — a short engine-authored excerpt,
+    /// never the file.
+    pub change: String,
+}
+
+/// One undecided write conflict of the root (task 22) — a decision
+/// card's data. Only conflicts a task of this root was refused into ride
+/// the frame: they are the ones a task tab shows and a ruling addresses.
+/// Short text and references only — the three file versions are evidence
+/// objects in the root's store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskConflict {
+    pub id: String,
+    /// The task whose write was refused — the tab that shows the card.
+    pub task_id: String,
+    pub path: PathBuf,
+    /// What the refused side meant to change.
+    pub mine: ConflictSide,
+    /// The change on disk, when it can be attributed; `None` for a change
+    /// outside the app.
+    pub theirs: Option<ConflictSide>,
+    /// The disputed lines, as shown to the user.
+    pub lines: String,
+    /// A write of the task is frozen on it right now, waiting for the
+    /// decision; otherwise the task went on and left the conflict open.
+    pub waiting: bool,
+    pub at: i64,
+}
+
+/// Where a shared conclusion landed on the main chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedReceipt {
+    pub message_id: String,
 }
 
 /// `WatchTaskMessages` params: `chatId`、`taskId`. The task must belong to
@@ -299,6 +502,80 @@ mod tests {
             }
         );
 
+        // A conflict ruling names its task, the card, and the decision
+        // (task 22); an unknown decision is not a request.
+        let ruling: ChatTaskCommandRequest = serde_json::from_value(json!({
+            "chatId": "chat-1",
+            "requestId": "req-4",
+            "kind": "resolveConflict",
+            "taskId": "task-1",
+            "targetRevision": 2,
+            "conflictId": "conflict-1",
+            "ruling": "takeMine"
+        }))
+        .unwrap();
+        assert_eq!(
+            ruling.action,
+            ChatTaskAction::ResolveConflict {
+                task_id: "task-1".into(),
+                target_revision: 2,
+                conflict_id: "conflict-1".into(),
+                ruling: ConflictRuling::TakeMine,
+                note: None,
+            }
+        );
+        let noted: ChatTaskCommandRequest = serde_json::from_value(json!({
+            "chatId": "chat-1",
+            "requestId": "req-5",
+            "kind": "resolveConflict",
+            "taskId": "task-1",
+            "targetRevision": 2,
+            "conflictId": "conflict-1",
+            "ruling": "keepTheirs",
+            "note": "the setting goes"
+        }))
+        .unwrap();
+        assert_eq!(
+            noted.action,
+            ChatTaskAction::ResolveConflict {
+                task_id: "task-1".into(),
+                target_revision: 2,
+                conflict_id: "conflict-1".into(),
+                ruling: ConflictRuling::KeepTheirs,
+                note: Some("the setting goes".into()),
+            }
+        );
+        assert!(
+            serde_json::from_value::<ChatTaskCommandRequest>(json!({
+                "chatId": "chat-1",
+                "requestId": "req-6",
+                "kind": "resolveConflict",
+                "taskId": "task-1",
+                "targetRevision": 2,
+                "conflictId": "conflict-1",
+                "ruling": "maybe"
+            }))
+            .is_err()
+        );
+
+        // Accepting a finished task's check names the task and the
+        // revision the user saw (task 24).
+        let accepted: ChatTaskCommandRequest = serde_json::from_value(json!({
+            "chatId": "chat-1",
+            "requestId": "req-7",
+            "kind": "acceptCheck",
+            "taskId": "task-1",
+            "targetRevision": 3
+        }))
+        .unwrap();
+        assert_eq!(
+            accepted.action,
+            ChatTaskAction::AcceptCheck {
+                task_id: "task-1".into(),
+                target_revision: 3
+            }
+        );
+
         // A collection-level action carries no task target; a task id
         // cannot even be spelled next to one.
         let runs: ChatTaskCommandRequest = serde_json::from_value(json!({
@@ -350,6 +627,9 @@ mod tests {
                     outcome: None,
                     review: None,
                     report_id: None,
+                    event: None,
+                    read_cursor: None,
+                    managed_summary: None,
                 },
                 usage: TaskUsageSummary {
                     gross_tokens: 122,
@@ -362,6 +642,12 @@ mod tests {
                 access: holt_proto::TaskAccess::Investigation,
                 task_id: None,
             }],
+            counts: TaskCounts::default(),
+            usage: TaskUsageSummary {
+                gross_tokens: 122,
+                records: 1,
+            },
+            conflicts: Vec::new(),
         };
         let value = serde_json::to_value(&frame).unwrap();
         assert_eq!(value["chatId"], "chat-1");
@@ -380,5 +666,96 @@ mod tests {
         // first one; its decode seam needs DeserializeOwned).
         let round: TaskListFrame = serde_json::from_value(value).unwrap();
         assert_eq!(round, frame);
+    }
+
+    /// A frame's conflict cards are camelCase with both sides' short text,
+    /// and a frame from before they existed decodes with none — as does a
+    /// reply without a ruling.
+    #[test]
+    fn orchestration_conflict_cards_and_rulings_round_trip() {
+        let frame: TaskListFrame = serde_json::from_value(json!({
+            "chatId": "chat-1",
+            "seq": 0,
+            "collectionVersion": 4,
+            "parallelRuns": 3,
+            "tasks": [],
+            "continuable": [],
+            "counts": { "running": 0, "waiting": 1, "queued": 0, "failed": 0, "unread": 0, "conflicts": 1 },
+            "usage": { "grossTokens": 0, "records": 0 },
+            "conflicts": [{
+                "id": "conflict-1",
+                "taskId": "task-1",
+                "path": "/work/settings.toml",
+                "mine": { "label": "Keep the setting", "change": "replace \"debug = true\" with \"debug = false\"" },
+                "theirs": { "label": "Remove debug", "change": "- debug = true" },
+                "lines": "after line 1",
+                "waiting": true,
+                "at": 7
+            }]
+        }))
+        .unwrap();
+        assert_eq!(frame.counts.conflicts, 1);
+        assert_eq!(frame.conflicts.len(), 1, "one card");
+        let conflict = &frame.conflicts[0];
+        assert_eq!(conflict.task_id, "task-1");
+        assert_eq!(
+            conflict.theirs.as_ref().map(|side| side.label.as_str()),
+            Some("Remove debug")
+        );
+        assert!(conflict.waiting);
+        let wire = serde_json::to_value(&frame).unwrap();
+        assert_eq!(wire["conflicts"][0]["taskId"], "task-1");
+        assert!(
+            wire.as_object()
+                .unwrap()
+                .keys()
+                .all(|key| !key.contains('_')),
+            "{wire}"
+        );
+
+        let before: TaskListFrame = serde_json::from_value(json!({
+            "chatId": "chat-1",
+            "seq": 0,
+            "collectionVersion": 4,
+            "parallelRuns": 3,
+            "tasks": [],
+            "continuable": [],
+            "counts": { "running": 0, "waiting": 0, "queued": 0, "failed": 0, "unread": 0, "conflicts": 0 },
+            "usage": { "grossTokens": 0, "records": 0 }
+        }))
+        .unwrap();
+        assert!(before.conflicts.is_empty());
+
+        let reply = serde_json::to_value(ChatTaskCommandReply {
+            task: holt_proto::ChatTask::new(
+                "chat-1".into(),
+                "task-1".into(),
+                holt_proto::TaskSeed {
+                    title: "T".into(),
+                    source: holt_proto::TaskSource::Root,
+                    source_revision: 0,
+                    created_by: holt_proto::TaskCreator::User,
+                    access: holt_proto::TaskAccess::Investigation,
+                    managed: false,
+                    objective: String::new(),
+                    criteria: Vec::new(),
+                    depends_on: Vec::new(),
+                },
+            )
+            .summary(),
+            input_id: None,
+            shared: None,
+            ruled: Some(ConflictReceipt {
+                conflict_id: "conflict-1".into(),
+                ruling: ConflictRuling::TakeMine,
+                applied: true,
+            }),
+        })
+        .unwrap();
+        assert_eq!(
+            reply["ruled"],
+            json!({ "conflictId": "conflict-1", "ruling": "takeMine", "applied": true })
+        );
+        assert!(reply.get("inputId").is_none() && reply.get("shared").is_none());
     }
 }

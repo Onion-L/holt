@@ -892,8 +892,13 @@ async fn orchestration_task_rpc_a_replayed_send_is_delivered_once() {
     );
 }
 
-/// Unsupported sources and collection-level commands are refused with the
-/// unsupported code, not half-served.
+/// A source this surface does not serve and the one collection command
+/// no slice serves yet are refused with the unsupported code, not
+/// half-served; a root side chat on a chat with no conversation yet is a
+/// plain refusal that names the empty source (task 13 — the root source is
+/// served), and so is a task-level command naming a task this root does
+/// not hold (the list's archive and read cursor ride the same ownership
+/// check, task 15).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn orchestration_task_rpc_unsupported_sources_and_collection_commands_are_refused() {
     let fixture = Fixture::new();
@@ -917,22 +922,68 @@ async fn orchestration_task_rpc_unsupported_sources_and_collection_commands_are_
     .unwrap_err();
     assert_eq!(
         error.code(),
+        None,
+        "an empty source is a plain failure: {error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("holds no conversation to inherit yet"),
+        "{error}"
+    );
+
+    let error = call(
+        &engine,
+        methods::CREATE_CHAT_TASK,
+        json!({
+            "chatId": ROOT,
+            "requestId": "req-task-source",
+            "source": {"kind": "task", "taskId": "11111111-1111-1111-1111-111111111111"},
+            "message": "open a peer task",
+            "provider": "openai",
+            "model": "openai/gpt-5.4"
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.code(),
         Some(RpcErrorCode::UnsupportedAction),
         "{error}"
     );
 
-    for action in [
+    let error = command(&engine, "req-collection", json!({"kind": "overallCheck"}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        Some(RpcErrorCode::UnsupportedAction),
+        "{error}"
+    );
+
+    // The root's own limit is served here (task 15) — and only this root's:
+    // a command naming a task the collection does not hold is a plain
+    // failure, never a half-applied change.
+    let limit = command(
+        &engine,
+        "req-runs",
         json!({"kind": "setParallelRuns", "runs": 5}),
-        json!({"kind": "overallCheck"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(limit, json!({ "parallelRuns": 5 }), "{limit}");
+    for action in [
+        json!({"kind": "archive", "taskId": "11111111-1111-1111-1111-111111111111", "targetRevision": 1}),
+        json!({"kind": "unarchive", "taskId": "11111111-1111-1111-1111-111111111111", "targetRevision": 1}),
+        json!({"kind": "markRead", "taskId": "11111111-1111-1111-1111-111111111111", "eventId": "e1"}),
     ] {
-        let error = command(&engine, "req-collection", action)
-            .await
-            .unwrap_err();
+        let error = command(&engine, "req-unknown", action).await.unwrap_err();
         assert_eq!(
             error.code(),
-            Some(RpcErrorCode::UnsupportedAction),
-            "{error}"
+            None,
+            "an unknown task is a plain failure: {error}"
         );
+        assert!(error.to_string().contains("not registered"), "{error}");
     }
     assert_no_new_requests(&provider, 0).await;
 }

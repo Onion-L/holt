@@ -95,6 +95,8 @@ shell_chrome:
       zh-CN: 展开面板
     tooltip_toggle_right_panel:
       zh-CN: 切换右侧面板
+    tooltip_side_chats:
+      zh-CN: "新建侧聊"
     tooltip_open_workspace_in:
       zh-CN: 在 %{app} 中打开工作区
     no_workspace_selected:

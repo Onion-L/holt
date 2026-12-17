@@ -13,6 +13,13 @@
 //! crash anywhere in between is finished by the chat's next load — as is
 //! a record the retired step-cut build wrote, under that build's own cut
 //! derivation.
+//!
+//! The file writes belong to one conversation, the tree does not
+//! (dynamic-orchestration task 20): the plan names who else wrote a path
+//! it would put back — a task, another chat, the editor — and refuses one
+//! another executor changed between the rewound steps; the confirm holds
+//! the write coordinator's locks from its last check of the disk to the
+//! end of the writes, and records them under the chat.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
@@ -161,42 +168,75 @@ fn side_bytes(store: &Path, side: &CheckpointSide) -> Result<Option<Vec<u8>>, ()
 /// side it goes back to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Write {
-    path: String,
+    pub(crate) path: String,
     target: CheckpointSide,
 }
 
 /// What rewinding `undone` (log order) in `workdir` would do. The reply's
 /// `applied` is false; the writes are what a confirmed rewind carries out.
-pub(crate) fn plan(workdir: &Path, store: &Path, undone: &[Step]) -> (RewindReply, Vec<Write>) {
+/// `undo` knows the paths' other writers (dynamic-orchestration task 20):
+/// a file the disk moved off names who wrote it last, and a file another
+/// executor changed between the rewound steps — a change the later steps
+/// were made on top of — refuses as mixed.
+pub(crate) fn plan(
+    workdir: &Path,
+    store: &Path,
+    undone: &[Step],
+    undo: &crate::turn_restore::Undo,
+) -> (RewindReply, Vec<Write>) {
     let mut files = Vec::new();
     let mut conflicts = Vec::new();
     let mut writes = Vec::new();
     for change in net_changes(undone) {
-        let conflict = |reason| RewindConflict {
+        let conflict = |reason, by| RewindConflict {
             path: change.path.clone(),
             reason,
+            by,
         };
         let Some(target_path) = crate::turn_restore::safe_target(workdir, &change.path) else {
-            conflicts.push(conflict(RewindConflictReason::Unsafe));
+            conflicts.push(conflict(RewindConflictReason::Unsafe, None));
             continue;
         };
         let (Ok(target), Ok(expected)) = (
             side_bytes(store, &change.target),
             side_bytes(store, &change.expected),
         ) else {
-            conflicts.push(conflict(RewindConflictReason::NotStored));
+            conflicts.push(conflict(RewindConflictReason::NotStored, None));
             continue;
         };
+        let landing = crate::tools::resolve_landing(&target_path).ok();
         let current = match std::fs::read(&target_path) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => {
-                conflicts.push(conflict(RewindConflictReason::Changed));
+                conflicts.push(conflict(
+                    RewindConflictReason::Changed,
+                    undo.last_writer(landing.as_deref()),
+                ));
                 continue;
             }
         };
         if current != expected {
-            conflicts.push(conflict(RewindConflictReason::Changed));
+            conflicts.push(conflict(
+                RewindConflictReason::Changed,
+                undo.last_writer(landing.as_deref()),
+            ));
+            continue;
+        }
+        // The disk holds what the last step left. The path goes back to
+        // its first step's before side, so everything between that step
+        // and the last one on it is undone with the chat's own work.
+        let stamps = undone
+            .iter()
+            .filter(|step| step.files.iter().any(|file| file.path == change.path))
+            .map(|step| step.timestamp)
+            .collect::<Vec<_>>();
+        if let Some(by) = stamps
+            .first()
+            .zip(stamps.last())
+            .and_then(|(first, last)| undo.mixed_between(landing.as_deref(), *first, *last))
+        {
+            conflicts.push(conflict(RewindConflictReason::MixedWrites, Some(by)));
             continue;
         }
         files.push(RewindFile {
@@ -591,5 +631,168 @@ mod tests {
         assert_eq!(changes[0].path, "a");
         assert_eq!(changes[0].target, blob("a0"));
         assert_eq!(changes[0].expected, blob("a2"));
+    }
+
+    /// A scratch tree a plan runs over: a checkpoint store, the engine's
+    /// coordinator (one per process — the tests keep to their own paths)
+    /// for the other writers' records, and the undo context.
+    struct Planned {
+        _dir: tempfile::TempDir,
+        workdir: PathBuf,
+        store: PathBuf,
+        coordinator: std::sync::Arc<crate::orchestration::writes::WriteCoordinator>,
+    }
+
+    impl Planned {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("a scratch directory");
+            let workdir = dir.path().canonicalize().expect("the canonical path");
+            let store = workdir.join("store");
+            Self {
+                _dir: dir,
+                workdir,
+                store,
+                coordinator: crate::orchestration::writes::coordinator(),
+            }
+        }
+
+        fn blob(&self, text: &str) -> CheckpointSide {
+            CheckpointSide::Blob {
+                id: crate::git::put_checkpoint_blob(&self.store, text.as_bytes()),
+            }
+        }
+
+        /// One step of the undone chat on `a`, stamped `at`.
+        fn step(&self, call: &str, before: CheckpointSide, after: CheckpointSide, at: i64) -> Step {
+            Step {
+                message_id: "m".into(),
+                tool_call_id: call.into(),
+                tool_name: "write".into(),
+                timestamp: at,
+                interrupted: false,
+                files: vec![CheckpointFile {
+                    path: "a".into(),
+                    before,
+                    after,
+                }],
+            }
+        }
+
+        /// A task's write on the tree's `a`, recorded the way the engine
+        /// records one.
+        async fn task_writes(&self, text: &str) {
+            let guard = crate::orchestration::writes::WriteGuard::with(
+                std::sync::Arc::clone(&self.coordinator),
+                crate::orchestration::writes::Writer::Task {
+                    root_chat_id: "chat-1".into(),
+                    task_id: "task-1".into(),
+                },
+                "run-1",
+                &self.workdir,
+                None,
+            );
+            guard
+                .write(&self.workdir.join("a"), "write", "w", async {
+                    std::fs::write(self.workdir.join("a"), text).map_err(|error| error.to_string())
+                })
+                .await
+                .expect("the task's write lands");
+        }
+
+        fn undo(&self) -> crate::turn_restore::Undo {
+            let landing = crate::tools::resolve_landing(&self.workdir.join("a")).expect("a path");
+            crate::turn_restore::undo_over(
+                &self.workdir.join("data"),
+                crate::orchestration::cross_writes::Undoer::Chat {
+                    chat_id: "chat-1".into(),
+                },
+                None,
+                crate::orchestration::cross_writes::Names::default(),
+                &[landing],
+            )
+        }
+    }
+
+    fn task_one() -> Option<holt_proto::UndoWriter> {
+        Some(holt_proto::UndoWriter::Task {
+            task_id: "task-1".into(),
+            title: None,
+        })
+    }
+
+    /// The disk holds what the last step left, and a task wrote the file
+    /// between the chat's two steps: the second step was made on top of
+    /// the task's content, so the rewind would erase it — a mixed conflict
+    /// naming the task, where the content check alone saw nothing.
+    #[tokio::test]
+    async fn a_change_another_executor_landed_between_the_steps_refuses_as_mixed() {
+        let planned = Planned::new();
+        let (a0, a1, a3) = (planned.blob("0"), planned.blob("1"), planned.blob("3"));
+        std::fs::write(planned.workdir.join("a"), "0").unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let first = planned.step("w-1", a0, a1, now - 10_000);
+        planned.task_writes("2").await;
+        let last = planned.step("w-2", planned.blob("2"), a3, now + 10_000);
+        std::fs::write(planned.workdir.join("a"), "3").unwrap();
+
+        let (reply, writes) = plan(
+            &planned.workdir,
+            &planned.store,
+            &[first, last],
+            &planned.undo(),
+        );
+        assert_eq!(
+            reply.conflicts,
+            [RewindConflict {
+                path: "a".into(),
+                reason: RewindConflictReason::MixedWrites,
+                by: task_one(),
+            }]
+        );
+        assert!(
+            writes.is_empty() && reply.files.is_empty(),
+            "a mixed path has no write"
+        );
+    }
+
+    /// A change that landed before the chat's first step is in the bytes
+    /// going back: the plan is clean.
+    #[tokio::test]
+    async fn a_change_before_the_first_step_does_not_block_the_rewind() {
+        let planned = Planned::new();
+        std::fs::write(planned.workdir.join("a"), "0").unwrap();
+        planned.task_writes("theirs").await;
+        let now = chrono::Utc::now().timestamp_millis();
+        let theirs = planned.blob("theirs");
+        let mine = planned.blob("mine");
+        let step = planned.step("w-1", theirs, mine, now + 10_000);
+        std::fs::write(planned.workdir.join("a"), "mine").unwrap();
+
+        let (reply, writes) = plan(&planned.workdir, &planned.store, &[step], &planned.undo());
+        assert!(reply.conflicts.is_empty(), "{:?}", reply.conflicts);
+        assert_eq!(writes.len(), 1);
+    }
+
+    /// A file a task moved on after the steps is Changed as before — and
+    /// the conflict names the task.
+    #[tokio::test]
+    async fn a_file_a_task_moved_on_names_the_task() {
+        let planned = Planned::new();
+        let (a0, a1) = (planned.blob("0"), planned.blob("1"));
+        std::fs::write(planned.workdir.join("a"), "0").unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let step = planned.step("w-1", a0, a1, now - 10_000);
+        std::fs::write(planned.workdir.join("a"), "1").unwrap();
+        planned.task_writes("theirs").await;
+
+        let (reply, _) = plan(&planned.workdir, &planned.store, &[step], &planned.undo());
+        assert_eq!(
+            reply.conflicts,
+            [RewindConflict {
+                path: "a".into(),
+                reason: RewindConflictReason::Changed,
+                by: task_one(),
+            }]
+        );
     }
 }

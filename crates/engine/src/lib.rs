@@ -243,6 +243,15 @@ struct EngineService {
     /// fan-out of durably settled main-chat Turn outcomes.
     turn_events: turn_events::TurnEvents,
     updater: Arc<update::Updater>,
+    /// Per-chat session-worktree preparation locks: a main Turn's
+    /// admission and a side-chat task's directory preparation share one
+    /// lock per chat, so the first materialization of a worktree happens
+    /// once however many first uses race (dynamic-orchestration task 13).
+    worktree_preparation: Arc<rpc::KeyedLocks>,
+    /// Per-requestId task-creation locks: a create submitted twice under
+    /// one id mints one task — the second caller waits and replays the
+    /// first one's receipt (dynamic-orchestration task 13).
+    task_create_locks: Arc<rpc::KeyedLocks>,
 }
 
 impl LocalEngine {
@@ -406,6 +415,8 @@ impl LocalEngine {
                 background,
                 turn_events: turn_events::TurnEvents::new(),
                 updater: update::Updater::new(),
+                worktree_preparation: Arc::new(rpc::KeyedLocks::default()),
+                task_create_locks: Arc::new(rpc::KeyedLocks::default()),
             },
             _instance_lock: lock,
         };

@@ -1136,6 +1136,12 @@ pub(crate) struct AgentRuntime {
     /// (dynamic-orchestration §3.2/§3.5). Cached per registered root like
     /// `task_collections`; the entry dies with the chat.
     task_drivers: Mutex<HashMap<String, Arc<crate::orchestration::driver::TaskRunTable>>>,
+    /// The write-conflict ledgers opened so far, one per root chat
+    /// (dynamic-orchestration task 22, §3.6 pt 2) — where an overlapping
+    /// change is recorded, what a frozen write waits on, and what a
+    /// ruling is checked against. Cached per root like the collections;
+    /// the entry dies with the chat.
+    conflict_ledgers: Mutex<HashMap<String, Arc<crate::orchestration::conflicts::RootConflicts>>>,
     /// `EngineConfig::exec_shell`: when set, agent commands run through this
     /// program instead of the user's login shell. The app leaves it unset.
     pub(crate) exec_shell: Option<String>,
@@ -1240,6 +1246,7 @@ impl AgentRuntime {
             background: std::sync::OnceLock::new(),
             skill_settings: std::sync::OnceLock::new(),
             task_collections: Mutex::new(HashMap::new()),
+            conflict_ledgers: Mutex::new(HashMap::new()),
             task_drivers: Mutex::new(HashMap::new()),
             exec_shell,
         }
@@ -1352,6 +1359,56 @@ impl AgentRuntime {
         crate::orchestration::lifecycle::recover_on_open(&collection);
         collections.insert(root_chat_id.to_string(), Arc::clone(&collection));
         Ok(collection)
+    }
+
+    /// The write-conflict ledger of a root chat (dynamic-orchestration
+    /// task 22): its records as the last process left them, opened and
+    /// cached once per root. A root whose storage cannot be opened gets a
+    /// ledger that holds in memory alone — a write is judged and a ruling
+    /// is checked the same way, only nothing survives a restart — so the
+    /// protection never depends on the disk.
+    pub(crate) fn conflict_ledger(
+        &self,
+        root_chat_id: &str,
+    ) -> Option<Arc<crate::orchestration::conflicts::RootConflicts>> {
+        let mut ledgers = self
+            .conflict_ledgers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = ledgers.get(root_chat_id) {
+            return Some(Arc::clone(existing));
+        }
+        let ledger = Arc::new(
+            match crate::orchestration::conflicts::RootConflicts::open(&self.data_dir, root_chat_id)
+            {
+                Ok(ledger) => ledger,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "holt::orchestration",
+                        root_chat_id,
+                        %error,
+                        "a root's conflict ledger could not be opened; it holds in memory for \
+                         this session"
+                    );
+                    crate::orchestration::conflicts::RootConflicts::volatile()
+                }
+            },
+        );
+        ledgers.insert(root_chat_id.to_owned(), Arc::clone(&ledger));
+        Some(ledger)
+    }
+
+    /// The cached write-conflict ledger of a root chat, without opening
+    /// one — what the task list reads and the delete fence drops.
+    pub(crate) fn cached_conflict_ledger(
+        &self,
+        root_chat_id: &str,
+    ) -> Option<Arc<crate::orchestration::conflicts::RootConflicts>> {
+        self.conflict_ledgers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(root_chat_id)
+            .cloned()
     }
 
     /// The cached task collection of a root chat, without opening one —
@@ -1501,6 +1558,13 @@ impl AgentRuntime {
         // Arcs held across this delete — so the removal below cannot be
         // resurrected by a winding-down turn or a late delivery.
         self.task_collections
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(chat_id);
+        // The root's conflict ledger goes with its collection: the file
+        // is deleted with the rest, so the cached one must not answer a
+        // late ruling from memory.
+        self.conflict_ledgers
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(chat_id);
@@ -2158,6 +2222,13 @@ fn explorer_tool_allowed(name: &str) -> bool {
     crate::plan_mode::read_only_tool_allowed(name)
 }
 
+/// The shared-write slice a development task mounts (dynamic-orchestration
+/// §3.6): the known-path writes and the command. Each lands through the
+/// write coordinator's guard and waits on the permission gate.
+fn development_tool_allowed(name: &str) -> bool {
+    matches!(name, "write" | "edit" | "bash")
+}
+
 /// The retry budget for provider requests on a Turn's critical path (the
 /// Turn itself, its compaction, the gate reviewer): transient transport/HTTP
 /// failures retry at the request layer with holt-core' SDK-shaped policy
@@ -2288,11 +2359,108 @@ pub(crate) async fn assemble_main_context(
     let shell_registry = Some(crate::shell_groups::registry_dir(&runtime.data_dir));
     #[cfg(not(unix))]
     let shell_registry = None;
+    // Who is writing (dynamic-orchestration task 17): the conversation the
+    // tools act for — a task run, a subagent child, or the main chat — and
+    // the run its changes are recorded under. The preview pass mounts tools
+    // it never executes, so it holds no guard.
+    let (writer, run_id) = if let Some(task) = chat.task.as_ref() {
+        (
+            crate::orchestration::writes::Writer::Task {
+                root_chat_id: task.root_chat_id.clone(),
+                task_id: chat_id.clone(),
+            },
+            task.run_id.clone(),
+        )
+    } else if let Some(child) = chat.child.as_ref() {
+        (
+            crate::orchestration::writes::Writer::Subagent {
+                chat_id: child.parent.chat_id.clone(),
+                doc_id: chat_id.clone(),
+            },
+            entry_id.clone(),
+        )
+    } else {
+        (
+            crate::orchestration::writes::Writer::Main {
+                chat_id: chat_id.clone(),
+            },
+            entry_id.clone(),
+        )
+    };
+    // A task that waits for a command window is shown waiting on the file
+    // guard (task 18): the hook moves its record, and moves it back when
+    // the window opens.
+    let wait_hook = chat.task.as_ref().map(|task| {
+        let runtime = runtime.clone();
+        let root_chat_id = task.root_chat_id.clone();
+        let task_id = chat_id.clone();
+        Arc::new(move |waiting: Option<&str>| {
+            let action = match waiting {
+                Some(path) => crate::orchestration::model::TaskAction::WaitFor {
+                    reason: holt_proto::TaskWaitReason::File {
+                        path: path.to_owned(),
+                    },
+                },
+                None => crate::orchestration::model::TaskAction::Resume,
+            };
+            let Ok(collection) = runtime.task_collection(&root_chat_id) else {
+                return;
+            };
+            if let Err(error) = collection.apply_task_action(&task_id, action) {
+                // The record moved on (stopped meanwhile): the wait reason
+                // is visibility, never a state the run depends on.
+                tracing::debug!(
+                    target: "holt::orchestration",
+                    task_id = %task_id,
+                    %error,
+                    "a command window's wait reason could not be recorded"
+                );
+            }
+        }) as crate::orchestration::writes::WaitHook
+    });
+    // Every landing change's evidence goes to the root chat's store
+    // (dynamic-orchestration task 19) — the task's, the child's, or the
+    // main chat's own, each under its source. A store that cannot be
+    // opened evidences nothing; it never blocks the work.
+    let evidence_root = chat
+        .task
+        .as_ref()
+        .map(|task| task.root_chat_id.clone())
+        .or_else(|| {
+            chat.child
+                .as_ref()
+                .map(|child| child.parent.chat_id.clone())
+        })
+        .unwrap_or_else(|| chat_id.clone());
+    let evidence_store =
+        crate::orchestration::evidence::EvidenceStore::open(&runtime.data_dir, &evidence_root)
+            .ok()
+            .map(Arc::new);
+    // A write frozen on a conflict parks through the turn's user wait
+    // (task 22), and the conflict is recorded in the root's ledger —
+    // opened for the root, or kept in memory alone when its storage
+    // cannot be opened: the protection never depends on the disk.
+    let user_wait = chat.task.as_ref().and_then(|task| task.user_wait.clone());
+    let conflicts = (!preview)
+        .then(|| runtime.conflict_ledger(&evidence_root))
+        .flatten();
+    let guard = (!preview).then(|| {
+        crate::orchestration::writes::WriteGuard::global(
+            writer,
+            run_id,
+            std::path::Path::new(&cwd),
+            wait_hook,
+            evidence_store,
+            user_wait,
+            conflicts,
+        )
+    });
     let mut tools = crate::tools::execution_tools_for_model(
         &cwd,
         allow_images,
         search_backend.clone(),
         attribution.clone(),
+        guard.clone(),
         shell_registry.clone(),
         runtime.exec_shell.clone(),
     );
@@ -2329,15 +2497,31 @@ pub(crate) async fn assemble_main_context(
         if let Some(output) = &child.output {
             tools.push(crate::subagents::submit_result_tool(output.clone()));
         }
-    } else if chat.task.is_some() {
-        // A task run mounts the investigation set only (dynamic-orchestration
-        // §3.5): the shared read-only surface — never delegation, writes,
-        // background processes, routines, or MCP (`mcp_selection` keeps MCP
-        // empty for a non-main run, and the delegation/todo/routine tools
-        // below are main-chat arms). Development access widens this with
-        // the shared-write slice (§3.6); [`crate::orchestration::runtime`]'s
-        // before-tool-call gate refuses anything outside this set outright.
-        tools.retain(|tool| explorer_tool_allowed(&tool.name));
+    } else if let Some(link) = chat.task.as_ref() {
+        // A task run mounts the investigation set (dynamic-orchestration
+        // §3.5) — the shared read-only surface, plus asking the user
+        // (task 21), never delegation, background processes, routines, or
+        // MCP (`mcp_selection` keeps MCP empty for a non-main run, and the
+        // delegation/todo/routine tools below are main-chat arms).
+        // Development access widens it with the shared-write slice (§3.6):
+        // the known-path writes and the command, each behind the write
+        // coordinator's guard and the permission gate.
+        let development = link.access == holt_proto::TaskAccess::Development;
+        // An independent discussion may turn into managed development on
+        // the user's own instruction (task 24): the one request rides the
+        // read-only surface, and only where the ceiling may move.
+        if link.offer_development {
+            tools.push(crate::orchestration::development::request_tool(
+                runtime.clone(),
+                chat.clone(),
+            ));
+        }
+        tools.retain(|tool| {
+            explorer_tool_allowed(&tool.name)
+                || tool.name == "ask_user"
+                || tool.name == crate::orchestration::development::REQUEST_TOOL
+                || (development && development_tool_allowed(&tool.name))
+        });
     } else if provider_mode {
         // Provider Mode mounts catalog research/proposal tools without file
         // writes, delegation, or an apply tool (the card RPC applies).
@@ -2406,7 +2590,14 @@ pub(crate) async fn assemble_main_context(
     } else {
         let bootstrap = crate::mcp::bootstrap_messages(&snapshot, &model);
         tools.push(crate::mcp::loader_tool(&snapshot));
-        tools.extend(snapshot);
+        // An MCP tool may write files the engine never sees named
+        // (dynamic-orchestration task 18): every call runs inside the
+        // workspace's exclusive command window, like bash.
+        tools.extend(
+            snapshot
+                .into_iter()
+                .map(|tool| crate::tools::guard_external_command(tool, guard.as_ref(), &cwd)),
+        );
         Some(bootstrap)
     };
     if plan_mode {
@@ -2920,13 +3111,18 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
     // The permission gate (ADR-permission-modes-gate-mutations-no-os-sandbox): the before-tool-call hook that pauses
     // every mutating call behind the Turn's snapshotted mode. The title
     // task and compaction mount no tools and never pass through here. A
-    // task run gates differently: its investigation surface refuses
+    // task run gates by its access: an investigation surface refuses
     // anything outside the read-only set outright (§3.5), because the
-    // mounted toolset already has nothing a refusal could act on.
-    let gate = if chat.task.is_some() {
-        crate::orchestration::runtime::investigation_before_tool_call()
-    } else {
-        crate::gate::before_tool_call_hook(crate::gate::GateWiring {
+    // mounted toolset has nothing a refusal could act on; a development
+    // run takes the real gate, and waits on the user through its own
+    // handle — its slots go back to the root for the wait, and every
+    // approval it opens is keyed to the task and the run (task 21).
+    let task_link = chat.task.clone();
+    let gate = match task_link.as_deref() {
+        Some(link) if link.access == holt_proto::TaskAccess::Investigation => {
+            crate::orchestration::runtime::investigation_before_tool_call()
+        }
+        _ => crate::gate::before_tool_call_hook(crate::gate::GateWiring {
             mode: permission_mode,
             mcp_installations,
             chat: chat.clone(),
@@ -2939,8 +3135,20 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
                 stream_fn: stream_fn.clone(),
             },
             cancel: cancel.clone(),
-            routines: runtime.routines.get().cloned(),
-        })
+            // Routines are a main chat's; a task run has none.
+            routines: runtime
+                .routines
+                .get()
+                .cloned()
+                .filter(|_| task_link.is_none()),
+            user_wait: task_link.as_ref().and_then(|link| link.user_wait.clone()),
+            opener: task_link
+                .as_ref()
+                .map(|link| crate::orchestration::driver::TurnOpener {
+                    task_id: chat_id.clone(),
+                    run_id: link.run_id.clone(),
+                }),
+        }),
     };
     // The gate is the last hook before a call runs, so the intent journal
     // rides behind it: what it records is what executes.

@@ -1,6 +1,7 @@
 //! Slash-command interception (ADR-metadata-only-skill-advertising/0035): the composer recognizes
-//! `/compact`, `/plan`, `/init`, `/provider`, `/goal`, and `/workflow` on submit and handles them itself — the
-//! raw directive never becomes a prompt. Skill invocation is NOT a slash
+//! `/compact`, `/plan`, `/init`, `/provider`, `/goal`, `/workflow`, and
+//! `/side` on submit and handles them itself — the raw directive never
+//! becomes a prompt. Skill invocation is NOT a slash
 //! directive anymore (ADR-skill-invocation-is-an-inline-mention): skills ride ordinary messages as inline `$`
 //! mentions, and the `/` popup below just inserts their link form. Pure over
 //! the input text so the recognition is unit-testable per the picker-logic
@@ -23,12 +24,17 @@ pub(crate) const INIT_PROMPT: &str = include_str!("init_prompt.md");
 /// workflow row's for `/workflow`): the slash menu's rows and the
 /// composer's directive chip share them, so picking `/goal` reads the same
 /// as the goal card it arms.
-pub(crate) const MODE_COMMANDS: [(&str, &str); 4] = [
+pub(crate) const MODE_COMMANDS: [(&str, &str); 5] = [
     ("goal", crate::icons::TARGET),
     ("plan", crate::icons::CHECKLIST),
     ("provider", crate::icons::CLOUD),
     ("workflow", crate::icons::WIDGET),
+    ("side", crate::icons::CHAT_ROUND_LINE),
 ];
+
+/// The `/side` directive's command name — the synthetic popup row and the
+/// submit-path arm both key on it.
+pub(crate) const SIDE_COMMAND: &str = "side";
 
 /// What the composer learned from one input string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +69,12 @@ pub(crate) enum Parsed {
     Workflow(String),
     /// `/workflow` with nothing after it — the usage message.
     MalformedWorkflow,
+    /// `/side [content]` (dynamic-orchestration task 14): intercepted —
+    /// never queued, never Steer, never a script command. `None` opens an
+    /// empty side-chat draft (nothing is sent); `Some` seeds the draft and
+    /// submits it once. Offered only where the engine serves task
+    /// conversations; an old backend leaves the text an ordinary message.
+    Side(Option<String>),
 }
 
 /// One `/goal` form (ADR-goal-mode-verified-loop-at-turn-settle).
@@ -252,6 +264,16 @@ pub(crate) fn parse(text: &str) -> Parsed {
     parse_compact(text)
 }
 
+/// The synthetic `/side` popup row — offered by the composer only where
+/// the engine serves task conversations (an old backend hides it).
+pub(crate) fn side_candidate() -> SlashCandidate {
+    SlashCandidate::Command {
+        name: SIDE_COMMAND.to_string(),
+        description: t!("composer_input.slash_popup.side_description").into_owned(),
+        input_hint: Some(t!("composer_input.slash_popup.side_hint").into_owned()),
+    }
+}
+
 /// Bracket a command's input hint — unless the hint already carries its own
 /// brackets (`<task>`, `[objective | off]`); double-wrapping read as a
 /// template typo in the /workflow row (issue #85).
@@ -366,11 +388,27 @@ fn parse_goal(text: &str) -> Parsed {
     Parsed::Goal { action }
 }
 
+/// `/side [content]`: a bare `/side` opens an empty draft, `/side <content>`
+/// seeds and submits one; `/sidebar`-style longer words and mid-text
+/// directives stay ordinary text.
+fn parse_side(text: &str) -> Parsed {
+    let Some(rest) = text.trim_start().strip_prefix("/side") else {
+        return Parsed::Plain;
+    };
+    if rest.is_empty() || rest.trim().is_empty() {
+        return Parsed::Side(None);
+    }
+    if !rest.starts_with(char::is_whitespace) {
+        return Parsed::Plain;
+    }
+    Parsed::Side(Some(rest.trim().to_string()))
+}
+
 /// `/workflow <task>`: the task is required — a bare `/workflow` is the
 /// usage message; `/workflows`-style longer words stay ordinary text.
 fn parse_workflow(text: &str) -> Parsed {
     let Some(rest) = text.trim_start().strip_prefix("/workflow") else {
-        return Parsed::Plain;
+        return parse_side(text);
     };
     if rest.trim().is_empty() {
         return Parsed::MalformedWorkflow;
@@ -493,6 +531,36 @@ mod tests {
         assert_eq!(parse("/initialize"), Parsed::Plain);
         // Mid-text directives stay ordinary text.
         assert_eq!(parse("please /init"), Parsed::Plain);
+    }
+
+    /// `/side` forms: bare opens a draft, with content seeds and submits,
+    /// longer words and mid-text stay plain.
+    #[test]
+    fn recognizes_side_forms() {
+        assert_eq!(parse("/side"), Parsed::Side(None));
+        assert_eq!(parse("  /side   "), Parsed::Side(None));
+        assert_eq!(
+            parse("/side where should the search box go?"),
+            Parsed::Side(Some("where should the search box go?".into()))
+        );
+        assert_eq!(parse("/sidebar"), Parsed::Plain);
+        assert_eq!(parse("/sidekick what"), Parsed::Plain);
+        assert_eq!(parse("please /side x"), Parsed::Plain);
+    }
+
+    /// The synthetic `/side` row carries the side-chat glyph and a hint.
+    #[test]
+    fn side_candidate_carries_its_glyph_and_hint() {
+        let _locale = crate::i18n::tests::locale_lock();
+        let candidate = side_candidate();
+        assert_eq!(candidate.row_label(), "side");
+        assert_eq!(candidate.title(), "/side");
+        assert_eq!(candidate.icon(), crate::icons::CHAT_ROUND_LINE);
+        assert_eq!(
+            candidate.root_tag(),
+            None,
+            "a command carries no source-root tag"
+        );
     }
 
     #[test]
