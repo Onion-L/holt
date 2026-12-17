@@ -623,9 +623,11 @@ pub mod methods {
     /// the document continues into — concurrent first creates land on the
     /// same taskId, and the first send is deduplicated by requestId. The
     /// `root` source opens a side chat on the main chat's captured context
-    /// (dynamic-orchestration task 13). Reply `CreateChatTaskReply`
-    /// (taskId, created, revision, source boundary). The same-root-task
-    /// source is refused as unsupported until the task-source slice.
+    /// (dynamic-orchestration task 13); the `task` source opens a new task
+    /// from another task of the SAME root (task 25) — the source's own
+    /// conversation is captured, never the background it inherited, and
+    /// every fresh requestId mints a new peer. Reply `CreateChatTaskReply`
+    /// (taskId, created, revision, source boundary with its notices).
     pub const CREATE_CHAT_TASK: &str = "CreateChatTask";
     /// One task or collection command (dynamic-orchestration §3.8): params
     /// `holt_rpc::orchestration::ChatTaskCommandRequest` — the tagged action
@@ -754,7 +756,7 @@ pub enum RpcErrorCode {
     /// the caller's view was built from an older requirements version.
     StaleTask,
     /// A declared orchestration action no slice serves yet (a collection
-    /// command awaiting its slice, a task source awaiting its slice).
+    /// command awaiting its slice).
     UnsupportedAction,
 }
 

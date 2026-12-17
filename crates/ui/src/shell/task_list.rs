@@ -534,6 +534,42 @@ impl Shell {
                 .child(t!("chat_controls.tasks_pending", count = pending as u64))
                 .into_any_element()
         });
+        // "New task from this one" (task 26): on every row — running or
+        // finished — the same peer draft a task tab's own entry opens. It
+        // needs no engine until its first send, and it never locates the
+        // row's tab (the click stops here).
+        let new_id = format!("chat-controls-task-new-{task_id}");
+        let new_from = {
+            let chat_id = chat_id.to_owned();
+            let task_id = task_id.clone();
+            div()
+                .id(gpui::SharedString::from(new_id.clone()))
+                .debug_selector(move || new_id.clone())
+                .size(px(22.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(Theme::CONTROL_RADIUS))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.glass_hover()))
+                .tooltip(|_, cx| {
+                    cx.new(|_| {
+                        crate::popover::TextTooltip(t!("chat_controls.tasks_new_from").into())
+                    })
+                    .into()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.add_peer_surface(chat_id.clone(), task_id.clone(), cx);
+                }))
+                .child(
+                    crate::icons::icon(crate::icons::ADD_CIRCLE)
+                        .size_3()
+                        .text_color(theme.text_muted),
+                )
+                .into_any_element()
+        };
         let row_id = format!("chat-controls-task-row-{task_id}");
         let row_task_id = task_id.clone();
         let row_chat_id = chat_id.to_owned();
@@ -602,6 +638,7 @@ impl Shell {
                         .into_any_element(),
                 )
             })
+            .child(new_from)
             .children(act)
             .into_any_element()
     }
@@ -778,6 +815,7 @@ impl Shell {
 mod tests {
     use super::*;
     use crate::shell::RightSurface;
+    use crate::shell::task_tab::TaskTabOrigin;
     use crate::shell::task_test_support::support::*;
     use gpui::{Focusable, TestAppContext};
     use holt_proto::{TaskEvent, TaskEventKind};
@@ -1025,6 +1063,104 @@ mod tests {
                 assert_eq!(shell.task_tabs.len(), 1, "one tab per task");
             });
             assert_eq!(list_opens(harness), opens, "the list watch never reopened");
+        });
+    }
+
+    /// Task 26 (REQ-06: 在运行中和已结束任务的可见入口提供新建操作): a
+    /// row's entry — on a running task and on a finished one — opens a peer
+    /// draft for THAT task without locating the row's own tab, and nothing
+    /// is sent: the snapshot waits for the draft's first message.
+    #[gpui::test]
+    fn orchestration_source_ui_a_rows_entry_opens_a_peer_draft_without_locating_its_tab(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            harness.engine.push_list(
+                CHAT,
+                &list_frame(
+                    CHAT,
+                    0,
+                    vec![
+                        task_row(CHAT, TASK, TaskPhase::Running, 1, DOC),
+                        task_row(CHAT, TASK_2, TaskPhase::Idle, 1, DOC),
+                    ],
+                    vec![],
+                ),
+            );
+            pump(harness, cx);
+            open_controls(harness, cx);
+
+            // A running task's row.
+            click(cx, "chat-controls-task-new-task-1");
+            pump(harness, cx);
+            harness.shell.update(cx, |shell, cx| {
+                assert_eq!(
+                    shell.task_tabs.len(),
+                    1,
+                    "the row opened a draft, not its tab"
+                );
+                assert!(
+                    shell.task_tab_for(CHAT, TASK, cx).is_none(),
+                    "the row's own tab stays closed"
+                );
+                let RightSurface::Task(id) = shell.resolved_right_active(cx) else {
+                    panic!("the draft is active")
+                };
+                let tab = shell.task_tabs[&id].read(cx);
+                assert!(tab.is_unbound_draft());
+                assert!(matches!(
+                    &tab.origin,
+                    TaskTabOrigin::FromTask { source_task_id, source_title, .. }
+                        if source_task_id == TASK && source_title == "Inspect module"
+                ));
+            });
+            assert!(
+                cx.debug_bounds("task-tab-source-scope-discussion")
+                    .is_some()
+            );
+
+            // Chat Controls stands only while the right pane is closed, so
+            // the pane goes first (a close that sends nothing); a finished
+            // task's row: another draft, its own source.
+            harness.shell.update(cx, |shell, cx| {
+                shell.toggle_right_pane(cx);
+                assert!(!shell.right_pane_open(cx));
+            });
+            pump(harness, cx);
+            open_controls(harness, cx);
+            click(cx, "chat-controls-task-new-task-2");
+            pump(harness, cx);
+            harness.shell.update(cx, |shell, cx| {
+                assert_eq!(
+                    shell.task_tabs.len(),
+                    2,
+                    "every click is another peer draft"
+                );
+                assert!(shell.task_tab_for(CHAT, TASK_2, cx).is_none());
+                let RightSurface::Task(id) = shell.resolved_right_active(cx) else {
+                    panic!("the draft is active")
+                };
+                let tab = shell.task_tabs[&id].read(cx);
+                assert!(matches!(
+                    &tab.origin,
+                    TaskTabOrigin::FromTask { source_task_id, .. } if source_task_id == TASK_2
+                ));
+            });
+            assert!(
+                harness
+                    .engine
+                    .calls_of(methods::CREATE_CHAT_TASK)
+                    .is_empty(),
+                "the entry sends nothing"
+            );
+            assert!(
+                harness
+                    .engine
+                    .calls_of(methods::COMMAND_CHAT_TASK)
+                    .is_empty(),
+                "looking at the list sends nothing: {:?}",
+                harness.engine.calls()
+            );
         });
     }
 

@@ -48,6 +48,8 @@ chat_controls:
     zh-CN: "归档"
   tasks_unarchive:
     zh-CN: "取消归档"
+  tasks_new_from:
+    zh-CN: "基于这项任务新建"
   tasks_parallel:
     zh-CN: "并行任务数"
   tasks_failure_model:

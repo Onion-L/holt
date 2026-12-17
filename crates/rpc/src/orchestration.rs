@@ -14,13 +14,14 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// `CreateChatTask` params: `chatId`、`requestId`、来源、首条内容. Two
+/// `CreateChatTask` params: `chatId`、`requestId`、来源、首条内容. Three
 /// sources are served: the `legacyChild` continuation (eligibility
-/// verified from finished records) and the `root` side chat (task 13: the
-/// main chat's own context, captured at first send). A `task` source
-/// arrives with the task-source slice and is refused as unsupported until
-/// then. No field names a working directory — the task follows the main
-/// chat's own, and a forged one has nothing to act on.
+/// verified from finished records), the `root` side chat (task 13: the
+/// main chat's own context, captured at first send), and the `task` source
+/// (task 25: a new task opened from another task of the SAME root — the
+/// source's own conversation is captured, and every fresh requestId mints
+/// a new peer). No field names a working directory — the task follows the
+/// main chat's own, and a forged one has nothing to act on.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateChatTaskRequest {
@@ -66,7 +67,7 @@ pub struct CreateChatTaskReply {
 
 /// Where an inherited background was cut from its source — the wire echo of
 /// the boundary the engine stores beside the background document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskSourceBoundary {
     pub source: holt_proto::TaskSource,
@@ -76,6 +77,12 @@ pub struct TaskSourceBoundary {
     pub source_messages: usize,
     /// The newest captured message's timestamp, when the source held any.
     pub last_message_at: Option<i64>,
+    /// What the capture left out or found open (task 26 shows these beside
+    /// a new task's source): a compacted source, a background cut to the
+    /// executor's window, calls the source still had open. Kinds, not
+    /// copy — the client renders its own. Absent when nothing was amiss.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<holt_proto::SourceNotice>,
 }
 
 /// One `WatchChatTasks` frame: the full snapshot first (`seq` 0), then a

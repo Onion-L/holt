@@ -27,7 +27,7 @@ in the same commit.
 | [provider-transport](subsystems/provider-transport.md) | [three-layer-provider-catalog](#three-layer-provider-catalog) · [custom-providers-accept-plaintext-http](#custom-providers-accept-plaintext-http) · [fetched-models-carry-the-dialogs-reasoning-flag](#fetched-models-carry-the-dialogs-reasoning-flag) · [compiled-model-catalog-refreshes-from-models-dev](#compiled-model-catalog-refreshes-from-models-dev) · [retired-models-leave-the-compiled-catalog](#retired-models-leave-the-compiled-catalog) · [provider-overlay-carries-overrides-not-a-snapshot](#provider-overlay-carries-overrides-not-a-snapshot) · [released-boot-snapshots-are-pinned-by-content](#released-boot-snapshots-are-pinned-by-content) · [fetched-models-adopt-the-catalogs-record](#fetched-models-adopt-the-catalogs-record) · [provider-definition-and-key-land-as-one-operation](#provider-definition-and-key-land-as-one-operation) |
 | [subagents](subsystems/subagents.md) | [subagents-use-independent-history-and-foreground-results](#subagents-use-independent-history-and-foreground-results) · [agent-fan-out-is-one-call-with-display-only-item-parts](#agent-fan-out-is-one-call-with-display-only-item-parts) · [subagent-spend-is-visible-not-bounded](#subagent-spend-is-visible-not-bounded) · [workflows-run-scripts-in-the-background-and-report-by-continuation](#workflows-run-scripts-in-the-background-and-report-by-continuation) · [workflow-runs-declare-their-plan-up-front](#workflow-runs-declare-their-plan-up-front) |
 | [workflows](subsystems/workflows.md) | [workflow-tool-requires-explicit-slash-invocation](#workflow-tool-requires-explicit-slash-invocation) |
-| [task-orchestration](subsystems/task-orchestration.md) | [first-turn-background-is-spliced-at-admission](#first-turn-background-is-spliced-at-admission) · [a-side-chat-is-a-task-with-a-root-source](#a-side-chat-is-a-task-with-a-root-source) · [a-share-carries-only-the-confirmed-payload](#a-share-carries-only-the-confirmed-payload) · [unread-is-a-comparison-of-two-persisted-values](#unread-is-a-comparison-of-two-persisted-values) · [task-verdicts-name-the-task-they-answer](#task-verdicts-name-the-task-they-answer) · [managed-development-opens-on-the-users-own-message](#managed-development-opens-on-the-users-own-message) |
+| [task-orchestration](subsystems/task-orchestration.md) | [first-turn-background-is-spliced-at-admission](#first-turn-background-is-spliced-at-admission) · [a-side-chat-is-a-task-with-a-root-source](#a-side-chat-is-a-task-with-a-root-source) · [a-share-carries-only-the-confirmed-payload](#a-share-carries-only-the-confirmed-payload) · [unread-is-a-comparison-of-two-persisted-values](#unread-is-a-comparison-of-two-persisted-values) · [task-verdicts-name-the-task-they-answer](#task-verdicts-name-the-task-they-answer) · [managed-development-opens-on-the-users-own-message](#managed-development-opens-on-the-users-own-message) · [a-task-source-is-the-sources-own-conversation](#a-task-source-is-the-sources-own-conversation) |
 | [write-coordination](subsystems/write-coordination.md) | [known-writes-share-a-permit-and-commands-take-it-exclusive](#known-writes-share-a-permit-and-commands-take-it-exclusive) · [a-stale-write-is-refused-with-the-diff](#a-stale-write-is-refused-with-the-diff) · [an-undo-refuses-mixed-files-whole](#an-undo-refuses-mixed-files-whole) · [a-tests-verdict-is-earned](#a-tests-verdict-is-earned) |
 | [prompts-skills](subsystems/prompts-skills.md) | [skills-referenced-in-place-from-standard-roots](#skills-referenced-in-place-from-standard-roots) · [metadata-only-skill-advertising](#metadata-only-skill-advertising) · [skill-invocation-is-an-inline-mention](#skill-invocation-is-an-inline-mention) · [skill-listing-scales-with-context-window](#skill-listing-scales-with-context-window) · [skill-advertisement-opt-out-is-per-skill-device-setting](#skill-advertisement-opt-out-is-per-skill-device-setting) · [available-tools-block-names-the-mounted-builtins](#available-tools-block-names-the-mounted-builtins) · [workflow-tool-requires-explicit-slash-invocation](#workflow-tool-requires-explicit-slash-invocation) |
 | [permission-gate](subsystems/permission-gate.md) | [permission-modes-gate-mutations-no-os-sandbox](#permission-modes-gate-mutations-no-os-sandbox) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [mcp-grants-follow-the-mounted-installation](#mcp-grants-follow-the-mounted-installation) · [known-writes-share-a-permit-and-commands-take-it-exclusive](#known-writes-share-a-permit-and-commands-take-it-exclusive) · [task-verdicts-name-the-task-they-answer](#task-verdicts-name-the-task-they-answer) |
@@ -2418,3 +2418,50 @@ proves nothing about the tree it will be reviewed in); the Turn change set
 as the evidence of a task's work (it is the net of every writer in the
 run). A store that cannot be opened evidences nothing and never blocks the
 work — the protection is the refusal, not the record.
+
+## a-task-source-is-the-sources-own-conversation
+
+Task 25. A new task opened from another task (`CreateChatTask` with the
+`task` source) inherits the source's OWN conversation — its effective
+History, read under the live run's persistence lock while a turn is in
+flight — and never the background that task itself inherited; one
+engine-authored source card ahead of it carries what the source published
+at the cut (its title, its phase, a managed task's objective and
+criteria), because a task's contract rides its system prompt and its
+History never holds it. The source is admitted before the working
+directory is touched, and who asks decides what is visible: the user may
+pick any task of the root, an independent discussion included; the main
+agent managed material alone. Every fresh requestId mints a new peer, and
+only a replayed one returns the task its first attempt minted. Rejected:
+flattening the source's inherited background into the new snapshot (each
+hop of a task chain would carry one more conversation — the repeated
+nesting the design tells this slice to limit; the new task can still ask
+the main chat on demand); capturing the source's whole model-facing view
+(the same growth by another door, and it would tie the new task's context
+to whatever window the source happened to be given); nesting the stored
+background documents themselves (a decode would walk a chain of
+documents, and one damaged link would take every task below it down);
+admitting the source after the directory preparation (a forged source
+would then prepare a worktree for a request that mints nothing); keeping
+a `task` source on `UnsupportedAction` (the source is served — an unknown
+task is not "unsupported", it is not here). Consequences: the new task
+starts user-created, unmanaged, and read-only with the source's
+requirements version as its lineage, and a stop of the source reaches
+nothing of it; a model cannot read a discussion at all — a task is no
+Chat, so `read_chat` on its id answers "not found" — which is what keeps
+the user's choice the only way its conversation leaves it.
+
+The design also asks for the source's and the main chat's latest progress
+on demand, without subscribing the new task to the later conversation. The
+same boundary answers it: a turn reads its source's standing once, as the
+turn starts — the title the source carries now, its phase and what it
+waits for, and whether the main chat is in a Turn — and the system prompt
+states it in a `## Source` section next to the reminder that nothing said
+since the capture is here. Rejected: pushing the source's later turns into
+the new task (a subscription by another name — the thing the requirement
+excludes, and a stop of the source would then have to be reconciled);
+copying the later turns into the next capture (there is no second capture
+— the background is spliced at the first turn alone); leaving the model to
+`read_chat` the main chat for it (a task is no Chat, so the source could
+never be asked about itself, and the prompt is the one place every turn
+is sure to read).

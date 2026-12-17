@@ -20,6 +20,30 @@ terminal_panel:
       en-US: "Side chat"
     draft_note:
       en-US: "A side-chat draft. It picks up this chat's context at the first message — nothing is sent until you do."
+    peer_title:
+      en-US: "New task"
+    new_from_task:
+      en-US: "New task from this one"
+    peer_note:
+      en-US: "A draft for a new task. Its first message picks up the conversation of “%{source}” as it stands then — nothing is sent until you do."
+    peer_source_loading:
+      en-US: "Confirming the source task…"
+    peer_scope_discussion:
+      en-US: "“%{source}” is an independent discussion: its whole conversation — questions, replies, and tool results — is shared with the new task."
+    peer_scope_managed:
+      en-US: "“%{source}” is a managed task: its objective, its acceptance criteria, and its whole conversation so far are shared with the new task."
+    peer_inherited:
+      en-US: "Inherited the conversation of “%{source}” as it stood at the send (%{count} messages)."
+    peer_lineage:
+      en-US: "Opened from “%{source}”."
+    notice_compacted:
+      en-US: "The source was compacted: what was inherited begins at its summary, and the details before it are condensed."
+    notice_truncated:
+      en-US: "To fit the model's context window, the earliest %{dropped} message(s) were left out."
+    notice_suspended:
+      en-US: "The source still had %{calls} tool call(s) open at the capture: their results are missing, and nothing re-runs them."
+    source_gone:
+      en-US: "The source task “%{source}” is gone. The draft is kept, but its context can no longer be inherited."
     share_title:
       en-US: "Send the conclusion to the main agent"
     share_placeholder:

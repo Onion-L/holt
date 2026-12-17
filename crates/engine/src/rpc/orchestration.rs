@@ -14,7 +14,12 @@
 //!   main chat: the chat's working directory is prepared first (through
 //!   the same once-only worktree preparation the main Turn's admission
 //!   uses), its effective History becomes the background, and the
-//!   per-requestId creation lock keeps one send from minting two tasks.
+//!   per-requestId creation lock keeps one send from minting two tasks. A
+//!   `task` source (task 25) is a new task opened from another task of the
+//!   same root: the source is admitted first (this root's task, and for the
+//!   main agent a managed one), its OWN conversation is captured — never
+//!   the background it inherited — and every fresh requestId mints a new
+//!   peer.
 //! - **Command** validates root ownership and the target revision before
 //!   anything moves, then routes to the lifecycle slice's stop and
 //!   continue, the delivery path, or the record's own bookkeeping. The
@@ -31,12 +36,12 @@
 //!   ahead as the read-only prefix.
 //!
 //! Error kinds a client can branch on: an expired `targetRevision` carries
-//! [`RpcErrorCode::StaleTask`]; the unserved `overallCheck` action and the
-//! same-root-task source carry [`RpcErrorCode::UnsupportedAction`]; storage
-//! failures and refusals (unknown root or task, an unverified legacy
-//! record, an unconfigured provider, a source chat with nothing to
-//! inherit, a refused development request) surface as plain failures
-//! carrying the engine's own message.
+//! [`RpcErrorCode::StaleTask`]; the unserved `overallCheck` action carries
+//! [`RpcErrorCode::UnsupportedAction`]; storage failures and refusals
+//! (unknown root or task, an unverified legacy record, an unconfigured
+//! provider, a source chat with nothing to inherit, a source task that is
+//! not this root's or holds no conversation yet, a refused development
+//! request) surface as plain failures carrying the engine's own message.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -75,6 +80,10 @@ const TRANSCRIPT_POLL: Duration = Duration::from_secs(2);
 /// The objective a creation defaults to when the caller names none: the
 /// first message, bounded to the metadata the record carries.
 const OBJECTIVE_LIMIT: usize = 500;
+
+/// The list label a task-source creation defaults to when the caller names
+/// none — a new task opened from another task of the same root.
+const PEER_TASK_TITLE: &str = "Peer task";
 
 impl EngineService {
     pub(super) async fn create_chat_task(
@@ -141,8 +150,8 @@ impl EngineService {
         // chat — its working directory is prepared first (a preparation
         // failure is its own reason), then the main chat's effective
         // History is captured as the immutable background. A legacy source
-        // is the index-first continuation. A same-root-task source arrives
-        // with the task-source slice (task 25).
+        // is the index-first continuation. A task source (task 25) is a
+        // new task opened from another task of the same root.
         let (task, created) = match &request.source {
             TaskSource::Root => {
                 self.resolve_task_cwd(&request.chat_id).await?;
@@ -235,14 +244,68 @@ impl EngineService {
                 .map_err(|error| RpcError::Failed(error.to_string()))?;
                 (continuation.task, continuation.created)
             }
-            other => {
-                return Err(RpcError::Coded {
-                    code: RpcErrorCode::UnsupportedAction,
-                    message: format!(
-                        "the {other:?} source arrives with the task-source slice; this surface \
-                         serves the legacyChild continuation and the root side chat"
-                    ),
-                });
+            TaskSource::Task { task_id } => {
+                // A new task from another task of the same root (task 25).
+                // The source is admitted FIRST: a name that is not one of
+                // this root's tasks — another root's, a made-up id — is
+                // refused before the directory is touched, so a forged
+                // source prepares no worktree and mints nothing. The
+                // request is the user's own: the user may pick any task of
+                // the root, an independent discussion included; the main
+                // agent's path (the dispatch slice) reads managed material
+                // alone, through the same check.
+                let creator = holt_proto::TaskCreator::User;
+                let source =
+                    crate::orchestration::snapshot::visible_source(&collection, creator, task_id)
+                        .map_err(|error| RpcError::Failed(error.to_string()))?;
+                // The new task runs where the root's tasks run: the same
+                // once-only directory preparation a side chat's first send
+                // uses, ahead of the capture.
+                self.resolve_task_cwd(&request.chat_id).await?;
+                let background = crate::orchestration::snapshot::source_background(
+                    &runtime,
+                    &collection,
+                    &request.chat_id,
+                    &source,
+                    run_params.model.context_window,
+                )
+                .map_err(|error| RpcError::Failed(error.to_string()))?;
+                let title = request
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| PEER_TASK_TITLE.into());
+                let objective = request
+                    .objective
+                    .clone()
+                    .unwrap_or_else(|| bounded_objective(&request.message));
+                // An independent, read-only task by construction (REQ-04:
+                // 手动侧聊默认独立) and a peer of its source for good: a
+                // fresh identity and cancel token, no dependency — stopping
+                // the source reaches nothing here. A task source always
+                // mints a NEW task; only a replayed requestId returns the
+                // one its first attempt minted.
+                let task = collection
+                    .create_task(
+                        holt_proto::TaskSeed {
+                            title,
+                            source: TaskSource::Task {
+                                task_id: task_id.clone(),
+                            },
+                            // The source's requirements version at the cut:
+                            // lineage records which objective the source
+                            // held when this task was opened from it.
+                            source_revision: source.revision,
+                            created_by: creator,
+                            access: holt_proto::TaskAccess::Investigation,
+                            managed: false,
+                            objective,
+                            criteria: request.criteria.clone(),
+                            depends_on: Vec::new(),
+                        },
+                        &background,
+                    )
+                    .map_err(|error| RpcError::Failed(error.to_string()))?;
+                (task, true)
             }
         };
         // The reply reports the cut the task's STORED background holds:
@@ -1007,6 +1070,7 @@ fn stored_source_boundary(
         captured_at: decoded.boundary.captured_at,
         source_messages: decoded.boundary.source_messages,
         last_message_at: decoded.boundary.last_message_at,
+        notices: decoded.boundary.notices,
     }))
 }
 

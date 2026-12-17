@@ -37,6 +37,7 @@ mod orchestration_share;
 mod orchestration_task_gates;
 mod orchestration_task_list;
 mod orchestration_task_rpc;
+mod orchestration_task_source;
 mod overflow_rpc;
 mod path_references_rpc;
 mod permission_gate_rpc;

@@ -892,13 +892,14 @@ async fn orchestration_task_rpc_a_replayed_send_is_delivered_once() {
     );
 }
 
-/// A source this surface does not serve and the one collection command
-/// no slice serves yet are refused with the unsupported code, not
-/// half-served; a root side chat on a chat with no conversation yet is a
-/// plain refusal that names the empty source (task 13 — the root source is
-/// served), and so is a task-level command naming a task this root does
-/// not hold (the list's archive and read cursor ride the same ownership
-/// check, task 15).
+/// The one collection command no slice serves yet is refused with the
+/// unsupported code, not half-served; a root side chat on a chat with no
+/// conversation yet is a plain refusal that names the empty source (task 13
+/// — the root source is served), a task source naming a task this root does
+/// not hold is a plain refusal too (task 25 — the source is served; an
+/// unknown task is not "unsupported", it is not here), and so is a
+/// task-level command naming a task this root does not hold (the list's
+/// archive and read cursor ride the same ownership check, task 15).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn orchestration_task_rpc_unsupported_sources_and_collection_commands_are_refused() {
     let fixture = Fixture::new();
@@ -948,9 +949,10 @@ async fn orchestration_task_rpc_unsupported_sources_and_collection_commands_are_
     .unwrap_err();
     assert_eq!(
         error.code(),
-        Some(RpcErrorCode::UnsupportedAction),
-        "{error}"
+        None,
+        "a source task this root does not hold is a plain failure: {error}"
     );
+    assert!(error.to_string().contains("not registered"), "{error}");
 
     let error = command(&engine, "req-collection", json!({"kind": "overallCheck"}))
         .await

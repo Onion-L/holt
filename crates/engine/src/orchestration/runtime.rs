@@ -47,17 +47,19 @@
 //! serializes turns of one task — at most one executor writes a task's
 //! History at a time (§3.2).
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use holt_core::agent::types::{AgentMessage, BeforeToolCallFn, BeforeToolCallResult};
 use holt_core::ai::types::{Model, RoleUser, UserContent, UserMessage};
 use holt_doc::parts::ChoiceCardState;
 use holt_doc::{MessagePart, MessageRole, SessionMessageEntry};
-use holt_proto::{ChatTask, ReasoningLevel, TaskAccess, TaskSource};
+use holt_proto::{ChatTask, ReasoningLevel, TaskAccess, TaskPhase, TaskSource, TaskWaitReason};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentRun, AgentRuntime, ChatRuntime, TurnEnd, run_agent_command};
-use crate::orchestration::snapshot::TaskBackground;
+use crate::orchestration::snapshot::{TaskBackground, phase_word};
+use crate::orchestration::store::TaskCollection;
 
 /// The task-side run identity a task turn's [`ChatRuntime`] carries: what
 /// [`ChatRuntime::is_main`] reads and the task system prompt embeds. The
@@ -101,6 +103,25 @@ pub(crate) struct TaskRunLink {
     /// The turn's model pieces, kept so a development run opened from
     /// inside the turn queues under the same ones.
     pub(crate) params: Mutex<Option<TaskRunParams>>,
+    /// Where the task's source stood when the turn started (task 25, REQ-06:
+    /// 需要时可查询主任务和相关受管任务的最新进展): one read at the turn's
+    /// start, read again on the next turn — never a subscription, so
+    /// nothing the source says later reaches this task unasked. `None` for
+    /// a task opened from the main chat, and outside a turn.
+    pub(crate) lineage: Option<LineageStatus>,
+}
+
+/// One turn's read of where a task's source stands: the words the turn's
+/// system prompt states once, in place of the source's later conversation.
+pub(crate) struct LineageStatus {
+    /// The source's list label as it stands now — not the title it had
+    /// when the background was captured.
+    pub(crate) source_title: String,
+    pub(crate) source_managed: bool,
+    /// The source's phase in words, with what it waits for when it waits.
+    pub(crate) source_standing: String,
+    /// Whether the owning main chat is in a Turn of its own.
+    pub(crate) root_running: bool,
 }
 
 impl TaskRunLink {
@@ -125,7 +146,50 @@ impl TaskRunLink {
                 && !matches!(task.source, TaskSource::LegacyChild { .. }),
             instruction_id: OnceLock::new(),
             params: Mutex::new(None),
+            lineage: None,
         }
+    }
+}
+
+/// The lineage read for one turn of a task opened from another task:
+/// `None` for every other source. A source the collection no longer lists
+/// reads as no lineage at all — the turn runs on the captured background.
+fn lineage_status(
+    runtime: &AgentRuntime,
+    collection: &TaskCollection,
+    task: &ChatTask,
+) -> Option<LineageStatus> {
+    let TaskSource::Task { task_id } = &task.source else {
+        return None;
+    };
+    let source = collection
+        .snapshot()
+        .tasks
+        .into_iter()
+        .find(|source| source.task_id == *task_id)?;
+    Some(LineageStatus {
+        source_title: source.title.clone(),
+        source_managed: source.managed,
+        source_standing: standing_word(&source),
+        root_running: runtime
+            .loaded_chat(&task.root_chat_id)
+            .is_some_and(|chat| chat.driver_running.load(Ordering::Acquire)),
+    })
+}
+
+/// A task's phase in words, with its wait when it is waiting on one.
+fn standing_word(task: &ChatTask) -> String {
+    match (&task.phase, &task.waiting_for) {
+        (TaskPhase::Waiting, Some(reason)) => match reason {
+            TaskWaitReason::Approval => "waiting for an approval".into(),
+            TaskWaitReason::Question { .. } => "waiting for the user's answer".into(),
+            TaskWaitReason::Conflict => "waiting for the user to decide a write conflict".into(),
+            TaskWaitReason::User => "waiting for the user's decision".into(),
+            TaskWaitReason::Slot => "waiting for an execution slot".into(),
+            TaskWaitReason::Prerequisite { .. } => "waiting on a prerequisite task".into(),
+            TaskWaitReason::File { .. } => "waiting for a file write".into(),
+        },
+        (phase, _) => phase_word(*phase).to_string(),
     }
 }
 
@@ -285,7 +349,9 @@ pub(crate) async fn run_task_turn(
             .unwrap_or_default();
         (cwd, mode)
     };
-    let link = Arc::new(TaskRunLink::of(&task, root_chat_id.clone(), user_wait));
+    let mut link = TaskRunLink::of(&task, root_chat_id.clone(), user_wait);
+    link.lineage = lineage_status(&runtime, &collection, &task);
+    let link = Arc::new(link);
     let task_chat = task_chat(&collection, &task, link.clone(), &runtime.device_id)?;
     // The task's own token: independent of every Turn and of the root
     // chat's cancel slot (§3.3 pt 4) — derived from the turn's interrupt
@@ -591,6 +657,30 @@ When the work is finished the task waits for the user's check — say plainly wh
 changed, how it was verified, and what is left.\n",
         );
     }
+    // Where the task came from, as this turn finds it (task 25): the one
+    // standing read a turn gets of its source. Nothing the source said
+    // since the capture rides along, so the executor is told as much.
+    if let Some(lineage) = &task.lineage {
+        let kind = if lineage.source_managed {
+            "a managed task"
+        } else {
+            "an independent discussion"
+        };
+        prompt.push_str(&format!(
+            "\n## Source\n\nThis task was opened from “{}”, {kind} of the same main chat. At the \
+             start of this turn that task was {} and the main chat itself was {}. The source's \
+             conversation was captured into the inherited context once, when this task opened; \
+             nothing it said since is here. Check the files for the current state of the work \
+             before assuming what the source did after that.\n",
+            lineage.source_title,
+            lineage.source_standing,
+            if lineage.root_running {
+                "running"
+            } else {
+                "not running"
+            },
+        ));
+    }
     // The one way a discussion becomes development (task 24): the model
     // cites the user's message by the id only this prompt states, so
     // inherited material, tool output, and its own messages cannot be
@@ -663,7 +753,9 @@ suspended or interrupted steps as work still owed.",
     })
 }
 
-fn describe_source(source: &TaskSource) -> String {
+/// How the marker (and a source card, task 25) names where inherited
+/// material was cut from.
+pub(crate) fn describe_source(source: &TaskSource) -> String {
     match source {
         TaskSource::Root => "the owning main chat".to_string(),
         TaskSource::Task { task_id } => {
@@ -1295,6 +1387,7 @@ mod tests {
             offer_development: false,
             instruction_id: OnceLock::new(),
             params: Mutex::new(None),
+            lineage: None,
         };
         let plain = system_prompt(&link, "/tmp/holt", &catalog, false, None, &[]).await;
         assert!(
@@ -1310,6 +1403,69 @@ mod tests {
             searching
                 .contains("ls, read, grep, read_chat, ask_user, web_fetch, and web_search only"),
             "{searching}"
+        );
+        assert!(
+            !searching.contains("## Source"),
+            "a task opened from the main chat has no source section: {searching}"
+        );
+    }
+
+    /// A task opened from another task is told, once per turn, where its
+    /// source stands and whether the main chat is working (task 25, REQ-06)
+    /// — and that nothing the source said since the capture is here.
+    #[tokio::test]
+    async fn orchestration_runtime_a_turns_prompt_states_its_sources_standing_and_nothing_since_the_capture()
+     {
+        let catalog = crate::skills::Catalog::default();
+        let link = TaskRunLink {
+            root_chat_id: ROOT.into(),
+            run_id: "run-2".into(),
+            title: "Compatibility tests".into(),
+            objective: "Map the old config".into(),
+            criteria: vec![],
+            access: TaskAccess::Investigation,
+            user_wait: None,
+            managed: false,
+            offer_development: true,
+            instruction_id: OnceLock::new(),
+            params: Mutex::new(None),
+            lineage: Some(LineageStatus {
+                source_title: "Sidebar search".into(),
+                source_managed: true,
+                source_standing: "waiting for an approval".into(),
+                root_running: true,
+            }),
+        };
+        let prompt = system_prompt(&link, "/tmp/holt", &catalog, false, None, &[]).await;
+        assert!(
+            prompt.contains(
+                "## Source\n\nThis task was opened from “Sidebar search”, a managed task of the \
+                 same main chat. At the start of this turn that task was waiting for an approval \
+                 and the main chat itself was running."
+            ),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("nothing it said since is here"),
+            "the executor is told the source's later conversation is not copied in: {prompt}"
+        );
+        let later = TaskRunLink {
+            lineage: Some(LineageStatus {
+                source_title: "Greet tests".into(),
+                source_managed: false,
+                source_standing: "running".into(),
+                root_running: false,
+            }),
+            ..link
+        };
+        let prompt = system_prompt(&later, "/tmp/holt", &catalog, false, None, &[]).await;
+        assert!(
+            prompt.contains(
+                "opened from “Greet tests”, an independent discussion of the same main chat. At \
+                 the start of this turn that task was running and the main chat itself was not \
+                 running."
+            ),
+            "the standing is whatever the turn found: {prompt}"
         );
     }
 

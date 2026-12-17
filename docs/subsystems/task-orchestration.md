@@ -2,13 +2,15 @@
 
 One stable task identity per piece of work under a main chat, driven over
 RPC: a finished ordinary child call continues into its task, the user opens
-side chats from the main chat while it keeps working, each task runs in its
+side chats from the main chat while it keeps working, a new task opens from
+any task of the same root and runs as its peer, each task runs in its
 own documents and asks or waits for the user where it runs, a discussion
 turns into managed development in the same conversation, and the user
 coordinates everything — list, locate, stop, continue, archive, share, and
 settle the waits. The engine verifies each step's claims — root ownership,
 the record's role and ceiling, the requestId, the target revision, the task
-and run a verdict names; the UI only calls RPC.
+and run a verdict names, and, for a task source, whose it is and who may
+take it; the UI only calls RPC.
 
 Not here: the task record's storage layout and the state machine (see
 persistence), the per-task run environment and the driver that serializes
@@ -24,10 +26,12 @@ task's writes go through (see write-coordination).
 | --- | --- | --- |
 | Continuation | `CreateChatTask` with a `legacyChild` source consults the unique `(rootChatId, legacyDocId)` index first — a bound document RETURNS to its task whatever its records look like now — and verifies a still-unbound child from the chat's own call records before capturing its effective History as the immutable starting background; the first send rides the requestId-deduplicated delivery, so concurrent first creates land on the same task with the message sent once. The reply's source boundary is read from the task's stored background document — a repeat query reports the cut its storage holds | [`crates/engine/src/rpc/orchestration.rs`](../../crates/engine/src/rpc/orchestration.rs) (`create_chat_task`), [`legacy.rs`](../../crates/engine/src/orchestration/legacy.rs) (`continue_child`, `indexed_task`), [`inbox.rs`](../../crates/engine/src/orchestration/inbox.rs) (`deliver_supplement`) |
 | Side chats | The `root` source opens an independent side chat on the main chat: the chat's working directory is prepared first (through the same once-only session-worktree preparation a main Turn's admission uses, so a side chat and a concurrent main Turn prepare it once; a request never names a directory), then the main chat's effective History is captured as the background, bounded by the executor's context window. The task is minted user-created, unmanaged, with the investigation ceiling — read-only by default. Three refusals name their own reason: a source chat the engine does not hold, a chat with no conversation to inherit yet (nothing is minted, no model is asked), and a worktree that could not be prepared | [`crates/engine/src/rpc/orchestration.rs`](../../crates/engine/src/rpc/orchestration.rs) (`create_chat_task`), [`rpc/run.rs`](../../crates/engine/src/rpc/run.rs) (`resolve_task_cwd`), [`snapshot.rs`](../../crates/engine/src/orchestration/snapshot.rs) (`root_background`) |
+| Task source | The `task` source opens a NEW task from another task of the SAME root (ADR-a-task-source-is-the-sources-own-conversation). The source is admitted first, before the directory is touched: a task this root's collection does not hold — another root's, a made-up, a path-shaped, an empty id — is a plain refusal that mints nothing. Who asks decides what is visible: the request is the user's own, and the user may pick any task of the root, an independent discussion included; the main agent's path reads managed material alone. The background is the source's OWN conversation — its effective History, read under the live run's persistence lock while a turn is in flight and off the settled document otherwise — and never the background the source inherited, so snapshots do not nest; one engine-authored source card rides ahead of it with what the source published at the cut (its title, its phase, a managed task's objective and criteria). The task is minted user-created, unmanaged, at the investigation ceiling, with the source's requirements version as `sourceRevision`; a fresh requestId always mints another peer, and only a replayed one returns the task its first attempt minted. The reply's boundary reports the cut's notices by kind — a compacted source, a background truncated to the window, calls the source still had open. A source that holds no conversation yet, or whose record cannot be replayed, refuses with its own reason. What the source went on to do is not copied: each turn of the new task reads its source's standing once, as the turn starts — the phase and what it waits for, and whether the main chat is in a Turn — and states it in the system prompt's `## Source` section, so the standing is current without a subscription | [`crates/engine/src/rpc/orchestration.rs`](../../crates/engine/src/rpc/orchestration.rs) (`create_chat_task`), [`snapshot.rs`](../../crates/engine/src/orchestration/snapshot.rs) (`visible_source`, `capture_task`, `source_background`, `source_card`), [`driver.rs`](../../crates/engine/src/orchestration/driver.rs) (`live_task_chat`), [`runtime.rs`](../../crates/engine/src/orchestration/runtime.rs) (`lineage_status`, `standing_word`) |
 | Side entry (UI) | `/side [content]` in the main composer and the chat header's side-chat button each open a NEW draft tab; each draft carries a local identity until its first send binds the engine's task, so several unsent tabs keep their own text, attachments, references, and reading position. With content the draft seeds and submits once; without it an empty draft opens and nothing is sent. The directive never becomes a prompt and never queues, steers, or scripts. It is offered only for an existing chat the engine answered for; where it is not (the new-chat canvas, an old backend), `/side` is an ordinary message and the button is absent. The header button's badge carries the task list's attention count, visible with every panel closed | [`composer/slash.rs`](../../crates/ui/src/composer/slash.rs) (`parse_side`), [`composer/send.rs`](../../crates/ui/src/composer/send.rs) (`open_side_chat`, `side_offered`), [`shell.rs`](../../crates/ui/src/shell.rs) (`OpenSideChat`), [`shell/task_tab.rs`](../../crates/ui/src/shell/task_tab.rs) (`Shell::add_side_surface`), [`shell/tabs.rs`](../../crates/ui/src/shell/tabs.rs) (`render_side_chat_trigger`) |
+| New task from a task (UI) | Two entries open a NEW peer draft — the button on every bound task tab, running or finished, and the action on every task-list row — and neither sends anything: the snapshot is fixed at the first message, never at the opening. The draft is a local identity carrying the source task and the title the entry met; it names its source and states the scope its first send shares — a whole independent discussion, spelled out as such, or a managed task with its contract. The source is followed as the list moves: nothing is declared while the root's list has not answered, and once a LANDED frame no longer holds the source the draft says so, keeps its text, and closes its send. The first send is one `CreateChatTask` naming the source task under the draft's own root however the selection moves; a refusal keeps the draft and its requestId for the retry, and the entry used again is another draft. The reply binds a NEW id — the source tab keeps its own — and the tab shows what came across and what the cut left out (the boundary's notices, in the client's own copy); a tab reopened from the list still names its lineage, which is the record's | [`shell/task_tab.rs`](../../crates/ui/src/shell/task_tab.rs) (`TaskTabOrigin::FromTask`, `TaskTabEvent::NewFromTask`, `Shell::add_peer_surface`, `source_standing`, `source_lines`), [`shell/task_list.rs`](../../crates/ui/src/shell/task_list.rs) (`chat_controls_task_row`) |
 | Commands | `CommandChatTask` validates root ownership and — except for `markRead` — the target revision (an expired one refuses with the `staleTask` code) before routing. On one task: `send` delivers a supplement (on a task waiting for the user's check it is the "keep revising" and queues a rework pass), `stop`/`continue` run the lifecycle's orderly stop and explicit continue, `archive`/`unarchive` (archiving is open only to a stopped record with nothing undecided; it never starts or stops work and deletes no history), `markRead` (a view cursor, no revision binding — an event id older than the task's latest is a no-op), `share`, `resolveConflict`, and `acceptCheck` (below). On the collection: `setParallelRuns`, 1–8, this root's alone — it lands in the collection first, so it survives a restart, then moves the live table, and lowering it never kills a running task. `overallCheck` is refused as `unsupportedAction` until the review slice | [`crates/engine/src/rpc/orchestration.rs`](../../crates/engine/src/rpc/orchestration.rs) (`command_chat_task`, `require_current_revision`, `sync_parallel_limit`), [`store.rs`](../../crates/engine/src/orchestration/store.rs) (`set_parallel_runs`, `set_archived`, `mark_read`), [`lifecycle.rs`](../../crates/engine/src/orchestration/lifecycle.rs) (`stop_task`, `continue_task`) |
 | Task list | `WatchChatTasks` opens with the full snapshot and refreshes per coalesced change on the collection's commit watch, the chat's transcript watch, or the root's conflict ledger: one row per task (the summary, the inbox digest, the ledger-attributed spend, the latest attention event beside the read cursor it is compared against — unread is a comparison of two persisted values, so a reconnected first frame counts the same unread set as the frame before it), the root's parallel limit, `counts` (running, waiting, queued, failed, unread, conflicts), the ended child documents the chat can continue with the bound taskId where one exists, and the root's undecided write conflicts as decision cards — references and short text only, never message bodies | [`crates/engine/src/rpc/orchestration.rs`](../../crates/engine/src/rpc/orchestration.rs) (`watch_chat_tasks`, `TaskListWatch`, `continuable_docs`, `conflict_cards`), [`store.rs`](../../crates/engine/src/orchestration/store.rs) (`TaskCollection::subscribe`) |
-| Task list section (UI) | A Chat Controls zone for the selected chat, fed by the same cached frame as the header badge: one row per task with the honest status line (every wait names its reason) and the failure kind a failed row carries distinctly, an unread dot, a pending chip for the waits the user can settle, the parallel stepper (every step one command), archive behind a toggle, and a "new side chat" entry. Clicking a row LOCATES its tab without taking the keyboard focus. A refusal lands on the section's own error line; a failed list keeps its error; an old backend shows no section | [`shell/task_list.rs`](../../crates/ui/src/shell/task_list.rs), [`shell/task_state.rs`](../../crates/ui/src/shell/task_state.rs) (`root_list`) |
+| Task list section (UI) | A Chat Controls zone for the selected chat, fed by the same cached frame as the header badge: one row per task with the honest status line (every wait names its reason) and the failure kind a failed row carries distinctly, an unread dot, a pending chip for the waits the user can settle, the parallel stepper (every step one command), archive behind a toggle, and a "new side chat" entry. Every row also carries the new-task-from-this-one action (above), which opens a draft and never locates the row's tab. Clicking a row LOCATES its tab without taking the keyboard focus. A refusal lands on the section's own error line; a failed list keeps its error; an old backend shows no section | [`shell/task_list.rs`](../../crates/ui/src/shell/task_list.rs), [`shell/task_state.rs`](../../crates/ui/src/shell/task_state.rs) (`root_list`) |
 | Share | `share` hands a user-confirmed conclusion to the main chat: ONLY the payload — the text the user edited and confirmed, verbatim — goes, as one ordinary message on the main chat's queue through the entry every send takes (so a live Turn queues it like any send and it carries no script authorization). Deduplicated by requestId: a retry replays the message id and queues nothing twice, the same id with a different body is refused, and an empty body is a bad request. The task itself is left exactly as it was. The tab's share sheet previews the latest reply for editing; cancel and a focus change send nothing; the target is the task's root however the selection moves | [`crates/engine/src/rpc/orchestration.rs`](../../crates/engine/src/rpc/orchestration.rs) (`share_task_conclusion`), [`store.rs`](../../crates/engine/src/orchestration/store.rs) (`share_receipts`), [`shell/task_tab.rs`](../../crates/ui/src/shell/task_tab.rs) (`open_share_sheet`, `share_task_conclusion`) |
 | Task messages | `WatchTaskMessages` streams one task's transcript under the shared reset/delta contract, re-reading the task's document on fs events (poll backstop); a continued legacy child's finished document rides ahead as the read-only prefix, stitched by the entries' stable ids | [`crates/engine/src/rpc/orchestration.rs`](../../crates/engine/src/rpc/orchestration.rs) (`watch_task_messages`, `watch_task_transcript`) |
 | Task gates | A task run's waits on the user that outlive its turn are keyed to it. An approval a run waits on stays inside its turn; the opening records the task and the run, and `ResolveApproval` carrying `taskId` or `runId` is checked against it before anything is consumed — a verdict meant for another task refuses without touching the approval. A question is asked, the turn ends, and the task parks on its card with its slots given back; `SettleQuestion` with `taskId` addresses the task's own card (the task must be parked on exactly that question), and the answer is delivered to the task's inbox, never the root chat's queue. The two cards live apart — settling a question knows nothing of approvals and a verdict nothing of questions — and a stop retires whichever is open; a restart keeps no approval | [`gate.rs`](../../crates/engine/src/gate.rs) (`ApprovalOpener`, `OpenApproval`), [`orchestration/gates.rs`](../../crates/engine/src/orchestration/gates.rs), [`rpc/modes.rs`](../../crates/engine/src/rpc/modes.rs) (`resolve_approval`), [`rpc/providers.rs`](../../crates/engine/src/rpc/providers.rs) (`settle_question`), [`orchestration/driver.rs`](../../crates/engine/src/orchestration/driver.rs) (`UserWait`) |
@@ -49,29 +53,38 @@ task's writes go through (see write-coordination).
    replay. The draft binds the engine's task id. (A continuation runs the
    same path from a `legacyChild` source: the index decides first, and an
    unbound document is verified before its background is captured.)
-3. The driver admits the queued turn under the root's parallel limit,
+3. A new task from a task takes the same first send from the `task`
+   source — the entry on a task's tab or on a list row opened the draft.
+   The source is admitted (this root's task, and managed when the main
+   agent asks), the root's directory is prepared, and the source's OWN
+   conversation is captured — under its run's lock while it is still
+   working, so an open tool call becomes a state note and nothing is
+   replayed — with the source card ahead of it. The task is minted as a
+   peer, and the first message is delivered like any other. Nothing that
+   happens to the source afterwards reaches it.
+4. The driver admits the queued turn under the root's parallel limit,
    splices the stored background into the executor's first request only,
    runs the read-only conversation in the task's own documents, and
    settles the record; the usage books to the root ledger stamped with the
    task and run ids.
-4. A wait on the user surfaces where the task is: a pending gate or a
+5. A wait on the user surfaces where the task is: a pending gate or a
    question shows in the tab's controls strip and counts on the list row
    and the header badge. The verdict names the task (and the run, the
    card); the engine refuses one meant for another; the answer reaches the
    task's inbox, never the root chat.
-5. The user coordinates from the list: locate without focus, archive a
+6. The user coordinates from the list: locate without focus, archive a
    stopped discussion and find it again, read the counts and spend, step
    the parallel limit. Further sends go through `send`; a stop and a
    continue run through the lifecycle. Every command re-checks root
    ownership and the target revision first.
-6. A conclusion worth handing back is edited in the share sheet and sent
+7. A conclusion worth handing back is edited in the share sheet and sent
    as one ordinary message on the main chat's queue — the payload only.
-7. When the user's own message asks for the work to be done, the
+8. When the user's own message asks for the work to be done, the
    discussion's run calls `request_development` citing that message: the
    record flips and is published, the development run queues behind it,
    and its writes land through the write guard behind the permission gate.
    It finishes on `PendingCheck`; the user sends it back or accepts it.
-8. The watches ride along: the task list re-snapshots on collection,
+9. The watches ride along: the task list re-snapshots on collection,
    transcript, or conflict-ledger changes; a task's messages diff per
    subscriber over the merged (prefix + own) view. Dropping either
    subscription cancels nothing that runs.
@@ -80,20 +93,34 @@ task's writes go through (see write-coordination).
 
 - **Error kinds a client can branch on**: `staleTask` (expired
   `targetRevision`) and `unsupportedAction` (declared but unserved — the
-  `overallCheck` action and the same-root-task source, until their slices)
-  ride the wire as codes; a missing requestId, a parallel limit outside
-  1–8, and an empty share body are bad-params failures. Storage failures,
-  unknown roots or tasks, unconfigured providers, unverified legacy
-  records, a source chat with nothing to inherit, a worktree that could
-  not be prepared, a refused development request, and a ruling on a
-  decided, retired, or foreign conflict surface as plain failures carrying
-  the engine's own message.
+  `overallCheck` action, until its slice) ride the wire as codes; a missing
+  requestId, a parallel limit outside 1–8, and an empty share body are
+  bad-params failures. Storage failures, unknown roots or tasks,
+  unconfigured providers, unverified legacy records, a source chat with
+  nothing to inherit, a source task that is not this root's, holds no
+  conversation yet, or cannot be replayed, a worktree that could not be
+  prepared, a refused development request, and a ruling on a decided,
+  retired, or foreign conflict surface as plain failures carrying the
+  engine's own message.
 - **One task per continued document**: the store's `(rootChatId, legacyDocId)`
   index is unique; concurrent first creates race it and the loser returns
-  the winner's task like a repeat query. A side chat is a fresh task by
-  construction: the per-requestId creation lock and the receipt keep one
-  request from minting two. A retry of any send replays its receipt
-  instead of sending the message twice.
+  the winner's task like a repeat query. A side chat and a task-source
+  peer are fresh tasks by construction: the per-requestId creation lock
+  and the receipt keep one request from minting two, and only a replayed
+  requestId returns the task its first attempt minted. A retry of any
+  send replays its receipt instead of sending the message twice.
+- **A task source is lineage, and snapshots do not nest**: the new task
+  inherits the source's own conversation alone — never the background the
+  source itself inherited — with one card naming what the source published
+  at the cut. It gets its own id, its own cancel token, and no dependency:
+  a stop of the source reaches nothing of it, and the source's later turns
+  are not copied — what each turn knows of the source is one standing read
+  at the turn's start (its phase or wait, and whether the main chat is in a
+  Turn), stated in the prompt and never pushed. Only the user's choice
+  shares an independent discussion;
+  a model cannot read one at all, since a task is no Chat for `read_chat`.
+  A running source is read under its own run's persistence lock, so the
+  cut is consistent whatever the source is doing.
 - **Eligibility is engine-verified**: a submitted role mints nothing; scripted,
   structured, running, cross-root, and unprovable records stay read-only. A
   fresh continuation is verified at send — a continuable entry for an
@@ -142,6 +169,17 @@ limit defaults, bounds, and belongs to its root; lowering it never kills a
 running task. Share: only the confirmed conclusion reaches the main model
 (a marker planted in the discussion stays out of it), a live Turn queues
 it like any send, a retry never sends twice and a changed body is refused.
+Task source: a running source's findings reach the new task while its open
+call rides as a state note and is never replayed, and the new task
+outlives the source's stop; the model cannot read a discussion by id (the
+main chat's and another task's `read_chat` answer "not found") while the
+user's own choice shares it, with no nested snapshot and nothing in the
+chat or Session lists; each turn's prompt states the source's standing as
+that turn finds it while the source's later conversation never reaches the
+new task; cross-root and forged sources refuse before
+anything is read; a retried create returns the same task and only a fresh
+request mints another peer; an unreadable source names its record; the
+peer runs in a No Project chat's own folder and in a session worktree.
 Gates: answering one of two identical questions wakes only that task; a
 stopped task takes no answer; a question wait frees the slot and the
 answer takes one again; a denied write changes nothing and an allowed one
@@ -158,4 +196,10 @@ the edited text and cancel sends nothing; the reopened pane still shows
 the first task's approval, keys and mouse reach the named target, a late
 reply changes nothing on the item shown now, and a refusal keeps the note
 with its reason in both languages; with the pane closed one task finishes
-while another waits for its approval.
+while another waits for its approval; the entry on a running or a finished
+tab and a list row each open a peer draft that names its source and states
+its scope without sending, the first send names the source task and the
+reply's notices show, a refused send keeps the draft and retries under the
+same request id, follow-ups and stops reach each task alone, a draft stays
+on its root across selection changes, and a vanished source keeps the
+draft and closes the send.

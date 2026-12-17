@@ -20,6 +20,30 @@ terminal_panel:
       zh-CN: "侧聊"
     draft_note:
       zh-CN: "侧聊草稿。首条消息发出时带入当前主聊天的背景——发送前不会产生任何请求。"
+    peer_title:
+      zh-CN: "新任务"
+    new_from_task:
+      zh-CN: "基于这项任务新建"
+    peer_note:
+      zh-CN: "新任务草稿。首条消息发出时带入「%{source}」截至当时的对话——发送前不会产生任何请求。"
+    peer_source_loading:
+      zh-CN: "正在确认来源任务…"
+    peer_scope_discussion:
+      zh-CN: "「%{source}」是独立讨论：它的全部对话——提问、回复和工具结果——都会分享给新任务。"
+    peer_scope_managed:
+      zh-CN: "「%{source}」是受管任务：它的目标、验收标准和截至当时的全部对话都会分享给新任务。"
+    peer_inherited:
+      zh-CN: "已带入「%{source}」截至发送时的对话（%{count} 条消息）。"
+    peer_lineage:
+      zh-CN: "基于「%{source}」新建。"
+    notice_compacted:
+      zh-CN: "来源已压缩：带入的是它的摘要，更早的细节被浓缩。"
+    notice_truncated:
+      zh-CN: "为适应模型的上下文窗口，最早的 %{dropped} 条消息未带入。"
+    notice_suspended:
+      zh-CN: "截取时来源还有 %{calls} 个工具调用未结束：它们的结果缺失，不会重放。"
+    source_gone:
+      zh-CN: "来源任务「%{source}」已不在。草稿已保留，但无法带入它的背景。"
     share_title:
       zh-CN: "把结论发给主 Agent"
     share_placeholder:

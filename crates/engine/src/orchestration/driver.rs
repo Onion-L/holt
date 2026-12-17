@@ -394,6 +394,28 @@ impl TaskRunTable {
         }
     }
 
+    /// The chat runtime of a task's live turn, while a turn is in flight
+    /// (task 25): what a same-root-task capture reads under, so a source
+    /// mid-turn contributes everything it completed so far and none of what
+    /// is half-written. The runtime is cloned out under the executor's locks
+    /// and both are released before the caller reads — the capture takes
+    /// the run's own persistence lock from there. `None` for a task with no
+    /// turn in flight: its documents are settled, and a reader takes them
+    /// as they are.
+    pub(crate) fn live_task_chat(&self, task_id: &str) -> Option<Arc<crate::agent::ChatRuntime>> {
+        let executor = self.executor(task_id)?;
+        let interrupt = executor
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()?;
+        interrupt
+            .chat
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
     /// The executor for a task, created on first use. An entry is inert
     /// once its driver retires — it holds no permit and costs nothing.
     fn executor_for(&self, task_id: &str) -> Arc<TaskExecutor> {

@@ -83,6 +83,9 @@ pub(super) enum TaskTabEvent {
     /// user's check accepts the work. The other half of the check is the
     /// input itself — a message typed at the check sends the work back.
     Accept,
+    /// The tab's "new task from this one" entry (task 26): open a peer
+    /// draft whose first send names THIS task as its source.
+    NewFromTask,
 }
 
 /// The in-flight first message or follow-up a retry must resend verbatim:
@@ -109,8 +112,8 @@ impl TaskPending {
     }
 }
 
-/// Where a task tab came from before (and after) its first send — the two
-/// tab identities the right pane holds.
+/// Where a task tab came from before (and after) its first send — the tab
+/// identities the right pane holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TaskTabOrigin {
     /// A finished child record's continuation: the document is the tab's
@@ -121,6 +124,18 @@ pub(super) enum TaskTabOrigin {
     /// binds the engine's task id; the draft carries its own input,
     /// references, and reading position.
     Draft { draft_id: String },
+    /// A new task opened from another task of the same root (task 26): a
+    /// local draft identity like a side chat's, carrying the task the first
+    /// send names as its source — the user's own choice to share that
+    /// task's conversation — and the title the entry met, so the draft can
+    /// still name a source the list has lost. The source is lineage only:
+    /// the task this tab becomes has its own id, input, and commands, and
+    /// whatever happens to the source (a stop above all) reaches none of it.
+    FromTask {
+        draft_id: String,
+        source_task_id: String,
+        source_title: String,
+    },
 }
 
 impl TaskTabOrigin {
@@ -131,6 +146,9 @@ impl TaskTabOrigin {
                 doc_id: doc_id.clone(),
             },
             Self::Draft { .. } => holt_proto::TaskSource::Root,
+            Self::FromTask { source_task_id, .. } => holt_proto::TaskSource::Task {
+                task_id: source_task_id.clone(),
+            },
         }
     }
 
@@ -138,8 +156,45 @@ impl TaskTabOrigin {
     pub(super) fn doc_id(&self) -> Option<&str> {
         match self {
             Self::Legacy { doc_id } => Some(doc_id.as_str()),
-            Self::Draft { .. } => None,
+            Self::Draft { .. } | Self::FromTask { .. } => None,
         }
+    }
+
+    /// The task this tab was opened from and the title the entry met, for
+    /// a task-source tab.
+    pub(super) fn lineage(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Legacy { .. } | Self::Draft { .. } => None,
+            Self::FromTask {
+                source_task_id,
+                source_title,
+                ..
+            } => Some((source_task_id.as_str(), source_title.as_str())),
+        }
+    }
+}
+
+/// What a new task inherited from its source (task 26), read off the create
+/// reply: how much of the source's conversation the cut held, and what it
+/// left out or found open. The engine reports kinds; the tab renders its
+/// own copy of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct InheritedSource {
+    pub(super) messages: usize,
+    pub(super) notices: Vec<holt_proto::SourceNotice>,
+}
+
+impl InheritedSource {
+    /// The boundary out of a `CreateChatTask` reply — `None` when the reply
+    /// carries none the tab can read (nothing was inherited, or an older
+    /// engine's shape): there is nothing to show, never an error.
+    fn from_reply(reply: &serde_json::Value) -> Option<Self> {
+        let boundary: holt_rpc::orchestration::TaskSourceBoundary =
+            serde_json::from_value(reply.get("sourceBoundary")?.clone()).ok()?;
+        Some(Self {
+            messages: boundary.source_messages,
+            notices: boundary.notices,
+        })
     }
 }
 
@@ -181,6 +236,10 @@ pub(super) struct TaskTab {
     /// The controls strip (task 23): the task's pending approval,
     /// question, and conflicts, handled here.
     pub(super) controls: TaskControls,
+    /// What the first send's reply said this task inherited from its source
+    /// (task 26) — `None` for every other tab, and for a task-source tab
+    /// until its create reply lands.
+    pub(super) inherited: Option<InheritedSource>,
     _input_events: Subscription,
 }
 
@@ -252,7 +311,10 @@ impl TaskTab {
             (TaskTabOrigin::Legacy { doc_id }, None) => {
                 cx.new(|cx| Transcript::for_doc(state.clone(), doc_id.clone(), false, cx))
             }
-            (TaskTabOrigin::Draft { draft_id }, None) => cx.new(|cx| {
+            (
+                TaskTabOrigin::Draft { draft_id } | TaskTabOrigin::FromTask { draft_id, .. },
+                None,
+            ) => cx.new(|cx| {
                 Transcript::for_task(
                     state.clone(),
                     chat_id.clone(),
@@ -278,6 +340,7 @@ impl TaskTab {
             focus_pending: false,
             read_marked: None,
             controls: TaskControls::new(cx),
+            inherited: None,
             _input_events: input_events,
         }
     }
@@ -287,9 +350,16 @@ impl TaskTab {
         self.transcript.clone()
     }
 
-    /// Whether this tab is a side-chat draft that no send has bound yet.
+    /// Whether this tab is a draft no send has bound yet — a side chat's or
+    /// a new task from another task.
     pub(super) fn is_unbound_draft(&self) -> bool {
-        matches!(self.origin, TaskTabOrigin::Draft { .. }) && self.task_id.is_none()
+        !matches!(self.origin, TaskTabOrigin::Legacy { .. }) && self.task_id.is_none()
+    }
+
+    /// Record what the create reply said this task inherited (task 26).
+    pub(super) fn record_inherited(&mut self, reply: &serde_json::Value, cx: &mut Context<Self>) {
+        self.inherited = InheritedSource::from_reply(reply);
+        cx.notify();
     }
 
     /// Stage pasted or dropped paths on THIS tab (deduplicated, bound the
@@ -566,6 +636,21 @@ impl Render for TaskTab {
             );
         }
 
+        // The source of a task opened from another task (task 26): how it
+        // stands in the cached list — named while the frame holds it, gone
+        // once a landed frame no longer does, and unresolved while nothing
+        // has landed (never "gone" on a list still loading or one that
+        // failed before its first frame).
+        let standing = self.origin.lineage().map(|(source_task_id, _)| {
+            source_standing(self.state.read(cx), &self.chat_id, source_task_id)
+        });
+        let source_gone = matches!(standing, Some(SourceStanding::Gone));
+        let source_title = self
+            .origin
+            .lineage()
+            .map(|(_, title)| title.to_owned())
+            .unwrap_or_default();
+
         // The status line: the record's phase while bound, the read-only
         // note before the first follow-up mints the task.
         let status = match (&self.task_id, row.as_ref()) {
@@ -605,15 +690,47 @@ impl Render for TaskTab {
                     .gap(px(6.0))
                     .text_size(crate::typography::ui_rems(11.0))
                     .text_color(theme.text_faint)
-                    .child(if self.is_unbound_draft() {
-                        SharedString::from(t!("terminal_panel.task.draft_note").into_owned())
-                    } else {
-                        SharedString::from(t!("terminal_panel.task.readonly_prefix").into_owned())
+                    .child(match &standing {
+                        // A new task from another task names its source and
+                        // the moment the cut happens.
+                        Some(SourceStanding::Known { title, .. }) => SharedString::from(
+                            t!("terminal_panel.task.peer_note", source = title.clone())
+                                .into_owned(),
+                        ),
+                        Some(SourceStanding::Gone) => SharedString::from(
+                            t!(
+                                "terminal_panel.task.peer_note",
+                                source = source_title.clone()
+                            )
+                            .into_owned(),
+                        ),
+                        Some(SourceStanding::Unresolved) => SharedString::from(
+                            t!("terminal_panel.task.peer_source_loading").into_owned(),
+                        ),
+                        None if self.is_unbound_draft() => {
+                            SharedString::from(t!("terminal_panel.task.draft_note").into_owned())
+                        }
+                        None => SharedString::from(
+                            t!("terminal_panel.task.readonly_prefix").into_owned(),
+                        ),
                     })
                     .into_any_element(),
             ),
         };
         footer = footer.children(status);
+
+        // The source's lines (task 26): a draft states plainly what the
+        // first send will share — a whole independent discussion, or a
+        // managed task with its contract — and says so when the source is
+        // gone (the draft stays, the send closes); a bound task shows what
+        // its reply said it inherited and what the cut left out.
+        footer = footer.children(source_lines(
+            standing.as_ref(),
+            &source_title,
+            self.task_id.is_some(),
+            self.inherited.as_ref(),
+            &theme,
+        ));
 
         // The supplement status (task 23): what the user sent that no run
         // has read yet — a send is acknowledged as delivered before the
@@ -817,7 +934,8 @@ impl Render for TaskTab {
         if !view_supported {
             return footer.into_any_element();
         }
-        let can_send = !self.sending && !self.outbound_message(cx).trim().is_empty();
+        let can_send =
+            !self.sending && !source_gone && !self.outbound_message(cx).trim().is_empty();
         // A finished managed task waits for the user's check (task 24):
         // the input is "keep revising" (its send queues a rework pass) and
         // the button is "confirm done".
@@ -845,6 +963,9 @@ impl Render for TaskTab {
         // The share entry (task 16): a bound task's conclusion can be
         // handed to the main agent through the editable sheet.
         let can_share = self.task_id.is_some() && self.share.is_none() && !self.sending;
+        // The "new task from this one" entry (task 26): on every bound task
+        // — running or finished — the one way a peer draft opens.
+        let can_open_peer = self.task_id.is_some() && !self.sending;
         footer = footer.child(
             div()
                 .flex()
@@ -866,6 +987,35 @@ impl Render for TaskTab {
                         .py(px(4.0))
                         .child(self.input.clone()),
                 )
+                .when(can_open_peer, |row| {
+                    row.child(
+                        div()
+                            .id("task-tab-new-from")
+                            .debug_selector(|| "task-tab-new-from".into())
+                            .flex_none()
+                            .size(px(28.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .text_color(theme.text_muted)
+                            .hover(|s| s.bg(crate::theme::ink(0.08)).text_color(theme.text))
+                            .tooltip(|_, cx| {
+                                cx.new(|_| {
+                                    crate::popover::TextTooltip(
+                                        t!("terminal_panel.task.new_from_task").into(),
+                                    )
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(TaskTabEvent::NewFromTask);
+                            }))
+                            .child(crate::icons::icon(crate::icons::ADD_CIRCLE).size(px(14.0))),
+                    )
+                })
                 .when(can_share, |row| {
                     row.child(
                         div()
@@ -1148,6 +1298,164 @@ fn supplement_line(row: &TaskListTask, theme: &Theme) -> Option<gpui::AnyElement
             ))
             .into_any_element()
     })
+}
+
+/// How the source of a task-source tab stands in the root's cached list
+/// (task 26).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SourceStanding {
+    /// The list has not answered for this root — still opening, or failed
+    /// before a first frame. Nothing names the source either way.
+    Unresolved,
+    /// A landed frame no longer holds the source.
+    Gone,
+    /// The frame holds it, under its current title.
+    Known { title: String, managed: bool },
+}
+
+/// The source's standing, read off the cached frame. Only a LANDED frame
+/// can say a source is gone: a list still opening, or one that failed
+/// before its first frame, knows nothing.
+fn source_standing(state: &AppState, chat_id: &str, source_task_id: &str) -> SourceStanding {
+    let Some(list) = state.tasks.root_list(chat_id) else {
+        return SourceStanding::Unresolved;
+    };
+    let Some(frame) = list.frame() else {
+        return SourceStanding::Unresolved;
+    };
+    match frame
+        .tasks
+        .iter()
+        .find(|row| row.summary.task_id == source_task_id)
+    {
+        Some(row) => SourceStanding::Known {
+            title: row.summary.title.clone(),
+            managed: row.summary.managed,
+        },
+        None => SourceStanding::Gone,
+    }
+}
+
+/// The source's lines under the status line (task 26). An unbound draft
+/// states what its first send will share — a whole independent discussion
+/// spelled out as such, or a managed task with its contract — or that the
+/// source is gone (the draft stays; the send is closed); a bound task shows
+/// what its create reply said it inherited and what the cut left out.
+/// `fallback_title` is the title the entry met, so a gone source can still
+/// be named.
+fn source_lines(
+    standing: Option<&SourceStanding>,
+    fallback_title: &str,
+    bound: bool,
+    inherited: Option<&InheritedSource>,
+    theme: &Theme,
+) -> Vec<gpui::AnyElement> {
+    let note = |selector: &'static str, text: String, color: gpui::Hsla| {
+        div()
+            .debug_selector(move || selector.into())
+            .flex()
+            .items_center()
+            .text_size(crate::typography::ui_rems(11.0))
+            .text_color(color)
+            .child(text)
+            .into_any_element()
+    };
+    let mut lines = Vec::new();
+    match standing {
+        // A draft whose source a landed frame no longer holds.
+        Some(SourceStanding::Gone) if !bound => lines.push(note(
+            "task-tab-source-gone",
+            t!(
+                "terminal_panel.task.source_gone",
+                source = fallback_title.to_owned()
+            )
+            .into_owned(),
+            theme.danger_muted.opacity(0.9),
+        )),
+        // A draft: the scope is stated before anything is shared.
+        Some(SourceStanding::Known { title, managed }) if !bound => {
+            let (selector, key) = if *managed {
+                (
+                    "task-tab-source-scope-managed",
+                    "terminal_panel.task.peer_scope_managed",
+                )
+            } else {
+                (
+                    "task-tab-source-scope-discussion",
+                    "terminal_panel.task.peer_scope_discussion",
+                )
+            };
+            lines.push(note(
+                selector,
+                t!(key, source = title.clone()).into_owned(),
+                theme.text_muted,
+            ));
+        }
+        // Bound: what the reply said came across, and what did not.
+        Some(SourceStanding::Known { title, .. }) => {
+            lines.push(note(
+                "task-tab-source-inherited",
+                match inherited {
+                    Some(inherited) => t!(
+                        "terminal_panel.task.peer_inherited",
+                        source = title.clone(),
+                        count = inherited.messages as u64
+                    )
+                    .into_owned(),
+                    None => {
+                        t!("terminal_panel.task.peer_lineage", source = title.clone()).into_owned()
+                    }
+                },
+                theme.text_faint,
+            ));
+            lines.extend(
+                inherited
+                    .into_iter()
+                    .flat_map(|inherited| inherited.notices.iter())
+                    .filter_map(|notice| notice_line(notice, theme)),
+            );
+        }
+        _ => {}
+    }
+    lines
+}
+
+/// One notice's line (task 26). An empty source never reaches a created
+/// task — the engine refuses the create — so it has no copy here.
+fn notice_line(notice: &holt_proto::SourceNotice, theme: &Theme) -> Option<gpui::AnyElement> {
+    let (selector, text) = match notice {
+        holt_proto::SourceNotice::Compacted => (
+            "task-tab-source-notice-compacted",
+            t!("terminal_panel.task.notice_compacted").into_owned(),
+        ),
+        holt_proto::SourceNotice::Truncated { dropped } => (
+            "task-tab-source-notice-truncated",
+            t!(
+                "terminal_panel.task.notice_truncated",
+                dropped = *dropped as u64
+            )
+            .into_owned(),
+        ),
+        holt_proto::SourceNotice::Suspended { calls } => (
+            "task-tab-source-notice-suspended",
+            t!(
+                "terminal_panel.task.notice_suspended",
+                calls = *calls as u64
+            )
+            .into_owned(),
+        ),
+        holt_proto::SourceNotice::Empty => return None,
+    };
+    Some(
+        div()
+            .debug_selector(move || selector.into())
+            .flex()
+            .items_center()
+            .text_size(crate::typography::ui_rems(11.0))
+            .text_color(theme.text_faint)
+            .child(text)
+            .into_any_element(),
+    )
 }
 
 /// A managed task's published contract (task 24): the objective and the
@@ -1516,6 +1824,78 @@ impl Shell {
         id
     }
 
+    /// Open a NEW task from `source_task_id`, a task of `chat_id` (task 26,
+    /// REQ-06: 基于此任务新建). Every call is another peer draft — a local
+    /// identity until its first send binds the engine's task, carrying the
+    /// source that send will name — and nothing is sent here: the snapshot
+    /// is fixed at the first message, never at the opening. The source
+    /// tab, its input, and its commands are left exactly as they were; the
+    /// two are peers for good.
+    pub(super) fn add_peer_surface(
+        &mut self,
+        chat_id: String,
+        source_task_id: String,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        if !self.right_pane_open(cx) {
+            self.toggle_right_pane(cx);
+        }
+        self.task_seq += 1;
+        let id = self.task_seq;
+        let state = self.state.clone();
+        let draft_id = uuid::Uuid::new_v4().to_string();
+        // The title the entry met — the list's, else the source tab's own
+        // — so the draft can name its source even after the list loses it.
+        let source_title = self
+            .state
+            .read(cx)
+            .tasks
+            .task_row(&chat_id, &source_task_id)
+            .map(|row| row.summary.title.clone())
+            .or_else(|| {
+                self.task_tab_for(&chat_id, &source_task_id, cx)
+                    .map(|(_, tab)| tab.read(cx).title.to_string())
+            })
+            .unwrap_or_else(|| source_task_id.clone());
+        let title = t!("terminal_panel.task.peer_title").into_owned();
+        let tab = cx.new(|cx| {
+            TaskTab::new(
+                state,
+                chat_id,
+                TaskTabOrigin::FromTask {
+                    draft_id,
+                    source_task_id,
+                    source_title,
+                },
+                None,
+                title,
+                cx,
+            )
+        });
+        self.register_task_tab(id, tab.clone(), cx);
+        self.set_right_active(RightSurface::Task(id), cx);
+        // An empty draft opens focused and ready to type (on its first
+        // render, when a window is in reach).
+        tab.update(cx, |tab, _| tab.focus_pending = true);
+        id
+    }
+
+    /// A bound tab's "new task from this one" entry (task 26): a peer
+    /// draft opened from the task THIS tab shows, under its own root.
+    fn open_peer_from(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(tab) = self.task_tabs.get(&id).cloned() else {
+            return;
+        };
+        let (chat_id, task_id) = {
+            let tab = tab.read(cx);
+            (tab.chat_id.clone(), tab.task_id.clone())
+        };
+        let Some(source_task_id) = task_id else {
+            return;
+        };
+        self.add_peer_surface(chat_id, source_task_id, cx);
+    }
+
     /// The tab already showing `task_id` under `chat_id`, when one is open.
     pub(super) fn task_tab_for(
         &self,
@@ -1567,11 +1947,36 @@ impl Shell {
                 holt_proto::TaskSource::LegacyChild { doc_id } => Some(doc_id.clone()),
                 _ => None,
             });
-        let origin = match &doc_id {
-            Some(doc_id) => TaskTabOrigin::Legacy {
+        // A task opened from another task (task 26) keeps its lineage: the
+        // tab names its source, under the title the list holds for it.
+        let peer_of = self
+            .state
+            .read(cx)
+            .tasks
+            .task_row(&chat_id, &task_id)
+            .and_then(|row| match &row.summary.source {
+                holt_proto::TaskSource::Task { task_id } => Some(task_id.clone()),
+                _ => None,
+            });
+        let origin = match (&doc_id, &peer_of) {
+            (Some(doc_id), _) => TaskTabOrigin::Legacy {
                 doc_id: doc_id.clone(),
             },
-            None => TaskTabOrigin::Draft {
+            (None, Some(source_task_id)) => {
+                let source_title = self
+                    .state
+                    .read(cx)
+                    .tasks
+                    .task_row(&chat_id, source_task_id)
+                    .map(|row| row.summary.title.clone())
+                    .unwrap_or_else(|| source_task_id.clone());
+                TaskTabOrigin::FromTask {
+                    draft_id: uuid::Uuid::new_v4().to_string(),
+                    source_task_id: source_task_id.clone(),
+                    source_title,
+                }
+            }
+            (None, None) => TaskTabOrigin::Draft {
                 draft_id: uuid::Uuid::new_v4().to_string(),
             },
         };
@@ -1671,6 +2076,7 @@ impl Shell {
                 self.decide_task(id, decision.clone(), cx);
             }
             TaskTabEvent::Accept => self.run_task_command(id, "acceptCheck", None, cx),
+            TaskTabEvent::NewFromTask => self.open_peer_from(id, cx),
         }
     }
 
@@ -1789,6 +2195,30 @@ impl Shell {
         if text.trim().is_empty() || tab.read(cx).sending {
             return;
         }
+        // A draft whose source a landed frame no longer holds (task 26:
+        // 失效来源保留草稿并报错): the draft stays, the refusal names the
+        // source, and nothing is sent for an engine to refuse again. A list
+        // still opening says nothing — the engine decides then.
+        if let Some((source_task_id, source_title)) = origin.lineage()
+            && matches!(
+                source_standing(self.state.read(cx), &chat_id, source_task_id),
+                SourceStanding::Gone
+            )
+        {
+            tab.update(cx, |tab, cx| {
+                tab.fail(
+                    SharedString::from(
+                        t!(
+                            "terminal_panel.task.source_gone",
+                            source = source_title.to_owned()
+                        )
+                        .into_owned(),
+                    ),
+                    cx,
+                )
+            });
+            return;
+        }
         let engine = match self.task_engine(cx) {
             Ok(engine) => engine,
             Err(message) => {
@@ -1806,10 +2236,11 @@ impl Shell {
         let request_id = uuid::Uuid::new_v4().to_string();
         match task_id {
             None => {
-                // A side-chat draft takes its name from its first message;
-                // a continued record keeps the finished child's title.
+                // A side-chat draft — or a new task from another task —
+                // takes its name from its first message; a continued record
+                // keeps the finished child's title.
                 let title = match &origin {
-                    TaskTabOrigin::Draft { .. } => {
+                    TaskTabOrigin::Draft { .. } | TaskTabOrigin::FromTask { .. } => {
                         let derived = title_from_message(&text);
                         tab.update(cx, |tab, cx| tab.set_title(derived.clone(), cx));
                         derived
@@ -2126,6 +2557,9 @@ impl Shell {
                                 return;
                             };
                             this.bind_task_tab(id, task_id, cx);
+                            // A new task's reply says what it inherited from
+                            // its source (task 26): the tab keeps it to show.
+                            tab.update(cx, |tab, cx| tab.record_inherited(&value, cx));
                         }
                         tab.update(cx, |tab, cx| {
                             let share_sent = tab.share.as_ref().is_some_and(|share| share.sending);
@@ -4358,5 +4792,830 @@ mod tests {
             ),
             "目标：实现它"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Task 26: a new task from another task
+    // ------------------------------------------------------------------
+
+    /// A task the user opened from the main chat (a side chat's row): the
+    /// source every peer draft below is opened from.
+    fn side_row(task_id: &str, phase: TaskPhase, revision: u32) -> TaskListTask {
+        let mut row = task_row(CHAT, task_id, phase, revision, DOC);
+        row.summary.source = holt_proto::TaskSource::Root;
+        row
+    }
+
+    /// A task opened from `source` — the row a peer's create leaves behind.
+    fn peer_row(task_id: &str, source: &str, phase: TaskPhase) -> TaskListTask {
+        let mut row = side_row(task_id, phase, 1);
+        row.summary.title = "Greet tests".into();
+        row.summary.source = holt_proto::TaskSource::Task {
+            task_id: source.into(),
+        };
+        row
+    }
+
+    fn push_rows(harness: &Harness, seq: u64, rows: Vec<TaskListTask>) {
+        harness
+            .engine
+            .push_list(CHAT, &list_frame(CHAT, seq, rows, vec![]));
+    }
+
+    /// The surface active in the right pane — the tab a click just opened.
+    fn active_task_tab(harness: &Harness, cx: &mut VisualTestContext) -> u64 {
+        harness.shell.update(cx, |shell, cx| {
+            let RightSurface::Task(id) = shell.resolved_right_active(cx) else {
+                panic!(
+                    "a task tab is active: {:?}",
+                    shell.resolved_right_active(cx)
+                )
+            };
+            id
+        })
+    }
+
+    /// The peer draft the active tab is: its source and the title the
+    /// entry met.
+    fn peer_lineage(harness: &Harness, cx: &mut VisualTestContext, id: u64) -> (String, String) {
+        harness.shell.update(cx, |shell, cx| {
+            let tab = shell.task_tabs[&id].read(cx);
+            let TaskTabOrigin::FromTask {
+                source_task_id,
+                source_title,
+                ..
+            } = &tab.origin
+            else {
+                panic!("the tab is a peer draft: {:?}", tab.origin)
+            };
+            assert!(tab.is_unbound_draft(), "no send has bound it yet");
+            (source_task_id.clone(), source_title.clone())
+        })
+    }
+
+    fn creates(harness: &Harness) -> Vec<serde_json::Value> {
+        harness.engine.calls_of(methods::CREATE_CHAT_TASK)
+    }
+
+    fn commands(harness: &Harness, kind: &str) -> Vec<serde_json::Value> {
+        harness
+            .engine
+            .calls_of(methods::COMMAND_CHAT_TASK)
+            .into_iter()
+            .filter(|params| params["kind"] == kind)
+            .collect()
+    }
+
+    /// Type into the active tab's own input and submit it with Enter — the
+    /// tab's send path, exactly as a user reaches it.
+    fn type_and_submit(harness: &Harness, cx: &mut VisualTestContext, text: &str) {
+        click(cx, "task-tab-input");
+        pump(harness, cx);
+        harness.shell.update(cx, |shell, cx| {
+            let RightSurface::Task(id) = shell.resolved_right_active(cx) else {
+                panic!("a task tab is active")
+            };
+            let input = shell.task_tabs[&id].read(cx).input.clone();
+            input.update(cx, |input, cx| input.set_text(text, cx));
+        });
+        pump(harness, cx);
+        cx.simulate_keystrokes("enter");
+        pump(harness, cx);
+    }
+
+    /// AC-01/AC-06 (REQ-06: 区分继续对话和基于此任务新建): the entry on a
+    /// task's tab — running or finished — opens a SECOND tab, a peer draft
+    /// that names its source and states what its first send will share; the
+    /// source tab keeps its own identity and input, and nothing is sent.
+    #[gpui::test]
+    fn orchestration_source_ui_the_entry_opens_a_peer_draft_that_names_its_source_and_states_what_will_be_shared(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            push_rows(harness, 0, vec![side_row(TASK, TaskPhase::Running, 1)]);
+            pump(harness, cx);
+            let source_id = harness.shell.update(cx, |shell, cx| {
+                shell.locate_task_surface(
+                    CHAT.into(),
+                    TASK.into(),
+                    "Inspect module".into(),
+                    TaskAccess::Investigation,
+                    cx,
+                );
+                tab_id_for(shell, TASK, cx)
+            });
+            pump(harness, cx);
+            assert!(
+                cx.debug_bounds("task-tab-new-from").is_some(),
+                "a running task offers the entry"
+            );
+
+            click(cx, "task-tab-new-from");
+            pump(harness, cx);
+            let draft_id = active_task_tab(harness, cx);
+            assert_ne!(draft_id, source_id, "a second tab, never the source's");
+            assert_eq!(
+                peer_lineage(harness, cx, draft_id),
+                (TASK.to_owned(), "Inspect module".to_owned()),
+                "the draft carries the source it was opened from"
+            );
+            harness.shell.update(cx, |shell, cx| {
+                assert_eq!(shell.task_tabs.len(), 2);
+                // The source tab is exactly as it was.
+                let source = shell.task_tabs[&source_id].read(cx);
+                assert_eq!(source.task_id.as_deref(), Some(TASK));
+                assert!(!source.is_unbound_draft());
+                assert!(matches!(source.origin, TaskTabOrigin::Draft { .. }));
+                // The draft is empty and focused on its own input.
+                let draft = shell.task_tabs[&draft_id].read(cx);
+                assert!(draft.input.read(cx).text().trim().is_empty());
+                assert_eq!(
+                    draft.title.as_ref(),
+                    t!("terminal_panel.task.peer_title").as_ref()
+                );
+            });
+            // It names its source and spells the scope out: this source is
+            // an independent discussion, so its WHOLE conversation is what
+            // the first send shares.
+            assert!(cx.debug_bounds("task-tab-readonly-note").is_some());
+            assert!(
+                cx.debug_bounds("task-tab-source-scope-discussion")
+                    .is_some(),
+                "an independent discussion's scope is stated"
+            );
+            assert!(cx.debug_bounds("task-tab-source-scope-managed").is_none());
+            assert!(
+                cx.debug_bounds("task-tab-source-inherited").is_none(),
+                "nothing is inherited before the first send"
+            );
+            // A draft is no task yet: no entry of its own.
+            assert!(cx.debug_bounds("task-tab-new-from").is_none());
+            assert!(
+                harness.engine.calls().is_empty(),
+                "opening the draft sends nothing: {:?}",
+                harness.engine.calls()
+            );
+
+            // The scope follows the live frame: the source turns into
+            // managed development, and the draft says its contract rides.
+            let mut managed = managed_row(CHAT, TASK, TaskPhase::Running, 2, "run-1");
+            managed.summary.source = holt_proto::TaskSource::Root;
+            push_rows(harness, 1, vec![managed]);
+            pump(harness, cx);
+            assert!(
+                cx.debug_bounds("task-tab-source-scope-managed").is_some(),
+                "a managed source's scope names its contract"
+            );
+            assert!(
+                cx.debug_bounds("task-tab-source-scope-discussion")
+                    .is_none()
+            );
+
+            // A finished task offers the entry too.
+            push_rows(harness, 2, vec![side_row(TASK, TaskPhase::Idle, 2)]);
+            pump(harness, cx);
+            harness.shell.update(cx, |shell, cx| {
+                shell.set_right_active(RightSurface::Task(source_id), cx);
+            });
+            pump(harness, cx);
+            assert!(
+                cx.debug_bounds("task-tab-new-from").is_some(),
+                "a finished task offers the entry"
+            );
+            assert!(harness.engine.calls().is_empty());
+        });
+    }
+
+    /// REQ-06 (首次发送才固定快照; 展示压缩、缺失和截断提示): the draft's
+    /// first send is one `CreateChatTask` naming the SOURCE TASK under the
+    /// draft's own root — the reply binds a new id, and what it says came
+    /// across, and what the cut left out, shows on the tab; the source tab
+    /// keeps its id; a tab reopened from the list still names its lineage.
+    #[gpui::test]
+    fn orchestration_source_ui_the_first_send_names_the_task_source_and_the_reply_shows_what_was_inherited(
+        cx: &mut TestAppContext,
+    ) {
+        const PEER: &str = "task-2";
+        with_harness(cx, |harness, cx| {
+            push_rows(harness, 0, vec![side_row(TASK, TaskPhase::Running, 1)]);
+            pump(harness, cx);
+            harness.shell.update(cx, |shell, cx| {
+                shell.locate_task_surface(
+                    CHAT.into(),
+                    TASK.into(),
+                    "Inspect module".into(),
+                    TaskAccess::Investigation,
+                    cx,
+                );
+            });
+            pump(harness, cx);
+            let source_id = cx.read(|cx| tab_id_for(harness.shell.read(cx), TASK, cx));
+            click(cx, "task-tab-new-from");
+            pump(harness, cx);
+            let draft_id = active_task_tab(harness, cx);
+
+            harness
+                .engine
+                .create_replies
+                .lock()
+                .unwrap()
+                .push_back(Ok(serde_json::json!({
+                    "taskId": PEER, "created": true, "revision": 1,
+                    "sourceBoundary": {
+                        "source": {"kind": "task", "taskId": TASK},
+                        "capturedAt": 7, "sourceMessages": 6,
+                        "notices": [
+                            {"kind": "compacted"},
+                            {"kind": "truncated", "dropped": 3},
+                            {"kind": "suspended", "calls": 1}
+                        ]
+                    }
+                })));
+            type_and_submit(harness, cx, "Draft the greet() test\nfrom what we decided");
+
+            // The create names the source task, under the draft's root.
+            let sent = creates(harness);
+            assert_eq!(sent.len(), 1, "{:?}", harness.engine.calls());
+            assert_eq!(sent[0]["chatId"], CHAT);
+            assert_eq!(
+                sent[0]["source"],
+                serde_json::json!({"kind": "task", "taskId": TASK})
+            );
+            assert_eq!(
+                sent[0]["message"],
+                "Draft the greet() test\nfrom what we decided"
+            );
+            assert_eq!(
+                sent[0]["title"], "Draft the greet() test",
+                "named by its first line"
+            );
+            assert_eq!(sent[0]["provider"], "openai");
+            assert!(sent[0].get("requestId").is_some_and(|id| id.is_string()));
+            assert!(
+                harness.engine.calls_of(methods::QUEUE_COMMAND).is_empty(),
+                "the main chat's queue is never touched"
+            );
+
+            // The reply bound a NEW id and said what came across.
+            assert_eq!(
+                harness.engine.opens(&format!("{CHAT}\u{0}{PEER}")),
+                1,
+                "the peer's own message watch opened"
+            );
+            harness.shell.update(cx, |shell, cx| {
+                let tab = shell.task_tabs[&draft_id].read(cx);
+                assert_eq!(
+                    tab.task_id.as_deref(),
+                    Some(PEER),
+                    "a new id, never the source's"
+                );
+                assert!(!tab.sending);
+                assert_eq!(
+                    tab.title.as_ref(),
+                    "Draft the greet() test",
+                    "the draft takes its name from its first message"
+                );
+                assert_eq!(
+                    tab.inherited.as_ref().map(|inherited| inherited.messages),
+                    Some(6)
+                );
+                assert_eq!(
+                    tab.inherited
+                        .as_ref()
+                        .map(|inherited| inherited.notices.len()),
+                    Some(3)
+                );
+                // The source tab keeps its own id.
+                assert_eq!(
+                    shell.task_tabs[&source_id].read(cx).task_id.as_deref(),
+                    Some(TASK)
+                );
+            });
+            for selector in [
+                "task-tab-source-inherited",
+                "task-tab-source-notice-compacted",
+                "task-tab-source-notice-truncated",
+                "task-tab-source-notice-suspended",
+            ] {
+                assert!(cx.debug_bounds(selector).is_some(), "{selector} shows");
+            }
+            assert!(
+                cx.debug_bounds("task-tab-source-scope-discussion")
+                    .is_none(),
+                "the scope line is the draft's; the bound task shows what it got"
+            );
+
+            // The list carries the new task with its lineage; closed and
+            // reopened from the list, its tab still names the source (the
+            // create reply's figures were that send's — the lineage is the
+            // record's).
+            push_rows(
+                harness,
+                1,
+                vec![
+                    side_row(TASK, TaskPhase::Running, 1),
+                    peer_row(PEER, TASK, TaskPhase::Running),
+                ],
+            );
+            pump(harness, cx);
+            cx.update(|window, cx| {
+                harness.shell.update(cx, |shell, cx| {
+                    shell.close_right_surface(RightSurface::Task(draft_id), window, cx)
+                })
+            });
+            pump(harness, cx);
+            harness.shell.update(cx, |shell, cx| {
+                shell.locate_task_surface(
+                    CHAT.into(),
+                    PEER.into(),
+                    "Greet tests".into(),
+                    TaskAccess::Investigation,
+                    cx,
+                );
+            });
+            pump(harness, cx);
+            assert!(cx.debug_bounds("task-tab-source-inherited").is_some());
+            assert!(
+                cx.debug_bounds("task-tab-source-notice-compacted")
+                    .is_none()
+            );
+            harness.shell.update(cx, |shell, cx| {
+                let RightSurface::Task(id) = shell.resolved_right_active(cx) else {
+                    panic!("the peer's tab is active")
+                };
+                let tab = shell.task_tabs[&id].read(cx);
+                assert_eq!(tab.task_id.as_deref(), Some(PEER));
+                assert!(matches!(
+                    &tab.origin,
+                    TaskTabOrigin::FromTask { source_task_id, source_title, .. }
+                        if source_task_id == TASK && source_title == "Inspect module"
+                ));
+                assert_eq!(tab.inherited, None, "the figures belonged to the send");
+            });
+        });
+    }
+
+    /// REQ-06 (同一创建请求重试不重复，主动再建分配新 ID; 失效来源保留
+    /// 草稿并报错): a refused first send keeps the draft and its text, and
+    /// Retry goes out under the SAME requestId — the engine replays its
+    /// receipt instead of minting twice; the entry clicked again is another
+    /// draft, whose own send rides a new id.
+    #[gpui::test]
+    fn orchestration_source_ui_a_failed_first_send_keeps_the_draft_and_retries_under_the_same_request_id(
+        cx: &mut TestAppContext,
+    ) {
+        const PEER: &str = "task-2";
+        with_harness(cx, |harness, cx| {
+            push_rows(harness, 0, vec![side_row(TASK, TaskPhase::Running, 1)]);
+            pump(harness, cx);
+            harness.shell.update(cx, |shell, cx| {
+                shell.locate_task_surface(
+                    CHAT.into(),
+                    TASK.into(),
+                    "Inspect module".into(),
+                    TaskAccess::Investigation,
+                    cx,
+                );
+            });
+            pump(harness, cx);
+            let source_id = cx.read(|cx| tab_id_for(harness.shell.read(cx), TASK, cx));
+            click(cx, "task-tab-new-from");
+            pump(harness, cx);
+            let draft_id = active_task_tab(harness, cx);
+
+            // The engine refuses (a source it cannot read).
+            harness
+                .engine
+                .create_replies
+                .lock()
+                .unwrap()
+                .push_back(Err("the task history could not be replayed".into()));
+            type_and_submit(harness, cx, "Draft the greet() test");
+            assert_eq!(creates(harness).len(), 1);
+            assert!(
+                cx.debug_bounds("task-tab-failure").is_some(),
+                "the refusal shows"
+            );
+            harness.shell.update(cx, |shell, cx| {
+                let tab = shell.task_tabs[&draft_id].read(cx);
+                assert!(tab.is_unbound_draft(), "a refused create binds nothing");
+                assert!(
+                    tab.failure
+                        .as_ref()
+                        .is_some_and(|failure| failure.contains("replayed")),
+                    "{:?}",
+                    tab.failure
+                );
+                assert_eq!(
+                    tab.input.read(cx).text(),
+                    "Draft the greet() test",
+                    "the draft is kept"
+                );
+            });
+
+            // Retry: the same request, under the same id — and this time
+            // the engine answers with the peer's own id.
+            harness
+                .engine
+                .create_replies
+                .lock()
+                .unwrap()
+                .push_back(Ok(serde_json::json!({
+                    "taskId": PEER, "created": true, "revision": 1,
+                    "sourceBoundary": {"source": {"kind": "task", "taskId": TASK},
+                                       "capturedAt": 0, "sourceMessages": 4}
+                })));
+            click(cx, "task-tab-retry");
+            pump(harness, cx);
+            let retried = creates(harness);
+            assert_eq!(retried.len(), 2, "{:?}", harness.engine.calls());
+            assert_eq!(
+                retried[1], retried[0],
+                "a retry is the same request verbatim"
+            );
+            harness.shell.update(cx, |shell, cx| {
+                assert_eq!(
+                    shell.task_tabs[&draft_id].read(cx).task_id.as_deref(),
+                    Some(PEER),
+                    "the retry bound the peer"
+                );
+                // The source tab still offers the entry: the user asks for
+                // another task from it.
+                shell.set_right_active(RightSurface::Task(source_id), cx);
+                shell.open_peer_from(source_id, cx);
+            });
+            pump(harness, cx);
+            let second_id = active_task_tab(harness, cx);
+            assert_ne!(second_id, draft_id, "another draft, another tab");
+            type_and_submit(harness, cx, "Draft the greet() test");
+            let again = creates(harness);
+            assert_eq!(again.len(), 3, "{:?}", harness.engine.calls());
+            assert_ne!(
+                again[2]["requestId"], again[0]["requestId"],
+                "a fresh ask is a fresh request"
+            );
+            assert_eq!(
+                again[2]["source"],
+                serde_json::json!({"kind": "task", "taskId": TASK})
+            );
+        });
+    }
+
+    /// AC-01/AC-06 (继续使用原 ID，新建使用新 ID; C 独立可控，停止来源不
+    /// 影响 C): a follow-up in the source's tab and one in the new task's
+    /// tab each reach their own task; a stop pressed on the source names
+    /// the source alone and leaves the new task's tab — and its own stop —
+    /// exactly its own.
+    #[gpui::test]
+    fn orchestration_source_ui_continue_stays_on_the_source_and_the_new_task_is_controlled_alone(
+        cx: &mut TestAppContext,
+    ) {
+        const PEER: &str = "task-2";
+        with_harness(cx, |harness, cx| {
+            push_rows(
+                harness,
+                0,
+                vec![
+                    side_row(TASK, TaskPhase::Running, 1),
+                    peer_row(PEER, TASK, TaskPhase::Running),
+                ],
+            );
+            pump(harness, cx);
+            let (source_id, peer_id) = harness.shell.update(cx, |shell, cx| {
+                shell.locate_task_surface(
+                    CHAT.into(),
+                    TASK.into(),
+                    "Inspect module".into(),
+                    TaskAccess::Investigation,
+                    cx,
+                );
+                shell.locate_task_surface(
+                    CHAT.into(),
+                    PEER.into(),
+                    "Greet tests".into(),
+                    TaskAccess::Investigation,
+                    cx,
+                );
+                (tab_id_for(shell, TASK, cx), tab_id_for(shell, PEER, cx))
+            });
+            pump(harness, cx);
+
+            // Back on the source: a follow-up keeps the source's identity.
+            harness.shell.update(cx, |shell, cx| {
+                shell.set_right_active(RightSurface::Task(source_id), cx);
+            });
+            pump(harness, cx);
+            type_and_submit(harness, cx, "Which samples did you use?");
+            let sends = commands(harness, "send");
+            assert_eq!(sends.len(), 1, "{:?}", harness.engine.calls());
+            assert_eq!(
+                sends[0]["taskId"], TASK,
+                "the follow-up is the source's own"
+            );
+            assert_eq!(sends[0]["payload"], "Which samples did you use?");
+            assert!(creates(harness).is_empty(), "a bound tab never creates");
+
+            // The new task's tab sends to the new task.
+            harness.shell.update(cx, |shell, cx| {
+                shell.set_right_active(RightSurface::Task(peer_id), cx);
+            });
+            pump(harness, cx);
+            type_and_submit(harness, cx, "Cover the empty query too");
+            let sends = commands(harness, "send");
+            assert_eq!(sends.len(), 2);
+            assert_eq!(sends[1]["taskId"], PEER);
+
+            // A stop on the source reaches the source alone.
+            harness.shell.update(cx, |shell, cx| {
+                shell.set_right_active(RightSurface::Task(source_id), cx);
+            });
+            pump(harness, cx);
+            click(cx, "task-tab-stop");
+            pump(harness, cx);
+            let stops = commands(harness, "stop");
+            assert_eq!(stops.len(), 1, "one stop: {:?}", harness.engine.calls());
+            assert_eq!(stops[0]["taskId"], TASK);
+            assert_ne!(
+                stops[0]["taskId"], PEER,
+                "the stop never names the new task"
+            );
+            harness.shell.update(cx, |shell, cx| {
+                let peer = shell.task_tabs[&peer_id].read(cx);
+                assert_eq!(peer.task_id.as_deref(), Some(PEER), "the new task stands");
+                assert!(!peer.sending);
+            });
+
+            // Its own stop is its own.
+            harness.shell.update(cx, |shell, cx| {
+                shell.set_right_active(RightSurface::Task(peer_id), cx);
+            });
+            pump(harness, cx);
+            click(cx, "task-tab-stop");
+            pump(harness, cx);
+            let stops = commands(harness, "stop");
+            assert_eq!(stops.len(), 2);
+            assert_eq!(stops[1]["taskId"], PEER);
+        });
+    }
+
+    /// AC-03/AC-06 (两个聊天间来回切换没有误投递): a peer draft opened
+    /// under one chat stays on that chat's root and that chat's source task
+    /// however the selection moves before its first send — never the chat
+    /// the user switched to.
+    #[gpui::test]
+    fn orchestration_source_ui_a_peer_draft_stays_on_its_root_however_the_selection_moves(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            push_rows(harness, 0, vec![side_row(TASK, TaskPhase::Running, 1)]);
+            pump(harness, cx);
+            let draft_id = harness.shell.update(cx, |shell, cx| {
+                shell.locate_task_surface(
+                    CHAT.into(),
+                    TASK.into(),
+                    "Inspect module".into(),
+                    TaskAccess::Investigation,
+                    cx,
+                );
+                shell.add_peer_surface(CHAT.into(), TASK.into(), cx)
+            });
+            pump(harness, cx);
+
+            // The user switches to another main chat, and back, with the
+            // draft open.
+            harness.state.update(cx, |state, cx| {
+                state.chats.push(
+                    serde_json::from_value(serde_json::json!({
+                        "id": "chat-2", "deviceId": "test-device", "archived": false,
+                        "cwd": "/tmp", "createdAt": "2026-12-01T00:00:00Z",
+                        "config": {"provider": "openai", "model": "openai/gpt-5.4"}
+                    }))
+                    .unwrap(),
+                );
+                state.select_chat(Some("chat-2".into()), cx);
+            });
+            pump(harness, cx);
+            harness.state.update(cx, |state, cx| {
+                state.select_chat(Some(CHAT.into()), cx);
+            });
+            pump(harness, cx);
+            harness.state.update(cx, |state, cx| {
+                state.select_chat(Some("chat-2".into()), cx);
+            });
+            pump(harness, cx);
+            assert!(creates(harness).is_empty(), "switching sends nothing");
+
+            // The draft's first send: its own root and its own source.
+            let tab = harness
+                .shell
+                .update(cx, |shell, _| shell.task_tabs[&draft_id].clone());
+            tab.update(cx, |tab, cx| {
+                tab.input
+                    .update(cx, |input, cx| input.set_text("Draft the greet() test", cx));
+                cx.emit(TaskTabEvent::Followup {
+                    text: "Draft the greet() test".into(),
+                })
+            });
+            pump(harness, cx);
+            let sent = creates(harness);
+            assert_eq!(sent.len(), 1, "{:?}", harness.engine.calls());
+            assert_eq!(sent[0]["chatId"], CHAT, "never the newly selected chat");
+            assert_eq!(
+                sent[0]["source"],
+                serde_json::json!({"kind": "task", "taskId": TASK})
+            );
+            assert!(
+                harness.engine.calls_of(methods::QUEUE_COMMAND).is_empty(),
+                "nothing reached the other chat's queue either"
+            );
+        });
+    }
+
+    /// REQ-06 (失效来源保留草稿并报错): a draft's source is followed as the
+    /// list moves — nothing is declared while the list is still opening, the
+    /// scope states once the source is there, and once a landed frame no
+    /// longer holds the source the draft says so, keeps its text, and sends
+    /// nothing.
+    #[gpui::test]
+    fn orchestration_source_ui_a_vanished_source_keeps_the_draft_and_closes_its_send(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            // Opened before the root's list has answered: the source is
+            // neither named nor mourned.
+            let draft_id = harness.shell.update(cx, |shell, cx| {
+                shell.add_peer_surface(CHAT.into(), TASK.into(), cx)
+            });
+            pump(harness, cx);
+            assert_eq!(
+                peer_lineage(harness, cx, draft_id),
+                (TASK.to_owned(), TASK.to_owned()),
+                "before the list answers, the id is the only name"
+            );
+            assert!(cx.debug_bounds("task-tab-readonly-note").is_some());
+            assert!(
+                cx.debug_bounds("task-tab-source-gone").is_none(),
+                "a list still opening declares nothing"
+            );
+            assert!(
+                cx.debug_bounds("task-tab-source-scope-discussion")
+                    .is_none()
+            );
+
+            // The list answers with the source: the scope states.
+            push_rows(harness, 0, vec![side_row(TASK, TaskPhase::Running, 1)]);
+            pump(harness, cx);
+            assert!(
+                cx.debug_bounds("task-tab-source-scope-discussion")
+                    .is_some()
+            );
+            assert!(cx.debug_bounds("task-tab-source-gone").is_none());
+
+            // A landed frame no longer holds the source: the draft stays,
+            // says so, and its send is closed — Enter sends nothing, and
+            // the typed text survives.
+            type_into_active(harness, cx, "Draft the greet() test");
+            push_rows(harness, 1, vec![]);
+            pump(harness, cx);
+            assert!(
+                cx.debug_bounds("task-tab-source-gone").is_some(),
+                "the vanished source is named"
+            );
+            assert!(
+                cx.debug_bounds("task-tab-source-scope-discussion")
+                    .is_none()
+            );
+            cx.simulate_keystrokes("enter");
+            pump(harness, cx);
+            assert!(
+                creates(harness).is_empty(),
+                "a vanished source sends nothing"
+            );
+            harness.shell.update(cx, |shell, cx| {
+                let tab = shell.task_tabs[&draft_id].read(cx);
+                assert!(tab.is_unbound_draft());
+                assert!(
+                    tab.failure
+                        .as_ref()
+                        .is_some_and(|failure| failure.contains("task-1")),
+                    "the refusal names the source: {:?}",
+                    tab.failure
+                );
+                assert_eq!(tab.input.read(cx).text(), "Draft the greet() test");
+                assert!(!tab.sending);
+            });
+        });
+    }
+
+    /// Type into the active tab's input without submitting.
+    fn type_into_active(harness: &Harness, cx: &mut VisualTestContext, text: &str) {
+        click(cx, "task-tab-input");
+        pump(harness, cx);
+        harness.shell.update(cx, |shell, cx| {
+            let RightSurface::Task(id) = shell.resolved_right_active(cx) else {
+                panic!("a task tab is active")
+            };
+            let input = shell.task_tabs[&id].read(cx).input.clone();
+            input.update(cx, |input, cx| input.set_text(text, cx));
+        });
+        pump(harness, cx);
+    }
+
+    /// The new-task copy exists in both languages (task 26): the draft's
+    /// note, both scopes, what was inherited, the three notices, and the
+    /// vanished source.
+    #[test]
+    fn orchestration_source_ui_the_copy_exists_in_both_languages() {
+        let _locale = crate::i18n::tests::locale_lock();
+        assert_eq!(
+            t!("terminal_panel.task.peer_note", source = "Search box"),
+            "A draft for a new task. Its first message picks up the conversation of “Search box” as it stands then — nothing is sent until you do."
+        );
+        assert_eq!(
+            t!(
+                "terminal_panel.task.peer_scope_discussion",
+                source = "Search box"
+            ),
+            "“Search box” is an independent discussion: its whole conversation — questions, replies, and tool results — is shared with the new task."
+        );
+        assert!(
+            t!(
+                "terminal_panel.task.peer_scope_managed",
+                source = "Search box"
+            )
+            .contains("objective, its acceptance criteria"),
+            "{}",
+            t!(
+                "terminal_panel.task.peer_scope_managed",
+                source = "Search box"
+            )
+        );
+        assert_eq!(
+            t!(
+                "terminal_panel.task.peer_inherited",
+                source = "Search box",
+                count = 6u64
+            ),
+            "Inherited the conversation of “Search box” as it stood at the send (6 messages)."
+        );
+        assert_eq!(
+            t!("terminal_panel.task.notice_truncated", dropped = 3u64),
+            "To fit the model's context window, the earliest 3 message(s) were left out."
+        );
+        assert_eq!(
+            t!("terminal_panel.task.notice_suspended", calls = 1u64),
+            "The source still had 1 tool call(s) open at the capture: their results are missing, and nothing re-runs them."
+        );
+        assert_eq!(
+            t!("terminal_panel.task.new_from_task"),
+            "New task from this one"
+        );
+        assert_eq!(
+            t!("chat_controls.tasks_new_from"),
+            "New task from this task"
+        );
+
+        rust_i18n::set_locale("zh-CN");
+        assert_eq!(
+            t!("terminal_panel.task.peer_note", source = "搜索框"),
+            "新任务草稿。首条消息发出时带入「搜索框」截至当时的对话——发送前不会产生任何请求。"
+        );
+        assert_eq!(
+            t!(
+                "terminal_panel.task.peer_scope_discussion",
+                source = "搜索框"
+            ),
+            "「搜索框」是独立讨论：它的全部对话——提问、回复和工具结果——都会分享给新任务。"
+        );
+        assert_eq!(
+            t!("terminal_panel.task.peer_scope_managed", source = "搜索框"),
+            "「搜索框」是受管任务：它的目标、验收标准和截至当时的全部对话都会分享给新任务。"
+        );
+        assert_eq!(
+            t!(
+                "terminal_panel.task.peer_inherited",
+                source = "搜索框",
+                count = 6u64
+            ),
+            "已带入「搜索框」截至发送时的对话（6 条消息）。"
+        );
+        assert_eq!(
+            t!("terminal_panel.task.notice_compacted"),
+            "来源已压缩：带入的是它的摘要，更早的细节被浓缩。"
+        );
+        assert_eq!(
+            t!("terminal_panel.task.notice_truncated", dropped = 3u64),
+            "为适应模型的上下文窗口，最早的 3 条消息未带入。"
+        );
+        assert_eq!(
+            t!("terminal_panel.task.notice_suspended", calls = 1u64),
+            "截取时来源还有 1 个工具调用未结束：它们的结果缺失，不会重放。"
+        );
+        assert_eq!(
+            t!("terminal_panel.task.source_gone", source = "搜索框"),
+            "来源任务「搜索框」已不在。草稿已保留，但无法带入它的背景。"
+        );
+        assert_eq!(t!("terminal_panel.task.new_from_task"), "基于这项任务新建");
+        assert_eq!(t!("chat_controls.tasks_new_from"), "基于这项任务新建");
     }
 }

@@ -48,6 +48,8 @@ chat_controls:
     en-US: "Archive"
   tasks_unarchive:
     en-US: "Unarchive"
+  tasks_new_from:
+    en-US: "New task from this task"
   tasks_parallel:
     en-US: "Parallel tasks"
   tasks_failure_model:

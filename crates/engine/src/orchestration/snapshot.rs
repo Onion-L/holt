@@ -41,9 +41,20 @@
 //! notice. An empty source is flagged in the notices too — never silently
 //! started as a blank task.
 //!
-//! [`extract`] is source-agnostic. The main-chat capture and the legacy
-//! child capture live here; a task-source capture takes its source's record
-//! the same way and calls the same extraction.
+//! [`extract`] is source-agnostic. The main-chat capture, the legacy child
+//! capture, and the same-root-task capture (task 25) live here; each takes
+//! its source's record and calls the same extraction.
+//!
+//! The task capture (task 25) is the source task's OWN conversation — its
+//! effective History, read under the live run's persistence lock while a
+//! turn is in flight and off the settled document otherwise — and never the
+//! background that task itself inherited: snapshots do not nest, so a chain
+//! of tasks never accumulates copies of one context. What the source holds
+//! beyond its History is only what it publishes — its title, its phase, and
+//! a managed task's objective and criteria — which rides ahead of the
+//! conversation as one short source card. Who may take a task as a source
+//! is [`visible_source`]'s to decide: the user may pick any task of the
+//! same root, the main agent only managed material (§3.5).
 
 use std::collections::HashSet;
 
@@ -54,10 +65,11 @@ use holt_core::agent::types::AgentMessage;
 use holt_core::ai::types::{AssistantContent, RoleUser, UserContent, UserMessage};
 use serde::{Deserialize, Serialize};
 
-use holt_proto::TaskSource;
+use holt_proto::{ChatTask, SourceNotice, TaskCreator, TaskPhase, TaskSource};
 
 use crate::agent::{AgentRuntime, ChatRuntime};
 use crate::history::{self, history_assistant};
+use crate::orchestration::store::TaskCollection;
 
 /// Why a source's context could not be captured or shaped.
 #[derive(Debug, thiserror::Error)]
@@ -89,6 +101,23 @@ pub enum CaptureError {
     /// it refuses instead of starting one silently.
     #[error("the main chat {0} holds no conversation to inherit yet")]
     EmptyRoot(String),
+    /// The task a creation names as its source is not one of this root's
+    /// (task 25): never created here, or another root's — the shape a
+    /// cross-root or forged source takes. Refused before anything is read
+    /// or written.
+    #[error("task {0} is not registered in this chat's collection; it cannot be a source")]
+    UnknownTask(String),
+    /// The task named as a source is an independent discussion and the
+    /// caller is not its user (§3.5: 独立讨论仅在用户主动选择为来源时分
+    /// 享). Only the user's own choice shares it; the main agent may take
+    /// managed material alone.
+    #[error("task {0} is an independent discussion; only its user can choose it as a source")]
+    PrivateSource(String),
+    /// A task holds no conversation yet: a task-source creation from a
+    /// record whose first turn never ran would be a blank task wearing the
+    /// source's lineage, so it refuses instead of starting one silently.
+    #[error("the task {0} holds no conversation to inherit yet")]
+    EmptyTask(String),
     /// The background document could not be encoded. Not reachable with
     /// the owned types; carried so the caller sees a real error shape.
     #[error("the background document could not be encoded: {0}")]
@@ -203,6 +232,95 @@ pub(crate) fn root_background(
         .map_err(CaptureError::Encode)
 }
 
+/// The same-root task a creation names as its source, for the caller it is
+/// made for (task 25, §3.5). The source must be one of THIS root's tasks —
+/// a task another root holds, a made-up id, and a never-created one are all
+/// the same refusal, and nothing is read or written before it. Who asks
+/// decides what is visible: the user may pick any task of the root, an
+/// independent discussion included (REQ-06: 独立讨论仅在用户主动选择为来
+/// 源时分享), while the main agent sees managed material only.
+pub(crate) fn visible_source(
+    collection: &TaskCollection,
+    creator: TaskCreator,
+    task_id: &str,
+) -> Result<ChatTask, CaptureError> {
+    let task = collection
+        .snapshot()
+        .tasks
+        .into_iter()
+        .find(|task| task.task_id == task_id)
+        .ok_or_else(|| CaptureError::UnknownTask(task_id.to_owned()))?;
+    if creator == TaskCreator::MainAgent && !task.managed {
+        return Err(CaptureError::PrivateSource(task_id.to_owned()));
+    }
+    Ok(task)
+}
+
+/// Capture a same-root task's effective History (task 25): the source's
+/// OWN conversation, read the way the next turn of that task would read it.
+/// A turn in flight contributes everything it completed so far and none of
+/// what is half-written — the live run's runtime is read under its own
+/// persistence lock, exactly the lock its writer holds — and a settled task
+/// is read off its document. Strictly read-only: the source task, its run,
+/// and its record are never touched, and its inherited background is not
+/// read at all (snapshots do not nest).
+pub(crate) fn capture_task(
+    runtime: &AgentRuntime,
+    collection: &TaskCollection,
+    root_chat_id: &str,
+    task_id: &str,
+) -> Result<Vec<AgentMessage>, CaptureError> {
+    if let Some(live) = runtime
+        .cached_task_driver(root_chat_id)
+        .and_then(|table| table.live_task_chat(task_id))
+    {
+        return capture_chat(&live);
+    }
+    collection
+        .task_history(task_id)
+        .map_err(|error| match error {
+            crate::orchestration::store::StoreError::Corrupt { reason, .. } => reason,
+            other => other.to_string(),
+        })
+        .map_err(|reason| CaptureError::Unreadable {
+            record: "task",
+            reason,
+        })
+}
+
+/// The immutable background bytes of a same-root-task source (task 25,
+/// REQ-06: 继承已有信息，之后独立推进), for a source [`visible_source`]
+/// already admitted: the source's OWN conversation captured and extracted
+/// for [`crate::orchestration::store::TaskCollection::create_task`]'s
+/// `background` argument, ahead of it one card naming what the source
+/// published at the cut. The caller passes the record it admitted, so the
+/// cut and the `sourceRevision` the task is registered under read the SAME
+/// record. The refusals stay distinct: the source holds no conversation
+/// yet ([`CaptureError::EmptyTask`]) or its record could not be replayed
+/// ([`CaptureError::Unreadable`]).
+pub(crate) fn source_background(
+    runtime: &AgentRuntime,
+    collection: &TaskCollection,
+    root_chat_id: &str,
+    source: &ChatTask,
+    context_window: u64,
+) -> Result<Vec<u8>, CaptureError> {
+    let captured = capture_task(runtime, collection, root_chat_id, &source.task_id)?;
+    if captured.is_empty() {
+        return Err(CaptureError::EmptyTask(source.task_id.clone()));
+    }
+    extract(
+        captured,
+        TaskSource::Task {
+            task_id: source.task_id.clone(),
+        },
+        context_window,
+    )
+    .with_source_card(source)
+    .to_json()
+    .map_err(CaptureError::Encode)
+}
+
 /// Where a background was cut from its source — the boundary marker the
 /// design names, so a later query can tell inherited context from work the
 /// source did after the cut. A timestamp pair, not a position: compaction
@@ -219,6 +337,12 @@ pub struct SourceBoundary {
     pub source_messages: usize,
     /// The newest captured message's timestamp, when the source held any.
     pub last_message_at: Option<i64>,
+    /// What the capture left out or found open, by kind (task 25): what a
+    /// creation reply reports and a client renders its own copy of.
+    /// Documents written before the kinds existed carry none — their
+    /// `notices` sentences still ride the marker unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<SourceNotice>,
 }
 
 /// The immutable starting background: the paired, filtered, trimmed
@@ -233,6 +357,9 @@ pub struct SourceBoundary {
 pub struct TaskBackground {
     pub boundary: SourceBoundary,
     pub messages: Vec<AgentMessage>,
+    /// The marker's own sentences — what the EXECUTOR is told about the
+    /// notices. The wire reports the kinds above and leaves the copy to the
+    /// client.
     pub notices: Vec<String>,
 }
 
@@ -254,6 +381,100 @@ impl TaskBackground {
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
         serde_json::from_slice(bytes).map_err(|error| error.to_string())
     }
+
+    /// Put the source card ahead of a same-root-task background (task 25):
+    /// what the source task PUBLISHED at the cut — its title, its phase,
+    /// and a managed task's objective and criteria — none of which its
+    /// History carries (the contract rides the source's system prompt). It
+    /// lands behind a pinned compaction summary, and it is never cut: the
+    /// trim ran over the source's conversation alone.
+    pub(crate) fn with_source_card(mut self, source: &ChatTask) -> Self {
+        let at = usize::from(
+            self.messages
+                .first()
+                .is_some_and(is_compaction_summary_message),
+        );
+        self.messages.insert(at, source_card(source));
+        self
+    }
+}
+
+/// The source card: one engine-authored message naming the task the
+/// background was cut from and what it published then — and what is NOT
+/// here: the source's own inherited background, which no snapshot repeats.
+fn source_card(source: &ChatTask) -> AgentMessage {
+    let kind = if source.managed {
+        "a managed task"
+    } else {
+        "an independent discussion"
+    };
+    let mut text = format!(
+        "About the source task \"{}\": {kind} of the same main chat, {} when this was \
+         captured — it may have moved on since.",
+        source.title,
+        phase_word(source.phase)
+    );
+    if source.managed {
+        text.push_str(&format!("\nIts contract — objective: {}", source.objective));
+        if !source.criteria.is_empty() {
+            text.push_str("\nAcceptance criteria:");
+            for criterion in &source.criteria {
+                text.push_str(&format!("\n- {criterion}"));
+            }
+        }
+    }
+    text.push_str(&format!(
+        "\nThe source itself inherited its own background from {}; that material is \
+         not repeated here.",
+        crate::orchestration::runtime::describe_source(&source.source)
+    ));
+    AgentMessage::User(UserMessage {
+        role: RoleUser,
+        content: UserContent::Text(text),
+        timestamp: 0,
+    })
+}
+
+/// The source's phase in the card's words — and in the standing a turn's
+/// system prompt states for its source (task 25).
+pub(crate) fn phase_word(phase: TaskPhase) -> &'static str {
+    match phase {
+        TaskPhase::Idle => "idle",
+        TaskPhase::Waiting => "waiting",
+        TaskPhase::Running => "running",
+        TaskPhase::Stopping => "stopping",
+        TaskPhase::Stopped => "stopped",
+        TaskPhase::Interrupted => "interrupted",
+        TaskPhase::PendingCheck => "waiting for the user's check",
+        TaskPhase::Reviewing => "under review",
+        TaskPhase::Reworking => "queued for a rework pass",
+        TaskPhase::Passed => "passed",
+        TaskPhase::Failed => "failed",
+    }
+}
+
+/// The marker's sentence for a notice — what the executor is told. A
+/// suspended call is told inside the message stream instead: its state note
+/// stands where the call stood, so it adds nothing to the marker.
+fn marker_sentence(notice: &SourceNotice) -> Option<String> {
+    match notice {
+        SourceNotice::Empty => Some(
+            "The source has no conversation history yet — there is nothing \
+             to inherit, and this task must not start silently as a blank one."
+                .into(),
+        ),
+        SourceNotice::Compacted => Some(
+            "The source conversation was compacted; the inherited background \
+             begins at its compaction summary, and the details before it are \
+             condensed."
+                .into(),
+        ),
+        SourceNotice::Truncated { dropped } => Some(format!(
+            "The inherited background was truncated to fit the executor's \
+             context window; the earliest {dropped} message(s) were left out."
+        )),
+        SourceNotice::Suspended { .. } => None,
+    }
 }
 
 /// Extract the reusable context from a captured effective History. Pure:
@@ -263,6 +484,10 @@ impl TaskBackground {
 /// `context_window` is the executor model's window; 0 means unknown and
 /// trims nothing (the executor's own compaction then owns the overflow,
 /// exactly as it would for a long conversation that started here).
+///
+/// The notices are recorded twice on purpose, each for its reader: by kind
+/// on the boundary for the client, and as the marker's sentences for the
+/// executor.
 pub fn extract(
     captured: Vec<AgentMessage>,
     source: TaskSource,
@@ -270,33 +495,24 @@ pub fn extract(
 ) -> TaskBackground {
     let source_messages = captured.len();
     let last_message_at = captured.iter().map(message_timestamp).max();
-    let paired = pair(captured);
+    let (paired, open_calls) = pair_counted(captured);
     let (messages, dropped) = trim(paired, context_window);
 
     let mut notices = Vec::new();
     if source_messages == 0 {
-        notices.push(
-            "The source has no conversation history yet — there is nothing \
-             to inherit, and this task must not start silently as a blank one."
-                .into(),
-        );
+        notices.push(SourceNotice::Empty);
     }
     if dropped > 0 {
-        notices.push(format!(
-            "The inherited background was truncated to fit the executor's \
-             context window; the earliest {dropped} message(s) were left out."
-        ));
+        notices.push(SourceNotice::Truncated { dropped });
     }
     // The compaction summary is pinned by the trim, so its presence here
     // means the source was compacted and the inherited context begins at
     // its summary.
     if messages.first().is_some_and(is_compaction_summary_message) {
-        notices.push(
-            "The source conversation was compacted; the inherited background \
-             begins at its compaction summary, and the details before it are \
-             condensed."
-                .into(),
-        );
+        notices.push(SourceNotice::Compacted);
+    }
+    if open_calls > 0 {
+        notices.push(SourceNotice::Suspended { calls: open_calls });
     }
 
     TaskBackground {
@@ -305,9 +521,10 @@ pub fn extract(
             captured_at: chrono::Utc::now().timestamp_millis(),
             source_messages,
             last_message_at,
+            notices: notices.clone(),
         },
         messages,
-        notices,
+        notices: notices.iter().filter_map(marker_sentence).collect(),
     }
 }
 
@@ -337,14 +554,15 @@ fn message_timestamp(message: &AgentMessage) -> i64 {
 /// nothing suspended does: complete pairs stay verbatim (including a call
 /// whose source answered it with its own interrupted-result note), a call
 /// the source never answered is dropped from its assistant message and
-/// replaced by one short state note, and stray results drop.
+/// replaced by one short state note, and stray results drop. Returns the
+/// rewritten sequence and how many calls it found open.
 ///
 /// The shape follows [`history::repair_history`]'s matching rules — a call
 /// is answered by the next result for its id before the sequence moves on —
 /// so the background agrees with what the source's own next request
 /// carries. The pause test's real capture (a source held behind a pending
 /// approval) pins this.
-fn pair(captured: Vec<AgentMessage>) -> Vec<AgentMessage> {
+fn pair_counted(captured: Vec<AgentMessage>) -> (Vec<AgentMessage>, usize) {
     // Calls that will be answered: a result for the id arrives while the
     // call is still open.
     let mut open: Vec<String> = Vec::new();
@@ -379,10 +597,11 @@ fn pair(captured: Vec<AgentMessage>) -> Vec<AgentMessage> {
     // once the message's kept results have landed, so the note never
     // splits a call from its result.
     let mut suspended: Vec<(String, String)> = Vec::new();
+    let mut open_calls = 0;
     for message in captured {
         match message {
             AgentMessage::Assistant(assistant) => {
-                flush_suspended(&mut suspended, &mut out);
+                open_calls += flush_suspended(&mut suspended, &mut out);
                 // The repair invariant applies first: a message the run
                 // ended on is rewritten to a normal end (or dropped when it
                 // carries nothing), exactly as the source's own History
@@ -415,22 +634,24 @@ fn pair(captured: Vec<AgentMessage>) -> Vec<AgentMessage> {
                 }
             }
             other => {
-                flush_suspended(&mut suspended, &mut out);
+                open_calls += flush_suspended(&mut suspended, &mut out);
                 out.push(other);
             }
         }
     }
-    flush_suspended(&mut suspended, &mut out);
-    out
+    open_calls += flush_suspended(&mut suspended, &mut out);
+    (out, open_calls)
 }
 
 /// Emit the state note for a message's suspended calls — after the
-/// message's kept results, so the note never separates a pair.
-fn flush_suspended(suspended: &mut Vec<(String, String)>, out: &mut Vec<AgentMessage>) {
+/// message's kept results, so the note never separates a pair. Returns how
+/// many calls the note described.
+fn flush_suspended(suspended: &mut Vec<(String, String)>, out: &mut Vec<AgentMessage>) -> usize {
     if suspended.is_empty() {
-        return;
+        return 0;
     }
     let names: Vec<String> = suspended.drain(..).map(|(_, name)| name).collect();
+    let described = names.len();
     let list = names
         .iter()
         .map(|name| format!("\"{name}\""))
@@ -451,6 +672,7 @@ fn flush_suspended(suspended: &mut Vec<(String, String)>, out: &mut Vec<AgentMes
         )),
         timestamp: 0,
     }));
+    described
 }
 
 /// Trim the paired sequence to the executor's context window,
@@ -667,12 +889,19 @@ mod tests {
             "the approval leaked: {rendered}"
         );
         assert!(!rendered.contains("toolIntent"), "{rendered}");
-        // Nothing to warn about yet: the source has content and was not
-        // compacted or truncated.
+        // Nothing to warn the executor about yet: the source has content
+        // and was not compacted or truncated — the open call reaches the
+        // model as the state note alone. The wire's kinds do name it: the
+        // one call the source left open is what the user is told.
         assert!(background.notices.is_empty(), "{background:?}");
+        assert_eq!(
+            background.boundary.notices,
+            [SourceNotice::Suspended { calls: 1 }],
+            "{background:?}"
+        );
 
         // The call completes; a fresh capture carries the pair, with no
-        // note left behind.
+        // note left behind and nothing left open.
         crate::test_rpc::resolve_approval(&engine, &approval, json!({ "kind": "allow" })).await;
         crate::test_rpc::wait_for_session_status(&mut sessions, ROOT, "idle").await;
         let captured = super::capture_chat(&chat).unwrap();
@@ -680,6 +909,7 @@ mod tests {
         assert!(call_ids(&settled.messages).contains(&"call-2".to_string()));
         assert_eq!(call_ids(&settled.messages), result_ids(&settled.messages));
         assert!(note_texts(&settled.messages).is_empty(), "{settled:?}");
+        assert!(settled.boundary.notices.is_empty(), "{settled:?}");
     }
 
     /// AC-02 (compaction half): a compacted source's background begins at
@@ -994,11 +1224,13 @@ mod tests {
             assistant("done"),
         ];
 
-        let paired = super::pair(captured);
+        let (paired, open_calls) = super::pair_counted(captured);
         // The interrupted pair rides whole; the pending call is gone; the
         // stray is gone; nothing carries an error shell.
         assert_eq!(result_ids(&paired), ["call-ran"]);
         assert_eq!(call_ids(&paired), ["call-ran"]);
+        // The one call the source left open is counted for the notice.
+        assert_eq!(open_calls, 1, "the pending edit is the one open call");
         let notes = note_texts(&paired);
         assert_eq!(notes.len(), 1, "{paired:?}");
         assert!(notes[0].contains("\"edit\""), "{notes:?}");
@@ -1015,5 +1247,273 @@ mod tests {
         assert!(!paired.iter().any(
             |message| matches!(message, AgentMessage::Assistant(a) if a.error_message.is_some())
         ));
+    }
+
+    /// The notices ride the boundary by kind — camelCase, `kind`-tagged,
+    /// with a struct variant's field beside the tag — so a client renders
+    /// its own copy; the marker keeps the sentences.
+    #[test]
+    fn orchestration_snapshot_notices_ride_the_boundary_by_kind() {
+        let mut captured = vec![summary("the constraints"), user("go")];
+        captured.extend(std::iter::repeat_n(assistant(&"x".repeat(4000)), 12));
+        let window = estimate_context_tokens(&captured).tokens * 2 / 5
+            + DEFAULT_COMPACTION_SETTINGS.reserve_tokens;
+        let background = super::extract(captured, TaskSource::Root, window);
+
+        let [SourceNotice::Truncated { dropped }, SourceNotice::Compacted] =
+            background.boundary.notices[..]
+        else {
+            panic!(
+                "a cut over a compacted source reports both: {:?}",
+                background.boundary
+            )
+        };
+        assert!(dropped > 0, "the cut left messages out: {dropped}");
+        assert_eq!(
+            background.notices.len(),
+            2,
+            "one marker sentence per notice the executor is told about"
+        );
+        let value = serde_json::to_value(&background.boundary).unwrap();
+        assert_eq!(
+            value["notices"],
+            json!([
+                {"kind": "truncated", "dropped": dropped},
+                {"kind": "compacted"}
+            ])
+        );
+        // The suspended kind carries its count the same way.
+        assert_eq!(
+            serde_json::to_value(SourceNotice::Suspended { calls: 2 }).unwrap(),
+            json!({"kind": "suspended", "calls": 2})
+        );
+        // Nothing amiss: the boundary leaves the field out of the stored
+        // document entirely (the marker's own sentence list is the
+        // top-level `notices`), and a document from before the kinds
+        // existed still decodes.
+        let clean = super::extract(vec![user("go")], TaskSource::Root, 0);
+        let value = serde_json::to_value(&clean).unwrap();
+        assert!(value["boundary"].get("notices").is_none(), "{value}");
+        let legacy = json!({
+            "boundary": {"source": {"kind": "root"}, "capturedAt": 1, "sourceMessages": 1},
+            "messages": [], "notices": []
+        });
+        let decoded = TaskBackground::from_json(serde_json::to_vec(&legacy).unwrap().as_slice())
+            .expect("a document from before the kinds existed decodes");
+        assert!(decoded.boundary.notices.is_empty());
+    }
+
+    /// Who may take a task as a source (task 25, §3.5): the user may pick
+    /// any task of the root, an independent discussion included; the main
+    /// agent only a managed one; a task the collection does not hold —
+    /// another root's, a made-up id — is refused for both, and nothing is
+    /// read.
+    #[test]
+    fn orchestration_snapshot_a_task_source_is_visible_to_its_user_and_to_the_main_agent_only_when_managed()
+     {
+        use holt_proto::{TaskAccess, TaskSeed};
+        let dir = tempfile::tempdir().unwrap();
+        let collection = TaskCollection::open(dir.path(), ROOT).unwrap();
+        let seed = |title: &str, managed: bool| TaskSeed {
+            title: title.into(),
+            source: TaskSource::Root,
+            source_revision: 0,
+            created_by: TaskCreator::User,
+            access: TaskAccess::Investigation,
+            managed,
+            objective: format!("{title} objective"),
+            criteria: vec!["met".into()],
+            depends_on: Vec::new(),
+        };
+        let discussion = collection
+            .create_task(seed("Private notes", false), b"")
+            .unwrap();
+        let managed = collection
+            .create_task(seed("Search box", true), b"")
+            .unwrap();
+
+        for task in [&discussion, &managed] {
+            assert_eq!(
+                super::visible_source(&collection, TaskCreator::User, &task.task_id).unwrap(),
+                task.clone()
+            );
+        }
+        assert_eq!(
+            super::visible_source(&collection, TaskCreator::MainAgent, &managed.task_id).unwrap(),
+            managed
+        );
+        let error = super::visible_source(&collection, TaskCreator::MainAgent, &discussion.task_id)
+            .unwrap_err();
+        assert!(
+            matches!(error, CaptureError::PrivateSource(ref id) if id == &discussion.task_id),
+            "{error}"
+        );
+        for creator in [TaskCreator::User, TaskCreator::MainAgent] {
+            let error =
+                super::visible_source(&collection, creator, "11111111-1111-1111-1111-111111111111")
+                    .unwrap_err();
+            assert!(
+                matches!(error, CaptureError::UnknownTask(_)),
+                "{creator:?}: {error}"
+            );
+        }
+    }
+
+    /// A task-source background is the source's OWN conversation with the
+    /// source card ahead of it — and never the background the source
+    /// itself inherited (snapshots do not nest). A managed source's card
+    /// carries its contract, a discussion's does not; behind a pinned
+    /// compaction summary the card stands second; and a source that never
+    /// ran refuses instead of starting a blank task.
+    #[tokio::test]
+    async fn orchestration_snapshot_a_task_source_card_names_what_was_published_and_no_snapshot_nests()
+     {
+        use crate::test_rpc::{Fixture, ScriptedProvider, ScriptedReply};
+        use holt_proto::{TaskAccess, TaskSeed};
+
+        let fixture = Fixture::new();
+        let provider = ScriptedProvider::new(vec![ScriptedReply::text("main reply")])
+            .with_chat_script(
+                "SIDE-ONLY ask",
+                vec![ScriptedReply::text("SIDE-ONLY reply")],
+            );
+        let engine = fixture.engine(&provider);
+        crate::test_rpc::setup_chat(&engine, ROOT).await;
+        crate::test_rpc::run_prompt(&engine, ROOT, &fixture.cwd(), "MAIN-ONLY marker").await;
+        crate::test_rpc::wait_for_chat_status(&engine, ROOT, "idle").await;
+        let runtime = engine.service.runtime.clone();
+        let collection = runtime.task_collection(ROOT).unwrap();
+
+        // The source: a side chat that inherited the main chat (the marker
+        // lives in its BACKGROUND, never in its History) and then ran.
+        let side = crate::test_rpc::create_root_task(&engine, ROOT, "req-side", "SIDE-ONLY ask")
+            .await
+            .unwrap();
+        let source_id = side["taskId"].as_str().unwrap().to_owned();
+        // A fresh task is idle before its first turn: the settled state is
+        // idle WITH an outcome.
+        let settled =
+            crate::test_rpc::wait_task(fixture.data_dir.path(), ROOT, &source_id, |task| {
+                task.phase == TaskPhase::Idle && task.outcome.is_some()
+            })
+            .await;
+        assert!(
+            matches!(
+                settled.outcome,
+                Some(holt_proto::TaskOutcome::Completed { .. })
+            ),
+            "the side chat answered: {:?}",
+            settled.outcome
+        );
+        let source = collection
+            .snapshot()
+            .tasks
+            .into_iter()
+            .find(|task| task.task_id == source_id)
+            .unwrap();
+        assert_eq!(source.phase, TaskPhase::Idle);
+
+        let bytes = super::source_background(&runtime, &collection, ROOT, &source, 0).unwrap();
+        let background = TaskBackground::from_json(&bytes).unwrap();
+        let rendered = serde_json::to_string(&background.messages).unwrap();
+        assert!(
+            rendered.contains("SIDE-ONLY ask") && rendered.contains("SIDE-ONLY reply"),
+            "the source's own conversation rides: {rendered}"
+        );
+        assert!(
+            !rendered.contains("MAIN-ONLY marker"),
+            "the source's inherited background must not nest into the new task's: {rendered}"
+        );
+        assert_eq!(
+            background.boundary.source,
+            TaskSource::Task {
+                task_id: source_id.clone()
+            }
+        );
+        // The card leads: what the source published, and what is not here.
+        let AgentMessage::User(card) = &background.messages[0] else {
+            panic!("the source card leads: {:?}", background.messages[0])
+        };
+        assert_eq!(card.role, RoleUser);
+        let UserContent::Text(text) = &card.content else {
+            panic!("the card is text")
+        };
+        assert!(text.contains(&source.title), "{text}");
+        assert!(text.contains("an independent discussion"), "{text}");
+        assert!(text.contains("idle when this was captured"), "{text}");
+        assert!(
+            text.contains("inherited its own background from the owning main chat")
+                && text.contains("not repeated here"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("objective"),
+            "a discussion publishes no contract: {text}"
+        );
+        // The conversation follows the card, unaltered, and nothing else.
+        let own = collection.task_history(&source_id).unwrap();
+        assert_eq!(background.messages.len(), own.len() + 1);
+        assert_eq!(background.messages[1..], own[..]);
+
+        // A managed source's card carries the contract its History never
+        // holds (it rides the source's system prompt).
+        let mut managed = source.clone();
+        managed.managed = true;
+        managed.access = TaskAccess::Development;
+        managed.objective = "Implement the sidebar search box".into();
+        managed.criteria = vec!["The list filters as you type".into()];
+        managed.phase = TaskPhase::Running;
+        let bytes = super::source_background(&runtime, &collection, ROOT, &managed, 0).unwrap();
+        let background = TaskBackground::from_json(&bytes).unwrap();
+        let AgentMessage::User(card) = &background.messages[0] else {
+            panic!("the card leads")
+        };
+        let UserContent::Text(text) = &card.content else {
+            panic!("the card is text")
+        };
+        assert!(text.contains("a managed task"), "{text}");
+        assert!(text.contains("running when this was captured"), "{text}");
+        assert!(
+            text.contains("objective: Implement the sidebar search box"),
+            "{text}"
+        );
+        assert!(text.contains("- The list filters as you type"), "{text}");
+
+        // Behind a pinned compaction summary the card stands second.
+        let pinned = super::extract(
+            vec![summary("the constraints"), user("go")],
+            TaskSource::Task {
+                task_id: source_id.clone(),
+            },
+            0,
+        )
+        .with_source_card(&source);
+        assert!(
+            matches!(&pinned.messages[0], AgentMessage::Custom(c) if c.role == "compactionSummary")
+        );
+        assert!(matches!(&pinned.messages[1], AgentMessage::User(_)));
+
+        // A source whose first turn never ran holds nothing to inherit.
+        let fresh = collection
+            .create_task(
+                TaskSeed {
+                    title: "Never ran".into(),
+                    source: TaskSource::Root,
+                    source_revision: 0,
+                    created_by: TaskCreator::User,
+                    access: TaskAccess::Investigation,
+                    managed: false,
+                    objective: String::new(),
+                    criteria: Vec::new(),
+                    depends_on: Vec::new(),
+                },
+                b"",
+            )
+            .unwrap();
+        let error = super::source_background(&runtime, &collection, ROOT, &fresh, 0).unwrap_err();
+        assert!(
+            matches!(error, CaptureError::EmptyTask(ref id) if id == &fresh.task_id),
+            "{error}"
+        );
     }
 }

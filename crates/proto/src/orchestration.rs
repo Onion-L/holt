@@ -39,13 +39,40 @@ pub const INITIAL_REVISION: u32 = 1;
 pub enum TaskSource {
     /// The owning main chat's own context at creation time.
     Root,
-    /// A same-root task: its settled background was copied at creation.
+    /// A same-root task: its OWN conversation was captured at creation —
+    /// never the background that task inherited, so snapshots do not nest.
     /// The two tasks stay peers forever.
     Task { task_id: String },
     /// An already-finished ordinary child call continued into this task.
     /// The original document is the read-only prefix; the continued turns
     /// append to the new task's own record.
     LegacyChild { doc_id: String },
+}
+
+/// What a captured background must not pass silently (dynamic-orchestration
+/// task 25; REQ-06: 有缺失时说明): the shapes a creation reply reports so
+/// the user sees what the new task inherited and what it did not. The
+/// engine authors these; a client renders its own copy from the kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum SourceNotice {
+    /// The source held no conversation at all.
+    Empty,
+    /// The source conversation was compacted; the inherited background
+    /// begins at its compaction summary, and what stood before it is
+    /// condensed.
+    Compacted,
+    /// The inherited background was cut to the executor's context window:
+    /// the earliest `dropped` messages were left out.
+    Truncated { dropped: usize },
+    /// The source was captured while `calls` tool call(s) of its own were
+    /// still open. Their results are missing — they ride as a state note,
+    /// and nothing re-runs them.
+    Suspended { calls: usize },
 }
 
 /// Who created the task.
