@@ -2058,7 +2058,8 @@ async fn a_file_that_moved_on_refuses_the_whole_rewind() {
         reply.conflicts,
         [RewindConflict {
             path: "a.txt".into(),
-            reason: RewindConflictReason::Changed
+            reason: RewindConflictReason::Changed,
+            by: None
         }]
     );
     // A plan a conflict refused is never staged, so it cannot be

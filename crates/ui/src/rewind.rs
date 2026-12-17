@@ -194,6 +194,8 @@ pub(crate) fn rewind_refusal_copy(error: &str) -> Option<Cow<'static, str>> {
         Some(t!("conversation_transcript.rewind.refusal.compacted"))
     } else if error.contains("not a Git work tree") {
         Some(t!("conversation_transcript.rewind.refusal.non_git"))
+    } else if error.contains("the workspace is busy") {
+        Some(t!("conversation_transcript.rewind.refusal.busy"))
     } else {
         None
     }
@@ -206,15 +208,32 @@ pub(crate) fn rewind_question(plan: &RewindReply) -> (Cow<'static, str>, String,
             .conflicts
             .iter()
             .map(|conflict| {
-                let why = match conflict.reason {
-                    RewindConflictReason::Changed => {
+                // A file that moved on names who wrote it when the engine
+                // knows; a mixed file always does.
+                let why = match (conflict.reason, conflict.by.as_ref()) {
+                    (RewindConflictReason::Changed, Some(writer)) => {
+                        t!(
+                            "conversation_transcript.rewind.conflict_changed_by",
+                            writer = crate::turn_review::undo_writer_name(writer)
+                        )
+                    }
+                    (RewindConflictReason::Changed, None) => {
                         t!("conversation_transcript.rewind.conflict_changed")
                     }
-                    RewindConflictReason::NotStored => {
+                    (RewindConflictReason::NotStored, _) => {
                         t!("conversation_transcript.rewind.conflict_not_stored")
                     }
-                    RewindConflictReason::Unsafe => {
+                    (RewindConflictReason::Unsafe, _) => {
                         t!("conversation_transcript.rewind.conflict_unsafe")
+                    }
+                    (RewindConflictReason::MixedWrites, Some(writer)) => {
+                        t!(
+                            "conversation_transcript.rewind.conflict_mixed",
+                            writer = crate::turn_review::undo_writer_name(writer)
+                        )
+                    }
+                    (RewindConflictReason::MixedWrites, None) => {
+                        t!("conversation_transcript.rewind.conflict_mixed", writer = "")
                     }
                 };
                 t!(
@@ -571,6 +590,7 @@ mod tests {
             vec![RewindConflict {
                 path: "a.txt".into(),
                 reason: RewindConflictReason::Changed,
+                by: None,
             }],
         ));
         assert_eq!(title, t!("conversation_transcript.rewind.title_cant"));
@@ -585,6 +605,18 @@ mod tests {
                 .as_ref()
             )
         );
+    }
+
+    /// Dynamic-orchestration task 20: an undo the workspace was too busy
+    /// for reads as catalog copy, like the other stable refusals.
+    #[test]
+    fn orchestration_restore_a_busy_workspace_refusal_reads_as_catalog_copy() {
+        let _locale = crate::i18n::tests::locale_lock();
+        let copy = rewind_refusal_copy(
+            "the workspace is busy — task t-1 is running a command; try again when it finishes",
+        )
+        .expect("the phrase is mapped");
+        assert_eq!(copy, t!("conversation_transcript.rewind.refusal.busy"));
     }
 
     #[test]

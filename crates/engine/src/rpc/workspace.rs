@@ -7,6 +7,18 @@ use serde::Deserialize;
 
 use crate::EngineService;
 
+/// The entries an editor operation changes, resolved the way `files`
+/// resolves them — the keys the write coordinator locks (dynamic-
+/// orchestration task 17). `None` when that resolution refuses (outside the
+/// root, `.git`): the operation then refuses the same way, unguarded.
+fn changed_entries(root: &str, requested: &[&str]) -> Option<Vec<std::path::PathBuf>> {
+    let mut paths = Vec::with_capacity(requested.len());
+    for path in requested {
+        paths.push(crate::files::resolve_inside_root(std::path::Path::new(root), path).ok()?);
+    }
+    Some(paths)
+}
+
 impl EngineService {
     /// The working directory whose Git state a Turn change set reads: the
     /// chat's stamped cwd, else its space's path.
@@ -180,19 +192,37 @@ impl EngineService {
             params.expect_disk_version,
             params.bom,
         );
-        let save = tokio::task::spawn_blocking(move || {
-            crate::files::save_file(
-                std::path::Path::new(&root),
-                &path,
-                &text,
-                &version,
-                expect_disk_version.as_deref(),
-                bom,
-            )
-        })
-        .await
-        .map_err(|error| RpcError::Failed(format!("save task failed: {error}")))?
-        .map_err(|fault| RpcError::Failed(fault.to_string()))?;
+        // Under the write coordinator's permit and path lock
+        // (dynamic-orchestration task 17): an editor save never interleaves
+        // with a landing agent write on the same file. The spawn happens
+        // inside the lock, not before it.
+        let entries = changed_entries(&root, &[&path]);
+        let save = {
+            let root = root.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    crate::files::save_file(
+                        std::path::Path::new(&root),
+                        &path,
+                        &text,
+                        &version,
+                        expect_disk_version.as_deref(),
+                        bom,
+                    )
+                    .map_err(|fault| RpcError::Failed(fault.to_string()))
+                })
+                .await
+                .map_err(|error| RpcError::Failed(format!("save task failed: {error}")))?
+            }
+        };
+        let save = match entries {
+            Some(paths) => {
+                crate::orchestration::writes::coordinator()
+                    .editor_write(std::path::Path::new(&root), &paths, "save", save)
+                    .await
+            }
+            None => save.await,
+        }?;
         RpcReply::value(&save)
     }
 
@@ -213,12 +243,26 @@ impl EngineService {
             space_id: params.space_id,
         })?;
         let (path, text, bom) = (params.path, params.text, params.bom);
-        let saved = tokio::task::spawn_blocking(move || {
-            crate::files::write_file_as(std::path::Path::new(&root), &path, &text, bom)
-        })
-        .await
-        .map_err(|error| RpcError::Failed(format!("save-as task failed: {error}")))?
-        .map_err(|fault| RpcError::Failed(fault.to_string()))?;
+        let entries = changed_entries(&root, &[&path]);
+        let saved = {
+            let root = root.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    crate::files::write_file_as(std::path::Path::new(&root), &path, &text, bom)
+                        .map_err(|fault| RpcError::Failed(fault.to_string()))
+                })
+                .await
+                .map_err(|error| RpcError::Failed(format!("save-as task failed: {error}")))?
+            }
+        };
+        let saved = match entries {
+            Some(paths) => {
+                crate::orchestration::writes::coordinator()
+                    .editor_write(std::path::Path::new(&root), &paths, "save-as", saved)
+                    .await
+            }
+            None => saved.await,
+        }?;
         RpcReply::value(&saved)
     }
 
@@ -286,12 +330,26 @@ impl EngineService {
             params.name,
             params.is_dir,
         );
-        tokio::task::spawn_blocking(move || {
-            crate::files::create_entry(std::path::Path::new(&root), &parent, &name, is_dir)
-        })
-        .await
-        .map_err(|error| RpcError::Failed(format!("create task failed: {error}")))?
-        .map_err(|fault| RpcError::Failed(fault.to_string()))?;
+        let entries = changed_entries(&root, &[&parent]).map(|parent| vec![parent[0].join(&name)]);
+        let created = {
+            let root = root.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    crate::files::create_entry(std::path::Path::new(&root), &parent, &name, is_dir)
+                        .map_err(|fault| RpcError::Failed(fault.to_string()))
+                })
+                .await
+                .map_err(|error| RpcError::Failed(format!("create task failed: {error}")))?
+            }
+        };
+        match entries {
+            Some(paths) => {
+                crate::orchestration::writes::coordinator()
+                    .editor_write(std::path::Path::new(&root), &paths, "create", created)
+                    .await
+            }
+            None => created.await,
+        }?;
         RpcReply::value(&serde_json::json!({}))
     }
 
@@ -312,12 +370,29 @@ impl EngineService {
             space_id: params.space_id,
         })?;
         let (path, new_name) = (params.path, params.new_name);
-        let destination = tokio::task::spawn_blocking(move || {
-            crate::files::rename_entry(std::path::Path::new(&root), &path, &new_name)
-        })
-        .await
-        .map_err(|error| RpcError::Failed(format!("rename task failed: {error}")))?
-        .map_err(|fault| RpcError::Failed(fault.to_string()))?;
+        // Both sides of the rename are locked: the entry that leaves and
+        // the name it takes.
+        let entries = changed_entries(&root, &[&path])
+            .map(|source| vec![source[0].clone(), source[0].with_file_name(&new_name)]);
+        let renamed = {
+            let root = root.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    crate::files::rename_entry(std::path::Path::new(&root), &path, &new_name)
+                        .map_err(|fault| RpcError::Failed(fault.to_string()))
+                })
+                .await
+                .map_err(|error| RpcError::Failed(format!("rename task failed: {error}")))?
+            }
+        };
+        let destination = match entries {
+            Some(paths) => {
+                crate::orchestration::writes::coordinator()
+                    .editor_write(std::path::Path::new(&root), &paths, "rename", renamed)
+                    .await
+            }
+            None => renamed.await,
+        }?;
         RpcReply::value(&serde_json::json!({ "path": destination }))
     }
 
@@ -338,12 +413,33 @@ impl EngineService {
             space_id: params.space_id,
         })?;
         let (path, destination_directory) = (params.path, params.destination_directory);
-        let destination = tokio::task::spawn_blocking(move || {
-            crate::files::move_entry(std::path::Path::new(&root), &path, &destination_directory)
-        })
-        .await
-        .map_err(|error| RpcError::Failed(format!("move task failed: {error}")))?
-        .map_err(|fault| RpcError::Failed(fault.to_string()))?;
+        let entries = changed_entries(&root, &[&path, &destination_directory]).and_then(|paths| {
+            let name = paths[0].file_name()?.to_os_string();
+            Some(vec![paths[0].clone(), paths[1].join(name)])
+        });
+        let moved = {
+            let root = root.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    crate::files::move_entry(
+                        std::path::Path::new(&root),
+                        &path,
+                        &destination_directory,
+                    )
+                    .map_err(|fault| RpcError::Failed(fault.to_string()))
+                })
+                .await
+                .map_err(|error| RpcError::Failed(format!("move task failed: {error}")))?
+            }
+        };
+        let destination = match entries {
+            Some(paths) => {
+                crate::orchestration::writes::coordinator()
+                    .editor_write(std::path::Path::new(&root), &paths, "move", moved)
+                    .await
+            }
+            None => moved.await,
+        }?;
         RpcReply::value(&serde_json::json!({ "path": destination }))
     }
 
@@ -364,12 +460,26 @@ impl EngineService {
             space_id: params.space_id,
         })?;
         let path = params.path;
-        tokio::task::spawn_blocking(move || {
-            crate::files::trash_entry(std::path::Path::new(&root), &path)
-        })
-        .await
-        .map_err(|error| RpcError::Failed(format!("trash task failed: {error}")))?
-        .map_err(|fault| RpcError::Failed(fault.to_string()))?;
+        let entries = changed_entries(&root, &[&path]);
+        let trashed = {
+            let root = root.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    crate::files::trash_entry(std::path::Path::new(&root), &path)
+                        .map_err(|fault| RpcError::Failed(fault.to_string()))
+                })
+                .await
+                .map_err(|error| RpcError::Failed(format!("trash task failed: {error}")))?
+            }
+        };
+        match entries {
+            Some(paths) => {
+                crate::orchestration::writes::coordinator()
+                    .editor_write(std::path::Path::new(&root), &paths, "trash", trashed)
+                    .await
+            }
+            None => trashed.await,
+        }?;
         RpcReply::value(&serde_json::json!({}))
     }
 }

@@ -29,6 +29,8 @@ composer_input:
     images_unknown:
       zh-CN: 尚不确定此模型是否支持图片。
   failure:
+    side_needs_chat:
+      zh-CN: "这里还没有会话 — 先选择一个聊天再开侧聊"
     skill_disabled:
       zh-CN: 技能“%{name}”已禁用 — 请在“设置 → 技能”中重新启用
     usage_compact:
@@ -91,6 +93,18 @@ composer_input:
       zh-CN: 停止并暂停消息队列
     stop_tooltip:
       zh-CN: 停止并暂停队列
+    send_aria:
+      zh-CN: 发送消息
+    send_tooltip:
+      zh-CN: 发送给主 Agent
+    queue_aria:
+      zh-CN: 将此消息排到运行中的轮次之后
+    queue_tooltip:
+      zh-CN: 明确排队，等待当前轮次结束
+    target_busy_reply:
+      zh-CN: 已发送给主 Agent — 忙时应答
+    target_queue:
+      zh-CN: 已排入主聊天队列
   queue:
     paused:
       zh-CN: 队列已暂停
@@ -126,6 +140,10 @@ composer_input:
     no_matches:
       zh-CN: 没有匹配的文件
   slash_popup:
+    side_description:
+      zh-CN: "从当前聊天开一条侧聊"
+    side_hint:
+      zh-CN: "[内容]"
     none_available:
       zh-CN: 没有可用的斜杠命令或技能
     no_matches:

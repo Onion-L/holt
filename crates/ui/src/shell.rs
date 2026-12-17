@@ -70,6 +70,11 @@ mod panes;
 mod right_pane;
 mod spaces;
 mod tabs;
+mod task_controls;
+mod task_list;
+pub(crate) mod task_state;
+mod task_tab;
+mod task_test_support;
 mod titlebar;
 mod todo_list;
 mod update;
@@ -315,8 +320,11 @@ struct RenameChatDialog {
 }
 
 /// One right-pane subagent tab: the doc it shows, its strip title, and the
-/// read-only transcript entity whose drop tears the view down.
+/// read-only transcript entity whose drop tears the view down. `chat_id`
+/// is the parent conversation the record belongs to — the task tab's
+/// continue entry (task 12) reads the root chat's task-list frame with it.
 struct SubagentTab {
+    chat_id: String,
     doc_id: String,
     title: SharedString,
     transcript: Entity<Transcript>,
@@ -351,6 +359,14 @@ pub struct Shell {
     /// list is explicitly expanded. Neither is business state; only the
     /// panel open preference is persisted in UiSettings.
     chat_controls_bg_scroll: gpui::ScrollHandle,
+    /// The task list section's inner list scroll (task 15) — one handle
+    /// for the section, like the background list's.
+    chat_controls_tasks_scroll: gpui::ScrollHandle,
+    /// Whether the task list section shows the archived rows (task 15).
+    task_list_show_archived: bool,
+    /// The last refused task list command's reason (an archive the engine
+    /// declined, an out-of-range limit); cleared by the next success.
+    task_list_error: Option<SharedString>,
     chat_controls_todo_scroll: gpui::ScrollHandle,
     chat_controls_todo_expanded: Option<String>,
     /// The width the conversation content gives up to the Chat Controls panel
@@ -450,6 +466,14 @@ pub struct Shell {
     /// [`Transcript`] pinned to its subagent doc.
     subagent_tabs: std::collections::HashMap<u64, SubagentTab>,
     subagent_seq: u64,
+    /// Task tabs by id (task 12) — one continued conversation per finished
+    /// child record: the merged transcript, the tab's own input, and the
+    /// stop/continue intents. The handle is [`RightSurface::Task`].
+    task_tabs: std::collections::HashMap<u64, Entity<task_tab::TaskTab>>,
+    /// Event hookups for [`Self::task_tabs`] (follow-up sends, stop,
+    /// continue, retry).
+    task_tab_subs: std::collections::HashMap<u64, Subscription>,
+    task_seq: u64,
     /// Background-process log tabs by id. The handle is [`RightSurface::ProcessLog`].
     process_logs: std::collections::HashMap<u64, ProcessLogTab>,
     process_log_seq: u64,
@@ -788,6 +812,14 @@ impl Shell {
                         t.on_own_send(chat_id.clone(), message_id.clone(), cx)
                     });
                 }
+                // `/side` (dynamic-orchestration task 14): the directive
+                // was typed into THIS chat's composer; a selection that
+                // moved meanwhile is not the target.
+                ComposerEvent::OpenSideChat { chat_id, content } => {
+                    if _this.state.read(cx).selected_chat.as_deref() == Some(chat_id.as_str()) {
+                        _this.add_side_surface(chat_id.clone(), content.clone(), cx);
+                    }
+                }
                 // The blocked-send notice's deep link (issue #71): the
                 // provider setup page, not the default section.
                 ComposerEvent::OpenProviderSetup => {
@@ -892,6 +924,9 @@ impl Shell {
             // first frame's clearance isn't zero (the measure corrects it).
             bottom_stack: std::rc::Rc::new(std::cell::Cell::new(120.0)),
             chat_controls_bg_scroll: gpui::ScrollHandle::new(),
+            chat_controls_tasks_scroll: gpui::ScrollHandle::new(),
+            task_list_show_archived: false,
+            task_list_error: None,
             chat_controls_todo_scroll: gpui::ScrollHandle::new(),
             chat_controls_todo_expanded: None,
             chat_controls_inset: 0.0,
@@ -924,6 +959,9 @@ impl Shell {
             git_seq: 0,
             subagent_tabs: std::collections::HashMap::new(),
             subagent_seq: 0,
+            task_tabs: std::collections::HashMap::new(),
+            task_tab_subs: std::collections::HashMap::new(),
+            task_seq: 0,
             process_logs: std::collections::HashMap::new(),
             process_log_seq: 0,
             turn_reviews: std::collections::HashMap::new(),

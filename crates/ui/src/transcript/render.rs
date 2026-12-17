@@ -192,6 +192,21 @@ impl Transcript {
             .then(|| self.render_working_trailer(cx))
             .flatten();
 
+        let timeline_view = self.chat_id.clone().and_then(|chat_id| {
+            if !row.entry_id.starts_with("timeline:") {
+                return None;
+            }
+            let tasks = &self.state.read(cx).tasks;
+            let record_id = tasks.timeline_index(&chat_id).iter().find_map(|entry| {
+                (row.entry_id == format!("timeline:{}:reply", entry.id)
+                    || row.entry_id == format!("timeline:{}", entry.id))
+                .then(|| entry.id.clone())
+            })?;
+            tasks
+                .timeline_body(&chat_id, &record_id)
+                .cloned()
+                .map(|view| (chat_id, record_id, view))
+        });
         let inner: AnyElement = match &row.kind {
             RowKind::User {
                 text,
@@ -579,6 +594,138 @@ impl Transcript {
                 change_set,
                 restore,
             } => self.render_turn_change_card(&row.id, change_set, *restore, &theme, cx),
+        };
+
+        // Main-timeline actions (task 32/37): retry a failed busy reply
+        // with its original request identity, or open/recheck the task a
+        // report row names. Only the row's own entry id gets them.
+        let inner = match timeline_view {
+            Some((chat_id, record_id, view)) => {
+                let mut actions: Vec<AnyElement> = Vec::new();
+                if view.record.kind == holt_rpc::orchestration::TimelineRecordKind::BusyReply
+                    && view.record.status == holt_rpc::orchestration::TimelineRecordStatus::Failed
+                    && row.entry_id.ends_with(":reply")
+                {
+                    let chat = chat_id.clone();
+                    let record = record_id.clone();
+                    actions.push(
+                        div()
+                            .id(SharedString::from(format!("timeline-retry-{record_id}")))
+                            .debug_selector(|| "timeline-retry".into())
+                            .flex_none()
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .cursor_pointer()
+                            .hover(|el| el.bg(theme.ink(0.06)))
+                            .text_size(crate::typography::ui_rems(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(t!("conversation_transcript.timeline.retry_busy_reply"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(super::TranscriptEvent::RetryTimelineRecord {
+                                    chat_id: chat.clone(),
+                                    record_id: record.clone(),
+                                });
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                if view.record.kind == holt_rpc::orchestration::TimelineRecordKind::TaskReport
+                    && view.record.status
+                        == holt_rpc::orchestration::TimelineRecordStatus::Completed
+                    && let Some(report) = view.report.as_ref()
+                    && let Some(task_id) = report.task_id.clone()
+                {
+                    let chat = chat_id.clone();
+                    let task = task_id.clone();
+                    let title = report.task_title.clone().unwrap_or_else(|| task_id.clone());
+                    actions.push(
+                        div()
+                            .id(SharedString::from(format!("timeline-open-{record_id}")))
+                            .debug_selector(|| "timeline-open-task".into())
+                            .flex_none()
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .cursor_pointer()
+                            .hover(|el| el.bg(theme.ink(0.06)))
+                            .text_size(crate::typography::ui_rems(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(t!("conversation_transcript.timeline.open_task"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(super::TranscriptEvent::OpenTimelineTask {
+                                    chat_id: chat.clone(),
+                                    task_id: task.clone(),
+                                    title: title.clone(),
+                                });
+                            }))
+                            .into_any_element(),
+                    );
+                    let chat = chat_id.clone();
+                    let task = task_id.clone();
+                    let revision = report.revision;
+                    actions.push(
+                        div()
+                            .id(SharedString::from(format!("timeline-recheck-{record_id}")))
+                            .debug_selector(|| "timeline-recheck".into())
+                            .flex_none()
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .cursor_pointer()
+                            .hover(|el| el.bg(theme.ink(0.06)))
+                            .text_size(crate::typography::ui_rems(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(t!("conversation_transcript.timeline.recheck"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(super::TranscriptEvent::RecheckTimelineReport {
+                                    chat_id: chat.clone(),
+                                    task_id: task.clone(),
+                                    revision,
+                                });
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                if actions.is_empty() {
+                    inner
+                } else {
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(inner)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .children(actions),
+                        )
+                        .into_any_element()
+                }
+            }
+            None => inner,
         };
 
         // Hover-revealed metadata strip: a RESERVED 32px lane under the

@@ -160,6 +160,19 @@ one word could mean two things. How a term behaves lives on its
 - **Workflow report**: the engine-queued Turn that hands a finished Workflow run's value (or failure) back to its Chat.
   _Avoid_: workflow message, callback
 
+## Tasks
+
+- **Task**: one piece of work under a main Chat, with one stable identity — a continued Subagent call, a Side chat, or a task opened from another task — that runs in its own documents with its own History and never joins the Chat list. It carries an objective and acceptance criteria, a phase, and a ceiling: investigation (read-only) or development.
+  _Avoid_: session, fork, child chat (Chat and Subagent vocabulary); "task" for a Subagent call, a Title task, or a Routine run
+- **Side chat**: a Task the user opens from a main Chat to discuss its context on their own, while the main Chat keeps working. It inherits a snapshot of the main Chat's context, runs in the main Chat's Working directory, and starts read-only and unmanaged.
+  _Avoid_: fork, branch chat, thread
+- **Task source**: the Task a new Task was opened from — the "new task from this one" entry on a task's tab or on its row in the task list. Lineage only: the new Task inherits the source's own conversation as it stands at its first message (never what the source itself inherited), becomes the source's peer under its own id, and is reached by nothing that happens to the source, a stop included. The user may pick any task of the main Chat as a source; the main agent only a managed one.
+  _Avoid_: fork, branch, child task, nested chat (Chat and Subagent vocabulary)
+- **Managed development**: a Task whose implementation the user has opened on their own instruction, in the same conversation as the discussion. Its record carries the objective and acceptance criteria, its run mounts the write and command tools behind the Permission mode, and its finished work waits for the user's check.
+  _Avoid_: dev mode, worker task
+- **Write conflict**: two requirements on the same lines of one file. The later write is refused, recorded with both sides, and parked until the user rules; re-reading the file does not clear it.
+  _Avoid_: merge conflict (Git's), race
+
 ## Routines
 
 - **Routine**: a user-defined prompt that runs on a schedule. It fixes the Space, model, Permission mode, and checkout kind its runs use; its schedule is a cron expression, or a single date and time for a one-time Routine, in a stated time zone. A one-time Routine fires once and is then done. Skills ride inside the prompt as Skill mentions. A paused Routine does not fire, and resuming does not make up the fires it passed. A Routine whose Space is removed pauses itself and says why; it resumes only after it is pointed at another Space. Editing changes only future runs; deleting a Routine leaves its runs as ordinary Chats. The sidebar presents Routines under "Scheduled".

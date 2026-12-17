@@ -471,6 +471,35 @@ pub(crate) fn restore_dialog(
     crate::popover::modal("turn-review-restore-dialog", viewport, card)
 }
 
+/// How an undo's reply names a writer (dynamic-orchestration task 20): a
+/// task or a chat by the title its list shows, a subagent by its chat,
+/// the editor as itself.
+pub(crate) fn undo_writer_name(writer: &holt_proto::UndoWriter) -> String {
+    use holt_proto::UndoWriter;
+    let named = |title: Option<&String>, with: &str, without: &str| match title {
+        Some(title) => t!(with, title = title).into_owned(),
+        None => t!(without).into_owned(),
+    };
+    match writer {
+        UndoWriter::Task { title, .. } => named(
+            title.as_ref(),
+            "changes_git.restore.undo_writer.task",
+            "changes_git.restore.undo_writer.task_untitled",
+        ),
+        UndoWriter::Chat { title, .. } => named(
+            title.as_ref(),
+            "changes_git.restore.undo_writer.chat",
+            "changes_git.restore.undo_writer.chat_untitled",
+        ),
+        UndoWriter::Subagent { title, .. } => named(
+            title.as_ref(),
+            "changes_git.restore.undo_writer.subagent",
+            "changes_git.restore.undo_writer.subagent_untitled",
+        ),
+        UndoWriter::Editor => t!("changes_git.restore.undo_writer.editor").into_owned(),
+    }
+}
+
 fn refusal_text(reason: &holt_proto::TurnRestoreRefusal) -> String {
     use holt_proto::TurnRestoreRefusal::*;
     match reason {
@@ -481,6 +510,11 @@ fn refusal_text(reason: &holt_proto::TurnRestoreRefusal) -> String {
         LossyText => t!("changes_git.restore.refusal.lossy").into_owned(),
         UnsafePath => t!("changes_git.restore.refusal.unsafe_path").into_owned(),
         Io { message } => message.clone(),
+        MixedWrites { by } => t!(
+            "changes_git.restore.refusal.mixed",
+            writer = undo_writer_name(by)
+        )
+        .into_owned(),
     }
 }
 
@@ -512,11 +546,28 @@ fn restore_summary(reply: &holt_proto::TurnRestoreReply) -> String {
     }
     for file in &reply.files {
         if let Refused { reason } = &file.outcome {
+            let mut why = refusal_text(reason);
+            // A file the content check refused names who moved it, when
+            // the engine knows.
+            if let Some(writer) = &file.by
+                && matches!(
+                    reason,
+                    holt_proto::TurnRestoreRefusal::Conflict
+                        | holt_proto::TurnRestoreRefusal::LaterTurn
+                )
+            {
+                why = t!(
+                    "changes_git.restore.refusal.by",
+                    reason = why,
+                    writer = undo_writer_name(writer)
+                )
+                .into_owned();
+            }
             text.push(' ');
             text.push_str(&t!(
                 "changes_git.restore.summary.refused_line",
                 path = file.path,
-                reason = refusal_text(reason)
+                reason = why
             ));
         }
     }

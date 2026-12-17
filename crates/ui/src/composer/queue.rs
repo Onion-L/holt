@@ -159,8 +159,24 @@ impl Composer {
             this.update(cx, |this, cx| {
                 this.sending = false;
                 match result {
-                    Ok(_) => {
+                    Ok(value) => {
                         this.failed_submissions.remove(&chat_id);
+                        let target = if method == methods::SEND_CHAT_MESSAGE {
+                            if value["destination"] == "busyReply" {
+                                Some(
+                                    t!("composer_input.send_button.target_busy_reply").into_owned(),
+                                )
+                            } else {
+                                Some(t!("composer_input.send_button.target_queue").into_owned())
+                            }
+                        } else if method == methods::QUEUE_COMMAND {
+                            Some(t!("composer_input.send_button.target_queue").into_owned())
+                        } else {
+                            None
+                        };
+                        if let Some(target) = target {
+                            this.send_target = Some((chat_id.clone(), SharedString::from(target)));
+                        }
                         if this
                             .drafts
                             .get(&chat_id)

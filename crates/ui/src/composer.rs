@@ -9,7 +9,7 @@
 //! pending-input detection) lives in free functions/structs with unit tests;
 //! the gpui element only feeds them measurements.
 
-mod approval_bar;
+pub(crate) mod approval_bar;
 mod input;
 mod input_element;
 mod layout;
@@ -67,6 +67,14 @@ pub enum ComposerEvent {
     /// The blocked-send explanation's action (issue #71): deep-link to
     /// Settings → Providers, not the default section.
     OpenProviderSetup,
+    /// `/side [content]` (dynamic-orchestration task 14): open a side-chat
+    /// draft under `chat_id` — seeded and submitted once with `content`,
+    /// empty and unsent without it. The shell owns the tab; the directive
+    /// itself never reaches a queue.
+    OpenSideChat {
+        chat_id: String,
+        content: Option<String>,
+    },
 }
 pub struct Composer {
     state: Entity<AppState>,
@@ -125,6 +133,9 @@ pub struct Composer {
     /// between the failure and this frame would re-file the notice from
     /// amber to red if the text were the key.
     failure: Option<FailureNotice>,
+    /// The last landed send's target/status for this chat (task 33):
+    /// busy-time reply or queued. Shown as a quiet caption; chat-scoped.
+    send_target: Option<(String, SharedString)>,
     /// The chat key `failure` belongs to (`None` = global, e.g. "Engine not
     /// connected"). Chat-scoped failures survive navigation and render only
     /// under their own chat — a blanket clear-on-switch erased the one
@@ -355,6 +366,7 @@ impl Composer {
         let input_events = cx.subscribe(&input, |this: &mut Self, _, event, cx| match event {
             ComposerInputEvent::Submitted => this.on_submit(cx),
             ComposerInputEvent::SubmittedNow => this.on_submit_now(cx),
+            ComposerInputEvent::SubmittedQueue => this.on_submit_queue(cx),
             ComposerInputEvent::Edited | ComposerInputEvent::CursorMoved => {
                 this.on_input_edited(cx)
             }
@@ -419,6 +431,7 @@ impl Composer {
             sending: false,
             failed_submissions: std::collections::HashMap::new(),
             failure: None,
+            send_target: None,
             wizard: None,
             wizard_focus: cx.focus_handle(),
             approval_bar: None,
@@ -922,6 +935,11 @@ impl Render for Composer {
             });
         // Chat-scoped failures render only under their own chat; a global
         // failure (no key) renders everywhere.
+        let send_target: Option<SharedString> = self
+            .send_target
+            .as_ref()
+            .filter(|(key, _)| key == &self.current_key)
+            .map(|(_, text)| text.clone());
         let failure = storage_notice
             .or_else(|| {
                 self.failure.clone().filter(|_| {
@@ -1088,6 +1106,23 @@ impl Render for Composer {
                                     .child(t!("composer_input.banner.retry")),
                             )
                         }),
+                )
+            })
+            .when_some(send_target, |el, notice| {
+                el.child(
+                    div()
+                        .id("composer-send-target")
+                        .debug_selector(|| "composer-send-target".into())
+                        .mx(px(8.0))
+                        .mt(px(6.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(crate::typography::ui_rems(11.0))
+                        .line_height(crate::typography::ui_rems(14.0))
+                        .text_color(theme.text_faint)
+                        .child(div().size(px(5.0)).rounded_full().bg(theme.text_faint))
+                        .child(div().min_w_0().truncate().child(notice)),
                 )
             })
             .when_some(queue_notice, |el, (notice, offline)| {

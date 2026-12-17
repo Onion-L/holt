@@ -1145,6 +1145,24 @@ pub(crate) fn discover_git_dir(path: &Path) -> Option<PathBuf> {
         .map(|repo| normalize(repo.path()))
 }
 
+/// The checkout a folder sits in — the work tree's canonical root, which
+/// every folder of one checkout (a linked worktree's own) shares, and
+/// `None` outside any work tree. The write coordinator's workspace key
+/// (dynamic-orchestration task 17): file protection follows the actual
+/// checkout, so two environments in one checkout coordinate and two
+/// worktrees stay apart.
+pub(crate) fn checkout_root(path: &Path) -> Option<PathBuf> {
+    let repo = Repository::discover(path).ok()?;
+    let workdir = repo.workdir()?;
+    workdir.canonicalize().ok()
+}
+
+/// A test repository at `dir` (git2 stays in this module).
+#[cfg(test)]
+pub(crate) fn init_test_repo(dir: &Path) {
+    Repository::init(dir).expect("init a test repository");
+}
+
 // ---- diff capture ----
 
 /// The diff checksum formula (mirrored on the proto field's doc):

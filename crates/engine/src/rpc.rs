@@ -19,12 +19,15 @@ mod background;
 mod git_surface;
 mod images;
 mod modes;
+mod orchestration;
 mod providers;
 pub(crate) mod routines;
 mod run;
+pub(crate) use run::{KeyedLocks, KeyedPermit};
 mod settings;
 mod spaces;
 mod terminals;
+mod undo;
 mod workspace;
 
 impl EngineService {
@@ -135,7 +138,7 @@ pub(super) fn required_string<'a>(
 }
 
 /// An optional string param: blank counts as absent.
-pub(super) fn optional_string(params: &serde_json::Value, field: &str) -> Option<String> {
+pub(crate) fn optional_string(params: &serde_json::Value, field: &str) -> Option<String> {
     params
         .get(field)
         .and_then(serde_json::Value::as_str)
@@ -378,6 +381,16 @@ impl RpcService for EngineService {
             methods::GET_TURN_CHANGE_SET => self.get_turn_change_set(params).await,
             methods::WATCH_TURN_CHANGE_SET => self.watch_turn_change_set(params).await,
             methods::RESTORE_TURN_CHANGES => self.restore_turn_changes(params).await,
+
+            // The orchestration task surface (dynamic-orchestration §3.8):
+            // the legacy continuation, the per-task commands, and the two
+            // read-only watches.
+            methods::CREATE_CHAT_TASK => self.create_chat_task(params).await,
+            methods::SEND_CHAT_MESSAGE => self.send_chat_message(params).await,
+            methods::COMMAND_CHAT_TASK => self.command_chat_task(params).await,
+            methods::WATCH_CHAT_TASKS => self.watch_chat_tasks(params),
+            methods::WATCH_TASK_MESSAGES => self.watch_task_messages(params),
+            methods::GET_TASK_REPORT => self.get_task_report(params),
 
             methods::LIST_GIT_HISTORY => self.list_git_history(params).await,
             methods::FETCH_ALL => self.fetch_all(params).await,

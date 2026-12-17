@@ -29,6 +29,8 @@ composer_input:
     images_unknown:
       en-US: Image support is unknown for this model.
   failure:
+    side_needs_chat:
+      en-US: "No chat here yet — select a chat to open a side chat"
     skill_disabled:
       en-US: Skill “%{name}” is disabled — re-enable it in Settings → Skills
     usage_compact:
@@ -91,6 +93,18 @@ composer_input:
       en-US: Stop and pause message queue
     stop_tooltip:
       en-US: Stop and pause queue
+    send_aria:
+      en-US: Send message
+    send_tooltip:
+      en-US: Send to the main agent
+    queue_aria:
+      en-US: Queue this message behind the running turn
+    queue_tooltip:
+      en-US: Explicitly queue behind the current turn
+    target_busy_reply:
+      en-US: Sent to the main agent — busy-time reply
+    target_queue:
+      en-US: Queued for the main chat
   queue:
     paused:
       en-US: Queue paused
@@ -126,6 +140,10 @@ composer_input:
     no_matches:
       en-US: No matching files
   slash_popup:
+    side_description:
+      en-US: "Open a side chat from this chat"
+    side_hint:
+      en-US: "[content]"
     none_available:
       en-US: No slash commands or skills available
     no_matches:

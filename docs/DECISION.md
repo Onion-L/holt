@@ -22,20 +22,22 @@ in the same commit.
 | Page | Entries |
 | --- | --- |
 | [run-loop](subsystems/run-loop.md) | [turn-completion-is-an-engine-owned-event](#turn-completion-is-an-engine-owned-event) · [agent-core-is-a-holt-owned-workspace-crate](#agent-core-is-a-holt-owned-workspace-crate) · [foreign-thinking-is-dropped-not-replayed-as-text](#foreign-thinking-is-dropped-not-replayed-as-text) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [context-report-captures-the-main-request](#context-report-captures-the-main-request) · [context-report-falls-back-to-a-next-request-preview](#context-report-falls-back-to-a-next-request-preview) · [context-preview-loads-mcp-independently](#context-preview-loads-mcp-independently) · [context-report-counts-mcp-tools-by-loading-state](#context-report-counts-mcp-tools-by-loading-state) · [context-preview-targets-the-queue-head](#context-preview-targets-the-queue-head) · [mcp-connections-are-per-server-single-flight](#mcp-connections-are-per-server-single-flight) · [retry-now-wakes-only-the-current-backoff](#retry-now-wakes-only-the-current-backoff) · [retry-now-names-the-backoff-it-answers](#retry-now-names-the-backoff-it-answers) · [workflow-tool-requires-explicit-slash-invocation](#workflow-tool-requires-explicit-slash-invocation) |
-| [persistence](subsystems/persistence.md) | [history-is-a-separate-persisted-record](#history-is-a-separate-persisted-record) · [transcript-append-only-log-per-chat-lock](#transcript-append-only-log-per-chat-lock) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) |
+| [persistence](subsystems/persistence.md) | [history-is-a-separate-persisted-record](#history-is-a-separate-persisted-record) · [transcript-append-only-log-per-chat-lock](#transcript-append-only-log-per-chat-lock) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) · [a-tests-verdict-is-earned](#a-tests-verdict-is-earned) |
 | [toolset-mechanics](subsystems/toolset-mechanics.md) | [in-process-ripgrep-for-content-search](#in-process-ripgrep-for-content-search) · [web-tools-full-text-ungated-pluggable-search](#web-tools-full-text-ungated-pluggable-search) · [agents-read-chats-through-validated-chat-links](#agents-read-chats-through-validated-chat-links) · [mcp-servers-join-as-engine-clients-behind-the-gate](#mcp-servers-join-as-engine-clients-behind-the-gate) · [mcp-tool-schemas-defer-through-a-loader](#mcp-tool-schemas-defer-through-a-loader) · [todo-card-is-the-record](#todo-card-is-the-record) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [model-facing-time-is-pulled-not-embedded](#model-facing-time-is-pulled-not-embedded) · [agent-commands-run-under-git-bash-on-windows](#agent-commands-run-under-git-bash-on-windows) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [mcp-presets-are-a-compiled-catalog](#mcp-presets-are-a-compiled-catalog) · [mcp-presets-use-a-separate-private-store](#mcp-presets-use-a-separate-private-store) · [preset-installations-commit-only-after-a-successful-probe](#preset-installations-commit-only-after-a-successful-probe) · [mcp-presets-authorize-through-public-client-flows](#mcp-presets-authorize-through-public-client-flows) · [playwright-preset-pins-its-package-and-installs-nothing](#playwright-preset-pins-its-package-and-installs-nothing) · [mcp-grants-follow-the-mounted-installation](#mcp-grants-follow-the-mounted-installation) · [mcp-presets-allow-origin-scoped-oauth-endpoints](#mcp-presets-allow-origin-scoped-oauth-endpoints) · [mcp-presets-without-a-key-fallback](#mcp-presets-without-a-key-fallback) · [mcp-presets-read-only-toggles-through-a-probe](#mcp-presets-read-only-toggles-through-a-probe) |
 | [provider-transport](subsystems/provider-transport.md) | [three-layer-provider-catalog](#three-layer-provider-catalog) · [custom-providers-accept-plaintext-http](#custom-providers-accept-plaintext-http) · [fetched-models-carry-the-dialogs-reasoning-flag](#fetched-models-carry-the-dialogs-reasoning-flag) · [compiled-model-catalog-refreshes-from-models-dev](#compiled-model-catalog-refreshes-from-models-dev) · [retired-models-leave-the-compiled-catalog](#retired-models-leave-the-compiled-catalog) · [provider-overlay-carries-overrides-not-a-snapshot](#provider-overlay-carries-overrides-not-a-snapshot) · [released-boot-snapshots-are-pinned-by-content](#released-boot-snapshots-are-pinned-by-content) · [fetched-models-adopt-the-catalogs-record](#fetched-models-adopt-the-catalogs-record) · [provider-definition-and-key-land-as-one-operation](#provider-definition-and-key-land-as-one-operation) |
 | [subagents](subsystems/subagents.md) | [subagents-use-independent-history-and-foreground-results](#subagents-use-independent-history-and-foreground-results) · [agent-fan-out-is-one-call-with-display-only-item-parts](#agent-fan-out-is-one-call-with-display-only-item-parts) · [subagent-spend-is-visible-not-bounded](#subagent-spend-is-visible-not-bounded) · [workflows-run-scripts-in-the-background-and-report-by-continuation](#workflows-run-scripts-in-the-background-and-report-by-continuation) · [workflow-runs-declare-their-plan-up-front](#workflow-runs-declare-their-plan-up-front) |
 | [workflows](subsystems/workflows.md) | [workflow-tool-requires-explicit-slash-invocation](#workflow-tool-requires-explicit-slash-invocation) |
+| [task-orchestration](subsystems/task-orchestration.md) | [first-turn-background-is-spliced-at-admission](#first-turn-background-is-spliced-at-admission) · [a-side-chat-is-a-task-with-a-root-source](#a-side-chat-is-a-task-with-a-root-source) · [a-share-carries-only-the-confirmed-payload](#a-share-carries-only-the-confirmed-payload) · [unread-is-a-comparison-of-two-persisted-values](#unread-is-a-comparison-of-two-persisted-values) · [task-verdicts-name-the-task-they-answer](#task-verdicts-name-the-task-they-answer) · [managed-development-opens-on-the-users-own-message](#managed-development-opens-on-the-users-own-message) · [a-task-source-is-the-sources-own-conversation](#a-task-source-is-the-sources-own-conversation) · [a-dependency-wakes-once-and-judges-the-latest-records](#a-dependency-wakes-once-and-judges-the-latest-records) · [dispatch-is-an-ordinary-main-turn-surface](#dispatch-is-an-ordinary-main-turn-surface) · [a-busy-reply-rides-its-own-main-timeline](#a-busy-reply-rides-its-own-main-timeline) · [review-commits-verdict-and-report-together](#review-commits-verdict-and-report-together) · [overall-check-freezes-the-task-set](#overall-check-freezes-the-task-set) |
+| [write-coordination](subsystems/write-coordination.md) | [known-writes-share-a-permit-and-commands-take-it-exclusive](#known-writes-share-a-permit-and-commands-take-it-exclusive) · [a-stale-write-is-refused-with-the-diff](#a-stale-write-is-refused-with-the-diff) · [an-undo-refuses-mixed-files-whole](#an-undo-refuses-mixed-files-whole) · [a-tests-verdict-is-earned](#a-tests-verdict-is-earned) |
 | [prompts-skills](subsystems/prompts-skills.md) | [skills-referenced-in-place-from-standard-roots](#skills-referenced-in-place-from-standard-roots) · [metadata-only-skill-advertising](#metadata-only-skill-advertising) · [skill-invocation-is-an-inline-mention](#skill-invocation-is-an-inline-mention) · [skill-listing-scales-with-context-window](#skill-listing-scales-with-context-window) · [skill-advertisement-opt-out-is-per-skill-device-setting](#skill-advertisement-opt-out-is-per-skill-device-setting) · [available-tools-block-names-the-mounted-builtins](#available-tools-block-names-the-mounted-builtins) · [workflow-tool-requires-explicit-slash-invocation](#workflow-tool-requires-explicit-slash-invocation) |
-| [permission-gate](subsystems/permission-gate.md) | [permission-modes-gate-mutations-no-os-sandbox](#permission-modes-gate-mutations-no-os-sandbox) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [mcp-grants-follow-the-mounted-installation](#mcp-grants-follow-the-mounted-installation) |
+| [permission-gate](subsystems/permission-gate.md) | [permission-modes-gate-mutations-no-os-sandbox](#permission-modes-gate-mutations-no-os-sandbox) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [mcp-grants-follow-the-mounted-installation](#mcp-grants-follow-the-mounted-installation) · [known-writes-share-a-permit-and-commands-take-it-exclusive](#known-writes-share-a-permit-and-commands-take-it-exclusive) · [task-verdicts-name-the-task-they-answer](#task-verdicts-name-the-task-they-answer) |
 | [modes](subsystems/modes.md) | [plan-mode-is-an-independent-approval-checkpoint](#plan-mode-is-an-independent-approval-checkpoint) · [model-setup-applies-stored-proposals](#model-setup-applies-stored-proposals) · [model-setup-scoped-chat-agent-never-applies](#model-setup-scoped-chat-agent-never-applies) · [api-keys-collected-through-key-requests](#api-keys-collected-through-key-requests) · [provider-mode-is-a-chat-mode](#provider-mode-is-a-chat-mode) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) |
 | [goals-routines](subsystems/goals-routines.md) | [routines-fire-in-process-and-coalesce-missed-fires](#routines-fire-in-process-and-coalesce-missed-fires) · [agent-schedules-routines-through-a-tool](#agent-schedules-routines-through-a-tool) · [goal-mode-verified-loop-at-turn-settle](#goal-mode-verified-loop-at-turn-settle) · [goal-card-drops-the-steps-checklist](#goal-card-drops-the-steps-checklist) · [goal-state-and-work-share-the-queue-journal](#goal-state-and-work-share-the-queue-journal) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) |
-| [conversation-policy](subsystems/conversation-policy.md) | [attended-sends-run-through-a-paused-queue](#attended-sends-run-through-a-paused-queue) · [steer-starts-a-new-turn](#steer-starts-a-new-turn) · [last-message-edit-restarts-a-turn](#last-message-edit-restarts-a-turn) · [last-message-edit-is-retired](#last-message-edit-is-retired) · [compaction-is-not-a-turn](#compaction-is-not-a-turn) · [automatic-titles-run-outside-pi-hooks](#automatic-titles-run-outside-pi-hooks) · [ask-user-is-a-question-card](#ask-user-is-a-question-card) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [rewind-confirmation-is-bound-and-recovery-is-fenced](#rewind-confirmation-is-bound-and-recovery-is-fenced) · [workflow-tool-requires-explicit-slash-invocation](#workflow-tool-requires-explicit-slash-invocation) · [storage-errors-surface-outside-the-queue](#storage-errors-surface-outside-the-queue) |
+| [conversation-policy](subsystems/conversation-policy.md) | [attended-sends-run-through-a-paused-queue](#attended-sends-run-through-a-paused-queue) · [steer-starts-a-new-turn](#steer-starts-a-new-turn) · [last-message-edit-restarts-a-turn](#last-message-edit-restarts-a-turn) · [last-message-edit-is-retired](#last-message-edit-is-retired) · [compaction-is-not-a-turn](#compaction-is-not-a-turn) · [automatic-titles-run-outside-pi-hooks](#automatic-titles-run-outside-pi-hooks) · [ask-user-is-a-question-card](#ask-user-is-a-question-card) · [turns-resume-from-an-intent-journal](#turns-resume-from-an-intent-journal) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [rewind-confirmation-is-bound-and-recovery-is-fenced](#rewind-confirmation-is-bound-and-recovery-is-fenced) · [task-verdicts-name-the-task-they-answer](#task-verdicts-name-the-task-they-answer) · [workflow-tool-requires-explicit-slash-invocation](#workflow-tool-requires-explicit-slash-invocation) · [storage-errors-surface-outside-the-queue](#storage-errors-surface-outside-the-queue) |
 | [terminals](subsystems/terminals.md) | [terminals-belong-to-chats-and-end-with-the-app](#terminals-belong-to-chats-and-end-with-the-app) · [chatless-terminals-belong-to-the-space-canvas](#chatless-terminals-belong-to-the-space-canvas) |
 | [background-processes](subsystems/background-processes.md) | [background-processes-are-chat-owned](#background-processes-are-chat-owned) · [background-exit-notices-ride-the-user-message](#background-exit-notices-ride-the-user-message) · [workflow-runs-ride-the-background-list](#workflow-runs-ride-the-background-list) · [background-processes-carry-a-model-given-name-and-a-read-only-log](#background-processes-carry-a-model-given-name-and-a-read-only-log) · [background-exited-rows-leave-the-list](#background-exited-rows-leave-the-list) |
-| [workspace-git](subsystems/workspace-git.md) | [git2-as-the-git-backend](#git2-as-the-git-backend) · [git-hangs-off-spaces-no-repo-registry](#git-hangs-off-spaces-no-repo-registry) · [branch-is-live-working-tree-state](#branch-is-live-working-tree-state) · [ui-driven-git-writes-agent-surface-stays-read-only](#ui-driven-git-writes-agent-surface-stays-read-only) · [turn-diff-net-change-baseline](#turn-diff-net-change-baseline) · [turn-change-sets-and-review](#turn-change-sets-and-review) · [turn-restore-from-change-records](#turn-restore-from-change-records) · [session-worktrees-are-chat-owned-isolation](#session-worktrees-are-chat-owned-isolation) · [session-worktree-branches-use-readable-stable-names](#session-worktree-branches-use-readable-stable-names) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [step-checkpoints-are-bounded-per-chat](#step-checkpoints-are-bounded-per-chat) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [checkout-diff-carries-head-identity](#checkout-diff-carries-head-identity) · [checkout-diff-watch-gates-on-head-identity-too](#checkout-diff-watch-gates-on-head-identity-too) · [checkout-diff-watch-gates-on-the-summaries-too](#checkout-diff-watch-gates-on-the-summaries-too) · [checkout-diff-watch-retires-an-unreadable-checkout](#checkout-diff-watch-retires-an-unreadable-checkout) · [one-checkout-identity-for-frames-spaces-and-chats](#one-checkout-identity-for-frames-spaces-and-chats) · [checkout-diff-watch-probes-root-presence](#checkout-diff-watch-probes-root-presence) · [checkout-diff-watch-opens-on-one-read](#checkout-diff-watch-opens-on-one-read) · [checkout-diff-watch-takes-its-watch-on-one-directory](#checkout-diff-watch-takes-its-watch-on-one-directory) |
-| [workspace-files](subsystems/workspace-files.md) | [file-editing-state-belongs-to-spaces](#file-editing-state-belongs-to-spaces) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
+| [workspace-git](subsystems/workspace-git.md) | [git2-as-the-git-backend](#git2-as-the-git-backend) · [git-hangs-off-spaces-no-repo-registry](#git-hangs-off-spaces-no-repo-registry) · [branch-is-live-working-tree-state](#branch-is-live-working-tree-state) · [ui-driven-git-writes-agent-surface-stays-read-only](#ui-driven-git-writes-agent-surface-stays-read-only) · [turn-diff-net-change-baseline](#turn-diff-net-change-baseline) · [turn-change-sets-and-review](#turn-change-sets-and-review) · [turn-restore-from-change-records](#turn-restore-from-change-records) · [session-worktrees-are-chat-owned-isolation](#session-worktrees-are-chat-owned-isolation) · [session-worktree-branches-use-readable-stable-names](#session-worktree-branches-use-readable-stable-names) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [step-checkpoints-are-bounded-per-chat](#step-checkpoints-are-bounded-per-chat) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [checkout-diff-carries-head-identity](#checkout-diff-carries-head-identity) · [checkout-diff-watch-gates-on-head-identity-too](#checkout-diff-watch-gates-on-head-identity-too) · [checkout-diff-watch-gates-on-the-summaries-too](#checkout-diff-watch-gates-on-the-summaries-too) · [checkout-diff-watch-retires-an-unreadable-checkout](#checkout-diff-watch-retires-an-unreadable-checkout) · [one-checkout-identity-for-frames-spaces-and-chats](#one-checkout-identity-for-frames-spaces-and-chats) · [checkout-diff-watch-probes-root-presence](#checkout-diff-watch-probes-root-presence) · [checkout-diff-watch-opens-on-one-read](#checkout-diff-watch-opens-on-one-read) · [checkout-diff-watch-takes-its-watch-on-one-directory](#checkout-diff-watch-takes-its-watch-on-one-directory) · [an-undo-refuses-mixed-files-whole](#an-undo-refuses-mixed-files-whole) |
+| [workspace-files](subsystems/workspace-files.md) | [file-editing-state-belongs-to-spaces](#file-editing-state-belongs-to-spaces) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [known-writes-share-a-permit-and-commands-take-it-exclusive](#known-writes-share-a-permit-and-commands-take-it-exclusive) |
 | [shell-registry](subsystems/shell-registry.md) | [home-space-for-project-less-chats](#home-space-for-project-less-chats) · [self-update-trust-is-per-platform](#self-update-trust-is-per-platform) · [self-update-swaps-the-install-in-place-from-a-release-manifest](#self-update-swaps-the-install-in-place-from-a-release-manifest) · [chat-controls-changes-reuse-one-canonical-working-tree-tab](#chat-controls-changes-reuse-one-canonical-working-tree-tab) · [stream-receiver-drop-cancels-server-side-at-once](#stream-receiver-drop-cancels-server-side-at-once) |
 | UI, no page | [gpui-kit-owns-the-gpui-stack](#gpui-kit-owns-the-gpui-stack) · [own-send-holds-in-place-when-there-is-reply-room](#own-send-holds-in-place-when-there-is-reply-room) · [main-transcript-is-top-anchored](#main-transcript-is-top-anchored) · [nested-scroll-containers-isolate-wheel-events](#nested-scroll-containers-isolate-wheel-events) · [urls-wrap-after-slashes-never-before](#urls-wrap-after-slashes-never-before) · [ui-strings-live-in-a-compile-time-catalog](#ui-strings-live-in-a-compile-time-catalog) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [background-processes-carry-a-model-given-name-and-a-read-only-log](#background-processes-carry-a-model-given-name-and-a-read-only-log) · [background-exited-rows-leave-the-list](#background-exited-rows-leave-the-list) · [main-window-opens-asynchronously](#main-window-opens-asynchronously) · [text-selection-rides-gpui-kits-window-layer](#text-selection-rides-gpui-kits-window-layer) · [selection-participant-is-the-scrolling-surface](#selection-participant-is-the-scrolling-surface) · [official-gpui-through-gpui-kit](#official-gpui-through-gpui-kit) |
 
@@ -2236,3 +2238,302 @@ whose lifetime depends on which pane is showing — the tab closes with the
 row instead, which is the trade the user picked); a clearer "done / exit
 N" mark instead of removal (makes the row legible without answering why it
 is still there).
+
+## first-turn-background-is-spliced-at-admission
+
+Task 10 (the orchestration RPC slice). A task's stored starting background
+joins its FIRST turn only, judged at turn admission from the empty History
+(`fill_first_background`), spliced into the LLM view only — never the
+History — and a task's first send rides the requestId-deduplicated delivery,
+so the created path and the already-continued path are ONE path: a
+concurrent first create, or a retried one, replays the receipt instead of
+sending the message twice. Rejected: passing the background from the
+create call's created branch (the found branch then delivers through the
+deduplicated path, and a create racing itself sends the first message
+twice — exactly the duplicate the wire contract promises against); a
+create-receipt ledger in the store frame (a second record for a case the
+unique `(rootChatId, legacyDocId)` index already answers); writing the
+background into the task's History (every later turn would re-copy it, and
+the record would claim inherited context as its own conversation).
+Consequences: a task interrupted before its first write re-rides the
+background when continued; one interrupted mid-run does not — its History
+is non-empty, and the model reads the History, the same shape as an
+ordinary long conversation. The reply's source boundary is read from the
+stored document, so a repeat query reports the cut its storage already
+holds, never a fresh capture nothing stored.
+
+## a-side-chat-is-a-task-with-a-root-source
+
+Tasks 13–14 (the side-chat slices). A side chat is no separate entity: it
+is a task whose source is `root`, minted by `CreateChatTask` at its FIRST
+send — user-created, unmanaged, investigation ceiling — under the same
+per-requestId creation lock and receipt as a continuation, with the main
+chat's working directory prepared first and its effective History captured
+as the background. The UI's drafts are local identities until that send
+binds the engine's task id. Rejected: minting the task when the draft
+opens (an abandoned draft would leave a record behind, and an empty draft
+— which must cost no model request — would need a delete path of its own);
+a full Session Fork as the side-chat shape (it brings the sidebar, a
+working directory of its own, and delete semantics along, past what a
+discussion under a main chat needs); a request-named working directory
+(the side chat runs where the main chat runs, and the request's value is
+never trusted). Consequence: the three refusals a create can meet are kept
+apart on purpose — an unknown source chat, a chat with no conversation to
+inherit yet, and a worktree that could not be prepared — because the third
+says "retry" and the second says "say something first".
+
+## a-share-carries-only-the-confirmed-payload
+
+Task 16. Sharing a task's conclusion is one ordinary message on the root
+chat's queue, through the entry every send takes: only the text the user
+edited and confirmed goes, verbatim, deduplicated by requestId (a retry
+replays the message id; the same id with another body is refused), and the
+task is left exactly as it was. Rejected: an engine-written summary or the
+task's transcript handed over as-is (the user could not edit what reaches
+the main agent, and a private discussion would arrive unedited); a
+dedicated injection path beside the queue (it would skip the queue
+semantics and the script-authorization check every ordinary send passes,
+and a share has no authorization of its own to carry).
+
+## unread-is-a-comparison-of-two-persisted-values
+
+Task 15. A task is unread exactly when its latest attention event names a
+later id than the read cursor stored beside it — both in the record, so a
+reconnected first frame counts the same unread set as the frame before it,
+and `markRead` is bookkeeping with no revision binding. Rejected: counting
+unread from the frames a client saw (a reconnect re-counts what the user
+already read, and two views of one root disagree); folding the cursor into
+the state machine (reading is not a state change, and a stale view's read
+must be a no-op rather than a refused command).
+
+## task-verdicts-name-the-task-they-answer
+
+Tasks 21 and 23. A task run's waits on the user are keyed to the task and
+the run that opened them: an approval records its opener and
+`ResolveApproval` carrying `taskId`/`runId` is checked against it before
+anything is consumed; a question ends the turn, the task parks on its card
+with its slots given back, and only `SettleQuestion` naming that task
+delivers the answer — to the task's inbox, never the root chat's queue. The
+UI's controls strip sends the ids it rendered on every verdict and applies
+a reply only to the item still shown. Rejected: addressing a verdict by
+the approval or card id alone (two tasks asking the same question are
+indistinguishable to a late reply, and the focused tab's answer could wake
+the wrong one); routing a task's question through the root's queue (the
+main chat's Turn would read and consume it); an "always allow" on the task
+strip (a task run's ceiling is the root chat's to widen, not a side
+panel's). Consequence: a stop retires the open cards and a restart keeps
+no approval, so nothing is replayed against a run that no longer stands
+behind it.
+
+## managed-development-opens-on-the-users-own-message
+
+Task 24. An independent discussion mounts one request tool, and the record
+turns into managed development only when that request cites the entry id
+of the user message that opened the current run — an id the run's
+instructions alone state, so inherited material, tool output, and the
+model's own messages can never be read as the ask. The record flips first
+and is published, then the development run queues behind the asking one in
+the same documents, and the asking run's completion starts that run
+instead of counting as the managed work. A continued record never offers
+the request: its ceiling is the role it was verified with. Rejected: the
+model's judgment alone opening development (a discussion of someone else's
+diff reads exactly like an instruction to implement it); a "start
+development" button (it would open a managed record with no objective or
+criteria — the contract comes from what the user asked for, which the run
+has just read); flipping the record when the new run begins (a crash in
+between leaves a queued development turn under a read-only record, the one
+ordering where the turn runs with the wrong ceiling). Consequences: the
+managed run mounts only the known-path writes and the command — never
+delegation, workflows, background processes, routines, or MCP — and
+finishes on `PendingCheck`, where `acceptCheck` passes it and a `send`
+sends it back; the list publishes the objective and criteria for a managed
+task only.
+
+## known-writes-share-a-permit-and-commands-take-it-exclusive
+
+Tasks 17–18. Every executor that changes a file — a main chat's Turn, a
+subagent child, a task run, the user in the built-in editor — goes through
+one coordinator keyed by canonical path inside a workspace (the checkout's
+root, or the canonical directory without Git), in one lock order: the
+permission gate first, then the workspace's SHARED permit, the path lock,
+the version check, the write, and its record, in a critical section that
+never waits on a user or a model. A call whose write set cannot be known
+ahead — bash, an MCP tool — takes the workspace's EXCLUSIVE permit for its
+window instead. Rejected: path locks alone (a command's write set is
+unknown, so an edit could land under a running command); one global mutex
+(unrelated workspaces would serialize behind each other); taking the
+permit before the gate (a wait on the user would hold every writer in the
+workspace); a lock inside each tool instance (the editor and a task share
+no instance). Cost, accepted: a long command lowers write parallelism in
+its workspace, and nothing in-process can isolate an external editor or a
+remote side effect — the version check still refuses the stale write, it
+just cannot name who moved the file.
+
+## a-stale-write-is-refused-with-the-diff
+
+Tasks 17 and 22. A write built on a version the file no longer holds is
+refused and returned the diff of the disk against what the writer read;
+the executor re-reads and redoes the change on the current content. When
+the refused write would rewrite or bring back lines another side changed,
+the overlap is recorded with both sides and the three versions, and the
+same change again is frozen: the task parks on the conflict with every
+permit and slot given back, and only the user's ruling moves it — checked
+against the file before it applies. Rejected: merging the two versions
+silently (data cannot prove two requirements compatible — a kept setting
+and its deletion differ by exactly the lines each demands); last writer
+wins (it loses the other side's work without a trace); waiting inside the
+guard for the other side to finish (a wait on a model inside the critical section);
+letting a re-read clear an overlap (the requirement did not go away, only
+the bytes moved).
+
+## an-undo-refuses-mixed-files-whole
+
+Task 20. A Turn restore and a rewind read the write records as an interval
+— another writer's change between an undo's own writes on a path is inside
+what it would erase — and refuse such a file as mixed, naming the writer;
+the confirm re-checks under the workspace locks and refuses whole before
+anything is written. The records are the coordinator's log for this process
+and the evidence documents on disk for everything before a restart.
+Rejected: the content hash alone (a file that holds exactly what the Turn
+left is writable by that check, whoever wrote those bytes since); applying
+the clean files and skipping the mixed ones (the design's rule is no
+partial deletion — half a rewind is a state no record describes); refusing
+every undo while any task is stopped (a stopped task is not a rollback,
+and its changes outside the interval are in the bytes going back).
+
+## a-tests-verdict-is-earned
+
+Task 19. A command's evidence keeps the command, its exit status, its
+captured output, and the file versions it ran against, and reads `Passed`
+only on a clean exit with an attributed source, a complete capture, no
+gap, and files still at those versions; everything else — a failed
+command, a truncated capture, a window another conversation also wrote in,
+an unattributed source, a test gone stale, a failed evidence write — is
+`Failed` or `Unverified`, never a pass. Each operation's evidence is
+captured under the write guard, so it is that operation's, not a whole-run
+diff credited to one side; content lands in a content-addressed store
+before the document of digests commits, and a list never carries a body.
+Rejected: a clean exit as a pass (a test that ran before the last edit
+proves nothing about the tree it will be reviewed in); the Turn change set
+as the evidence of a task's work (it is the net of every writer in the
+run). A store that cannot be opened evidences nothing and never blocks the
+work — the protection is the refusal, not the record.
+
+## a-task-source-is-the-sources-own-conversation
+
+Task 25. A new task opened from another task (`CreateChatTask` with the
+`task` source) inherits the source's OWN conversation — its effective
+History, read under the live run's persistence lock while a turn is in
+flight — and never the background that task itself inherited; one
+engine-authored source card ahead of it carries what the source published
+at the cut (its title, its phase, a managed task's objective and
+criteria), because a task's contract rides its system prompt and its
+History never holds it. The source is admitted before the working
+directory is touched, and who asks decides what is visible: the user may
+pick any task of the root, an independent discussion included; the main
+agent managed material alone. Every fresh requestId mints a new peer, and
+only a replayed one returns the task its first attempt minted. Rejected:
+flattening the source's inherited background into the new snapshot (each
+hop of a task chain would carry one more conversation — the repeated
+nesting the design tells this slice to limit; the new task can still ask
+the main chat on demand); capturing the source's whole model-facing view
+(the same growth by another door, and it would tie the new task's context
+to whatever window the source happened to be given); nesting the stored
+background documents themselves (a decode would walk a chain of
+documents, and one damaged link would take every task below it down);
+admitting the source after the directory preparation (a forged source
+would then prepare a worktree for a request that mints nothing); keeping
+a `task` source on `UnsupportedAction` (the source is served — an unknown
+task is not "unsupported", it is not here). Consequences: the new task
+starts user-created, unmanaged, and read-only with the source's
+requirements version as its lineage, and a stop of the source reaches
+nothing of it; a model cannot read a discussion at all — a task is no
+Chat, so `read_chat` on its id answers "not found" — which is what keeps
+the user's choice the only way its conversation leaves it.
+
+The design also asks for the source's and the main chat's latest progress
+on demand, without subscribing the new task to the later conversation. The
+same boundary answers it: a turn reads its source's standing once, as the
+turn starts — the title the source carries now, its phase and what it
+waits for, and whether the main chat is in a Turn — and the system prompt
+states it in a `## Source` section next to the reminder that nothing said
+since the capture is here. Rejected: pushing the source's later turns into
+the new task (a subscription by another name — the thing the requirement
+excludes, and a stop of the source would then have to be reconciled);
+copying the later turns into the next capture (there is no second capture
+— the background is spliced at the first turn alone); leaving the model to
+`read_chat` the main chat for it (a task is no Chat, so the source could
+never be asked about itself, and the prompt is the one place every turn
+is sure to read).
+
+## a-dependency-wakes-once-and-judges-the-latest-records
+
+Task 27. A task's `depends_on` is scheduling alone, judged at turn
+admission from the prerequisites' LATEST records — a prerequisite counts
+as passed only while its record still shows `Passed` with a verdict bound
+to its own revision, so an objective revised after its pass blocks its
+dependents again. An unmet prerequisite parks the driver holding the turn
+with no slot taken, and the pass of a prerequisite (the user's check
+today; the review verdict calls the same transition) wakes each parked
+dependent exactly once — the wake is edge-triggered on the queued
+prerequisite wait, so a repeated pass, a stopped dependent, and an
+application restart restart nothing. A prerequisite's failure or stop
+propagates nothing: the dependent keeps waiting and naming it, and the
+user decides. Rejected: a remembered per-edge version (a second record to
+keep in step with the revision the record already carries — the latest
+record IS the version); waking on every state change of a prerequisite
+(a dependent would start after a failure eased into a re-run without any
+pass — the pass is the only event the design lets wake it); reviving the
+wait at boot from the stored wait reason (已停止、未开始和待审核项不自动
+执行 — a restart keeps the records, not the drivers, and the next
+admission judges afresh); cancelling dependents on a prerequisite's
+failure (§3.5: 不递归取消 — the failure is the prerequisite's news, its
+dependents' reason to show, not a command); storing the wake in the
+record (a parked wait is one driver's fact — the record already carries
+the reason, and a stored wake would replay across a restart exactly once
+too many). Consequences: a dependent parked on a failed prerequisite
+stays parked until the prerequisite passes or the user moves it, and the
+wait's reason names the prerequisite whose own record shows why.
+
+## dispatch-is-an-ordinary-main-turn-surface
+
+Task 28. In ordinary main-chat Turns, the model coordinates background work
+directly through `list_tasks`, `create_task`, `supplement_task`,
+`adjust_task`, and `stop_task` — gated by one shared predicate (`mounts`) read
+by both `assemble_main_context` and `PreviewChatContext`, excluded from
+explicit `/workflow` turns, workflow result reports, Plan Mode, Provider Mode,
+Goal continuations, Routine runs, subagent children, and task runs. Mutating
+calls compose the same source admission, background capture/creation,
+`send_supplement`, and `stop_task` services as user RPC commands, check
+`managed` and `targetRevision`, report true phase-specific destinations, and
+deduplicate per `(request_id, action)` in persisted `ToolReceiptRecord`
+entries (`state.json`) so identical retries replay without bumping revision or
+failing stale-revision checks while conflicting arguments are refused.
+`list_tasks` reveals only managed tasks, their touched files from
+`EvidenceStore`, and undecided write overlaps from `RootConflicts` (redacting
+non-managed peers), so the main agent judges requirement compatibility or
+escalates to `ask_user` rather than overwriting silently. Rejected:
+inferring dispatch or workflow authorization from prompt prose (prose can be
+quoted or spoofed, whereas `RunRequest::workflow_requested` and queue item
+kinds are engine-owned); duplicating task creation/delivery/stop pipelines
+separate from RPC commands (would split source admission, receipt, and
+lifecycle invariants); exposing unmanaged user discussions in `list_tasks`
+or `sourceTaskId` (violates private side-chat isolation); or deduplicating on
+raw `request_id` alone across actions and arguments without persisted
+`(request_id, action)` receipts (retrying `adjust_task` or `stop_task` after
+a revision bump would fail stale-revision checks or miss argument
+mismatches). Consequences: executors never mint tasks or self-start
+workflows, direct user stops and requirement revisions take precedence, and
+tool availability in Context previews stays identical to real Turns.
+
+## a-busy-reply-rides-its-own-main-timeline
+
+A busy-time reply never writes the main chat's History or holds its execution lock. It runs as an ephemeral non-main runtime seeded from the safe History snapshot and current managed summaries, then persists one ordered timeline record (`timeline/<id>.json`) that the main model absorbs at the next complete turn boundary through a single cursor and stable hidden marker. Rejected: concurrent writes into the main History (unpaired tool calls, compression/replay corruption) and blocking the user behind the main Turn or task slots. The same timeline carries task reports; bodies stay out of list frames and are read by root+id only.
+
+## review-commits-verdict-and-report-together
+
+The independent review is bound to `(taskId, revision, runId, evidenceDigest)` and runs outside the main lock with its own cancellation and 120-second timeout. The verdict, `needsUser`/rework/approve report, timeline row and deterministic rework input commit atomically only after re-checking cancellation, target revision/run, evidence digest, and file versions; executor summaries are clues, not proof. Rejected: trusting the executor's claim or broadcasting a terminal-only result that can be lost on reconnect. Failed/stale/forged/empty verdicts remain visibly at the user's check; rework caps at two automatic passes on the same task identity.
+
+## overall-check-freezes-the-task-set
+
+An on-demand overall check freezes the request-time managed task set, revisions, and evidence and reports each item as verified, running/pending, stale, or missing evidence; the user RPC and the main agent's `request_overall_check` tool share the same service. Rejected: a live aggregate view (new work or later edits would silently change what was checked) and letting one passing item imply combination success. Independent discussions never enter the frozen set; new work never mixes into a started check.

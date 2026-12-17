@@ -184,3 +184,22 @@ changes_git:
         en-US: not valid UTF-8
       unsafe_path:
         en-US: path outside the working tree
+      mixed:
+        en-US: "%{writer} also changed it during this Turn; restoring would erase that"
+      by:
+        en-US: "%{reason} — by %{writer}"
+    undo_writer:
+      task:
+        en-US: "task “%{title}”"
+      task_untitled:
+        en-US: a task
+      chat:
+        en-US: "chat “%{title}”"
+      chat_untitled:
+        en-US: another chat
+      subagent:
+        en-US: "a subagent of chat “%{title}”"
+      subagent_untitled:
+        en-US: a subagent of another chat
+      editor:
+        en-US: the editor

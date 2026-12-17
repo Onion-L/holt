@@ -161,6 +161,28 @@ pub fn user_message_rail_text(content: &str) -> String {
 
 /// Race an RPC against `timeout` on the gpui background executor (these
 /// futures run under `cx.spawn`, so tokio's timer reactor isn't available).
+/// Like [`call_with_timeout`], but keeps the typed [`holt_rpc::RpcError`]
+/// so a caller can branch on `UnknownMethod` for an old-backend fallback
+/// while a timeout remains a transport-level failure that never switches
+/// route.
+pub(crate) async fn call_rpc_with_timeout(
+    engine: &EngineHandle,
+    executor: &BackgroundExecutor,
+    method: &str,
+    params: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, holt_rpc::RpcError> {
+    let call = engine.client().call(method, params);
+    let timer = executor.timer(timeout);
+    futures::pin_mut!(call);
+    match futures::future::select(call, timer).await {
+        futures::future::Either::Left((result, _)) => result,
+        futures::future::Either::Right(_) => {
+            Err(holt_rpc::RpcError::Transport(format!("{method} timed out")))
+        }
+    }
+}
+
 pub(crate) async fn call_with_timeout(
     engine: &EngineHandle,
     executor: &BackgroundExecutor,

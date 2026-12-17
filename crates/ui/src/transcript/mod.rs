@@ -430,6 +430,24 @@ pub enum TranscriptEvent {
     RetryTurnNow { chat_id: String, retry_id: u64 },
     /// A running workflow row's Stop (ADR-workflows-run-scripts-in-the-background-and-report-by-continuation).
     StopWorkflow { chat_id: String, call_id: String },
+    /// A failed busy-time timeline reply's Retry (task 32): resend the
+    /// original ordinary send under its original requestId, attachments,
+    /// and options through `SendChatMessage`.
+    RetryTimelineRecord { chat_id: String, record_id: String },
+    /// A task-report timeline row's Open task affordance (task 32/37):
+    /// locate the original task in the right pane.
+    OpenTimelineTask {
+        chat_id: String,
+        task_id: String,
+        title: String,
+    },
+    /// A task-report timeline row's Recheck affordance (task 37): ask the
+    /// engine for a fresh independent review of the task's current evidence.
+    RecheckTimelineReport {
+        chat_id: String,
+        task_id: String,
+        revision: u32,
+    },
 }
 
 impl gpui::EventEmitter<TranscriptEvent> for Transcript {}
@@ -459,6 +477,24 @@ impl Transcript {
         cx: &mut Context<Self>,
     ) -> Self {
         Self::build(state, Some(doc_id), follow, cx)
+    }
+
+    /// A read-only transcript over one TASK's merged message view (the
+    /// continued legacy child's finished document as the read-only prefix,
+    /// then the task's own turns) — the right-pane task tab's body. Rows
+    /// come from the task view the caller pins with
+    /// [`AppState::watch_task_view`] (`shell::task_state`); the override key
+    /// is the view's encoded identity, so every read-only override rule
+    /// (no echoes, no rewind, no own-stop trailer) applies unchanged.
+    pub fn for_task(
+        state: Entity<AppState>,
+        chat_id: String,
+        task_id: String,
+        follow: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let key = crate::shell::task_state::TaskViewKey { chat_id, task_id }.encoded();
+        Self::build(state, Some(key), follow, cx)
     }
 
     fn build(
@@ -1565,14 +1601,16 @@ impl Transcript {
         let (selected, entries, echoes, replay, turn_change_sets, turn_restores, turn_retry) = {
             let s = self.state.read(cx);
             match &self.doc_override {
-                // Pinned to a subagent doc: `selected` equals `chat_id` by
-                // construction, so the attach/reset branch below never fires,
-                // and echoes stay empty (nothing is ever sent from here).
-                // Change-set cards are main-chat Turns only — the map stays
-                // empty here, whatever the selected chat holds.
+                // Pinned to a subagent doc or a task view (the override key
+                // names which store holds the rows —
+                // [`AppState::override_transcript`]): `selected` equals
+                // `chat_id` by construction, so the attach/reset branch below
+                // never fires, and echoes stay empty (nothing is ever sent
+                // from here). Change-set cards are main-chat Turns only — the
+                // map stays empty here, whatever the selected chat holds.
                 Some(doc_id) => (
                     Some(doc_id.clone()),
-                    s.sub_transcript(doc_id).to_vec(),
+                    s.override_transcript(doc_id).to_vec(),
                     Vec::new(),
                     TranscriptReplayState::Populated,
                     HashMap::new(),
@@ -1587,9 +1625,25 @@ impl Transcript {
                     } else {
                         TranscriptReplayState::Populated
                     };
+                    let selected = s.selected_chat.clone();
+                    let mut entries = s.transcript.clone();
+                    // Main-timeline busy-time exchanges and reports merge
+                    // by stable id (task 32) — never by array position, so
+                    // the original streaming entry keeps its row while the
+                    // timeline rows splice in beside it. A reconnect
+                    // replaces the same ids, so re-opening duplicates
+                    // nothing.
+                    if let Some(chat_id) = selected.as_deref() {
+                        let views = s.tasks.timeline_views(chat_id);
+                        let mut timeline = crate::shell::task_state::timeline_entries(&views, s);
+                        if !timeline.is_empty() {
+                            entries.append(&mut timeline);
+                            entries.sort_by_key(|entry| entry.created_at);
+                        }
+                    }
                     (
-                        s.selected_chat.clone(),
-                        s.transcript.clone(),
+                        selected,
+                        entries,
                         s.pending_echoes().to_vec(),
                         replay,
                         s.turn_change_sets.clone(),

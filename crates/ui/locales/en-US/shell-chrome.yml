@@ -95,6 +95,8 @@ shell_chrome:
       en-US: Expand panel
     tooltip_toggle_right_panel:
       en-US: Toggle right panel
+    tooltip_side_chats:
+      en-US: "New side chat"
     tooltip_open_workspace_in:
       en-US: Open workspace in %{app}
     no_workspace_selected:

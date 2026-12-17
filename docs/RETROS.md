@@ -240,6 +240,31 @@ intuition — three strikes is the only gate.
   and left two siblings on the interrupt-then-send shape; the next CI run
   failed on one of them, and all three now share one helper (72a5810c).
   Seen 1× (2026-12-05).
+- A later task that changes a wire shape or a mounted surface re-runs the
+  earlier suites that compare it whole, not only its own filter. Adding
+  `counts.conflicts` and mounting `request_development` left two task-list
+  RPC cases and one task-runtime unit case asserting the old complete
+  object; every per-task filter stayed green, and only the
+  whole-workspace run at the end of the phase found them (author's own
+  catch on the dynamic-orchestration branch, before its merge).
+  Seen 1× (2026-12-17).
+- A test's "settled" wait is the engine's own precondition for the call
+  that follows, not the nearest idle frame. The restore case waited on the
+  queue watch alone while `RestoreTurnChanges` also requires the driver's
+  flag to be quiet — cleared one lock acquisition after the idle frame —
+  and failed with "a Turn is running" in one run out of two; the helper
+  now retries that named refusal until its deadline
+  (`crates/engine/tests/all/orchestration_restore.rs`, `restore`; author's
+  own catch).
+  Seen 1× (2026-12-17).
+- An input touched from `render` is written only when its value changes.
+  The task controls strip cleared its note row on every frame of a tab with
+  nothing pending, and `ComposerInput::set_text` emits `Edited` and
+  notifies even for an empty-to-empty write — the Shell re-rendered forever
+  at a full core, invisible to the strip's own tests (none rendered an idle
+  tab) and found by `sample` on the hung suite; `TaskControls::clear` now
+  returns early when it is already clear (author's own catch).
+  Seen 1× (2026-12-17).
 
 ## Moved
 

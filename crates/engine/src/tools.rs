@@ -27,6 +27,7 @@ pub(crate) mod web_search;
 
 use crate::checkpoints::RunningCall;
 use crate::git::{CallStart, CheckpointFile, CheckpointSide, Git, WindowStart};
+use crate::orchestration::writes::WriteGuard;
 use crate::shell_env::agent_shell;
 use crate::turn_changes::Attribution;
 use std::{
@@ -370,7 +371,7 @@ fn entry_info(path: &Path, metadata: std::fs::Metadata) -> FileInfo {
 /// ancestor and re-attach the not-yet-existing tail. Differs from the
 /// addressed (lexical) spelling exactly when some existing component —
 /// leaf or intermediate — is a symlink.
-fn resolve_landing(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn resolve_landing(path: &Path) -> std::io::Result<PathBuf> {
     let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
     let mut cursor = path;
     loop {
@@ -1141,7 +1142,7 @@ fn with_execution_context(tool: AgentHarnessTool, context: &AgentToolContext) ->
 /// (no backend means the tool is absent, never registered-and-erroring).
 #[cfg(test)]
 pub(crate) fn execution_tools(cwd: &str) -> Vec<AgentTool> {
-    execution_tools_for_model(cwd, true, None, None, None, None)
+    execution_tools_for_model(cwd, true, None, None, None, None, None)
 }
 
 /// The per-Turn write-attribution handle (ADR-turn-change-sets-and-review): the tools record the
@@ -1328,45 +1329,214 @@ fn attribute_tool(
     tool
 }
 
-/// Wrap the bash tool so the command's window records its write delta.
-fn attribute_bash(
+/// Wrap the read tool so a successful read registers the content version
+/// the conversation saw — what a later write on the same file is checked
+/// against (dynamic-orchestration task 17; [`crate::orchestration::writes`]).
+fn guard_read(mut tool: AgentTool, guard: Option<&Arc<WriteGuard>>, cwd: &str) -> AgentTool {
+    let Some(guard) = guard else {
+        return tool;
+    };
+    let guard = Arc::clone(guard);
+    let cwd = cwd.to_string();
+    let execute = Arc::clone(&tool.execute);
+    tool.execute = Arc::new(move |id, params, signal, update| {
+        let path = params
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .map(|path| PathBuf::from(to_absolute(&cwd, path)));
+        let future = execute(id, params, signal, update);
+        let guard = Arc::clone(&guard);
+        Box::pin(async move {
+            match path {
+                Some(path) => guard.read(&path, future).await,
+                None => future.await,
+            }
+        })
+    });
+    tool
+}
+
+/// Wrap a known-path write (`write`, `edit`) in the shared-write guard:
+/// the workspace's shared permit, the path lock, the version check, then
+/// the call, then its record. A refusal is the tool's error — worded for
+/// the executor that must re-read — and nothing moves. The call's
+/// arguments say what it means to change (dynamic-orchestration task 22):
+/// a change that overlaps another side's is recorded as a conflict, and
+/// one that walks into an undecided conflict parks for the user's ruling
+/// — the call's own abort signal ends the park.
+fn guard_write(
     mut tool: AgentTool,
+    guard: Option<&Arc<WriteGuard>>,
+    cwd: &str,
+    kind: &'static str,
+) -> AgentTool {
+    let Some(guard) = guard else {
+        return tool;
+    };
+    let guard = Arc::clone(guard);
+    let cwd = cwd.to_string();
+    let execute = Arc::clone(&tool.execute);
+    tool.execute = Arc::new(move |id, params, signal, update| {
+        let path = params
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .map(|path| PathBuf::from(to_absolute(&cwd, path)));
+        let intent = crate::orchestration::conflicts::Intent::of_call(kind, params);
+        let cancel = signal.cloned();
+        let call = id.to_string();
+        let future = execute(id, params, signal, update);
+        let guard = Arc::clone(&guard);
+        Box::pin(async move {
+            match path {
+                Some(path) => {
+                    guard
+                        .write_intent(&path, kind, &call, intent.as_ref(), cancel.as_ref(), future)
+                        .await
+                }
+                None => future.await,
+            }
+        })
+    });
+    tool
+}
+
+/// Wrap a tool whose write set cannot be known ahead — bash, an MCP tool
+/// — so the call runs inside the workspace's EXCLUSIVE command window
+/// (dynamic-orchestration task 18; [`crate::orchestration::writes`]): no
+/// known-path write and no second window lands while it runs, reads stay
+/// open, and dropping the call — a cancel, a timeout the caller enforces —
+/// releases the window. The Turn's change set keeps its before/after
+/// attribution around the same call: the before side is read before the
+/// window opens (it holds no permit), the delta is recorded after it
+/// closes, whatever the call returned. With no guard (the preview pass)
+/// only the attribution applies.
+fn guard_command(
+    mut tool: AgentTool,
+    guard: Option<&Arc<WriteGuard>>,
     attribution: Option<&ChangeAttribution>,
     cwd: &str,
 ) -> AgentTool {
-    let Some(attribution) = attribution else {
-        return tool;
-    };
-    let attribution = attribution.clone();
+    let attribution = attribution.cloned();
+    let guard = guard.cloned();
     let cwd = cwd.to_string();
     let name = tool.name.clone();
     let execute = Arc::clone(&tool.execute);
     tool.execute = Arc::new(move |id, params, signal, update| {
+        let call = id.to_string();
+        // What the call ran, kept for its evidence before `params` goes.
+        let command = match params.get("command").and_then(serde_json::Value::as_str) {
+            Some(command) => command.to_owned(),
+            None => serde_json::to_string(params).unwrap_or_default(),
+        };
+        let future = execute(id, params, signal, update);
         let attribution = attribution.clone();
+        let guard = guard.clone();
         let cwd = cwd.clone();
         let name = name.clone();
-        let call = id.to_string();
-        let future = execute(id, params, signal, update);
         Box::pin(async move {
-            let before = attribution.window_start(&cwd).await;
-            let _running = attribution.begin_window(&cwd, (&call, &name), &before);
-            let result = future.await;
-            attribution
-                .record_bash_delta(&cwd, (&call, &name), before)
-                .await;
+            // The before side is read before the window: it holds no permit.
+            let before = match &attribution {
+                Some(attribution) => Some(attribution.window_start(&cwd).await),
+                None => None,
+            };
+            let running = match (&attribution, &before) {
+                (Some(attribution), Some(before)) => {
+                    attribution.begin_window(&cwd, (&call, &name), before)
+                }
+                _ => None,
+            };
+            let result = match &guard {
+                Some(guard) => {
+                    let window = guard.open_command_window(Path::new(&cwd)).await;
+                    let result = future.await;
+                    window.record(&call, &command_outcome(&name, &command, &result));
+                    result
+                }
+                None => future.await,
+            };
+            if let (Some(attribution), Some(before)) = (&attribution, before) {
+                attribution
+                    .record_bash_delta(&cwd, (&call, &name), before)
+                    .await;
+            }
+            drop(running);
             result
         })
     });
     tool
 }
 
+/// The largest command output an evidence record keeps (it mirrors the
+/// evidence slice's own cap).
+const EVIDENCE_OUTPUT_LIMIT: usize = 64 * 1024;
+
+/// What a command call returned, as its evidence keeps it (task 19): the
+/// command, its exit status, and its output. A clean call exited 0; a
+/// failure names the shell's exit code when it carries one — a timeout or
+/// a spawn failure has none, and so does a tool that is not a shell
+/// command.
+fn command_outcome(
+    tool: &str,
+    command: &str,
+    result: &Result<holt_core::agent::types::AgentToolResult, String>,
+) -> crate::orchestration::evidence::CommandOutcome {
+    let (exit_code, output) = match result {
+        Ok(result) => (
+            Some(0),
+            result
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    holt_core::ai::types::BlockContent::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        Err(message) => (exit_code_of(message), message.clone()),
+    };
+    let truncated = output.len() > EVIDENCE_OUTPUT_LIMIT;
+    crate::orchestration::evidence::CommandOutcome {
+        command: format!("{tool} {command}"),
+        exit_code,
+        output,
+        truncated,
+    }
+}
+
+/// The exit code in a shell failure's message ("Command exited with code
+/// N"), when it carries one.
+fn exit_code_of(message: &str) -> Option<i64> {
+    let rest = message.split("Command exited with code ").nth(1)?;
+    let digits = rest
+        .chars()
+        .take_while(|character| character.is_ascii_digit() || *character == '-')
+        .collect::<String>();
+    digits.parse().ok()
+}
+
+/// The command window for a tool mounted outside this module (an MCP
+/// tool — it may write files the engine never sees named): the same
+/// exclusive window bash runs in, with no Turn attribution of its own.
+pub(crate) fn guard_external_command(
+    tool: AgentTool,
+    guard: Option<&Arc<WriteGuard>>,
+    cwd: &str,
+) -> AgentTool {
+    guard_command(tool, guard, None, cwd)
+}
+
 /// The Turn's toolset. With `shell_groups`, the shell records each
 /// command's process group there while it runs (see [`crate::shell_groups`]).
+/// With `guard`, reads register their version, writes and commands pass the
+/// cross-environment write coordination (dynamic-orchestration task 17) —
+/// `None` on the preview pass, whose tools never execute.
 pub(crate) fn execution_tools_for_model(
     cwd: &str,
     allow_images: bool,
     search_backend: Option<Arc<dyn web_search::SearchBackend>>,
     attribution: Option<ChangeAttribution>,
+    guard: Option<Arc<WriteGuard>>,
     shell_groups: Option<std::path::PathBuf>,
     exec_shell: Option<String>,
 ) -> Vec<AgentTool> {
@@ -1375,18 +1545,33 @@ pub(crate) fn execution_tools_for_model(
     let env: Arc<dyn ExecutionEnv> = Arc::new(env);
     let context = ExecutionToolContext { env }.into_tool_context();
     let mut tools = vec![
-        image_read_tool(&context, allow_images),
-        attribute_tool(
-            with_execution_context(create_write_tool(), &context),
+        guard_read(image_read_tool(&context, allow_images), guard.as_ref(), cwd),
+        guard_write(
+            attribute_tool(
+                with_execution_context(create_write_tool(), &context),
+                attribution.as_ref(),
+                cwd,
+            ),
+            guard.as_ref(),
+            cwd,
+            "write",
+        ),
+        guard_write(
+            attribute_tool(
+                with_execution_context(create_edit_tool(), &context),
+                attribution.as_ref(),
+                cwd,
+            ),
+            guard.as_ref(),
+            cwd,
+            "edit",
+        ),
+        guard_command(
+            bash_tool(&context),
+            guard.as_ref(),
             attribution.as_ref(),
             cwd,
         ),
-        attribute_tool(
-            with_execution_context(create_edit_tool(), &context),
-            attribution.as_ref(),
-            cwd,
-        ),
-        attribute_bash(bash_tool(&context), attribution.as_ref(), cwd),
         grep::create_grep_tool(cwd),
         ls::create_ls_tool(cwd),
         web_fetch::create_web_fetch_tool(),
@@ -1879,7 +2064,7 @@ mod tests {
 
     #[tokio::test]
     async fn bash_tool_wraps_execute_without_disturbing_fast_calls() {
-        let tools = execution_tools_for_model(".", true, None, None, None, None);
+        let tools = execution_tools_for_model(".", true, None, None, None, None, None);
         let bash = tools.iter().find(|tool| tool.name == "bash").unwrap();
         // `exit 0` is the no-op sh and cmd spell the same way (`true` is
         // POSIX-only).
@@ -1968,6 +2153,7 @@ mod tests {
         let tools = execution_tools_for_model(
             ".",
             true,
+            None,
             None,
             None,
             None,

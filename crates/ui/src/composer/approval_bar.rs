@@ -63,6 +63,9 @@ pub(crate) enum BarKind {
     /// The agent's `ask_user` question (ADR-ask-user-is-a-question-card): the options are the
     /// card's enumerated answers, the note row is the free-text answer.
     Question,
+    /// A task's undecided write conflict (dynamic-orchestration task 22) — a task tab's
+    /// controls strip only; the composer never opens one.
+    Conflict,
 }
 
 /// One option row's resolve payload: a gate verdict, the plan
@@ -343,6 +346,8 @@ impl Composer {
                 let page = self.approval_bar.as_ref().map_or(0, |bar| bar.page);
                 Some(question_prompt(&questions, page))
             }
+            // A conflict is a task tab's strip, never this bar's.
+            BarKind::Conflict => None,
         }
     }
 
@@ -520,6 +525,8 @@ impl Composer {
                     self.resolve_approval_bar(BarVerdict::Question(answer), None, cx);
                 }
             }
+            // A task tab's controls strip owns its own note row.
+            BarKind::Conflict => {}
         }
     }
 
@@ -599,7 +606,7 @@ impl Composer {
                 .selected_chat_row()
                 .and_then(|chat| chat.cwd.clone())
                 .map(|cwd| approval_cwd_line(&cwd)),
-            BarKind::Plan | BarKind::Question => None,
+            BarKind::Plan | BarKind::Question | BarKind::Conflict => None,
         };
         let rows = prompt.options.len() + 1;
         let selection = bar.selection.min(bar.note_row(rows));
@@ -662,7 +669,7 @@ impl Composer {
         // cursor's highlight.
         let stashed = match prompt.kind {
             BarKind::Question => bar.answers.get(bar.page).cloned().flatten(),
-            BarKind::Gate | BarKind::Plan => None,
+            BarKind::Gate | BarKind::Plan | BarKind::Conflict => None,
         };
         let options = prompt.options.iter().enumerate().map(|(ix, option)| {
             let selected = ix == selection;

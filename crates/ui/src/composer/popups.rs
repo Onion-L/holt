@@ -532,6 +532,16 @@ impl Composer {
     /// Rebuild the merged candidate list from the cached sources: the
     /// loaded skills catalog plus the resolved provider's commands.
     /// Skills disabled on the Skills settings page never enter the menu.
+    /// `/side` is offered for the selected chat: the engine answered its task
+    /// list, so a side chat can be opened from here.
+    pub(super) fn side_offered(&self, cx: &App) -> bool {
+        self.state
+            .read(cx)
+            .selected_chat
+            .as_deref()
+            .is_some_and(|chat_id| self.state.read(cx).tasks.side_chats_supported(chat_id))
+    }
+
     fn rebuild_slash_candidates(&mut self, cx: &App) {
         let commands = self
             .slash
@@ -540,12 +550,24 @@ impl Composer {
             .and_then(|provider| self.slash_cache.get(provider))
             .cloned()
             .unwrap_or_default();
-        self.slash.candidates = popup_candidates(
+        let side_offered = self.side_offered(cx);
+        // `/side` is a UI-owned directive (dynamic-orchestration task 14),
+        // not a provider command: it leads the menu where offered, and a
+        // provider command of the same name yields to it.
+        let commands: Vec<SlashCommand> = commands
+            .into_iter()
+            .filter(|command| !(side_offered && command.name == super::slash::SIDE_COMMAND))
+            .collect();
+        let mut candidates = popup_candidates(
             &self.slash.skills,
             &commands,
             &crate::settings::current(cx).disabled_skills,
             self.state.read(cx).target_in_home_space(),
         );
+        if side_offered {
+            candidates.insert(0, super::slash::side_candidate());
+        }
+        self.slash.candidates = candidates;
     }
 
     /// Track the `/` token on every edit: open/refresh the popup, fetch the
@@ -749,6 +771,23 @@ impl Composer {
         // skill mention for a skill (ADR-skill-invocation-is-an-inline-mention) — ready for instructions
         // and submit.
         let title = candidate.title();
+        // `/side` opens the draft directly (dynamic-orchestration task 14):
+        // its own title is already the directive, so filling would leave the
+        // input unchanged with the popup reopened on it — Enter would never
+        // act. What the user typed ahead of the caret is kept as the content.
+        let completed = format!(
+            "{}{title}{}",
+            &self.input.read(cx).text()[..token.range.start],
+            &self.input.read(cx).text()[token.range.end..]
+        );
+        if self.side_offered(cx)
+            && let super::slash::Parsed::Side(_) = super::slash::parse(&completed)
+        {
+            self.reset_slash(None, cx);
+            self.submit_text(completed.trim().to_owned(), cx);
+            cx.notify();
+            return;
+        }
         // `/compact` and `/init` take no arguments, so a selection sends
         // them right away instead of staging one in the input for review;
         // anything else — skills, argument-taking commands, and the mode

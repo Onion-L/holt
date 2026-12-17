@@ -272,7 +272,12 @@ impl EngineService {
 
     // Turn restore: plain file I/O over a settled Turn's persisted record
     // (turn_restore). Refused while the chat runs a Turn — a live agent
-    // writes the same tree.
+    // writes the same tree. The writes run under the write coordinator's
+    // locks, with the other writers of the paths on record
+    // (dynamic-orchestration task 20): no command window or landing write
+    // crosses the restore, a file another executor changed during the
+    // Turn is refused as mixed, and the writes are recorded under the
+    // chat, so a stale refusal elsewhere can name who moved the file.
     pub(super) async fn restore_turn_changes(
         &self,
         params: serde_json::Value,
@@ -301,14 +306,71 @@ impl EngineService {
         };
         let root = self.turn_change_root(&request.chat_id)?;
         let workdir = self.git.workdir(&root).await.map_err(RpcError::Failed)?;
+
+        let RestoreTurnChangesRequest {
+            chat_id,
+            message_id,
+            paths,
+            dry_run,
+        } = request;
+        // Both sides of a rename are the restore's to lock and record.
+        let relatives = record
+            .files
+            .iter()
+            .filter(|file| paths.is_empty() || paths.contains(&file.path))
+            .flat_map(|file| [Some(file.path.clone()), file.old_path.clone()])
+            .flatten()
+            .collect::<Vec<_>>();
+        let landings = crate::turn_restore::undo_landings(&workdir, &relatives);
+        let undoer = self.undoer_of(&chat_id);
+        let undoer_for_record = undoer.clone();
+        let started_at = self.turn_started_at(&chat_id, &message_id);
+        let names = self.undo_names();
+        let coordinator = crate::orchestration::writes::coordinator();
+        let locks = super::undo::hold_for_undo(&coordinator, &workdir, &landings).await?;
+        let before = landings
+            .iter()
+            .map(|path| {
+                (
+                    path.clone(),
+                    crate::orchestration::writes::disk_version(path),
+                )
+            })
+            .collect::<Vec<_>>();
+
         let data_dir = self.data_dir.clone();
-        let reply = tokio::task::spawn_blocking(move || {
-            let later = crate::turn_change_store::list(&data_dir, &request.chat_id);
-            crate::turn_restore::restore(&workdir, &record, &later, &request.paths, request.dry_run)
-        })
-        .await
-        .map_err(|error| RpcError::Failed(format!("restore task failed: {error}")))?
-        .map_err(RpcError::Failed)?;
+        let blocked_landings = landings.clone();
+        let result = async {
+            tokio::task::spawn_blocking(move || {
+                let undo = crate::turn_restore::undo_over(
+                    &data_dir,
+                    undoer,
+                    started_at,
+                    names,
+                    &blocked_landings,
+                );
+                let later = crate::turn_change_store::list(&data_dir, &chat_id);
+                crate::turn_restore::restore(&workdir, &record, &later, &paths, dry_run, &undo)
+                    .map_err(RpcError::Failed)
+            })
+            .await
+            .map_err(|error| RpcError::Failed(format!("restore task failed: {error}")))?
+        }
+        .await;
+        // A dry run wrote nothing: there is nothing to record.
+        if dry_run {
+            drop(locks);
+        } else {
+            super::undo::record_undo(
+                &coordinator,
+                &undoer_for_record,
+                &message_id,
+                "restore",
+                &before,
+                Some(&locks),
+            );
+        }
+        let reply = result?;
         RpcReply::value(&reply)
     }
 

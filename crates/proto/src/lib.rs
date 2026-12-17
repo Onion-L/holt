@@ -11,6 +11,7 @@ pub mod agent;
 pub mod entities;
 pub mod links;
 pub mod motion;
+pub mod orchestration;
 pub mod routines;
 pub mod view;
 pub mod workspace;
@@ -18,6 +19,7 @@ pub mod workspace;
 pub use agent::*;
 pub use entities::*;
 pub use links::*;
+pub use orchestration::*;
 pub use routines::*;
 pub use workspace::*;
 

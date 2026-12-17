@@ -38,6 +38,7 @@ use holt_rpc::{RpcClient, RpcError, memory_client, methods};
 use crate::change_requests::{
     ChangeRequestClientState, ChangeRequestWatchKey, desired_watch_targets, watch_params,
 };
+use crate::shell::task_state::TaskWatchState;
 use crate::watch_coordinator::WatchCoordinator;
 
 // ---------------------------------------------------------------------------
@@ -323,6 +324,12 @@ pub struct AppState {
     /// `sub_transcripts` and dropped the same way `turn_retry` is: when
     /// that doc's frames resume.
     sub_retries: HashMap<String, TurnRetryNotice>,
+    /// Task watches (dynamic-orchestration): the selected chat's
+    /// task-collection subscription and any open task views' message
+    /// subscriptions, keyed per root chat and per (root chat, task). The
+    /// behavior — lifetimes, generations, failure postures — lives in
+    /// [`crate::shell::task_state`].
+    pub(crate) tasks: TaskWatchState,
 }
 
 impl Default for AppState {
@@ -384,6 +391,7 @@ impl AppState {
             sub_transcripts: HashMap::new(),
             sub_watch_tasks: HashMap::new(),
             sub_retries: HashMap::new(),
+            tasks: TaskWatchState::default(),
             auto_selected: false,
             chats_synced: false,
             spaces_synced: false,
@@ -467,6 +475,10 @@ impl AppState {
             self.turn_restores.clear();
             self.turn_change_set_task = None;
             self.turn_retry = None;
+            // The selected root's task-list watch follows the same fate; the
+            // per-root caches stay (an archived chat's tasks still exist and
+            // a deleted root's entry is unreachable).
+            self.tasks.drop_list_watch();
         } else if let Some(chat) = self
             .selected_chat
             .as_deref()
@@ -794,6 +806,13 @@ impl AppState {
             .get(doc_id)
             .map(|v| v.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// The doc copy behind an override key, when the store holds one —
+    /// the read half [`crate::shell::task_state`]'s override accessor
+    /// unions with the task views.
+    pub(crate) fn sub_transcript_rows(&self, doc_id: &str) -> Option<&[SessionMessageEntry]> {
+        self.sub_transcripts.get(doc_id).map(|v| v.as_slice())
     }
 
     /// A subagent doc's live provider-retry notice, if it is backing off.
@@ -1230,6 +1249,9 @@ impl AppState {
         self.pending_sends.clear();
         self.upload_progress = None;
         self.local_device_id = None;
+        // Task watches belong to the replaced runtime: no subscription or
+        // cached frame of the old engine may survive into the new one.
+        self.tasks.reset();
         cx.notify();
     }
 
@@ -1369,6 +1391,7 @@ impl AppState {
             self.transcript_watch_generation = self.transcript_watch_generation.wrapping_add(1);
             let generation = self.transcript_watch_generation;
             self.transcript_task = Some(spawn_transcript_watch(cx, handle, chat_id, generation));
+            self.retarget_task_list_watch(cx);
         }
         cx.notify();
     }
@@ -1538,6 +1561,9 @@ impl AppState {
             let generation = self.transcript_watch_generation;
             self.transcript_task = Some(spawn_transcript_watch(cx, handle, chat_id, generation));
         }
+        // The task-list watch follows the selection like the other per-chat
+        // watches (None clears it; the per-root caches stay).
+        self.retarget_task_list_watch(cx);
         cx.notify();
     }
 

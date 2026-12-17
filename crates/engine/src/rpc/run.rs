@@ -8,6 +8,7 @@ use holt_proto::{
 };
 use holt_rpc::{RpcError, RpcReply};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio_util::sync::CancellationToken;
@@ -17,6 +18,65 @@ use crate::EngineService;
 use crate::agent::{AgentRun, ChatRuntime};
 use crate::store::persist_spaces;
 use holt_core::agent::types::AgentMessage;
+
+/// Keyed async locks with entry cleanup — the once-only step two racing
+/// callers must not both run. Held through [`KeyedPermit`]; the entry
+/// leaves the map when its last holder is gone, so a key per send never
+/// grows the map. Two callers use it (dynamic-orchestration task 13):
+///
+/// - per CHAT around session-worktree materialization: a main Turn's
+///   admission and a side-chat task's directory preparation share one
+///   lock, so `git worktree add` never runs twice for one chat (the
+///   second would fail on the path the first just created);
+/// - per REQUEST around a task's creation, so a create submitted twice
+///   under one requestId mints one task — the loser waits and takes the
+///   receipt path.
+///
+/// A permit is held only across the critical step; nothing inside it waits
+/// on a user, a model, or another keyed lock of the same set.
+#[derive(Default)]
+pub(crate) struct KeyedLocks {
+    locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl KeyedLocks {
+    /// Take the lock for `key`, waiting for a holder to release it. The
+    /// returned permit owns the critical section; dropping it releases.
+    pub(crate) async fn hold(&self, key: &str) -> KeyedPermit<'_> {
+        let lock = {
+            let mut locks = self.locks.lock().unwrap_or_else(|error| error.into_inner());
+            Arc::clone(locks.entry(key.to_string()).or_default())
+        };
+        KeyedPermit {
+            _permit: lock.clone().lock_owned().await,
+            key: key.to_string(),
+            locks: &self.locks,
+        }
+    }
+}
+
+/// One held keyed lock: the critical section's ownership token.
+pub(crate) struct KeyedPermit<'a> {
+    _permit: tokio::sync::OwnedMutexGuard<()>,
+    key: String,
+    locks: &'a std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl Drop for KeyedPermit<'_> {
+    fn drop(&mut self) {
+        let _ = self.locks.lock().map(|mut locks| {
+            // Runs before the fields drop, so the map's own Arc plus this
+            // permit's is everyone: nothing else holds or waits on the
+            // entry, and it goes.
+            if locks
+                .get(&self.key)
+                .is_some_and(|entry| Arc::strong_count(entry) <= 2)
+            {
+                locks.remove(&self.key);
+            }
+        });
+    }
+}
 
 struct RewindHold {
     chat: Arc<ChatRuntime>,
@@ -61,7 +121,7 @@ impl EngineService {
     /// chat's execution channel is settled and the queue is paused. Prep
     /// that has not reached the admission checkpoint still occupies the
     /// channel through the driver, so `driver_running` must be quiet too.
-    fn attended_send(chat: &ChatRuntime, queue: &crate::queue::Queue) -> bool {
+    pub(crate) fn attended_send(chat: &ChatRuntime, queue: &crate::queue::Queue) -> bool {
         queue.paused() && queue.idle() && !chat.driver_running.load(Ordering::Acquire)
     }
 
@@ -105,12 +165,98 @@ impl EngineService {
         Ok(())
     }
 
+    /// If settled main-timeline records wait unconsumed and the main queue
+    /// is settled/empty (the previous main work ended), enqueue one
+    /// follow-up main Turn so the new records are absorbed and handled
+    /// instead of sitting until the user happens to send again (task 31).
+    /// No-op while a Turn is active/queued, paused, removed, or when the
+    /// first pending record still waits for its answer.
+    pub(crate) async fn continue_main_after_timeline(&self, chat_id: &str) {
+        let _single = self
+            .task_create_locks
+            .hold(&format!("timeline-followup:{chat_id}"))
+            .await;
+        let Some(chat) = self.runtime.live_chat(chat_id) else {
+            return;
+        };
+        if chat.is_removed() {
+            return;
+        }
+        let Some(collection) = self.runtime.existing_task_collection(chat_id) else {
+            return;
+        };
+        if crate::orchestration::timeline::pending_messages(&collection).is_empty() {
+            return;
+        }
+        {
+            let queue = chat.queue.lock().unwrap_or_else(|error| error.into_inner());
+            if queue.paused() || !queue.idle() || queue.has_queued_work() {
+                return;
+            }
+        }
+        if chat
+            .driver_running
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            // The worker calls this after finish_driver has cleared its
+            // active item but driver_running is still true for this task;
+            // a preparing admission also holds `has_queued_work`. Only an
+            // idle-between-iterations worker reaches here with no queued
+            // work; an outside caller with a live worker (between its
+            // head pop and begin_driver) is rare, and the worker's own
+            // post-settle call covers it.
+        }
+        let config = {
+            let chats = self
+                .runtime
+                .chats
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            chats
+                .iter()
+                .find(|row| row.id == chat_id)
+                .and_then(|row| row.config.clone())
+        };
+        let Some(config) = config else {
+            return;
+        };
+        let cwd = match self.resolve_task_cwd(chat_id).await {
+            Ok(cwd) => cwd,
+            Err(_) => return,
+        };
+        let request = RunRequest {
+            prompt: "New main-chat timeline records (busy-time exchanges and task reports) are \
+pending. Absorb them in intake order: acknowledge what was already discussed or executed, and \
+continue the main conversation without repeating any executed action."
+                .to_string(),
+            provider: config.provider.clone(),
+            model: config.model.clone(),
+            reasoning: config.reasoning,
+            model_options: serde_json::Map::new(),
+            cwd,
+            permission_mode: config.permission_mode,
+            auto_approve: false,
+            attachments: Vec::new(),
+            worktree: None,
+            workflow_requested: false,
+        };
+        let message_id = format!("timeline-followup-{}", uuid::Uuid::new_v4());
+        if let Err(error) = self.enqueue_run(chat, request, message_id) {
+            tracing::warn!(
+                target: "holt::orchestration",
+                chat_id,
+                %error,
+                "a main-chat timeline follow-up could not be queued"
+            );
+        }
+    }
+
     /// Persist the session-worktree isolation intent at acceptance: an unset
     /// intent fills, an equal one is idempotent, a different one is rejected —
     /// the intent is chat-owned and never overwritten. A registry row is
     /// minted when `createChat` never arrived (the mutate is best-effort), so
     /// the run cannot land on a rowless chat (ADR-session-worktrees-are-chat-owned-isolation).
-    fn absorb_worktree_intent(
+    pub(crate) fn absorb_worktree_intent(
         &self,
         chat: &Arc<ChatRuntime>,
         spec: &holt_proto::WorktreeSpec,
@@ -223,6 +369,106 @@ impl EngineService {
         std::fs::create_dir_all(&per_chat)
             .map_err(|error| RpcError::Failed(format!("could not create {per_chat}: {error}")))?;
         Ok(per_chat)
+    }
+
+    /// The working directory a task of `chat_id` runs in
+    /// (dynamic-orchestration §3.3 pt 1; task 13): the main chat's own
+    /// settled directory — never one a request names. A Home chat gets its
+    /// per-chat folder (created on demand, the admission's own
+    /// resolution), a chat with a session-worktree intent gets its
+    /// materialized worktree (prepared at most once, shared with the main
+    /// Turn's admission through the chat's `worktree_preparation` lock), and
+    /// the resolved
+    /// directory lands on the chat row the way admission records it, so
+    /// every later task run and Turn reads the same path. A worktree that
+    /// cannot be prepared is a preparation failure, reported as its own
+    /// reason.
+    pub(super) async fn resolve_task_cwd(&self, chat_id: &str) -> Result<String, RpcError> {
+        let chat = self.runtime.live_chat(chat_id).ok_or_else(|| {
+            RpcError::Failed(format!(
+                "chat {chat_id} is not registered; a task has no working directory to run in"
+            ))
+        })?;
+        if chat.is_removed() {
+            return Err(RpcError::Failed("chat was deleted".into()));
+        }
+        let (settled, intent) = {
+            let chats = self.runtime.chats.read().unwrap_or_else(|e| e.into_inner());
+            let row = chats
+                .iter()
+                .find(|row| row.id == chat_id)
+                .ok_or_else(|| RpcError::Failed(format!("chat {chat_id} is not registered")))?;
+            (row.cwd.clone(), row.worktree.clone())
+        };
+        let Some(settled) = settled.filter(|cwd| !cwd.trim().is_empty()) else {
+            return Err(RpcError::Failed(format!(
+                "chat {chat_id} has no working directory; a task cannot run before the chat has \
+                 one"
+            )));
+        };
+        let mut cwd = self.resolve_home_cwd(chat_id, &settled)?;
+        let mut worktree_space = None;
+        if let Some(spec) = intent {
+            let (worktree_cwd, space) =
+                self.prepare_worktree(chat_id, &spec)
+                    .await
+                    .map_err(|error| {
+                        RpcError::Failed(format!("Session worktree could not be prepared: {error}"))
+                    })?;
+            cwd = worktree_cwd;
+            worktree_space = Some(space);
+        }
+        // Record the resolved directory on the row exactly as admission
+        // does, so the task run (which reads the row) and every later Turn
+        // agree on where this chat works.
+        if cwd != settled || worktree_space.is_some() {
+            {
+                let mut chats = self
+                    .runtime
+                    .chats
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(row) = chats.iter_mut().find(|row| row.id == chat_id) {
+                    row.cwd = Some(cwd.clone());
+                    if let Some(space) = &worktree_space {
+                        row.space_id = Some(space.id.clone());
+                        row.checkout_id = space.checkout_id.clone();
+                    }
+                }
+            }
+            self.runtime
+                .persist_chats_locked()
+                .map_err(|error| RpcError::Failed(error.to_string()))?;
+            self.runtime.publish_chats();
+        }
+        Ok(cwd)
+    }
+
+    /// Materialize the chat's session worktree and register its Space
+    /// under the chat's preparation lock ([`KeyedLocks`]) — the once-only
+    /// step both a main Turn's admission and a task's directory
+    /// preparation share (ADR-session-worktrees-are-chat-owned-isolation).
+    /// A materialization or registration failure is the caller's
+    /// preparation failure.
+    async fn prepare_worktree(
+        &self,
+        chat_id: &str,
+        spec: &holt_proto::WorktreeSpec,
+    ) -> Result<(String, Space), String> {
+        let _preparing = self.worktree_preparation.hold(chat_id).await;
+        let worktree_cwd = self
+            .git
+            .materialize_worktree(
+                &spec.repo_path,
+                &spec.base,
+                chat_id,
+                &self.data_dir.join("worktrees"),
+            )
+            .await?;
+        let space = self
+            .ensure_worktree_space(chat_id, &worktree_cwd)
+            .map_err(|error| error.to_string())?;
+        Ok((worktree_cwd, space))
     }
 
     /// The chat's dedicated worktree Space (ADR-session-worktrees-are-chat-owned-isolation): an ensure-style lookup
@@ -541,6 +787,10 @@ impl EngineService {
         // now, not from the pick-time snapshot.
         let mut invocation: Vec<MessagePart> = Vec::new();
         let mentions: bool;
+        // The queue-item shape the dispatch surface's mount condition reads
+        // (task 28, §3.5) — captured from the admitted row, the same row
+        // the queue would run next.
+        let admitted_item: Option<holt_proto::PendingMessage>;
         {
             let admitted = {
                 let mut queue = chat.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -555,6 +805,7 @@ impl EngineService {
                 queue.driver_phase(&message_id, Some(holt_proto::GoalActivityPhase::Working));
                 started
             };
+            admitted_item = Some(admitted.message.clone());
             match admitted.message.kind {
                 PendingKind::Ordinary | PendingKind::Skill => {
                     // Pending Skill items no longer exist (load-time
@@ -598,26 +849,21 @@ impl EngineService {
             self.absorb_worktree_intent(&chat, spec)?;
         }
         let intent = self.worktree_intent(chat_id);
-        let worktree_chat = intent.is_some();
         let mut preparation_failure: Option<String> = None;
+        let mut worktree_space = None;
         if let Some(spec) = intent {
-            match self
-                .git
-                .materialize_worktree(
-                    &spec.repo_path,
-                    &spec.base,
-                    chat_id,
-                    &self.data_dir.join("worktrees"),
-                )
-                .await
-            {
-                Ok(worktree_cwd) => {
+            // Through the chat's preparation lock: a side-chat task's
+            // directory preparation races this admission for the same
+            // first materialization, and only one of them may run it.
+            match self.prepare_worktree(chat_id, &spec).await {
+                Ok((worktree_cwd, space)) => {
                     // A Stop during materialization must not launch the Turn
                     // afterwards; the worktree itself stays for reuse.
                     if cancel.is_cancelled() || chat.is_removed() {
                         return Err(RpcError::Failed("Turn interrupted before execution".into()));
                     }
                     request.cwd = worktree_cwd;
+                    worktree_space = Some(space);
                 }
                 Err(error) => preparation_failure = Some(error),
             }
@@ -625,17 +871,6 @@ impl EngineService {
         if preparation_failure.is_none() && (cancel.is_cancelled() || chat.is_removed()) {
             return Err(RpcError::Failed("Turn interrupted before execution".into()));
         }
-        let worktree_space = if worktree_chat && preparation_failure.is_none() {
-            match self.ensure_worktree_space(chat_id, &request.cwd) {
-                Ok(space) => Some(space),
-                Err(error) => {
-                    preparation_failure = Some(error.to_string());
-                    None
-                }
-            }
-        } else {
-            None
-        };
         // Inline mentions resolve against a fresh catalog at admission —
         // against the RESOLVED working directory, so a worktree chat's
         // project skills come from the worktree: resolved `<skill>` blocks
@@ -690,6 +925,9 @@ impl EngineService {
         // The Turn's Provider Mode snapshot (ADR-provider-mode-is-a-chat-mode), taken at
         // acceptance like the permission mode and Plan Mode.
         let mut provider_mode = false;
+        // Whether this Turn runs a Routine (ADR-routines-fire-in-process-and-coalesce-missed-fires):
+        // a run Chat carries the marker beside its row.
+        let mut routine_run = false;
         {
             let mut chats = self
                 .runtime
@@ -705,6 +943,7 @@ impl EngineService {
                     row.branch = None;
                     row.source_context = None;
                 }
+                routine_run = row.routine_run.is_some();
                 // Session worktree (ADR-session-worktrees-are-chat-owned-isolation): re-parent to the worktree
                 // Space and stamp the worktree's own checkout identity —
                 // Changes matches diffs by checkout_id first, so a stale id
@@ -866,6 +1105,17 @@ impl EngineService {
 
         let runtime = self.runtime.clone();
         let chat_id = chat_id.to_string();
+        // The dispatch surface's mount condition (task 28, §3.5): one
+        // predicate over the admitted queue item, the /workflow flag, the
+        // mode snapshots, and the routine marker — the same predicate the
+        // Context preview reads, so the two tool lists cannot drift.
+        let dispatch = crate::orchestration::tools::mounts(
+            admitted_item.as_ref(),
+            request.workflow_requested,
+            planning,
+            provider_mode,
+            routine_run,
+        );
         Ok(AgentRun {
             runtime,
             chat_id,
@@ -891,6 +1141,8 @@ impl EngineService {
             stream_fn: self.runtime.stream_fn.clone(),
             resume,
             workflow_requested: request.workflow_requested,
+            dispatch,
+            background: Vec::new(),
         })
     }
 
@@ -1034,8 +1286,22 @@ impl EngineService {
                 .ok_or_else(|| RpcError::BadParams("invalid chatId".into()))?;
             let steps = undone.clone();
             let planned_in = workdir.clone();
+            // Who else wrote the paths the cut would put back (task 20):
+            // read with the plan, on the blocking thread.
+            let relatives = steps
+                .iter()
+                .flat_map(|step| step.files.iter().map(|file| file.path.clone()))
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let landings = crate::turn_restore::undo_landings(&workdir, &relatives);
+            let undoer = self.undoer_of(chat_id);
+            let names = self.undo_names();
+            let data_dir = self.data_dir.clone();
             let (mut reply, writes) = tokio::task::spawn_blocking(move || {
-                crate::rewind::plan(&planned_in, &store, &steps)
+                let undo =
+                    crate::turn_restore::undo_over(&data_dir, undoer, None, names, &landings);
+                crate::rewind::plan(&planned_in, &store, &steps, &undo)
             })
             .await
             .map_err(|error| RpcError::Failed(format!("rewind task failed: {error}")))?;
@@ -1234,6 +1500,84 @@ impl EngineService {
             return RpcReply::value(&reply);
         }
 
+        // The tree is not the chat's alone (dynamic-orchestration task
+        // 20): hold the write coordinator's locks over every path the
+        // rewind writes, from here to the end of the writes, so no
+        // command window and no landing write of a task, another chat, or
+        // the editor crosses them. The locks are taken before the
+        // conversation's own locks, and never waited for under them.
+        let coordinator = crate::orchestration::writes::coordinator();
+        let undoer = self.undoer_of(&chat_id);
+        let locked_workdir = pending.workdir.clone();
+        let landings = locked_workdir
+            .as_deref()
+            .map(|workdir| {
+                crate::turn_restore::undo_landings(
+                    workdir,
+                    &pending
+                        .writes
+                        .iter()
+                        .map(|write| write.path.clone())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .unwrap_or_default();
+        let locked = if locked_workdir.is_some() {
+            match super::undo::hold_for_undo(
+                &coordinator,
+                locked_workdir.as_deref().expect("a work tree"),
+                &landings,
+            )
+            .await
+            {
+                Ok(locks) => Some(locks),
+                Err(error) => {
+                    drop(hold);
+                    self.kick_queue(chat.clone());
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        let before = landings
+            .iter()
+            .map(|path| {
+                (
+                    path.clone(),
+                    crate::orchestration::writes::disk_version(path),
+                )
+            })
+            .collect::<Vec<_>>();
+        // Checked once more under the locks: another executor may have
+        // written a path between the two derivations. Anything but the
+        // same clean plan refuses whole, and nothing was written.
+        let (recheck, fresh, _) = match self
+            .rewind_pending(&chat_id, &chat, &staged.pending.message_id)
+            .await
+        {
+            Ok(derived) => derived,
+            Err(error) => {
+                drop(locked);
+                drop(hold);
+                self.kick_queue(chat.clone());
+                return Err(error);
+            }
+        };
+        if !recheck.conflicts.is_empty() || fresh != pending {
+            drop(locked);
+            drop(hold);
+            self.kick_queue(chat.clone());
+            if !recheck.conflicts.is_empty() {
+                let mut recheck = recheck;
+                recheck.plan_id = plan_id.to_string();
+                return RpcReply::value(&recheck);
+            }
+            return Err(RpcError::Failed(
+                "the plan changed while confirming; plan the rewind again".into(),
+            ));
+        }
+
         // Match chat deletion's persistence → queue order. Keep both locks
         // through the durable record's lifetime so no delivery or append can
         // cross the sweep and the recorded conversation/files cut.
@@ -1244,6 +1588,7 @@ impl EngineService {
                 queue.block_rewind_recovery(error.to_string());
             } else {
                 drop(queue);
+                drop(locked);
                 drop(hold);
                 self.kick_queue(chat.clone());
             }
@@ -1270,9 +1615,27 @@ impl EngineService {
             Ok(cut_turns) => cut_turns,
             Err(error) => {
                 queue.block_rewind_recovery(error.clone());
+                // What landed before the failure is on record like any
+                // write: the recovery finishes from `rewind.json`.
+                super::undo::record_undo(
+                    &coordinator,
+                    &undoer,
+                    &pending.message_id,
+                    "rewind",
+                    &before,
+                    locked.as_ref(),
+                );
                 return Err(RpcError::Failed(error));
             }
         };
+        super::undo::record_undo(
+            &coordinator,
+            &undoer,
+            &pending.message_id,
+            "rewind",
+            &before,
+            locked.as_ref(),
+        );
         chat.clear_persisted_parts();
         for message_id in &cut_turns {
             self.turn_changes.retract(&chat_id, message_id);
@@ -1348,16 +1711,14 @@ impl EngineService {
             return Err(RpcError::BadParams("invalid chatId".into()));
         }
         let chat = self.runtime.chat(chat_id);
-        let next = chat
+        let next_item = chat
             .queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .next_request()
-            .cloned();
-        let workflow_requested = next
-            .as_ref()
-            .is_some_and(|request| request.workflow_requested);
-        let (stored_mode, plan_mode, provider_mode, config, cwd) = {
+            .next_item();
+        let next = next_item.as_ref().map(|item| &item.request);
+        let workflow_requested = next.is_some_and(|request| request.workflow_requested);
+        let (stored_mode, plan_mode, provider_mode, config, cwd, routine_run) = {
             let chats = self.runtime.chats.read().unwrap_or_else(|e| e.into_inner());
             let Some(row) = chats.iter().find(|row| row.id == chat_id) else {
                 return Err(RpcError::Failed("chat was deleted".into()));
@@ -1373,8 +1734,19 @@ impl EngineService {
                 row.provider_mode,
                 row.config.clone(),
                 row.cwd.clone(),
+                row.routine_run.is_some(),
             )
         };
+        // The dispatch surface rides the same predicate the real Turn's
+        // admission reads (task 28, §3.5): the queue item the preview
+        // targets, the /workflow flag, the modes, and the routine marker.
+        let dispatch = crate::orchestration::tools::mounts(
+            next_item.as_ref(),
+            workflow_requested,
+            plan_mode,
+            provider_mode,
+            routine_run,
+        );
         let (provider, model_id, reasoning, cwd) = match (&next, &config) {
             (Some(request), _) => (
                 request.provider.0.clone(),
@@ -1428,6 +1800,7 @@ impl EngineService {
             plan_mode,
             provider_mode,
             workflow_requested,
+            dispatch,
             mcp: Default::default(),
             preview: true,
             search_backend: self.search_backend(),
@@ -1480,6 +1853,8 @@ impl EngineService {
         system_prompt: String,
     ) -> (holt_core::ai::types::Context, holt_core::ai::types::Model) {
         let model = assembly.model.clone();
+        let runtime = assembly.runtime.clone();
+        let chat_id = assembly.chat_id.clone();
         let assembled = crate::agent::assemble_main_context(system_prompt, assembly).await;
         let crate::agent::AssembledMainContext {
             system_prompt,
@@ -1488,11 +1863,22 @@ impl EngineService {
             mcp_installations: _,
             mcp_revoked_grants: _,
         } = assembled;
-        let history = chat
+        let mut history = chat
             .history
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        // The Context preview uses the same timeline conversion/order as a
+        // real main request (task 31), but never advances the cursor or
+        // writes History: an unconsumed settled record shows up here as the
+        // next main request would see it.
+        if chat.is_main()
+            && let Some(collection) = runtime.existing_task_collection(&chat_id)
+        {
+            history.extend(crate::orchestration::timeline::pending_messages(
+                &collection,
+            ));
+        }
         let context = holt_core::ai::types::Context {
             system_prompt: Some(system_prompt),
             messages: crate::agent::convert_main_messages(history, mcp_bootstrap.as_deref()),

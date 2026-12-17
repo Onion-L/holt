@@ -14,6 +14,54 @@ chat_controls:
     zh-CN: 未知
   background:
     zh-CN: 后台进程
+  tasks:
+    zh-CN: "侧聊"
+  tasks_new:
+    zh-CN: "新建侧聊"
+  tasks_summary_running:
+    zh-CN: "%{count} 项进行中"
+  tasks_summary_waiting:
+    zh-CN: "%{count} 项待你处理"
+  tasks_summary_queued:
+    zh-CN: "%{count} 项排队中"
+  tasks_summary_failed:
+    zh-CN: "%{count} 项失败"
+  tasks_summary_unread:
+    zh-CN: "%{count} 项未读"
+  tasks_summary_clear:
+    zh-CN: "暂无需要处理的事项"
+  tasks_pending:
+    zh-CN: "%{count} 项待处理——打开任务"
+  tasks_usage:
+    zh-CN: "%{records} 次调用共 %{tokens} tokens"
+  tasks_list_failed:
+    zh-CN: "任务列表不可用："
+  tasks_empty:
+    zh-CN: "还没有侧聊"
+  tasks_no_archived:
+    zh-CN: "没有已归档的对话"
+  tasks_show_archived:
+    zh-CN: "显示已归档（%{count}）"
+  tasks_hide_archived:
+    zh-CN: "隐藏已归档"
+  tasks_archive:
+    zh-CN: "归档"
+  tasks_unarchive:
+    zh-CN: "取消归档"
+  tasks_new_from:
+    zh-CN: "基于这项任务新建"
+  tasks_parallel:
+    zh-CN: "并行任务数"
+  tasks_failure_model:
+    zh-CN: "模型请求失败"
+  tasks_failure_storage:
+    zh-CN: "任务记录保存失败"
+  tasks_failure_gate:
+    zh-CN: "被权限门拒绝"
+  tasks_failure_preparation:
+    zh-CN: "工作目录准备失败"
+  tasks_failure_refused:
+    zh-CN: "运行未能启动"
   changes:
     zh-CN: 变更
   changes_loading:

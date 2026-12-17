@@ -23,6 +23,7 @@ pub mod background;
 mod client;
 pub mod images;
 pub mod mcp;
+pub mod orchestration;
 pub mod retries;
 mod server;
 pub mod terminals;
@@ -140,7 +141,12 @@ pub mod methods {
     /// the typed text. The card must be pending and the count must match;
     /// the card is stamped chosen and the answers are queued as an
     /// ordinary user message (each question restated with its answer).
-    /// Reply `{answers}`.
+    /// Reply `{answers}`. With `taskId` (dynamic-orchestration task 21)
+    /// `chatId` is the task's root chat and the card is the task's own: the
+    /// task must be parked on exactly that question, the answer is
+    /// delivered to the task's inbox — never the root chat's queue — and
+    /// the reply also carries `{inputId}`. A task not waiting on the card
+    /// refuses before anything is stamped.
     pub const SETTLE_QUESTION: &str = "SettleQuestion";
     /// Dismisses a pending question card without answering (ADR-ask-user-is-a-question-card):
     /// params `{chatId, cardId}`. The card is stamped superseded — the
@@ -325,7 +331,10 @@ pub mod methods {
     /// `holt_proto::ApprovalVerdict` (`{"kind":"allow"}`,
     /// `{"kind":"alwaysAllow"}`, or `{"kind":"deny","note?":"…"}`). The
     /// verdict releases the gate the run is blocked in; unknown ids fail —
-    /// an approval resolves once.
+    /// an approval resolves once. A task run's approval is keyed to its
+    /// task and run (dynamic-orchestration task 21): a request carrying
+    /// `taskId` or `runId` is checked against the opening before anything
+    /// is consumed, and a mismatch refuses without touching the approval.
     pub const RESOLVE_APPROVAL: &str = "ResolveApproval";
     /// The engine's sticky permission-mode default for NEW chats (ADR-permission-modes-gate-mutations-no-os-sandbox):
     /// `{}` → `{ "mode": <kebab tier> }`. Read-only — the default moves only
@@ -605,6 +614,81 @@ pub mod methods {
     /// `holt_proto::TurnRestoreReply`. A file is written only while its
     /// current content still hashes to the record's `newContentHash`.
     pub const RESTORE_TURN_CHANGES: &str = "RestoreTurnChanges";
+    /// Continue one finished ordinary child call into its task
+    /// (dynamic-orchestration §3.8): params
+    /// `holt_rpc::orchestration::CreateChatTaskRequest` — chatId, requestId,
+    /// a `legacyChild` source, the first message, and the model pieces. The
+    /// engine verifies the record's role from the chat's own call records
+    /// (a submitted role mints nothing) and finds or creates the ONE task
+    /// the document continues into — concurrent first creates land on the
+    /// same taskId, and the first send is deduplicated by requestId. The
+    /// `root` source opens a side chat on the main chat's captured context
+    /// (dynamic-orchestration task 13); the `task` source opens a new task
+    /// from another task of the SAME root (task 25) — the source's own
+    /// conversation is captured, never the background it inherited, and
+    /// every fresh requestId mints a new peer. Reply `CreateChatTaskReply`
+    /// (taskId, created, revision, source boundary with its notices).
+    /// `SendChatMessage` (dynamic-orchestration §3.4/§3.8, task 30):
+    /// params `holt_rpc::orchestration::SendChatMessageRequest` — chatId,
+    /// requestId, and the original ordinary RunRequest. The engine records
+    /// one destination per requestId under the root's send record and
+    /// either hands the request to the original queue or runs the main
+    /// agent's independent short reply (never waiting for the main
+    /// execution lock or task slots). Only ordinary requests are accepted;
+    /// a scripted authorization is refused. Reply
+    /// `SendChatMessageReply` (message id, destination, optional timeline
+    /// record id).
+    pub const SEND_CHAT_MESSAGE: &str = "SendChatMessage";
+    pub const CREATE_CHAT_TASK: &str = "CreateChatTask";
+    /// One task or collection command (dynamic-orchestration §3.8): params
+    /// `holt_rpc::orchestration::ChatTaskCommandRequest` — the tagged action
+    /// names its target kind, so a mixed target cannot be spelled. Served on
+    /// one task: `send` (a requestId-deduplicated supplement; on a task
+    /// waiting for the user's check it is the user's "keep revising" and
+    /// queues a rework pass — task 24), `stop`, `continue`,
+    /// `archive`/`unarchive`, `markRead`, `share`, `resolveConflict` (task
+    /// 22: a ruling on one of the task's undecided write conflicts —
+    /// `conflictId`, `keepTheirs`/`takeMine`, an optional `note`; decided
+    /// once, and "take mine" is checked against the file before anything
+    /// moves), `acceptCheck` (task 24: the user accepts a managed task's
+    /// finished work; the check closes as passed), and `recheck` (re-run
+    /// the independent review on current evidence) — each but `markRead`
+    /// refusing an expired `targetRevision` with the `staleTask` code. On
+    /// the collection: `setParallelRuns` and `overallCheck` (the frozen
+    /// overall-check report). Reply
+    /// `ChatTaskCommandReply` (the record's summary, plus the send's input
+    /// id, the share's landing, or the ruling's outcome). A dropped
+    /// connection does not undo an accepted command.
+    pub const COMMAND_CHAT_TASK: &str = "CommandChatTask";
+    /// A chat's task-collection stream (dynamic-orchestration §3.8): params
+    /// `{chatId}`; `holt_rpc::orchestration::TaskListFrame` — the full
+    /// snapshot first, then a refreshed frame (next `seq`) per change to the
+    /// collection, to the chat's finished-child records, the root's
+    /// conflict ledger, or the main-timeline index. Each row carries the
+    /// record's summary and its ledger-attributed spend; `timeline` carries
+    /// metadata-only busy-reply/report rows (bodies read by
+    /// `GetTaskReport`); `continuable` lists the ended child documents
+    /// the chat can continue, with the bound taskId where one exists —
+    /// references only, never the old message bodies; `conflicts` (task 22)
+    /// carries the root's undecided write conflicts as decision cards, short
+    /// text and references only. Dropping the subscription changes nothing
+    /// that runs.
+    pub const WATCH_CHAT_TASKS: &str = "WatchChatTasks";
+    /// One task's message stream (dynamic-orchestration §3.8): params
+    /// `{chatId, taskId}` — the task must belong to the chat. The frames
+    /// reuse the transcript watch contract: a full reset first, then
+    /// per-entry deltas with stable ids; a continued legacy child's finished
+    /// document rides as the read-only prefix. Read-only over the task's own
+    /// documents — dropping the subscription never cancels a run.
+    pub const WATCH_TASK_MESSAGES: &str = "WatchTaskMessages";
+    /// `GetTaskReport` (dynamic-orchestration §3.8, task 32/37): params
+    /// `holt_rpc::orchestration::GetTaskReportRequest` — chatId with a
+    /// reportId or a main-timeline recordId. Returns the stored report
+    /// (verdict, verification, limits, visible evidence refs, usage) or the
+    /// record's busy Q&A body, only when it belongs to this root. Cross-root
+    /// ids are refused.
+    pub const GET_TASK_REPORT: &str = "GetTaskReport";
+
     // Agent accounts (ControlRpc, relay-forwardable — CLI logins are per-device).
     // Uploads / attachments (ControlRpc, relay-forwardable — target the chat's host device).
     pub const UPLOAD_CHUNK: &str = "UploadChunk";
@@ -690,6 +774,11 @@ pub enum RpcErrorCode {
     QueuePaused,
     McpNameConflict,
     StaleInstallation,
+    /// A task command whose `targetRevision` no longer matches the record —
+    /// the caller's view was built from an older requirements version.
+    StaleTask,
+    /// Reserved for a declared action the current engine does not serve.
+    UnsupportedAction,
 }
 
 impl RpcErrorCode {
@@ -701,6 +790,8 @@ impl RpcErrorCode {
             RpcErrorCode::QueuePaused => "queuePaused",
             RpcErrorCode::McpNameConflict => "nameConflict",
             RpcErrorCode::StaleInstallation => "staleInstallation",
+            RpcErrorCode::StaleTask => "staleTask",
+            RpcErrorCode::UnsupportedAction => "unsupportedAction",
         }
     }
 
@@ -713,6 +804,8 @@ impl RpcErrorCode {
             "queuePaused" => Some(RpcErrorCode::QueuePaused),
             "nameConflict" => Some(RpcErrorCode::McpNameConflict),
             "staleInstallation" => Some(RpcErrorCode::StaleInstallation),
+            "staleTask" => Some(RpcErrorCode::StaleTask),
+            "unsupportedAction" => Some(RpcErrorCode::UnsupportedAction),
             _ => None,
         }
     }

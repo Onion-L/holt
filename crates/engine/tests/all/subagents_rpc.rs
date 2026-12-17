@@ -197,6 +197,10 @@ async fn worker_approval_is_visible_in_parent_and_grants_are_shared() {
             json!({"path":"assigned.txt", "content":"child"}),
         ),
         ScriptedReply::text("Child done"),
+        // The parent reads the file the worker wrote before overwriting
+        // it: the workspace is shared (dynamic-orchestration task 17), and
+        // an existing file no conversation has read asks for a read first.
+        ScriptedReply::tool_call("parent-read", "read", json!({"path":"assigned.txt"})),
         ScriptedReply::tool_call(
             "parent-write",
             "write",

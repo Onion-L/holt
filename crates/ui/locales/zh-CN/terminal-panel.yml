@@ -15,6 +15,144 @@ terminal_panel:
       zh-CN: 审查
     show_file_sidebar:
       zh-CN: 显示文件侧栏
+  task:
+    side_chat_title:
+      zh-CN: "侧聊"
+    draft_note:
+      zh-CN: "侧聊草稿。首条消息发出时带入当前主聊天的背景——发送前不会产生任何请求。"
+    peer_title:
+      zh-CN: "新任务"
+    new_from_task:
+      zh-CN: "基于这项任务新建"
+    peer_note:
+      zh-CN: "新任务草稿。首条消息发出时带入「%{source}」截至当时的对话——发送前不会产生任何请求。"
+    peer_source_loading:
+      zh-CN: "正在确认来源任务…"
+    peer_scope_discussion:
+      zh-CN: "「%{source}」是独立讨论：它的全部对话——提问、回复和工具结果——都会分享给新任务。"
+    peer_scope_managed:
+      zh-CN: "「%{source}」是受管任务：它的目标、验收标准和截至当时的全部对话都会分享给新任务。"
+    peer_inherited:
+      zh-CN: "已带入「%{source}」截至发送时的对话（%{count} 条消息）。"
+    peer_lineage:
+      zh-CN: "基于「%{source}」新建。"
+    notice_compacted:
+      zh-CN: "来源已压缩：带入的是它的摘要，更早的细节被浓缩。"
+    notice_truncated:
+      zh-CN: "为适应模型的上下文窗口，最早的 %{dropped} 条消息未带入。"
+    notice_suspended:
+      zh-CN: "截取时来源还有 %{calls} 个工具调用未结束：它们的结果缺失，不会重放。"
+    source_gone:
+      zh-CN: "来源任务「%{source}」已不在。草稿已保留，但无法带入它的背景。"
+    share_title:
+      zh-CN: "把结论发给主 Agent"
+    share_placeholder:
+      zh-CN: "发送前可编辑结论…"
+    share_cancel:
+      zh-CN: "取消"
+    share_confirm:
+      zh-CN: "发给主聊天"
+    share_entry:
+      zh-CN: "把结论发给主 Agent"
+    continue_entry:
+      zh-CN: 继续对话
+    readonly:
+      zh-CN: 只读
+    readonly_prefix:
+      zh-CN: 继续已结束的记录 — 上方内容保持只读。
+    managed:
+      zh-CN: 受管开发
+    contract_objective:
+      zh-CN: "目标：%{objective}"
+    contract_criteria:
+      zh-CN: 验收标准
+    rework_placeholder:
+      zh-CN: 说明要修改什么…
+    accept:
+      zh-CN: 确认结束
+    accept_tooltip:
+      zh-CN: 确认这项工作已完成
+    supplements_waiting:
+      zh-CN: "已送达、尚未读取：%{count}"
+    input_placeholder:
+      zh-CN: 向这项任务追问…
+    opening_placeholder:
+      zh-CN: 提出第一个追问…
+    loading:
+      zh-CN: 正在载入任务…
+    unsupported:
+      zh-CN: 当前引擎不支持任务对话。
+    list_not_ready:
+      zh-CN: 任务列表尚未载入；请重试。
+    reply_malformed:
+      zh-CN: 引擎的回复无法读取；请重试发送。
+    retry:
+      zh-CN: 重试
+    stop:
+      zh-CN: 停止这项任务
+    continue:
+      zh-CN: 继续这项任务
+    phase:
+      idle:
+        zh-CN: 空闲
+      running:
+        zh-CN: 进行中…
+      stopping:
+        zh-CN: 正在停止…
+      stopped:
+        zh-CN: 已停止 — 可继续
+      interrupted:
+        zh-CN: 已中断 — 可继续
+      pending_check:
+        zh-CN: 已完成——等待你的检查
+      reviewing:
+        zh-CN: 审核中
+      reworking:
+        zh-CN: 返工排队中
+      passed:
+        zh-CN: 已通过
+      failed:
+        zh-CN: 失败
+      failed_reason:
+        zh-CN: "失败：%{reason}"
+    waiting:
+      file:
+        zh-CN: "等待 %{path} 的写入许可"
+      question:
+        zh-CN: "等待你的回答"
+      slot:
+        zh-CN: 等待执行名额
+      prerequisite:
+        zh-CN: 等待 %{task} 完成
+      approval:
+        zh-CN: 等待审批
+      conflict:
+        zh-CN: 等待冲突裁决
+      user:
+        zh-CN: 等待你处理
+      unnamed:
+        zh-CN: 等待中
+    controls:
+      conflict_title:
+        zh-CN: 同一段出现了两项改动
+      conflict_mine:
+        zh-CN: "本任务：%{change}"
+      conflict_theirs:
+        zh-CN: "%{label}：%{change}"
+      conflict_theirs_unknown:
+        zh-CN: "应用外的改动：%{change}"
+      conflict_where:
+        zh-CN: "%{path}——%{lines}"
+      conflict_keep:
+        zh-CN: 保留另一项改动
+      conflict_take:
+        zh-CN: 采用本任务的改动
+      conflict_note_placeholder:
+        zh-CN: "给任务留一句说明…"
+      sending:
+        zh-CN: 发送中…
+      failure:
+        zh-CN: "发送失败：%{reason}"
   drawer:
     no_terminals:
       zh-CN: 暂无终端

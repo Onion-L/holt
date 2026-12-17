@@ -450,6 +450,35 @@ impl EngineService {
         }
         let card_id = required_string(&params, "cardId")?;
         let answers = required_string_list(&params, "choices")?;
+        // A task's question (dynamic-orchestration task 21): the card is
+        // the task's own, and the answer goes to the task's inbox — never
+        // the root chat's queue, and never to a task not parked on it.
+        if let Some(task_id) = super::optional_string(&params, "taskId") {
+            if !crate::store::id_is_path_safe(&task_id) {
+                return Err(RpcError::BadParams("invalid taskId".into()));
+            }
+            let (config, _cwd) = self.chat_run_target(chat_id)?;
+            let run_params = self
+                .resolve_task_params(config.provider.as_str(), &config.model, config.reasoning)
+                .await?;
+            let request_id = format!("question-answer-{}", uuid::Uuid::new_v4());
+            let (receipt, pairs) = crate::orchestration::gates::answer_question(
+                &self.runtime,
+                chat_id,
+                &task_id,
+                card_id,
+                answers,
+                run_params,
+                &request_id,
+            )
+            .await
+            .map_err(RpcError::Failed)?;
+            let answers: Vec<String> = pairs.into_iter().map(|(_, answer)| answer).collect();
+            return RpcReply::value(&serde_json::json!({
+                "answers": answers,
+                "inputId": receipt.input_id,
+            }));
+        }
         let chat = self.runtime.chat(chat_id);
         if chat.is_removed() {
             return Err(RpcError::Failed("chat was deleted".into()));

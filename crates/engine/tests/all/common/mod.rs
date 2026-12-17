@@ -168,6 +168,11 @@ pub fn default_title_system_prompt() -> String {
     holt_engine::title_system_prompt(holt_proto::DEFAULT_TITLE_INSTRUCTION)
 }
 
+/// A per-reply rewrite with the request it answers in hand — for a reply
+/// whose arguments embed something only the engine knows once the request
+/// exists (an entry id stated in the system prompt).
+type ReplyHook = Arc<dyn Fn(&RecordedRequest, &mut ScriptedReply) + Send + Sync>;
+
 /// A scripted provider: records the message list of every request, replies
 /// from a queue of [`ScriptedReply`]s. The usage reported by every reply is
 /// fixed at construction so compaction thresholds in tests are
@@ -187,6 +192,7 @@ pub struct ScriptedProvider {
     chats: Arc<Mutex<HashMap<String, VecDeque<ScriptedReply>>>>,
     paused_reply: Option<(usize, Arc<tokio::sync::Notify>)>,
     usage: Usage,
+    reply_hook: Option<ReplyHook>,
 }
 
 #[derive(Clone)]
@@ -217,7 +223,19 @@ impl ScriptedProvider {
             chats: Arc::new(Mutex::new(HashMap::new())),
             paused_reply: None,
             usage: fixed_usage(),
+            reply_hook: None,
         }
+    }
+
+    /// Rewrite every reply just before it is streamed, with the request it
+    /// answers. Runs after the reply was drawn from its queue, so it can
+    /// fill in what the queue could not know.
+    pub fn with_reply_hook(
+        mut self,
+        hook: impl Fn(&RecordedRequest, &mut ScriptedReply) + Send + Sync + 'static,
+    ) -> Self {
+        self.reply_hook = Some(Arc::new(hook));
+        self
     }
 
     /// Reserve a reply queue for one chat, keyed by the prompt that opens
@@ -279,6 +297,7 @@ impl ScriptedProvider {
         let chats = Arc::clone(&self.chats);
         let paused_reply = self.paused_reply.clone();
         let usage = self.usage.clone();
+        let reply_hook = self.reply_hook.clone();
         Arc::new(move |model: &Model, context: &Context, options| {
             let mut recorded_requests = requests.lock().unwrap();
             recorded_requests.push(RecordedRequest {
@@ -343,6 +362,11 @@ impl ScriptedProvider {
             .unwrap_or_else(|| {
                 ScriptedReply::Failed("scripted provider ran out of replies".into())
             });
+            let mut reply = reply;
+            if let Some(hook) = &reply_hook {
+                let request = requests.lock().unwrap()[request_index].clone();
+                hook(&request, &mut reply);
+            }
             let stream =
                 holt_core::ai::utils::event_stream::create_assistant_message_event_stream();
             if let Some((_, resume)) = paused_reply
@@ -1189,6 +1213,244 @@ pub fn summarize(messages: &[Message]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Session-worktree fixtures (ADR-session-worktrees-are-chat-owned-isolation),
+// shared by the worktree suite and the orchestration suites that open a
+// task on a worktree chat.
+// ---------------------------------------------------------------------------
+
+/// A minimal repo: `main` with README.md, and a `feature` branch whose tip
+/// adds feature.txt — so creation-base and branch-reuse semantics have
+/// distinguishable tips while the main working tree stays clean.
+pub fn setup_worktree_repo(dir: &std::path::Path) {
+    use std::path::Path;
+
+    let repo = init_repo(dir);
+    repo.set_head("refs/heads/main").unwrap();
+    let sig = git2::Signature::now("t", "t@t").unwrap();
+    let mut index = repo.index().unwrap();
+    std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+    index.add_path(Path::new("README.md")).unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    repo.commit(Some("refs/heads/main"), &sig, &sig, "initial", &tree, &[])
+        .unwrap();
+    let parent = repo
+        .find_commit(repo.refname_to_id("refs/heads/main").unwrap())
+        .unwrap();
+    std::fs::write(dir.join("feature.txt"), "feature work\n").unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(Path::new("feature.txt")).unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    repo.commit(
+        Some("refs/heads/feature"),
+        &sig,
+        &sig,
+        "feature",
+        &tree,
+        &[&parent],
+    )
+    .unwrap();
+    // The commit never touches the working tree: drop the leftover so the
+    // main checkout stays byte-clean for the isolation assertions.
+    std::fs::remove_file(dir.join("feature.txt")).unwrap();
+}
+
+/// createChat with the isolation intent pre-stamped (the UI's shape), then
+/// full access so the scripted write tool executes instead of parking.
+pub async fn create_worktree_chat(
+    engine: &LocalEngine,
+    chat_id: &str,
+    repo_path: &str,
+    base: &str,
+) {
+    engine
+        .handle(
+            methods::SAVE_PROVIDER_KEY,
+            serde_json::json!({ "providerId": "openai", "key": "not-a-real-key" }),
+        )
+        .await
+        .unwrap();
+    engine
+        .handle(
+            methods::MUTATE,
+            serde_json::json!({
+                "op": "createChat",
+                "chatId": chat_id,
+                "cwd": repo_path,
+                "worktree": { "repoPath": repo_path, "base": base },
+                "config": {
+                    "provider": "openai",
+                    "model": "openai/gpt-5.4",
+                    "reasoning": null,
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    engine
+        .handle(
+            methods::MUTATE,
+            serde_json::json!({
+                "op": "setChatPermissionMode",
+                "chatId": chat_id,
+                "mode": "full-access",
+            }),
+        )
+        .await
+        .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Orchestration task helpers (dynamic-orchestration §3.8): the unary
+// calls, the two watches, and the collection-frame reads every task RPC
+// suite drives. Real RPC exactly as the UI issues it.
+// ---------------------------------------------------------------------------
+
+/// One unary call, the reply value unwrapped.
+pub async fn call_value(
+    engine: &LocalEngine,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, holt_rpc::RpcError> {
+    match engine.handle(method, params).await? {
+        RpcReply::Value(value) => Ok(value),
+        RpcReply::Stream(_) => panic!("{method} returned a stream where a reply was expected"),
+    }
+}
+
+/// `CreateChatTask` with a root source (a side chat opened from the main
+/// chat) — the first message under `request_id`.
+pub async fn create_root_task(
+    engine: &LocalEngine,
+    chat: &str,
+    request_id: &str,
+    message: &str,
+) -> Result<serde_json::Value, holt_rpc::RpcError> {
+    call_value(
+        engine,
+        methods::CREATE_CHAT_TASK,
+        serde_json::json!({
+            "chatId": chat,
+            "requestId": request_id,
+            "source": {"kind": "root"},
+            "message": message,
+            "provider": "openai",
+            "model": "openai/gpt-5.4"
+        }),
+    )
+    .await
+}
+
+/// One `CommandChatTask` call — the action's tagged fields ride flat
+/// beside `chatId`/`requestId`, the shape the request flattens.
+pub async fn task_command(
+    engine: &LocalEngine,
+    chat: &str,
+    request_id: &str,
+    action: serde_json::Value,
+) -> Result<serde_json::Value, holt_rpc::RpcError> {
+    let mut params = serde_json::json!({"chatId": chat, "requestId": request_id});
+    if let serde_json::Value::Object(action) = action {
+        params.as_object_mut().unwrap().extend(action);
+    }
+    call_value(engine, methods::COMMAND_CHAT_TASK, params).await
+}
+
+/// Open a `WatchChatTasks` stream for `chat`.
+pub async fn watch_tasks(
+    engine: &LocalEngine,
+    chat: &str,
+) -> impl StreamExt<Item = serde_json::Value> + Unpin {
+    let RpcReply::Stream(stream) = engine
+        .handle(
+            methods::WATCH_CHAT_TASKS,
+            serde_json::json!({ "chatId": chat }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("WatchChatTasks did not return a stream");
+    };
+    stream
+}
+
+/// Open a `WatchTaskMessages` stream for one task.
+pub async fn watch_task_messages(
+    engine: &LocalEngine,
+    chat: &str,
+    task_id: &str,
+) -> impl StreamExt<Item = serde_json::Value> + Unpin {
+    let RpcReply::Stream(stream) = engine
+        .handle(
+            methods::WATCH_TASK_MESSAGES,
+            serde_json::json!({ "chatId": chat, "taskId": task_id }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("WatchTaskMessages did not return a stream");
+    };
+    stream
+}
+
+/// The collection's committed frame, opened read-only beside the engine's
+/// writer — the assertions' view of the task records.
+pub fn task_collection(
+    data_dir: &std::path::Path,
+    chat: &str,
+) -> holt_engine::orchestration::store::CollectionSnapshot {
+    holt_engine::orchestration::store::TaskCollection::open(data_dir, chat)
+        .unwrap()
+        .snapshot()
+}
+
+/// Poll the collection until one task's record satisfies `ready` — the
+/// committed frame is the publish counter, so this replaces fixed delays.
+pub async fn wait_task<F>(
+    data_dir: &std::path::Path,
+    chat: &str,
+    task_id: &str,
+    ready: F,
+) -> holt_proto::ChatTask
+where
+    F: Fn(&holt_proto::ChatTask) -> bool,
+{
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        let task = task_collection(data_dir, chat)
+            .tasks
+            .into_iter()
+            .find(|task| task.task_id == task_id);
+        if let Some(task) = task.filter(|task| ready(task)) {
+            return task;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "task {task_id} never reached the awaited state: {:?}",
+            task_collection(data_dir, chat).tasks
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Wait until the task's phase is `phase` (the wire name, e.g. "idle").
+pub async fn wait_task_phase(
+    data_dir: &std::path::Path,
+    chat: &str,
+    task_id: &str,
+    phase: &str,
+) -> holt_proto::ChatTask {
+    wait_task(data_dir, chat, task_id, |task| {
+        serde_json::to_value(task.phase)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            == Some(phase.to_owned())
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------

@@ -593,6 +593,44 @@ impl Queue {
             .or_else(|| self.record.pending.first().map(|item| &item.request))
     }
 
+    /// The queue ITEM the queue runs next — the executing one, else the
+    /// head of the pending list. The Context preview's dispatch-surface
+    /// condition (task 28) reads the same item `next_request` names, so
+    /// the previewed tool list and the real Turn's cannot disagree.
+    pub(crate) fn next_item(&self) -> Option<PendingMessage> {
+        self.record
+            .started
+            .as_ref()
+            .map(|started| started.message.clone())
+            .or_else(|| self.record.pending.first().cloned())
+    }
+
+    /// Whether the queue is parked on a persistence failure (a corrupt
+    /// record or a write the store could not confirm). Main-chat send
+    /// routing keeps these on the original queue path so the existing
+    /// storage-error handling cannot be bypassed.
+    #[allow(dead_code)] // read by the send-routing slice (task 29)
+    pub(crate) fn has_storage_failure(&self) -> bool {
+        self.unreadable || self.storage_error.is_some()
+    }
+
+    /// Whether a rewind hold or an unfinished rewind apply fences the
+    /// queue. Send routing keeps these on the original queue path so the
+    /// rewind's sweep and admission fence cannot be bypassed.
+    #[allow(dead_code)] // read by the send-routing slice (task 29)
+    pub(crate) fn protected_by_rewind(&self) -> bool {
+        self.rewind_hold || self.rewind_blocked
+    }
+
+    /// Whether the queue holds queued or executing work (the parked
+    /// backlog included). A main-channel send arriving while this is true
+    /// waits behind it unless the queue is deliberately paused and
+    /// settled, where the attended-send rule applies instead.
+    #[allow(dead_code)] // read by the send-routing slice (task 29)
+    pub(crate) fn has_queued_work(&self) -> bool {
+        self.record.started.is_some() || !self.record.pending.is_empty()
+    }
+
     /// Whether no admitted work is executing. Preparation that has not yet
     /// reached the admission checkpoint still occupies the channel through
     /// the driver, so a caller granting attended admission must also check
@@ -2068,13 +2106,21 @@ impl EngineService {
                     )
                     .await;
                 }
-                let mut queue = worker_chat.queue.lock().unwrap_or_else(|e| e.into_inner());
-                worker_chat
-                    .goal_check_cancel
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
-                queue.finish_driver();
+                {
+                    let mut queue = worker_chat.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    worker_chat
+                        .goal_check_cancel
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    queue.finish_driver();
+                }
+                // Main-timeline records that settled while this Turn ran but
+                // reached no round boundary start one follow-up main Turn
+                // now that the channel is empty (task 31).
+                service
+                    .continue_main_after_timeline(&worker_chat.chat_id)
+                    .await;
             }
         });
         chat.track_task(&task);
