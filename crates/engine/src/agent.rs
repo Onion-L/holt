@@ -1840,6 +1840,11 @@ pub(crate) struct AgentRun {
     /// This Turn was explicitly submitted through `/workflow`: mounts the
     /// `Workflow` tool for this Turn only.
     pub(crate) workflow_requested: bool,
+    /// Whether this Turn mounts the main agent's dispatch surface (task 28,
+    /// §3.5): resolved at admission through
+    /// [`crate::orchestration::tools::mounts`] — an ordinary main-chat
+    /// message alone carries it.
+    pub(crate) dispatch: bool,
     /// A task turn's inherited context (dynamic-orchestration §3.3 pt 3):
     /// source-marked background material the model reads on this turn's
     /// requests. It rides the converted LLM view ONLY — never the task's
@@ -2294,6 +2299,12 @@ pub(crate) struct MainContextAssembly {
     pub(crate) plan_mode: bool,
     pub(crate) provider_mode: bool,
     pub(crate) workflow_requested: bool,
+    /// Whether this run mounts the main agent's dispatch surface (task 28,
+    /// §3.5): computed by the caller through
+    /// [`crate::orchestration::tools::mounts`] — the ONE predicate the real
+    /// Turn and the Context preview both read, so the two tool lists cannot
+    /// drift. The mount point itself still requires an ordinary main chat.
+    pub(crate) dispatch: bool,
     /// Real Turns include the MCP snapshot; the first preview pass skips it
     /// so slow servers do not hold back System prompt, skills, and History.
     pub(crate) mcp: crate::mcp::Selection,
@@ -2335,6 +2346,7 @@ pub(crate) async fn assemble_main_context(
         plan_mode,
         provider_mode,
         workflow_requested,
+        dispatch,
         mcp,
         preview,
         search_backend,
@@ -2553,7 +2565,7 @@ pub(crate) async fn assemble_main_context(
             api_key: api_key.clone(),
             skills: skills.clone(),
             permission_mode,
-            search_backend,
+            search_backend: search_backend.clone(),
             stream_fn: stream_fn.clone(),
             cancel: cancel.clone(),
             attribution: attribution.clone(),
@@ -2571,6 +2583,28 @@ pub(crate) async fn assemble_main_context(
                 runtime.clone(),
                 routines,
                 chat_id.clone(),
+            ));
+        }
+        // The dispatch surface (task 28, §3.5): view, create, supplement,
+        // adjust, and stop managed tasks — an ordinary main Turn only,
+        // never beside the `Workflow` tool, a report, a goal continuation,
+        // a routine run, or the curated modes (`dispatch` is the shared
+        // predicate's answer, and this arm is main-chat-only already).
+        // The tools share the orchestration services the user's RPC
+        // commands call.
+        if dispatch {
+            tools.extend(crate::orchestration::tools::dispatch_tools(
+                crate::orchestration::tools::DispatchHandle {
+                    runtime: runtime.clone(),
+                    root_chat_id: chat_id.clone(),
+                    params: crate::orchestration::runtime::TaskRunParams {
+                        model: model.clone(),
+                        api_key: api_key.clone(),
+                        reasoning,
+                        search_backend: search_backend.clone(),
+                        skills: skills.clone(),
+                    },
+                },
             ));
         }
     }
@@ -2659,6 +2693,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
         attribution,
         resume,
         workflow_requested,
+        dispatch,
         background,
     } = run;
     // The run's fresh skill catalog: one scan feeds the system-prompt block
@@ -3080,6 +3115,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
             plan_mode,
             provider_mode,
             workflow_requested,
+            dispatch,
             mcp: runtime.mcp_selection(&chat, plan_mode, provider_mode),
             preview: false,
             search_backend,
@@ -4264,6 +4300,13 @@ mod tests {
                 plan_mode,
                 provider_mode,
                 workflow_requested,
+                dispatch: crate::orchestration::tools::mounts(
+                    None,
+                    workflow_requested,
+                    plan_mode,
+                    provider_mode,
+                    false,
+                ),
                 mcp: Default::default(),
                 preview: true,
                 search_backend: None,

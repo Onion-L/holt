@@ -908,6 +908,9 @@ pub(crate) async fn run_child(d: &Delegation, task: ChildTask) -> Result<ChildOu
                 stream_fn: Some(stream_fn),
                 resume: false,
                 workflow_requested: false,
+                // A child never carries the main agent's dispatch surface
+                // (§3.5): delegation is the parent's decision alone.
+                dispatch: false,
                 background: Vec::new(),
             })
             .await,

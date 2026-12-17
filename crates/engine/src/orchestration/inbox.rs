@@ -37,6 +37,61 @@ use crate::orchestration::model::TaskAction;
 use crate::orchestration::runtime::{TaskRunLink, TaskRunParams};
 use crate::orchestration::store::{DeliveryReceipt, TaskCollection};
 
+/// A supplement send plus whether a `PendingCheck` task stepped into
+/// `Reworking` so its drain turn can execute.
+pub(crate) struct SupplementOutcome {
+    pub(crate) task: holt_proto::ChatTask,
+    pub(crate) receipt: DeliveryReceipt,
+    pub(crate) queued_rework: bool,
+}
+
+/// Deliver a supplement and transition a `PendingCheck` task to
+/// `Reworking` so the queued drain turn will run (shared by user RPC
+/// `Send` and main-agent `supplement_task`).
+pub(crate) async fn send_supplement(
+    runtime: &Arc<AgentRuntime>,
+    root_chat_id: &str,
+    task_id: &str,
+    request_id: &str,
+    payload: &str,
+    params: TaskRunParams,
+) -> Result<SupplementOutcome, String> {
+    let receipt =
+        deliver_supplement(runtime, root_chat_id, task_id, request_id, payload, params).await?;
+    let collection = runtime
+        .task_collection(root_chat_id)
+        .map_err(|error| error.to_string())?;
+    let current = collection
+        .snapshot()
+        .tasks
+        .into_iter()
+        .find(|task| task.task_id == receipt.task_id)
+        .ok_or_else(|| {
+            format!(
+                "task {} is not registered in this collection",
+                receipt.task_id
+            )
+        })?;
+    // A send on a task waiting for check moves it to Reworking (task 24)
+    // so the queued drain turn can start a rework pass on the same
+    // objective.
+    if current.phase == holt_proto::TaskPhase::PendingCheck {
+        let updated = collection
+            .apply_task_action(&receipt.task_id, TaskAction::SendRework)
+            .map_err(|error| error.to_string())?;
+        return Ok(SupplementOutcome {
+            task: updated,
+            receipt,
+            queued_rework: true,
+        });
+    }
+    Ok(SupplementOutcome {
+        task: current,
+        receipt,
+        queued_rework: false,
+    })
+}
+
 /// Deliver one supplement to a task — the entry the RPC slice calls. The
 /// send is deduplicated by `requestId` (a replay returns the original
 /// receipt and changes nothing), the input is deduplicated by the state
@@ -854,6 +909,8 @@ mod tests {
             stream_fn: runtime.stream_fn.clone(),
             resume: false,
             workflow_requested: false,
+            // A task run never carries the main agent's dispatch surface.
+            dispatch: false,
             background: Vec::new(),
         })
         .await;
@@ -1006,6 +1063,8 @@ mod tests {
             stream_fn: runtime.stream_fn.clone(),
             resume: false,
             workflow_requested: false,
+            // A task run never carries the main agent's dispatch surface.
+            dispatch: false,
             background: Vec::new(),
         })
         .await;

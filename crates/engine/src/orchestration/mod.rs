@@ -30,11 +30,19 @@
 //! land on the same lines, freezes the write that walks into one, and
 //! applies the user's ruling (pt 2). [`development`] is the turn from a
 //! discussion into managed development on the user's own instruction
-//! (§3.2, §3.5; task 24), and [`gates`] routes a task run's question to
-//! the user (§3.3 pt 5).
+//! (§3.2, §3.5; task 24), [`gates`] routes a task run's question to
+//! the user (§3.3 pt 5), and [`dependencies`] is the same-root execution
+//! dependency a task's `depends_on` names: the edges a creation may
+//! carry, the prerequisite judgment an admission turns on, and the wake
+//! a passing review result calls (§3.5; task 27), and [`tools`] is the
+//! main agent's dispatch surface — the five tools an ordinary main Turn
+//! mounts to view, create, supplement, adjust, and stop managed tasks,
+//! each through the same service functions the user's RPC commands call
+//! (§3.5; task 28).
 
 pub(crate) mod conflicts;
 pub(crate) mod cross_writes;
+pub mod dependencies;
 pub mod development;
 pub(crate) mod driver;
 pub(crate) mod evidence;
@@ -46,4 +54,5 @@ pub mod model;
 pub(crate) mod runtime;
 pub mod snapshot;
 pub mod store;
+pub mod tools;
 pub(crate) mod writes;

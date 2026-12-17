@@ -23,11 +23,14 @@
 //!   (booked to the root chat's ledger, the usage slice) are already
 //!   durable, so the settle is the last write
 //!   (§3.2: 结算先持久化对话与证据，再提交结果引用和下一状态).
-//! - **Admission order.** Runnability first, then the root's own limit
-//!   (default three, adjustable one through eight — lowering never kills
-//!   a running task), then one of the engine-wide slots children also
-//!   draw from (§3.5). A cancel, a failure, or an abnormal exit releases
-//!   what it held by drop; the next run re-acquires.
+//! - **Admission order.** Runnability first, then the task's same-root
+//!   prerequisites ([`crate::orchestration::dependencies`], task 27: an
+//!   unmet one parks the turn before any slot is taken — 先满足依赖再分配
+//!   名额), then the root's own limit (default three, adjustable one
+//!   through eight — lowering never kills a running task), then one of
+//!   the engine-wide slots children also draw from (§3.5). A cancel, a
+//!   failure, or an abnormal exit releases what it held by drop; the
+//!   next run re-acquires.
 //!
 //! Supplement delivery rides the same table (§3.3 pt 5, the inbox slice):
 //! a delivery queues a **drain turn** ([`QueuedTurn::Inbox`]) whose
@@ -45,13 +48,15 @@
 //! cleanup returned. A mid-flight turn's writes are fenced the same way
 //! when the root chat is deleted ([`TaskRunTable::fence_for_delete`]).
 //!
-//! Deliberately out of this module: prerequisite waiting and review
-//! driving (the scheduling and review slices). The model pieces of a turn
-//! ride the request: they are resolved by the caller at send time, the way
-//! Turn admission resolves its own — the provider adapter and the skills
-//! catalog live with the RPC service, not the agent runtime. Development
-//! opened from inside a run queues its turn here too
-//! ([`crate::orchestration::development`]).
+//! Deliberately out of this module: the dependency edges themselves —
+//! their establishment, their judgment, and the pass wake live in
+//! [`crate::orchestration::dependencies`]; the driver only parks a turn
+//! whose judgment blocks, re-judging on each wake. Review driving is a
+//! later slice. The model pieces of a turn ride the request: they are
+//! resolved by the caller at send time, the way Turn admission resolves
+//! its own — the provider adapter and the skills catalog live with the
+//! RPC service, not the agent runtime. Development opened from inside a
+//! run queues its turn here too ([`crate::orchestration::development`]).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -230,21 +235,29 @@ impl TaskRunTable {
         if executor.in_flight.load(Ordering::Acquire) {
             return withdrawn;
         }
-        // Nothing is in flight, so the task record IS the queue state.
+        // Nothing is in flight, so the task record IS the queue state —
+        // a prerequisite wait included: its parked turn is queued work
+        // the withdrawal takes back (task 27). The wake ends the park;
+        // the driver re-reads the record and abandons the turn.
+        executor.wake.notify_one();
         let Some(task) = self.task_record(task_id) else {
             return withdrawn;
         };
         let queued = matches!(task.phase, TaskPhase::Waiting | TaskPhase::Reworking)
-            && task
-                .waiting_for
-                .is_none_or(|reason| matches!(reason, TaskWaitReason::Slot));
+            && task.waiting_for.is_none_or(|reason| {
+                matches!(
+                    reason,
+                    TaskWaitReason::Slot | TaskWaitReason::Prerequisite { .. }
+                )
+            });
         if queued && let Ok(task) = self.apply(task_id, TaskAction::RequestStop) {
             // The stop's cleanup is trivially finished — the run never
             // began — so the stop closes at once. `run_id` rides along
             // (`None` for a task still waiting for its first run), and a
             // racing settle lands as an ordinary refusal. The stopped
             // record IS the withdrawal: the queued turn the driver already
-            // popped (now waiting for a slot) will never run.
+            // popped (parked on the wait or waiting for a slot) will
+            // never run.
             let _ = self.apply(
                 task_id,
                 TaskAction::SettleRun {
@@ -379,6 +392,18 @@ impl TaskRunTable {
     #[allow(dead_code)]
     pub(crate) fn subscribe_turns(&self, task_id: &str) -> Option<watch::Receiver<u32>> {
         self.executor(task_id).map(|executor| executor.done_rx())
+    }
+
+    /// Wake a parked prerequisite wait (task 27) — the notify a pass of
+    /// one of the task's prerequisites rides
+    /// ([`crate::orchestration::dependencies::prerequisite_passed`]). A
+    /// permit stored while no driver parks is consumed harmlessly by the
+    /// next parked wait: the re-judgment on wake, not the notify itself,
+    /// decides what the task does.
+    pub(crate) fn wake_waiter(&self, task_id: &str) {
+        if let Some(executor) = self.executor(task_id) {
+            executor.wake.notify_one();
+        }
     }
 
     /// Resolves once the task's current driver retires — the executor
@@ -542,6 +567,11 @@ struct TaskExecutor {
     done_tx: watch::Sender<u32>,
     /// Notified once per driver retire.
     idle: Notify,
+    /// The parked prerequisite wait's wake (task 27): a pass of one of
+    /// the task's prerequisites notifies it, the parked driver re-judges,
+    /// and so does a withdrawal that wakes it to abandon. A permit stored
+    /// with no driver parked is consumed by the next park — harmless.
+    wake: Notify,
     /// The live driver's abort handle, for the table's teardown.
     handle: Mutex<Option<tokio::task::AbortHandle>>,
 }
@@ -557,6 +587,7 @@ impl TaskExecutor {
             active: Mutex::new(None),
             done_tx,
             idle: Notify::new(),
+            wake: Notify::new(),
             handle: Mutex::new(None),
         }
     }
@@ -892,6 +923,29 @@ async fn drive(
             return;
         };
 
+        // §3.5: 先满足依赖再分配名额 — the task's same-root prerequisites
+        // are judged before any slot is taken (task 27). An unmet one
+        // parks the driver holding the turn: the record names the
+        // prerequisite that blocks (a failure or stop included — the
+        // reason shows through that task's own record), no permit is
+        // held, and each wake of a pass re-judges from the collection's
+        // latest records.
+        if let Some(blocker) = first_unmet_prerequisite(&runtime, &root_chat_id, &task_id) {
+            match wait_for_prerequisites(&runtime, &root_chat_id, &task_id, &executor, blocker)
+                .await
+            {
+                PrerequisitePark::Admitted => {}
+                PrerequisitePark::Abandoned => {
+                    // A stop or a settle moved the record while parked —
+                    // the turn is dropped, never revived on its own; a
+                    // stop still open closes here.
+                    settle_pending_stop(&runtime, &root_chat_id, &task_id);
+                    executor.bump_done();
+                    continue;
+                }
+            }
+        }
+
         let run_id = uuid::Uuid::new_v4().to_string();
         // Admission: the root's limit first, then one of the engine-wide
         // slots children draw from too (§3.5). Both hold for the whole
@@ -1064,6 +1118,153 @@ async fn drive(
     }
 }
 
+/// How a parked prerequisite wait ended (task 27).
+enum PrerequisitePark {
+    /// Every prerequisite's latest record shows the work passed: the turn
+    /// proceeds to slot admission.
+    Admitted,
+    /// The record moved while parked — a stop, a settlement, or a
+    /// collection that went away (the delete path). The turn is
+    /// abandoned; nothing revives it.
+    Abandoned,
+}
+
+/// Park a turn whose prerequisites are not all passed (§3.5: 前置项未通过
+/// 就等待，不占名额; task 27). The record names the first unmet
+/// prerequisite, the driver holds the turn and NO slot, and each wake —
+/// a pass of one of the prerequisites (the dependencies module's
+/// `prerequisite_passed`), or a withdrawal that ends the park — re-judges
+/// from the collection's latest records (按前置版本重新判断): a
+/// prerequisite revised after its pass blocks again, and the reason
+/// always names what currently blocks. The park ends `Admitted` once,
+/// when every prerequisite has passed and the record is back at the slot
+/// wait the admission resumes from; anything else that moved the record
+/// ends it `Abandoned`. The parked driver holds the executor's gate, so
+/// a push that arrives mid-wait queues behind the held turn and runs
+/// after it.
+async fn wait_for_prerequisites(
+    runtime: &AgentRuntime,
+    root_chat_id: &str,
+    task_id: &str,
+    executor: &Arc<TaskExecutor>,
+    first_blocker: String,
+) -> PrerequisitePark {
+    // Name the wait before parking: the record is the queue state a stop
+    // and the task list read. Every abandon point below drops the popped
+    // turn — a warn, so a record left un-advanced is never silent.
+    macro_rules! abandon {
+        ($cause:expr) => {{
+            tracing::warn!(
+                target: "holt::orchestration",
+                task_id = %task_id,
+                cause = $cause,
+                "a task turn parked on its prerequisites was dropped"
+            );
+            return PrerequisitePark::Abandoned;
+        }};
+    }
+    // A refusal here is a record that moved first (a stop raced the
+    // judgment) — the park is over.
+    if let Err(error) = apply_action(
+        runtime,
+        root_chat_id,
+        task_id,
+        TaskAction::WaitFor {
+            reason: TaskWaitReason::Prerequisite {
+                task_id: first_blocker,
+            },
+        },
+    ) {
+        tracing::warn!(
+            target: "holt::orchestration",
+            task_id = %task_id,
+            %error,
+            "a task turn could not record its prerequisite wait"
+        );
+        return PrerequisitePark::Abandoned;
+    }
+    loop {
+        // The wake is registered before the re-judgment, so a pass that
+        // lands between check and wait is never missed.
+        let notified = executor.wake.notified();
+        let Ok(collection) = runtime.task_collection(root_chat_id) else {
+            abandon!("the collection is gone or blocked");
+        };
+        let snapshot = collection.snapshot();
+        let Some(record) = snapshot.tasks.iter().find(|task| task.task_id == task_id) else {
+            abandon!("the record is gone from the collection");
+        };
+        if record.phase != TaskPhase::Waiting {
+            abandon!(concat!(
+                "the record moved off the queued wait while parked ",
+                "(a stop, a settle, or the delete path)"
+            ));
+        }
+        match crate::orchestration::dependencies::unmet_prerequisite(
+            &snapshot.tasks,
+            &record.depends_on,
+        ) {
+            Some(blocker) => {
+                let reason = TaskWaitReason::Prerequisite {
+                    task_id: blocker.clone(),
+                };
+                if record.waiting_for.as_ref() != Some(&reason)
+                    && let Err(error) = apply_action(
+                        runtime,
+                        root_chat_id,
+                        task_id,
+                        TaskAction::WaitFor { reason },
+                    )
+                {
+                    tracing::warn!(
+                        target: "holt::orchestration",
+                        task_id = %task_id,
+                        %error,
+                        "a parked prerequisite wait could not re-target its reason"
+                    );
+                    return PrerequisitePark::Abandoned;
+                }
+                notified.await;
+            }
+            None => {
+                // Every prerequisite passed: back to the ordinary slot
+                // wait the admission resumes from. A refusal is a record
+                // that moved first — abandoned, like any other.
+                if let Err(error) = apply_action(
+                    runtime,
+                    root_chat_id,
+                    task_id,
+                    TaskAction::WaitFor {
+                        reason: TaskWaitReason::Slot,
+                    },
+                ) {
+                    tracing::warn!(
+                        target: "holt::orchestration",
+                        task_id = %task_id,
+                        %error,
+                        "a parked prerequisite wait could not return to the slot wait"
+                    );
+                    return PrerequisitePark::Abandoned;
+                }
+                return PrerequisitePark::Admitted;
+            }
+        }
+    }
+}
+
+/// The task's first unmet prerequisite, judged from the collection's
+/// latest records — `None` when the task may be admitted.
+fn first_unmet_prerequisite(
+    runtime: &AgentRuntime,
+    root_chat_id: &str,
+    task_id: &str,
+) -> Option<String> {
+    let collection = runtime.task_collection(root_chat_id).ok()?;
+    let snapshot = collection.snapshot();
+    let record = snapshot.tasks.iter().find(|task| task.task_id == task_id)?;
+    crate::orchestration::dependencies::unmet_prerequisite(&snapshot.tasks, &record.depends_on)
+}
+
 /// Ride the stored starting background on a task's FIRST turn (§3.3 pt 3:
 /// 背景只计入模型输入，只在首轮;
 /// ADR-first-turn-background-is-spliced-at-admission): when the caller
@@ -1155,12 +1356,16 @@ fn prepare_turn(runtime: &AgentRuntime, root_chat_id: &str, task_id: &str) -> Re
             .map_err(|error| error.to_string()),
         // A slot wait, and a question wait: the answer — or a message typed
         // instead of it — resumes the task, as a typed answer moves a main
-        // chat past its card.
+        // chat past its card. A prerequisite wait re-judges at the
+        // driver's gate (task 27): the pop may proceed — the gate parks
+        // the turn again while the prerequisite still blocks.
         TaskPhase::Waiting
             if task.waiting_for.is_none_or(|reason| {
                 matches!(
                     reason,
-                    TaskWaitReason::Slot | TaskWaitReason::Question { card_id: _ }
+                    TaskWaitReason::Slot
+                        | TaskWaitReason::Question { card_id: _ }
+                        | TaskWaitReason::Prerequisite { task_id: _ }
                 )
             }) =>
         {

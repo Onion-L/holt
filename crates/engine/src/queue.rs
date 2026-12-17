@@ -593,6 +593,18 @@ impl Queue {
             .or_else(|| self.record.pending.first().map(|item| &item.request))
     }
 
+    /// The queue ITEM the queue runs next — the executing one, else the
+    /// head of the pending list. The Context preview's dispatch-surface
+    /// condition (task 28) reads the same item `next_request` names, so
+    /// the previewed tool list and the real Turn's cannot disagree.
+    pub(crate) fn next_item(&self) -> Option<PendingMessage> {
+        self.record
+            .started
+            .as_ref()
+            .map(|started| started.message.clone())
+            .or_else(|| self.record.pending.first().cloned())
+    }
+
     /// Whether no admitted work is executing. Preparation that has not yet
     /// reached the admission checkpoint still occupies the channel through
     /// the driver, so a caller granting attended admission must also check

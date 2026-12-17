@@ -103,7 +103,10 @@ pub enum TaskAction {
     MarkInputProcessed { input_id: String, run_id: String },
     /// The run paused on a reason (approval, conflict, the user), or a
     /// queued wait re-targets its reason (slot → prerequisite). Keeps the
-    /// run id.
+    /// run id. From a queued rework (a rework verdict landed, its run not
+    /// begun) only the queued reasons apply — the rework is not in
+    /// flight, so it may name the slot or the prerequisite that blocks
+    /// it, never a run's approval.
     WaitFor { reason: TaskWaitReason },
     /// The wait cleared: the same run continues. A task waiting for its
     /// first slot has no run to resume — the slot grant is `BeginRun`.
@@ -274,7 +277,19 @@ impl TaskStateMachine for ChatTask {
                 input.applied_in_run = Some(run_id);
             }
             TaskAction::WaitFor { reason } => {
-                if !matches!(self.phase, TaskPhase::Running | TaskPhase::Waiting) {
+                // A queued rework (a rework verdict landed, its run not
+                // begun) may re-target its wait to what blocks it — the
+                // slot, or a prerequisite (task 27) — but never to a
+                // run's wait: nothing is in flight to wait on.
+                let queued = match self.phase {
+                    TaskPhase::Waiting => true,
+                    TaskPhase::Reworking => matches!(
+                        reason,
+                        TaskWaitReason::Slot | TaskWaitReason::Prerequisite { .. }
+                    ),
+                    _ => false,
+                };
+                if !matches!(self.phase, TaskPhase::Running) && !queued {
                     return Err(invalid_phase(self, "wait"));
                 }
                 start_waiting(self, reason);
@@ -1409,6 +1424,76 @@ mod tests {
                 run_id: "run-9".into(),
             }
         );
+    }
+
+    /// A queued rework names what blocks it (task 27): the prerequisite —
+    /// or the slot — before its run begins, never a run's wait (nothing
+    /// is in flight to wait on); the re-targeted rework still begins its
+    /// run, and the attempt count stands.
+    #[test]
+    fn orchestration_model_a_queued_rework_names_what_blocks_it() {
+        let mut task = managed_task();
+        run_to_pending_check(&mut task, "run-1");
+        task.apply(TaskAction::BeginReview).unwrap();
+        task.apply(TaskAction::SubmitReview {
+            revision: INITIAL_REVISION,
+            verdict: rework("input-1"),
+        })
+        .unwrap();
+        assert_eq!(task.phase, TaskPhase::Reworking);
+
+        // The prerequisite that blocks the queued rework names the wait.
+        task.apply(TaskAction::WaitFor {
+            reason: TaskWaitReason::Prerequisite {
+                task_id: "task-9".into(),
+            },
+        })
+        .unwrap();
+        assert_eq!(task.phase, TaskPhase::Waiting);
+        assert_eq!(
+            task.waiting_for,
+            Some(TaskWaitReason::Prerequisite {
+                task_id: "task-9".into(),
+            })
+        );
+        assert_eq!(task.attempt, 1, "the rework's attempt stands");
+
+        // The rework still begins its run through the re-targeted wait.
+        task.apply(TaskAction::BeginRun {
+            run_id: "run-2".into(),
+        })
+        .unwrap();
+        assert_eq!(task.phase, TaskPhase::Running);
+
+        // A run's wait is not a queued wait: from a fresh rework it is
+        // refused and the record stands.
+        task.apply(TaskAction::SettleRun {
+            outcome: completed("run-2"),
+        })
+        .unwrap();
+        task.apply(TaskAction::BeginReview).unwrap();
+        task.apply(TaskAction::SubmitReview {
+            revision: INITIAL_REVISION,
+            verdict: rework("input-2"),
+        })
+        .unwrap();
+        let error = task
+            .apply(TaskAction::WaitFor {
+                reason: TaskWaitReason::Approval,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, TransitionError::InvalidPhase { .. }),
+            "{error}"
+        );
+        assert_eq!(task.phase, TaskPhase::Reworking, "{task:?}");
+
+        // The slot is a queued reason too.
+        task.apply(TaskAction::WaitFor {
+            reason: TaskWaitReason::Slot,
+        })
+        .unwrap();
+        assert_eq!(task.waiting_for, Some(TaskWaitReason::Slot));
     }
 
     /// A run cut off without terminal evidence is interrupted; nothing

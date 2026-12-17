@@ -111,6 +111,14 @@ pub enum StoreError {
     /// reason names which.
     #[error("task {task_id} cannot be archived: {reason}")]
     NotArchivable { task_id: String, reason: String },
+    /// The dependency edges a seed names could not be established (task
+    /// 27): a self-edge, a repeated edge, a target the creator cannot
+    /// see, or a cycle through the collection's edges. Nothing was
+    /// written. An edge naming a task outside this collection rides
+    /// [`StoreError::UnknownTask`] — the same refusal a forged source
+    /// takes.
+    #[error("{0}")]
+    DependencyRefused(#[from] crate::orchestration::dependencies::DependencyRefusal),
     #[error("{0}")]
     Transition(#[from] TransitionError),
     #[error("{0}")]
@@ -169,6 +177,12 @@ struct CollectionFrame {
     /// under. A retried share replays that id and queues nothing twice.
     #[serde(default)]
     share_receipts: Vec<ShareReceiptRecord>,
+    /// One dispatch tool call's dedup record (task 28), keyed by
+    /// `(request_id, action)`. Replays return the recorded disposition
+    /// without re-applying the mutation; mismatched parameters under
+    /// the same `(request_id, action)` are refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tool_receipts: Vec<ToolReceiptRecord>,
 }
 
 /// One share's dedup record (task 16).
@@ -180,6 +194,20 @@ pub struct ShareReceiptRecord {
     pub task_id: String,
     /// The main-chat message id the shared conclusion was queued under.
     pub message_id: String,
+}
+
+/// One dispatch tool call's dedup record (task 28), keyed by `(request_id, action)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolReceiptRecord {
+    pub request_id: String,
+    pub action: String,
+    pub fingerprint: String,
+    pub task_id: String,
+    pub outcome_phase: TaskPhase,
+    pub outcome_revision: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
 }
 
 /// One send's dedup record: the payload fingerprint and the original
@@ -318,20 +346,22 @@ impl TaskCollection {
     /// before anything is written.
     pub fn create_task(&self, seed: TaskSeed, background: &[u8]) -> Result<ChatTask, StoreError> {
         self.ensure_open()?;
+        let task_id = uuid::Uuid::new_v4().to_string();
         // Fail fast on references that cannot be satisfied — before any
         // disk write — then re-validate inside the commit's critical
         // section, which is the authoritative check.
         {
             let frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
             validate_seed_refs(&frame, &seed)?;
+            validate_seed_dependencies(&frame.tasks, &task_id, &seed)?;
         }
-        let task_id = uuid::Uuid::new_v4().to_string();
         let task_dir = self.task_dir(&task_id)?;
         write_atomic(&task_dir.join("background.json"), background)?;
         let task = ChatTask::new(self.root_chat_id.clone(), task_id, seed.clone());
 
         let mut frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
         validate_seed_refs(&frame, &seed)?;
+        validate_seed_dependencies(&frame.tasks, &task.task_id, &seed)?;
         let previous = frame.clone();
         frame.tasks.push(task.clone());
         frame.version += 1;
@@ -385,6 +415,54 @@ impl TaskCollection {
         };
         let previous = frame.clone();
         frame.share_receipts.push(record.clone());
+        frame.version += 1;
+        if let Err(error) = self.commit(&frame) {
+            *frame = previous;
+            return Err(error.into());
+        }
+        Ok(record)
+    }
+
+    /// The dispatch tool receipt for `(request_id, action)`, if already
+    /// recorded (task 28). A read only; the frame stands.
+    pub fn tool_receipt(&self, request_id: &str, action: &str) -> Option<ToolReceiptRecord> {
+        let frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        frame
+            .tool_receipts
+            .iter()
+            .find(|record| record.request_id == request_id && record.action == action)
+            .cloned()
+    }
+
+    /// Record a dispatch tool outcome under `(request_id, action)` (task 28).
+    /// Replaying the same `(request_id, action)` and fingerprint returns the
+    /// stored receipt without changing anything; changing parameters under the
+    /// same key returns [`StoreError::RequestConflict`].
+    pub fn record_tool_receipt(
+        &self,
+        record: ToolReceiptRecord,
+    ) -> Result<ToolReceiptRecord, StoreError> {
+        self.ensure_open()?;
+        let mut frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = frame
+            .tool_receipts
+            .iter()
+            .find(|entry| entry.request_id == record.request_id && entry.action == record.action)
+        {
+            if existing.fingerprint == record.fingerprint {
+                return Ok(existing.clone());
+            }
+            return Err(StoreError::RequestConflict(record.request_id));
+        }
+        if !frame
+            .tasks
+            .iter()
+            .any(|task| task.task_id == record.task_id)
+        {
+            return Err(StoreError::UnknownTask(record.task_id));
+        }
+        let previous = frame.clone();
+        frame.tool_receipts.push(record.clone());
         frame.version += 1;
         if let Err(error) = self.commit(&frame) {
             *frame = previous;
@@ -965,9 +1043,10 @@ pub fn delete_collection(data_dir: &Path, root_chat_id: &str) {
 }
 
 /// The same-root reference validation a creation must pass: a task source
-/// names a task this collection holds (or a path-safe legacy document), and
-/// every prerequisite exists here too — so references reach only this
-/// root's tasks and a forged cross-root reference is refused.
+/// names a task this collection holds (or a path-safe legacy document) —
+/// so references reach only this root's tasks and a forged cross-root
+/// reference is refused. The seed's `depends_on` edges have their own
+/// validator ([`validate_seed_dependencies`]).
 fn validate_seed_refs(frame: &CollectionFrame, seed: &TaskSeed) -> Result<(), StoreError> {
     let known = |task_id: &str| frame.tasks.iter().any(|task| task.task_id == task_id);
     match &seed.source {
@@ -998,12 +1077,31 @@ fn validate_seed_refs(frame: &CollectionFrame, seed: &TaskSeed) -> Result<(), St
             }
         }
     }
-    for task_id in &seed.depends_on {
-        if !known(task_id) {
-            return Err(StoreError::UnknownTask(task_id.clone()));
-        }
-    }
     Ok(())
+}
+
+/// The dependency edges a creation seed carries (task 27): every target is
+/// a task of this collection — the same refusal a forged source takes —
+/// the creator can see it, and no edge is a self-edge, a repeat, or a
+/// cycle through the records' own edges. A missing target keeps the
+/// store's unknown-task refusal; the rest carry the dependency refusal.
+fn validate_seed_dependencies(
+    tasks: &[ChatTask],
+    task_id: &str,
+    seed: &TaskSeed,
+) -> Result<(), StoreError> {
+    match crate::orchestration::dependencies::validate_edges(
+        tasks,
+        task_id,
+        &seed.depends_on,
+        seed.created_by,
+    ) {
+        Ok(()) => Ok(()),
+        Err(crate::orchestration::dependencies::DependencyRefusal::UnknownTarget {
+            other, ..
+        }) => Err(StoreError::UnknownTask(other)),
+        Err(refusal) => Err(refusal.into()),
+    }
 }
 
 /// The load-time frame check: every record must belong to this root and be
@@ -1048,6 +1146,23 @@ fn validate_frame(frame: &CollectionFrame, root: &str) -> Result<(), StoreError>
             )));
         }
     }
+    // Every record's dependency edges (task 27) must be ones the writer
+    // could have committed: each target a task of this frame, no
+    // self-edge, no repeat, no cycle. The creation path validates the
+    // same rule, so a frame holding an edge it refuses is damage.
+    for task in &frame.tasks {
+        if let Err(refusal) = crate::orchestration::dependencies::validate_edges(
+            &frame.tasks,
+            &task.task_id,
+            &task.depends_on,
+            task.created_by,
+        ) {
+            return Err(corrupt(format!(
+                "task {} holds a dependency edge the writer could not have committed: {refusal}",
+                task.task_id
+            )));
+        }
+    }
     for receipt in &frame.receipts {
         if receipt.request_id.is_empty() {
             return Err(corrupt("a receipt names an empty requestId".to_string()));
@@ -1076,6 +1191,23 @@ fn validate_frame(frame: &CollectionFrame, root: &str) -> Result<(), StoreError>
         {
             return Err(corrupt(format!(
                 "a share receipt names task {}, which the frame does not hold",
+                receipt.task_id
+            )));
+        }
+    }
+    for receipt in &frame.tool_receipts {
+        if receipt.request_id.is_empty() || receipt.action.is_empty() {
+            return Err(corrupt(
+                "a tool receipt names an empty requestId or action".to_string(),
+            ));
+        }
+        if !frame
+            .tasks
+            .iter()
+            .any(|task| task.task_id == receipt.task_id)
+        {
+            return Err(corrupt(format!(
+                "a tool receipt names task {}, which the frame does not hold",
                 receipt.task_id
             )));
         }
@@ -1865,5 +1997,61 @@ mod tests {
         assert!(matches!(error, StoreError::UnknownTask(_)), "{error}");
         assert!(!dir.path().join("escape").exists());
         assert!(!dir.path().join("orchestration").join("escape").exists());
+    }
+
+    #[test]
+    fn orchestration_store_tool_receipts_deduplicate_by_request_id_and_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let collection = TaskCollection::open(dir.path(), ROOT).unwrap();
+        let task = collection.create_task(seed("Pinyin search"), b"").unwrap();
+
+        let adjust_fp = payload_fingerprint("adjust:0:Updated objective");
+        let rec = ToolReceiptRecord {
+            request_id: "call-1".into(),
+            action: "adjust".into(),
+            fingerprint: adjust_fp.clone(),
+            task_id: task.task_id.clone(),
+            outcome_phase: TaskPhase::Idle,
+            outcome_revision: 1,
+            destination: Some("stays idle until supplemented".into()),
+        };
+        assert_eq!(collection.record_tool_receipt(rec.clone()).unwrap(), rec);
+        let after_first = collection.snapshot();
+
+        // Identical `(request_id, action)` and fingerprint replays with zero frame change.
+        assert_eq!(collection.record_tool_receipt(rec.clone()).unwrap(), rec);
+        assert_eq!(collection.snapshot(), after_first);
+
+        // Same `request_id` with a DIFFERENT action creates a distinct receipt.
+        let stop_rec = ToolReceiptRecord {
+            request_id: "call-1".into(),
+            action: "stop".into(),
+            fingerprint: payload_fingerprint("stop:1"),
+            task_id: task.task_id.clone(),
+            outcome_phase: TaskPhase::Stopped,
+            outcome_revision: 1,
+            destination: None,
+        };
+        assert_eq!(
+            collection.record_tool_receipt(stop_rec.clone()).unwrap(),
+            stop_rec
+        );
+
+        // Same `(request_id, action)` with a different fingerprint is refused.
+        let conflict = collection
+            .record_tool_receipt(ToolReceiptRecord {
+                fingerprint: payload_fingerprint("adjust:0:Different objective"),
+                ..rec.clone()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(conflict, StoreError::RequestConflict(_)),
+            "{conflict}"
+        );
+
+        // Survives reopen.
+        let reopened = reopened_collection(dir.path(), ROOT);
+        assert_eq!(reopened.tool_receipt("call-1", "adjust"), Some(rec));
+        assert_eq!(reopened.tool_receipt("call-1", "stop"), Some(stop_rec));
     }
 }

@@ -687,11 +687,17 @@ fn demand(intent: &Intent) -> String {
 /// The other side's change on a region, as the lines it removed and the
 /// lines it left — the evidence a card shows next to the demand.
 pub(crate) fn their_change(read: &str, disk: &str, region: Lines) -> String {
-    let (read, disk) = (normalize_to_lf(read), normalize_to_lf(disk));
-    let text: Vec<String> = changes(&read, &disk)
-        .unwrap_or_default()
+    line_diff_excerpt(read, disk, Some(region))
+        .unwrap_or_else(|| format!("changed {}", region.display()))
+}
+
+/// Bounded `-` / `+` line diff between `base` and `other`, optionally
+/// narrowed to changes intersecting `filter` on `other`.
+fn line_diff_excerpt(base: &str, other: &str, filter: Option<Lines>) -> Option<String> {
+    let (base, other) = (normalize_to_lf(base), normalize_to_lf(other));
+    let text: Vec<String> = changes(&base, &other)?
         .into_iter()
-        .filter(|change| meets(change.other, region))
+        .filter(|change| filter.is_none_or(|region| meets(change.other, region)))
         .flat_map(|change| {
             let shown = |text: &str, range: Lines, marker: char| {
                 lines(text)
@@ -702,17 +708,23 @@ pub(crate) fn their_change(read: &str, disk: &str, region: Lines) -> String {
                     .collect::<Vec<_>>()
             };
             [
-                shown(&read, change.base, '-'),
-                shown(&disk, change.other, '+'),
+                shown(&base, change.base, '-'),
+                shown(&other, change.other, '+'),
             ]
         })
         .flatten()
         .collect();
-    if text.is_empty() {
-        format!("changed {}", region.display())
-    } else {
-        bounded(&text.join("\n"))
-    }
+    (!text.is_empty()).then(|| bounded(&text.join("\n")))
+}
+
+/// One undecided conflict enriched with wait state and readable diffs so
+/// the main agent (or reviewer) can judge requirement compatibility.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ConflictDetail {
+    pub(crate) conflict: Conflict,
+    pub(crate) waiting: bool,
+    pub(crate) disk_diff: Option<String>,
+    pub(crate) refused_diff: Option<String>,
 }
 
 /// One side of a conflict.
@@ -1033,6 +1045,37 @@ impl RootConflicts {
             .filter(|conflict| !conflict.state.is_decided())
             .cloned()
             .collect()
+    }
+
+    /// The undecided conflicts paired with readable line diffs from
+    /// evidence storage and whether a write is currently waiting on each.
+    pub(crate) fn undecided_details(&self) -> Vec<ConflictDetail> {
+        self.undecided()
+            .into_iter()
+            .map(|conflict| self.describe(conflict))
+            .collect()
+    }
+
+    /// Attach readable diffs and wait status to one conflict record.
+    pub(crate) fn describe(&self, conflict: Conflict) -> ConflictDetail {
+        let base = self.content(&conflict.base);
+        let disk = self.content(&conflict.disk);
+        let intent = self.content(&conflict.intent_content);
+        let disk_diff = base
+            .as_deref()
+            .zip(disk.as_deref())
+            .and_then(|(b, d)| line_diff_excerpt(b, d, Some(conflict.region)));
+        let refused_diff = base
+            .as_deref()
+            .zip(intent.as_deref())
+            .and_then(|(b, i)| line_diff_excerpt(b, i, None));
+        let waiting = self.is_waiting(&conflict.id);
+        ConflictDetail {
+            conflict,
+            waiting,
+            disk_diff,
+            refused_diff,
+        }
     }
 
     /// One record, decided or not.

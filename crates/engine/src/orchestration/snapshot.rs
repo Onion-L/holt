@@ -57,6 +57,7 @@
 //! same root, the main agent only managed material (§3.5).
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use holt_core::agent::harness::compaction::compaction::{
     DEFAULT_COMPACTION_SETTINGS, estimate_context_tokens,
@@ -65,10 +66,13 @@ use holt_core::agent::types::AgentMessage;
 use holt_core::ai::types::{AssistantContent, RoleUser, UserContent, UserMessage};
 use serde::{Deserialize, Serialize};
 
-use holt_proto::{ChatTask, SourceNotice, TaskCreator, TaskPhase, TaskSource};
+use holt_proto::{
+    ChatTask, SourceNotice, TaskAccess, TaskCreator, TaskPhase, TaskSeed, TaskSource,
+};
 
 use crate::agent::{AgentRuntime, ChatRuntime};
 use crate::history::{self, history_assistant};
+use crate::orchestration::runtime::TaskRunParams;
 use crate::orchestration::store::TaskCollection;
 
 /// Why a source's context could not be captured or shaped.
@@ -319,6 +323,102 @@ pub(crate) fn source_background(
     .with_source_card(source)
     .to_json()
     .map_err(CaptureError::Encode)
+}
+
+/// Parameters shared by RPC `CreateChatTask` (`Root` / `Task`) and
+/// main-agent `create_task` once a source has been admitted.
+pub(crate) struct SourcedTaskSpec {
+    pub(crate) title: String,
+    pub(crate) objective: String,
+    pub(crate) criteria: Vec<String>,
+    pub(crate) opening_message: String,
+    pub(crate) created_by: TaskCreator,
+    pub(crate) access: TaskAccess,
+    pub(crate) managed: bool,
+    pub(crate) depends_on: Vec<String>,
+}
+
+/// Admit the task source BEFORE touching working directories or reading
+/// any background: `Root` returns `Ok(None)`, `Task` checks visibility
+/// for `creator` (`User` or `MainAgent`, rejecting even an empty id).
+pub(crate) fn admit_task_source(
+    collection: &TaskCollection,
+    creator: TaskCreator,
+    source: &TaskSource,
+) -> Result<Option<ChatTask>, CaptureError> {
+    match source {
+        TaskSource::Root => Ok(None),
+        TaskSource::Task { task_id } => visible_source(collection, creator, task_id).map(Some),
+        TaskSource::LegacyChild { doc_id } => Err(CaptureError::UnknownTask(doc_id.clone())),
+    }
+}
+
+/// Capture an admitted source's frozen background, mint the `ChatTask`, and
+/// deliver its opening instruction through `inbox::deliver_supplement`.
+pub(crate) async fn create_and_deliver_sourced_task(
+    runtime: &Arc<AgentRuntime>,
+    root_chat_id: &str,
+    request_id: &str,
+    spec: SourcedTaskSpec,
+    admitted_source: Option<&ChatTask>,
+    run_params: TaskRunParams,
+) -> Result<ChatTask, String> {
+    let collection = runtime
+        .task_collection(root_chat_id)
+        .map_err(|error| error.to_string())?;
+    let (source, source_revision, background) = match admitted_source {
+        None => (
+            TaskSource::Root,
+            0,
+            root_background(runtime, root_chat_id, run_params.model.context_window)
+                .map_err(|error| error.to_string())?,
+        ),
+        Some(source) => (
+            TaskSource::Task {
+                task_id: source.task_id.clone(),
+            },
+            source.revision,
+            source_background(
+                runtime,
+                &collection,
+                root_chat_id,
+                source,
+                run_params.model.context_window,
+            )
+            .map_err(|error| error.to_string())?,
+        ),
+    };
+    let task = collection
+        .create_task(
+            TaskSeed {
+                title: spec.title,
+                source,
+                source_revision,
+                created_by: spec.created_by,
+                access: spec.access,
+                managed: spec.managed,
+                objective: spec.objective,
+                criteria: spec.criteria,
+                depends_on: spec.depends_on,
+            },
+            &background,
+        )
+        .map_err(|error| error.to_string())?;
+    crate::orchestration::inbox::deliver_supplement(
+        runtime,
+        root_chat_id,
+        &task.task_id,
+        request_id,
+        &spec.opening_message,
+        run_params,
+    )
+    .await?;
+    collection
+        .snapshot()
+        .tasks
+        .into_iter()
+        .find(|entry| entry.task_id == task.task_id)
+        .ok_or_else(|| format!("task {} vanished after creation", task.task_id))
 }
 
 /// Where a background was cut from its source — the boundary marker the

@@ -475,6 +475,10 @@ pub(crate) async fn run_task_turn(
         stream_fn: runtime.stream_fn.clone(),
         resume: false,
         workflow_requested: false,
+        // A task run never carries the main agent's dispatch surface
+        // (§3.5: 执行者没有创建权限) — the task arm mounts none, and the
+        // gate refuses anything outside its set.
+        dispatch: false,
         background,
     })
     .await;

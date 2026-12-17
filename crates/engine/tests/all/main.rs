@@ -31,6 +31,7 @@ mod message_queue_rpc;
 mod model_adoption_rpc;
 mod orchestration_conflicts;
 mod orchestration_development;
+mod orchestration_dispatch;
 mod orchestration_restore;
 mod orchestration_root_source;
 mod orchestration_share;

@@ -155,12 +155,6 @@ impl EngineService {
         let (task, created) = match &request.source {
             TaskSource::Root => {
                 self.resolve_task_cwd(&request.chat_id).await?;
-                let background = crate::orchestration::snapshot::root_background(
-                    &runtime,
-                    &request.chat_id,
-                    run_params.model.context_window,
-                )
-                .map_err(|error| RpcError::Failed(error.to_string()))?;
                 let title = request
                     .title
                     .clone()
@@ -171,27 +165,25 @@ impl EngineService {
                     .unwrap_or_else(|| bounded_objective(&request.message));
                 // An independent, read-only discussion by default
                 // (REQ-04: 手动侧聊默认独立): user-created, unmanaged.
-                let task = collection
-                    .create_task(
-                        holt_proto::TaskSeed {
-                            title,
-                            source: TaskSource::Root,
-                            // The main chat itself is the frozen boundary;
-                            // no source-side revision applies.
-                            source_revision: 0,
-                            created_by: holt_proto::TaskCreator::User,
-                            access: holt_proto::TaskAccess::Investigation,
-                            managed: false,
-                            objective,
-                            criteria: request.criteria.clone(),
-                            depends_on: Vec::new(),
-                        },
-                        &background,
-                    )
-                    .map_err(|error| RpcError::Failed(error.to_string()))?;
-                // A side chat is a fresh task by construction: the
-                // request-level lock and the receipt path above are what
-                // keep one requestId from minting two.
+                let task = crate::orchestration::snapshot::create_and_deliver_sourced_task(
+                    &runtime,
+                    &request.chat_id,
+                    &request_id,
+                    crate::orchestration::snapshot::SourcedTaskSpec {
+                        title,
+                        objective,
+                        criteria: request.criteria.clone(),
+                        opening_message: request.message.clone(),
+                        created_by: holt_proto::TaskCreator::User,
+                        access: holt_proto::TaskAccess::Investigation,
+                        managed: false,
+                        depends_on: Vec::new(),
+                    },
+                    None,
+                    run_params,
+                )
+                .await
+                .map_err(RpcError::Failed)?;
                 (task, true)
             }
             TaskSource::LegacyChild { doc_id } => {
@@ -242,34 +234,32 @@ impl EngineService {
                     },
                 )
                 .map_err(|error| RpcError::Failed(error.to_string()))?;
+                crate::orchestration::inbox::deliver_supplement(
+                    &runtime,
+                    &request.chat_id,
+                    &continuation.task.task_id,
+                    &request_id,
+                    &request.message,
+                    run_params,
+                )
+                .await
+                .map_err(RpcError::Failed)?;
                 (continuation.task, continuation.created)
             }
-            TaskSource::Task { task_id } => {
+            TaskSource::Task { .. } => {
                 // A new task from another task of the same root (task 25).
                 // The source is admitted FIRST: a name that is not one of
                 // this root's tasks — another root's, a made-up id — is
                 // refused before the directory is touched, so a forged
-                // source prepares no worktree and mints nothing. The
-                // request is the user's own: the user may pick any task of
-                // the root, an independent discussion included; the main
-                // agent's path (the dispatch slice) reads managed material
-                // alone, through the same check.
+                // source prepares no worktree and mints nothing.
                 let creator = holt_proto::TaskCreator::User;
-                let source =
-                    crate::orchestration::snapshot::visible_source(&collection, creator, task_id)
-                        .map_err(|error| RpcError::Failed(error.to_string()))?;
-                // The new task runs where the root's tasks run: the same
-                // once-only directory preparation a side chat's first send
-                // uses, ahead of the capture.
-                self.resolve_task_cwd(&request.chat_id).await?;
-                let background = crate::orchestration::snapshot::source_background(
-                    &runtime,
+                let source = crate::orchestration::snapshot::admit_task_source(
                     &collection,
-                    &request.chat_id,
-                    &source,
-                    run_params.model.context_window,
+                    creator,
+                    &request.source,
                 )
                 .map_err(|error| RpcError::Failed(error.to_string()))?;
+                self.resolve_task_cwd(&request.chat_id).await?;
                 let title = request
                     .title
                     .clone()
@@ -279,32 +269,26 @@ impl EngineService {
                     .clone()
                     .unwrap_or_else(|| bounded_objective(&request.message));
                 // An independent, read-only task by construction (REQ-04:
-                // 手动侧聊默认独立) and a peer of its source for good: a
-                // fresh identity and cancel token, no dependency — stopping
-                // the source reaches nothing here. A task source always
-                // mints a NEW task; only a replayed requestId returns the
-                // one its first attempt minted.
-                let task = collection
-                    .create_task(
-                        holt_proto::TaskSeed {
-                            title,
-                            source: TaskSource::Task {
-                                task_id: task_id.clone(),
-                            },
-                            // The source's requirements version at the cut:
-                            // lineage records which objective the source
-                            // held when this task was opened from it.
-                            source_revision: source.revision,
-                            created_by: creator,
-                            access: holt_proto::TaskAccess::Investigation,
-                            managed: false,
-                            objective,
-                            criteria: request.criteria.clone(),
-                            depends_on: Vec::new(),
-                        },
-                        &background,
-                    )
-                    .map_err(|error| RpcError::Failed(error.to_string()))?;
+                // 手动侧聊默认独立) and a peer of its source for good.
+                let task = crate::orchestration::snapshot::create_and_deliver_sourced_task(
+                    &runtime,
+                    &request.chat_id,
+                    &request_id,
+                    crate::orchestration::snapshot::SourcedTaskSpec {
+                        title,
+                        objective,
+                        criteria: request.criteria.clone(),
+                        opening_message: request.message.clone(),
+                        created_by: creator,
+                        access: holt_proto::TaskAccess::Investigation,
+                        managed: false,
+                        depends_on: Vec::new(),
+                    },
+                    source.as_ref(),
+                    run_params,
+                )
+                .await
+                .map_err(RpcError::Failed)?;
                 (task, true)
             }
         };
@@ -317,20 +301,6 @@ impl EngineService {
                 .task_background(&task.task_id)
                 .map_err(|error| RpcError::Failed(error.to_string()))?,
         )?;
-        // The first send rides the deduplicated delivery path: a concurrent
-        // first create, or a retry of this one, replays the receipt instead
-        // of sending the message twice. The driver splices the stored
-        // background onto the task's first turn at admission.
-        crate::orchestration::inbox::deliver_supplement(
-            &runtime,
-            &request.chat_id,
-            &task.task_id,
-            &request_id,
-            &request.message,
-            run_params,
-        )
-        .await
-        .map_err(RpcError::Failed)?;
         RpcReply::value(&CreateChatTaskReply {
             task_id: task.task_id,
             created,
@@ -370,7 +340,7 @@ impl EngineService {
                 let run_params = self
                     .resolve_task_params(&provider, &model, reasoning)
                     .await?;
-                let receipt = crate::orchestration::inbox::deliver_supplement(
+                let outcome = crate::orchestration::inbox::send_supplement(
                     &runtime,
                     &request.chat_id,
                     &task_id,
@@ -380,22 +350,9 @@ impl EngineService {
                 )
                 .await
                 .map_err(RpcError::Failed)?;
-                // A send on a task waiting for the user's check is the
-                // user's "keep revising" (task 24): the drain turn queued
-                // by the delivery needs a phase a run may begin from, so
-                // the rework pass is queued here, on the same objective.
-                if record.phase == holt_proto::TaskPhase::PendingCheck {
-                    collection
-                        .apply_task_action(
-                            &task_id,
-                            crate::orchestration::model::TaskAction::SendRework,
-                        )
-                        .map_err(|error| RpcError::Failed(error.to_string()))?;
-                }
-                let record = self.task_record(&request.chat_id, &task_id)?;
                 RpcReply::value(&ChatTaskCommandReply {
-                    task: record.summary(),
-                    input_id: Some(receipt.input_id),
+                    task: outcome.task.summary(),
+                    input_id: Some(outcome.receipt.input_id),
                     shared: None,
                     ruled: None,
                 })
@@ -532,6 +489,17 @@ impl EngineService {
                         crate::orchestration::model::TaskAction::AcceptCheck,
                     )
                     .map_err(|error| RpcError::Failed(error.to_string()))?;
+                if record.phase == holt_proto::TaskPhase::Passed {
+                    // The check closed as passed: the dependents parked on
+                    // this task's prerequisite wait are woken to re-judge
+                    // (task 27). The review slice's verdict calls the same
+                    // transition.
+                    crate::orchestration::dependencies::prerequisite_passed(
+                        &self.runtime,
+                        &chat_id,
+                        &task_id,
+                    );
+                }
                 RpcReply::value(&ChatTaskCommandReply {
                     task: record.summary(),
                     input_id: None,

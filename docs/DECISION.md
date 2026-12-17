@@ -27,7 +27,7 @@ in the same commit.
 | [provider-transport](subsystems/provider-transport.md) | [three-layer-provider-catalog](#three-layer-provider-catalog) · [custom-providers-accept-plaintext-http](#custom-providers-accept-plaintext-http) · [fetched-models-carry-the-dialogs-reasoning-flag](#fetched-models-carry-the-dialogs-reasoning-flag) · [compiled-model-catalog-refreshes-from-models-dev](#compiled-model-catalog-refreshes-from-models-dev) · [retired-models-leave-the-compiled-catalog](#retired-models-leave-the-compiled-catalog) · [provider-overlay-carries-overrides-not-a-snapshot](#provider-overlay-carries-overrides-not-a-snapshot) · [released-boot-snapshots-are-pinned-by-content](#released-boot-snapshots-are-pinned-by-content) · [fetched-models-adopt-the-catalogs-record](#fetched-models-adopt-the-catalogs-record) · [provider-definition-and-key-land-as-one-operation](#provider-definition-and-key-land-as-one-operation) |
 | [subagents](subsystems/subagents.md) | [subagents-use-independent-history-and-foreground-results](#subagents-use-independent-history-and-foreground-results) · [agent-fan-out-is-one-call-with-display-only-item-parts](#agent-fan-out-is-one-call-with-display-only-item-parts) · [subagent-spend-is-visible-not-bounded](#subagent-spend-is-visible-not-bounded) · [workflows-run-scripts-in-the-background-and-report-by-continuation](#workflows-run-scripts-in-the-background-and-report-by-continuation) · [workflow-runs-declare-their-plan-up-front](#workflow-runs-declare-their-plan-up-front) |
 | [workflows](subsystems/workflows.md) | [workflow-tool-requires-explicit-slash-invocation](#workflow-tool-requires-explicit-slash-invocation) |
-| [task-orchestration](subsystems/task-orchestration.md) | [first-turn-background-is-spliced-at-admission](#first-turn-background-is-spliced-at-admission) · [a-side-chat-is-a-task-with-a-root-source](#a-side-chat-is-a-task-with-a-root-source) · [a-share-carries-only-the-confirmed-payload](#a-share-carries-only-the-confirmed-payload) · [unread-is-a-comparison-of-two-persisted-values](#unread-is-a-comparison-of-two-persisted-values) · [task-verdicts-name-the-task-they-answer](#task-verdicts-name-the-task-they-answer) · [managed-development-opens-on-the-users-own-message](#managed-development-opens-on-the-users-own-message) · [a-task-source-is-the-sources-own-conversation](#a-task-source-is-the-sources-own-conversation) |
+| [task-orchestration](subsystems/task-orchestration.md) | [first-turn-background-is-spliced-at-admission](#first-turn-background-is-spliced-at-admission) · [a-side-chat-is-a-task-with-a-root-source](#a-side-chat-is-a-task-with-a-root-source) · [a-share-carries-only-the-confirmed-payload](#a-share-carries-only-the-confirmed-payload) · [unread-is-a-comparison-of-two-persisted-values](#unread-is-a-comparison-of-two-persisted-values) · [task-verdicts-name-the-task-they-answer](#task-verdicts-name-the-task-they-answer) · [managed-development-opens-on-the-users-own-message](#managed-development-opens-on-the-users-own-message) · [a-task-source-is-the-sources-own-conversation](#a-task-source-is-the-sources-own-conversation) · [a-dependency-wakes-once-and-judges-the-latest-records](#a-dependency-wakes-once-and-judges-the-latest-records) · [dispatch-is-an-ordinary-main-turn-surface](#dispatch-is-an-ordinary-main-turn-surface) |
 | [write-coordination](subsystems/write-coordination.md) | [known-writes-share-a-permit-and-commands-take-it-exclusive](#known-writes-share-a-permit-and-commands-take-it-exclusive) · [a-stale-write-is-refused-with-the-diff](#a-stale-write-is-refused-with-the-diff) · [an-undo-refuses-mixed-files-whole](#an-undo-refuses-mixed-files-whole) · [a-tests-verdict-is-earned](#a-tests-verdict-is-earned) |
 | [prompts-skills](subsystems/prompts-skills.md) | [skills-referenced-in-place-from-standard-roots](#skills-referenced-in-place-from-standard-roots) · [metadata-only-skill-advertising](#metadata-only-skill-advertising) · [skill-invocation-is-an-inline-mention](#skill-invocation-is-an-inline-mention) · [skill-listing-scales-with-context-window](#skill-listing-scales-with-context-window) · [skill-advertisement-opt-out-is-per-skill-device-setting](#skill-advertisement-opt-out-is-per-skill-device-setting) · [available-tools-block-names-the-mounted-builtins](#available-tools-block-names-the-mounted-builtins) · [workflow-tool-requires-explicit-slash-invocation](#workflow-tool-requires-explicit-slash-invocation) |
 | [permission-gate](subsystems/permission-gate.md) | [permission-modes-gate-mutations-no-os-sandbox](#permission-modes-gate-mutations-no-os-sandbox) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [mcp-grants-follow-the-mounted-installation](#mcp-grants-follow-the-mounted-installation) · [known-writes-share-a-permit-and-commands-take-it-exclusive](#known-writes-share-a-permit-and-commands-take-it-exclusive) · [task-verdicts-name-the-task-they-answer](#task-verdicts-name-the-task-they-answer) |
@@ -2465,3 +2465,63 @@ copying the later turns into the next capture (there is no second capture
 `read_chat` the main chat for it (a task is no Chat, so the source could
 never be asked about itself, and the prompt is the one place every turn
 is sure to read).
+
+## a-dependency-wakes-once-and-judges-the-latest-records
+
+Task 27. A task's `depends_on` is scheduling alone, judged at turn
+admission from the prerequisites' LATEST records — a prerequisite counts
+as passed only while its record still shows `Passed` with a verdict bound
+to its own revision, so an objective revised after its pass blocks its
+dependents again. An unmet prerequisite parks the driver holding the turn
+with no slot taken, and the pass of a prerequisite (the user's check
+today; the review verdict calls the same transition) wakes each parked
+dependent exactly once — the wake is edge-triggered on the queued
+prerequisite wait, so a repeated pass, a stopped dependent, and an
+application restart restart nothing. A prerequisite's failure or stop
+propagates nothing: the dependent keeps waiting and naming it, and the
+user decides. Rejected: a remembered per-edge version (a second record to
+keep in step with the revision the record already carries — the latest
+record IS the version); waking on every state change of a prerequisite
+(a dependent would start after a failure eased into a re-run without any
+pass — the pass is the only event the design lets wake it); reviving the
+wait at boot from the stored wait reason (已停止、未开始和待审核项不自动
+执行 — a restart keeps the records, not the drivers, and the next
+admission judges afresh); cancelling dependents on a prerequisite's
+failure (§3.5: 不递归取消 — the failure is the prerequisite's news, its
+dependents' reason to show, not a command); storing the wake in the
+record (a parked wait is one driver's fact — the record already carries
+the reason, and a stored wake would replay across a restart exactly once
+too many). Consequences: a dependent parked on a failed prerequisite
+stays parked until the prerequisite passes or the user moves it, and the
+wait's reason names the prerequisite whose own record shows why.
+
+## dispatch-is-an-ordinary-main-turn-surface
+
+Task 28. In ordinary main-chat Turns, the model coordinates background work
+directly through `list_tasks`, `create_task`, `supplement_task`,
+`adjust_task`, and `stop_task` — gated by one shared predicate (`mounts`) read
+by both `assemble_main_context` and `PreviewChatContext`, excluded from
+explicit `/workflow` turns, workflow result reports, Plan Mode, Provider Mode,
+Goal continuations, Routine runs, subagent children, and task runs. Mutating
+calls compose the same source admission, background capture/creation,
+`send_supplement`, and `stop_task` services as user RPC commands, check
+`managed` and `targetRevision`, report true phase-specific destinations, and
+deduplicate per `(request_id, action)` in persisted `ToolReceiptRecord`
+entries (`state.json`) so identical retries replay without bumping revision or
+failing stale-revision checks while conflicting arguments are refused.
+`list_tasks` reveals only managed tasks, their touched files from
+`EvidenceStore`, and undecided write overlaps from `RootConflicts` (redacting
+non-managed peers), so the main agent judges requirement compatibility or
+escalates to `ask_user` rather than overwriting silently. Rejected:
+inferring dispatch or workflow authorization from prompt prose (prose can be
+quoted or spoofed, whereas `RunRequest::workflow_requested` and queue item
+kinds are engine-owned); duplicating task creation/delivery/stop pipelines
+separate from RPC commands (would split source admission, receipt, and
+lifecycle invariants); exposing unmanaged user discussions in `list_tasks`
+or `sourceTaskId` (violates private side-chat isolation); or deduplicating on
+raw `request_id` alone across actions and arguments without persisted
+`(request_id, action)` receipts (retrying `adjust_task` or `stop_task` after
+a revision bump would fail stale-revision checks or miss argument
+mismatches). Consequences: executors never mint tasks or self-start
+workflows, direct user stops and requirement revisions take precedence, and
+tool availability in Context previews stays identical to real Turns.

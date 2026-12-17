@@ -9,8 +9,8 @@ turns into managed development in the same conversation, and the user
 coordinates everything — list, locate, stop, continue, archive, share, and
 settle the waits. The engine verifies each step's claims — root ownership,
 the record's role and ceiling, the requestId, the target revision, the task
-and run a verdict names, and, for a task source, whose it is and who may
-take it; the UI only calls RPC.
+and run a verdict names, the dependency edges a creation names, and, for a
+task source, whose it is and who may take it; the UI only calls RPC.
 
 Not here: the task record's storage layout and the state machine (see
 persistence), the per-task run environment and the driver that serializes
@@ -27,6 +27,8 @@ task's writes go through (see write-coordination).
 | Continuation | `CreateChatTask` with a `legacyChild` source consults the unique `(rootChatId, legacyDocId)` index first — a bound document RETURNS to its task whatever its records look like now — and verifies a still-unbound child from the chat's own call records before capturing its effective History as the immutable starting background; the first send rides the requestId-deduplicated delivery, so concurrent first creates land on the same task with the message sent once. The reply's source boundary is read from the task's stored background document — a repeat query reports the cut its storage holds | [`crates/engine/src/rpc/orchestration.rs`](../../crates/engine/src/rpc/orchestration.rs) (`create_chat_task`), [`legacy.rs`](../../crates/engine/src/orchestration/legacy.rs) (`continue_child`, `indexed_task`), [`inbox.rs`](../../crates/engine/src/orchestration/inbox.rs) (`deliver_supplement`) |
 | Side chats | The `root` source opens an independent side chat on the main chat: the chat's working directory is prepared first (through the same once-only session-worktree preparation a main Turn's admission uses, so a side chat and a concurrent main Turn prepare it once; a request never names a directory), then the main chat's effective History is captured as the background, bounded by the executor's context window. The task is minted user-created, unmanaged, with the investigation ceiling — read-only by default. Three refusals name their own reason: a source chat the engine does not hold, a chat with no conversation to inherit yet (nothing is minted, no model is asked), and a worktree that could not be prepared | [`crates/engine/src/rpc/orchestration.rs`](../../crates/engine/src/rpc/orchestration.rs) (`create_chat_task`), [`rpc/run.rs`](../../crates/engine/src/rpc/run.rs) (`resolve_task_cwd`), [`snapshot.rs`](../../crates/engine/src/orchestration/snapshot.rs) (`root_background`) |
 | Task source | The `task` source opens a NEW task from another task of the SAME root (ADR-a-task-source-is-the-sources-own-conversation). The source is admitted first, before the directory is touched: a task this root's collection does not hold — another root's, a made-up, a path-shaped, an empty id — is a plain refusal that mints nothing. Who asks decides what is visible: the request is the user's own, and the user may pick any task of the root, an independent discussion included; the main agent's path reads managed material alone. The background is the source's OWN conversation — its effective History, read under the live run's persistence lock while a turn is in flight and off the settled document otherwise — and never the background the source inherited, so snapshots do not nest; one engine-authored source card rides ahead of it with what the source published at the cut (its title, its phase, a managed task's objective and criteria). The task is minted user-created, unmanaged, at the investigation ceiling, with the source's requirements version as `sourceRevision`; a fresh requestId always mints another peer, and only a replayed one returns the task its first attempt minted. The reply's boundary reports the cut's notices by kind — a compacted source, a background truncated to the window, calls the source still had open. A source that holds no conversation yet, or whose record cannot be replayed, refuses with its own reason. What the source went on to do is not copied: each turn of the new task reads its source's standing once, as the turn starts — the phase and what it waits for, and whether the main chat is in a Turn — and states it in the system prompt's `## Source` section, so the standing is current without a subscription | [`crates/engine/src/rpc/orchestration.rs`](../../crates/engine/src/rpc/orchestration.rs) (`create_chat_task`), [`snapshot.rs`](../../crates/engine/src/orchestration/snapshot.rs) (`visible_source`, `capture_task`, `source_background`, `source_card`), [`driver.rs`](../../crates/engine/src/orchestration/driver.rs) (`live_task_chat`), [`runtime.rs`](../../crates/engine/src/orchestration/runtime.rs) (`lineage_status`, `standing_word`) |
+| Dependencies | A task's `depends_on` names same-root tasks whose work must pass before its turns are admitted (§3.5: 先满足依赖再分配名额). The edges are established at creation and checked against the collection's records — each target a task of this root (a cross-root or made-up id is the plain unknown-task refusal), a main-agent delegation may wait on managed tasks alone, and no edge names the task itself, repeats, or cycles through the records' own edges; the same check is the load-time rule, and a frame holding an edge the writer could not have committed blocks the collection. The source is lineage, never a dependency. Admission judges before any slot is taken: the first prerequisite whose record does not still show its work passed — `Passed` with a verdict bound to that record's own revision, so a prerequisite revised after its pass blocks again — parks the driver holding the turn, the record naming it (`waitingFor` `prerequisite`), no slot held; a queued rework names the prerequisite the same way (its wait may re-target to the prerequisite or the slot, never a run's approval), so a send-on-check behind an unmet prerequisite parks instead of dropping; a prerequisite's failure or stop propagates nothing, the wait just keeps naming it. A pass (today the user's `acceptCheck`; the review verdict calls the same transition) wakes the parked dependents, each of which re-judges from the latest records and proceeds at most once — a repeated pass, a stopped dependent, and an app restart revive nothing | [`dependencies.rs`](../../crates/engine/src/orchestration/dependencies.rs) (`validate_edges`, `unmet_prerequisite`, `prerequisite_passed`), [`store.rs`](../../crates/engine/src/orchestration/store.rs) (`validate_seed_dependencies`, `validate_frame`), [`model.rs`](../../crates/engine/src/orchestration/model.rs) (`TaskAction::WaitFor`, the queued-rework re-target), [`driver.rs`](../../crates/engine/src/orchestration/driver.rs) (`wait_for_prerequisites`), [`rpc/orchestration.rs`](../../crates/engine/src/rpc/orchestration.rs) (`command_chat_task`, the `acceptCheck` wake) |
+| Dispatch | Ordinary main-chat Turns — and `PreviewChatContext` through the exact same `mounts` predicate (ADR-dispatch-is-an-ordinary-main-turn-surface) — mount `list_tasks`, `create_task`, `supplement_task`, `adjust_task`, and `stop_task`, excluding explicit `/workflow` runs, workflow result reports, Plan Mode, Provider Mode, Goal continuations, Routine runs, subagent children, and task runs (dispatched tasks mount no dispatch or `Workflow` tools). `list_tasks` publishes managed task summaries only together with each managed task's touched files from `EvidenceStore` and undecided write conflicts from `RootConflicts` (`undecided_details`, redacting any non-managed peer so private discussions never leak), allowing the main agent to check overlapping edits and escalate unconfirmed conflicts to `ask_user` rather than overwriting. `create_task`, `supplement_task`, and `stop_task` share the same source admission, background capture/creation, `send_supplement`, and `stop_task` services used by user RPC commands; `create_task` mints `managed = true` (`MainAgent`, `Development`) with allowed `root` or managed `task` source, acceptance criteria, and same-root `depends_on`. `adjust_task` runs `ReviseObjective` (bumping `revision`, resetting `attempt`, clearing `review`, and re-queueing `PendingCheck`/`Reviewing` work into `TaskRunTable`). Every mutating call requires a valid target revision (`supplement_task`/`adjust_task`/`stop_task`), deduplicates by persisted `(request_id, action)` receipts (`ToolReceiptRecord`), and returns the task identity plus honest phase-specific destination | [`tools.rs`](../../crates/engine/src/orchestration/tools.rs) (`mounts`, `dispatch_tools`, `managed_view`, `create_managed_task`, `supplement_managed_task`, `adjust_managed_task`, `stop_managed_task`), [`snapshot.rs`](../../crates/engine/src/orchestration/snapshot.rs) (`admit_task_source`, `create_and_deliver_sourced_task`), [`inbox.rs`](../../crates/engine/src/orchestration/inbox.rs) (`send_supplement`), [`conflicts.rs`](../../crates/engine/src/orchestration/conflicts.rs) (`undecided_details`, `ConflictDetail`), [`evidence.rs`](../../crates/engine/src/orchestration/evidence.rs) (`EvidenceStore`), [`store.rs`](../../crates/engine/src/orchestration/store.rs) (`ToolReceiptRecord`, `tool_receipt`, `record_tool_receipt`), [`agent.rs`](../../crates/engine/src/agent.rs) (`assemble_main_context`), [`rpc/run.rs`](../../crates/engine/src/rpc/run.rs) (`preview_chat_context`) |
 | Side entry (UI) | `/side [content]` in the main composer and the chat header's side-chat button each open a NEW draft tab; each draft carries a local identity until its first send binds the engine's task, so several unsent tabs keep their own text, attachments, references, and reading position. With content the draft seeds and submits once; without it an empty draft opens and nothing is sent. The directive never becomes a prompt and never queues, steers, or scripts. It is offered only for an existing chat the engine answered for; where it is not (the new-chat canvas, an old backend), `/side` is an ordinary message and the button is absent. The header button's badge carries the task list's attention count, visible with every panel closed | [`composer/slash.rs`](../../crates/ui/src/composer/slash.rs) (`parse_side`), [`composer/send.rs`](../../crates/ui/src/composer/send.rs) (`open_side_chat`, `side_offered`), [`shell.rs`](../../crates/ui/src/shell.rs) (`OpenSideChat`), [`shell/task_tab.rs`](../../crates/ui/src/shell/task_tab.rs) (`Shell::add_side_surface`), [`shell/tabs.rs`](../../crates/ui/src/shell/tabs.rs) (`render_side_chat_trigger`) |
 | New task from a task (UI) | Two entries open a NEW peer draft — the button on every bound task tab, running or finished, and the action on every task-list row — and neither sends anything: the snapshot is fixed at the first message, never at the opening. The draft is a local identity carrying the source task and the title the entry met; it names its source and states the scope its first send shares — a whole independent discussion, spelled out as such, or a managed task with its contract. The source is followed as the list moves: nothing is declared while the root's list has not answered, and once a LANDED frame no longer holds the source the draft says so, keeps its text, and closes its send. The first send is one `CreateChatTask` naming the source task under the draft's own root however the selection moves; a refusal keeps the draft and its requestId for the retry, and the entry used again is another draft. The reply binds a NEW id — the source tab keeps its own — and the tab shows what came across and what the cut left out (the boundary's notices, in the client's own copy); a tab reopened from the list still names its lineage, which is the record's | [`shell/task_tab.rs`](../../crates/ui/src/shell/task_tab.rs) (`TaskTabOrigin::FromTask`, `TaskTabEvent::NewFromTask`, `Shell::add_peer_surface`, `source_standing`, `source_lines`), [`shell/task_list.rs`](../../crates/ui/src/shell/task_list.rs) (`chat_controls_task_row`) |
 | Commands | `CommandChatTask` validates root ownership and — except for `markRead` — the target revision (an expired one refuses with the `staleTask` code) before routing. On one task: `send` delivers a supplement (on a task waiting for the user's check it is the "keep revising" and queues a rework pass), `stop`/`continue` run the lifecycle's orderly stop and explicit continue, `archive`/`unarchive` (archiving is open only to a stopped record with nothing undecided; it never starts or stops work and deletes no history), `markRead` (a view cursor, no revision binding — an event id older than the task's latest is a no-op), `share`, `resolveConflict`, and `acceptCheck` (below). On the collection: `setParallelRuns`, 1–8, this root's alone — it lands in the collection first, so it survives a restart, then moves the live table, and lowering it never kills a running task. `overallCheck` is refused as `unsupportedAction` until the review slice | [`crates/engine/src/rpc/orchestration.rs`](../../crates/engine/src/rpc/orchestration.rs) (`command_chat_task`, `require_current_revision`, `sync_parallel_limit`), [`store.rs`](../../crates/engine/src/orchestration/store.rs) (`set_parallel_runs`, `set_archived`, `mark_read`), [`lifecycle.rs`](../../crates/engine/src/orchestration/lifecycle.rs) (`stop_task`, `continue_task`) |
@@ -62,11 +64,12 @@ task's writes go through (see write-coordination).
    replayed — with the source card ahead of it. The task is minted as a
    peer, and the first message is delivered like any other. Nothing that
    happens to the source afterwards reaches it.
-4. The driver admits the queued turn under the root's parallel limit,
-   splices the stored background into the executor's first request only,
-   runs the read-only conversation in the task's own documents, and
-   settles the record; the usage books to the root ledger stamped with the
-   task and run ids.
+4. The driver admits the queued turn — same-root prerequisites judged
+   first, a parked wait holding no slot until a pass wakes it — under the
+   root's parallel limit, splices the stored background into the
+   executor's first request only, runs the read-only conversation in the
+   task's own documents, and settles the record; the usage books to the
+   root ledger stamped with the task and run ids.
 5. A wait on the user surfaces where the task is: a pending gate or a
    question shows in the tab's controls strip and counts on the list row
    and the header badge. The verdict names the task (and the run, the
@@ -121,6 +124,16 @@ task's writes go through (see write-coordination).
   a model cannot read one at all, since a task is no Chat for `read_chat`.
   A running source is read under its own run's persistence lock, so the
   cut is consistent whatever the source is doing.
+- **A dependency is a scheduling fact, and its wake is one-shot**: the
+  edges are judged at admission and on each pass wake, always from the
+  prerequisites' latest records — no remembered version, so a revised
+  prerequisite blocks again. A parked dependent holds no slot, an
+  unrelated task's admission never waits behind it, and a prerequisite's
+  failure or stop cancels nothing. The wake is edge-triggered on the
+  queued prerequisite wait alone: after the dependent proceeds — or if
+  the user stopped it, or the process restarted — a later pass of the
+  same prerequisite restarts nothing, and only the next admission (a
+  send, or a fresh park) judges the records again.
 - **Eligibility is engine-verified**: a submitted role mints nothing; scripted,
   structured, running, cross-root, and unprovable records stay read-only. A
   fresh continuation is verified at send — a continuable entry for an
@@ -136,6 +149,21 @@ task's writes go through (see write-coordination).
   queued (a queued run that fails to open leaves a managed record the user
   can continue), and the asking run never counts as the managed work. The
   investigation ceiling of a continued record is fixed.
+- **Dispatch stays on ordinary main Turns and honors user sovereignty**:
+  the dispatch surface (`list_tasks`, `create_task`, `supplement_task`,
+  `adjust_task`, `stop_task`) mounts ONLY when `mounts` confirms an
+  ordinary main Turn (and `PreviewChatContext` uses the exact same predicate),
+  withholding it from `/workflow`, workflow reports, Plan Mode, Provider
+  Mode, Goal continuations, Routine runs, subagent children, and task runs.
+  Merely mentioning `Workflow` or quoting legacy workflow marker text never
+  mounts `Workflow` or drops dispatch. All mutating dispatch calls dedupe by
+  persisted `(request_id, action)` `ToolReceiptRecord` entries in `state.json`
+  and check `managed` plus `targetRevision`, so stale model arrangements
+  after a user edit or stop fail honestly and a direct user stop always wins
+  (delivered late supplements queue turns the driver drops until explicit
+  continue). Unmanaged discussions stay hidden in `list_tasks`, `create_task`,
+  and conflict views; unconfirmed overlapping edits surface diffs for user
+  escalation (`ask_user`) instead of silent overwrite.
 - **Watches are read-only and disposable**: reconnecting opens with the
   latest state (the list's full snapshot, the messages' reset), the frames
   carry the shared transcript contract's stable ids, and a dropped
@@ -151,12 +179,42 @@ task's writes go through (see write-coordination).
 
 ```sh
 cargo test -p holt-engine --test all orchestration
+cargo test -p holt-engine --test all orchestration_dispatch
+cargo test -p holt-engine --test all workflow_rpc
 cargo test -p holt-engine --lib orchestration
 cargo test -p holt-engine --test all repo_contracts
 cargo test -p holt-rpc
 cargo test -p holt-ui orchestration
 cargo test -p holt-ui approval_bar
 ```
+
+Dispatch: an ordinary main Turn mounts all five dispatch tools (matching
+`PreviewChatContext` when quoting `Workflow` markers) while excluding Plan
+Mode, Provider Mode, and explicit `/workflow` runs (unit tests additionally pin
+workflow reports, Goal continuations, Routine runs, and compaction); a
+dispatched task inherits `managed = true`, `MainAgent` creator, and
+`Development` access without dispatch or `Workflow` tools; a peer cut from a
+managed task with `dependsOn` inherits the source's constraint and stays parked
+while the source reworks on `PendingCheck` before waking on `acceptCheck`;
+`list_tasks` excludes independent discussions while surfacing managed
+touched files and real two-task overlapping conflict diffs (which the main
+agent escalates via `ask_user` without overwriting on disk); `adjust_task`
+bumps revision, resets attempts, voids old reviews, re-queues `PendingCheck`
+to run under the revised prompt, and refuses stale revisions; persisted
+`(request_id, action)` receipts dedupe replays and allow distinct actions per
+id while refusing altered arguments; and a direct user stop keeps the task at
+`Stopped` (refusing late model supplements until explicit user `continue`).
+
+Dependencies: C parks naming its first unmet prerequisite with no slot
+held and no model request; a pass through the real `acceptCheck`
+dispatch wakes it, the reason re-targets as each prerequisite passes,
+and only the last one admits C; a republished prerequisite and a
+stopped source restart nothing; a failed prerequisite names its reason
+while unrelated work completes; a stop or the quit path's driver
+teardown leaves the wait standing and a later pass revives nothing;
+the store refuses cross-root, invisible, repeated, and cyclic edges
+and blocks a frame carrying an edge the writer could not have
+committed.
 
 The RPC suites drive real Turns through the scripted provider. Root source:
 a side chat inherits the context and runs in the root's directory in a

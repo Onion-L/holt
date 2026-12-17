@@ -701,6 +701,10 @@ impl EngineService {
         // now, not from the pick-time snapshot.
         let mut invocation: Vec<MessagePart> = Vec::new();
         let mentions: bool;
+        // The queue-item shape the dispatch surface's mount condition reads
+        // (task 28, §3.5) — captured from the admitted row, the same row
+        // the queue would run next.
+        let admitted_item: Option<holt_proto::PendingMessage>;
         {
             let admitted = {
                 let mut queue = chat.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -715,6 +719,7 @@ impl EngineService {
                 queue.driver_phase(&message_id, Some(holt_proto::GoalActivityPhase::Working));
                 started
             };
+            admitted_item = Some(admitted.message.clone());
             match admitted.message.kind {
                 PendingKind::Ordinary | PendingKind::Skill => {
                     // Pending Skill items no longer exist (load-time
@@ -834,6 +839,9 @@ impl EngineService {
         // The Turn's Provider Mode snapshot (ADR-provider-mode-is-a-chat-mode), taken at
         // acceptance like the permission mode and Plan Mode.
         let mut provider_mode = false;
+        // Whether this Turn runs a Routine (ADR-routines-fire-in-process-and-coalesce-missed-fires):
+        // a run Chat carries the marker beside its row.
+        let mut routine_run = false;
         {
             let mut chats = self
                 .runtime
@@ -849,6 +857,7 @@ impl EngineService {
                     row.branch = None;
                     row.source_context = None;
                 }
+                routine_run = row.routine_run.is_some();
                 // Session worktree (ADR-session-worktrees-are-chat-owned-isolation): re-parent to the worktree
                 // Space and stamp the worktree's own checkout identity —
                 // Changes matches diffs by checkout_id first, so a stale id
@@ -1010,6 +1019,17 @@ impl EngineService {
 
         let runtime = self.runtime.clone();
         let chat_id = chat_id.to_string();
+        // The dispatch surface's mount condition (task 28, §3.5): one
+        // predicate over the admitted queue item, the /workflow flag, the
+        // mode snapshots, and the routine marker — the same predicate the
+        // Context preview reads, so the two tool lists cannot drift.
+        let dispatch = crate::orchestration::tools::mounts(
+            admitted_item.as_ref(),
+            request.workflow_requested,
+            planning,
+            provider_mode,
+            routine_run,
+        );
         Ok(AgentRun {
             runtime,
             chat_id,
@@ -1035,6 +1055,7 @@ impl EngineService {
             stream_fn: self.runtime.stream_fn.clone(),
             resume,
             workflow_requested: request.workflow_requested,
+            dispatch,
             background: Vec::new(),
         })
     }
@@ -1604,16 +1625,14 @@ impl EngineService {
             return Err(RpcError::BadParams("invalid chatId".into()));
         }
         let chat = self.runtime.chat(chat_id);
-        let next = chat
+        let next_item = chat
             .queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .next_request()
-            .cloned();
-        let workflow_requested = next
-            .as_ref()
-            .is_some_and(|request| request.workflow_requested);
-        let (stored_mode, plan_mode, provider_mode, config, cwd) = {
+            .next_item();
+        let next = next_item.as_ref().map(|item| &item.request);
+        let workflow_requested = next.is_some_and(|request| request.workflow_requested);
+        let (stored_mode, plan_mode, provider_mode, config, cwd, routine_run) = {
             let chats = self.runtime.chats.read().unwrap_or_else(|e| e.into_inner());
             let Some(row) = chats.iter().find(|row| row.id == chat_id) else {
                 return Err(RpcError::Failed("chat was deleted".into()));
@@ -1629,8 +1648,19 @@ impl EngineService {
                 row.provider_mode,
                 row.config.clone(),
                 row.cwd.clone(),
+                row.routine_run.is_some(),
             )
         };
+        // The dispatch surface rides the same predicate the real Turn's
+        // admission reads (task 28, §3.5): the queue item the preview
+        // targets, the /workflow flag, the modes, and the routine marker.
+        let dispatch = crate::orchestration::tools::mounts(
+            next_item.as_ref(),
+            workflow_requested,
+            plan_mode,
+            provider_mode,
+            routine_run,
+        );
         let (provider, model_id, reasoning, cwd) = match (&next, &config) {
             (Some(request), _) => (
                 request.provider.0.clone(),
@@ -1684,6 +1714,7 @@ impl EngineService {
             plan_mode,
             provider_mode,
             workflow_requested,
+            dispatch,
             mcp: Default::default(),
             preview: true,
             search_backend: self.search_backend(),
