@@ -91,6 +91,7 @@ pub(crate) async fn stop_task(
         .task_driver(root_chat_id)
         .map_err(|error| error.to_string())?;
     table.cancel_wait(task_id);
+    super::review::cancel_review(runtime, task_id);
     let live = table.interrupt_turn(task_id);
     // A question the task left open retires with the stop (task 21): an
     // answer arriving afterwards finds nothing parked on it.
@@ -184,13 +185,16 @@ pub(crate) async fn continue_task(
         .task_collection(root_chat_id)
         .map_err(|error| error.to_string())?;
     let task = record(&collection, task_id)?;
+    let user_wait = task.phase == TaskPhase::Waiting
+        && matches!(task.waiting_for, Some(holt_proto::TaskWaitReason::User));
     if !matches!(
         task.phase,
         TaskPhase::Stopped | TaskPhase::Failed | TaskPhase::Interrupted | TaskPhase::Passed
-    ) {
+    ) && !user_wait
+    {
         return Err(format!(
-            "task {task_id} is {:?}; continue reopens a stopped, failed, interrupted, or passed \
-             task",
+            "task {task_id} is {:?}; continue reopens a stopped, failed, interrupted, passed, or \
+             user-waiting task",
             task.phase
         ));
     }
@@ -361,6 +365,7 @@ pub(crate) fn fence_root(runtime: &AgentRuntime, root_chat_id: &str) {
     if let Some(collection) = runtime.cached_task_collection(root_chat_id) {
         collection.fence();
     }
+    super::review::cancel_all_reviews(runtime);
     if let Some(table) = runtime.cached_task_driver(root_chat_id) {
         table.fence_for_delete();
     }
@@ -373,6 +378,7 @@ pub(crate) fn fence_root(runtime: &AgentRuntime, root_chat_id: &str) {
 /// deleting — whatever a cancelled turn left behind is what the next
 /// start's recovery verifies.
 pub(crate) fn stop_task_runs(runtime: &AgentRuntime) {
+    super::review::cancel_all_reviews(runtime);
     for table in runtime.task_driver_tables() {
         table.stop_all();
     }

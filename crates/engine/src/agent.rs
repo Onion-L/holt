@@ -4,7 +4,7 @@
 //! transcript translation in [`crate::decode`].
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock, Weak},
     time::{Duration, Instant},
@@ -318,6 +318,12 @@ pub(crate) struct ChatRuntime {
     /// A task runtime is loaded fresh per turn from the task's own
     /// documents and never joins the chat registry.
     pub(crate) task: Option<Arc<crate::orchestration::runtime::TaskRunLink>>,
+    /// Set when this runtime is an independent busy-time short reply
+    /// (dynamic-orchestration §3.4, task 30): owns the main chat's snapshot
+    /// but never writes its documents or occupies its execution channel.
+    pub(crate) busy_reply: Option<Arc<crate::orchestration::reply::BusyReplyLink>>,
+    /// Set when this runtime is an independent review check (task 35).
+    pub(crate) review: Option<Arc<crate::orchestration::review::ReviewRunLink>>,
     pub(crate) usage: Mutex<holt_core::ai::types::Usage>,
     /// The running Turn's captured usage records (the usage ledger): they
     /// accumulate here and land as ONE settlement append after queue
@@ -395,7 +401,10 @@ impl ChatRuntime {
     /// the main Turn's terminal event — none of which a child or task run
     /// may touch. A child run carries `child`; a task run carries `task`.
     pub(crate) fn is_main(&self) -> bool {
-        self.child.is_none() && self.task.is_none()
+        self.child.is_none()
+            && self.task.is_none()
+            && self.busy_reply.is_none()
+            && self.review.is_none()
     }
 
     /// Wake the backoff whose notice announced `retry_id`. Repeated clicks
@@ -417,7 +426,6 @@ impl ChatRuntime {
         true
     }
 
-    #[cfg(test)]
     pub(crate) fn new() -> Self {
         let (transcript_tx, _) = watch::channel(Arc::new(Vec::new()));
         let (usage_tx, _) = watch::channel(serde_json::Value::Null);
@@ -450,6 +458,8 @@ impl ChatRuntime {
             approved_key_destinations: Arc::new(Mutex::new(Default::default())),
             child: None,
             task: None,
+            busy_reply: None,
+            review: None,
             usage: Mutex::new(Default::default()),
             usage_pending: Mutex::new(Vec::new()),
             usage_totals: Mutex::new(Default::default()),
@@ -764,6 +774,8 @@ impl ChatRuntime {
             )),
             child: None,
             task: None,
+            busy_reply: None,
+            review: None,
             usage: Mutex::new(Default::default()),
             usage_pending: Mutex::new(Vec::new()),
             // Replay warms the running totals from the ledger; a damaged
@@ -1136,6 +1148,14 @@ pub(crate) struct AgentRuntime {
     /// (dynamic-orchestration §3.2/§3.5). Cached per registered root like
     /// `task_collections`; the entry dies with the chat.
     task_drivers: Mutex<HashMap<String, Arc<crate::orchestration::driver::TaskRunTable>>>,
+    /// Busy-time short replies currently driving in this process, keyed by
+    /// their stable timeline record id — a duplicate SendChatMessage never
+    /// starts a second model call, while a pending row after restart has
+    /// no entry here and settles visibly instead of re-running.
+    pub(crate) busy_replies: Mutex<HashSet<String>>,
+    /// In-flight review checks currently driving, keyed like busy replies so
+    /// a stop can cancel them and a duplicate never runs two.
+    pub(crate) review_runs: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
     /// The write-conflict ledgers opened so far, one per root chat
     /// (dynamic-orchestration task 22, §3.6 pt 2) — where an overlapping
     /// change is recorded, what a frozen write waits on, and what a
@@ -1248,6 +1268,8 @@ impl AgentRuntime {
             task_collections: Mutex::new(HashMap::new()),
             conflict_ledgers: Mutex::new(HashMap::new()),
             task_drivers: Mutex::new(HashMap::new()),
+            busy_replies: Mutex::new(HashSet::new()),
+            review_runs: Mutex::new(HashMap::new()),
             exec_shell,
         }
     }
@@ -1352,6 +1374,17 @@ impl AgentRuntime {
             &self.data_dir,
             root_chat_id,
         )?);
+        // A report index row committed without its mirror timeline row is
+        // repaired on the first open before any watch or request reads the
+        // main timeline (task 37: 重启补齐已提交但未发布的项).
+        if let Err(error) = collection.repair_report_timelines() {
+            tracing::warn!(
+                target: "holt::orchestration",
+                root_chat_id,
+                %error,
+                "a pending report timeline row could not be repaired"
+            );
+        }
         // The first open after a restart is where a record the last
         // process left mid-run gets its honest phase back (the lifecycle
         // slice's recovery): it runs before the collection is cached, so
@@ -1409,6 +1442,24 @@ impl AgentRuntime {
             .unwrap_or_else(|error| error.into_inner())
             .get(root_chat_id)
             .cloned()
+    }
+
+    /// The root's task collection only if it already exists — cached in
+    /// memory or with its directory on disk. Main-turn timeline hooks use
+    /// this so an ordinary chat never materializes an empty orchestration
+    /// collection (and never becomes a writer for a root whose store is
+    /// seeded/provisioned separately until that directory exists).
+    pub(crate) fn existing_task_collection(
+        &self,
+        root_chat_id: &str,
+    ) -> Option<Arc<crate::orchestration::store::TaskCollection>> {
+        if self.cached_task_collection(root_chat_id).is_none()
+            && !crate::orchestration::store::collection_dir(&self.data_dir, root_chat_id)
+                .is_some_and(|dir| dir.join("state.json").exists())
+        {
+            return None;
+        }
+        self.task_collection(root_chat_id).ok()
     }
 
     /// The cached task collection of a root chat, without opening one —
@@ -2534,6 +2585,37 @@ pub(crate) async fn assemble_main_context(
                 || tool.name == crate::orchestration::development::REQUEST_TOOL
                 || (development && development_tool_allowed(&tool.name))
         });
+    } else if let Some(reply) = chat.busy_reply.as_ref() {
+        // A busy-time short reply mounts the restricted dispatch surface
+        // only: answer, clarify, and route work to tasks — never file
+        // writes, shell commands, delegation, or workflows (§3.4).
+        tools.retain(|tool| {
+            matches!(
+                tool.name.as_str(),
+                crate::orchestration::tools::LIST_TOOL
+                    | crate::orchestration::tools::CREATE_TOOL
+                    | crate::orchestration::tools::SUPPLEMENT_TOOL
+                    | crate::orchestration::tools::ADJUST_TOOL
+                    | crate::orchestration::tools::STOP_TOOL
+            )
+        });
+        tools.extend(crate::orchestration::tools::dispatch_tools(
+            crate::orchestration::tools::DispatchHandle {
+                runtime: runtime.clone(),
+                root_chat_id: reply.root_chat_id.clone(),
+                params: crate::orchestration::runtime::TaskRunParams {
+                    model: model.clone(),
+                    api_key: api_key.clone(),
+                    reasoning,
+                    search_backend: search_backend.clone(),
+                    skills: skills.clone(),
+                },
+            },
+        ));
+    } else if chat.review.is_some() {
+        // Review checks only read evidence and the workspace: the shared
+        // read-only surface, no mutations, commands, delegation, or asks.
+        tools.retain(|tool| explorer_tool_allowed(&tool.name));
     } else if provider_mode {
         // Provider Mode mounts catalog research/proposal tools without file
         // writes, delegation, or an apply tool (the card RPC applies).
@@ -2726,6 +2808,24 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
             &unadvertised,
         )
         .await;
+    } else if let Some(reply) = &chat.busy_reply {
+        system_prompt = crate::orchestration::reply::system_prompt(
+            reply,
+            &cwd,
+            &catalog,
+            Some(model.context_window),
+            &unadvertised,
+        )
+        .await;
+    } else if let Some(review) = &chat.review {
+        system_prompt = crate::orchestration::review::system_prompt(
+            review,
+            &cwd,
+            &catalog,
+            Some(model.context_window),
+            &unadvertised,
+        )
+        .await;
     }
     // A task turn's inherited context rides the converted LLM view only
     // (dynamic-orchestration §3.3 pt 3): the config's convert closure
@@ -2790,6 +2890,13 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
     let turn_on_retry =
         on_retry_callback(runtime.retry_events.clone(), chat.clone(), chat_id.clone());
     let stream_fn = retry_stream_fn(stream_fn, turn_on_retry.clone());
+    // The main timeline (task 31): settled busy-time exchanges and reports
+    // join the main History before the turn's first request, in intake
+    // order and under the stable-marker dedup. Preview and side-chat capture
+    // reuse the same conversion; only a real main request consumes here.
+    if chat.is_main() {
+        crate::orchestration::timeline::absorb_into_main(&runtime, &chat);
+    }
     let mut history = chat
         .history
         .read()
@@ -3040,6 +3147,29 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
                 // current run. Only a task run absorbs; main chats and
                 // children keep their loop untouched.
                 let mut absorbed = Vec::new();
+                if chat.task.is_none() && chat.is_main() {
+                    // Main-chat timeline records (task 31) join at complete
+                    // tool-round boundaries exactly like task supplements —
+                    // after compaction, in intake order, never splitting a
+                    // tool call from its result.
+                    absorbed = crate::orchestration::timeline::absorb_into_main(
+                        runtime.as_ref(),
+                        chat.as_ref(),
+                    );
+                    if !absorbed.is_empty() {
+                        let mut guard = base.lock().unwrap_or_else(|e| e.into_inner());
+                        let end = guard.offset + last_turn.new_messages.len();
+                        let local_start = guard
+                            .consumed
+                            .saturating_sub(guard.offset)
+                            .min(last_turn.new_messages.len());
+                        guard
+                            .history
+                            .extend(last_turn.new_messages[local_start..].iter().cloned());
+                        guard.consumed = end;
+                        guard.history.extend(absorbed.iter().cloned());
+                    }
+                }
                 if let Some(task) = chat.task.as_ref() {
                     absorbed = crate::orchestration::inbox::absorb_into_live_turn(
                         runtime.as_ref(),

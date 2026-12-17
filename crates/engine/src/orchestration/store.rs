@@ -62,6 +62,10 @@ use holt_proto::{
     ChatTask, EvidenceRef, TaskEvent, TaskEventKind, TaskPhase, TaskSeed, TaskSource,
     TaskWaitReason,
 };
+use holt_rpc::orchestration::{
+    ReportVerdict, TaskReportFields, TaskReportRecord, TimelineIndexEntry, TimelineRecord,
+    TimelineRecordKind, TimelineRecordStatus,
+};
 
 use crate::history::{self, HistoryEntry};
 use crate::orchestration::model::{TaskAction, TaskStateMachine, TransitionError};
@@ -121,6 +125,8 @@ pub enum StoreError {
     DependencyRefused(#[from] crate::orchestration::dependencies::DependencyRefusal),
     #[error("{0}")]
     Transition(#[from] TransitionError),
+    #[error("timeline record {0} is not registered in this collection")]
+    UnknownTimeline(String),
     #[error("{0}")]
     Io(#[from] std::io::Error),
 }
@@ -188,6 +194,53 @@ struct CollectionFrame {
     /// chooses another path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     send_records: Vec<SendRecord>,
+    /// The main timeline's metadata index (task 31/32): ordered stable
+    /// records with references only; bodies live under `timeline/`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    timeline: Vec<TimelineIndexEntry>,
+    /// The consumption cursor into the main timeline: the highest seq a
+    /// main request has absorbed. Monotonic.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    timeline_cursor: u64,
+    /// Published task reports (task 37): references only; bodies live under
+    /// `reports/`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    report_index: Vec<ReportIndexEntry>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// One report's index row in the state frame (task 37).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportIndexEntry {
+    report_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
+    revision: u32,
+    run_id: String,
+    verdict: ReportVerdict,
+    timeline_id: String,
+    at: i64,
+}
+
+/// The fields a new timeline record starts with (task 30/31/37); seq and
+/// the committed index entry are assigned by the store.
+#[derive(Debug, Clone)]
+pub(crate) struct NewTimelineRecord {
+    pub(crate) id: String,
+    pub(crate) kind: TimelineRecordKind,
+    pub(crate) request_id: Option<String>,
+    pub(crate) task_id: Option<String>,
+    pub(crate) report_id: Option<String>,
+    pub(crate) prompt: Option<String>,
+    pub(crate) supersedes: Option<String>,
+    pub(crate) retry_of: Option<String>,
+    pub(crate) at: i64,
+    pub(crate) visible: bool,
+    pub(crate) request: Option<holt_proto::RunRequest>,
 }
 
 /// Where an ordinary main-chat send was routed (task 29, §3.4): into the
@@ -983,6 +1036,691 @@ impl TaskCollection {
             })
     }
 
+    /// The main timeline's metadata index, in commit (intake) order — no
+    /// bodies, safe to publish in every `WatchChatTasks` frame.
+    pub fn timeline_index(&self) -> Vec<TimelineIndexEntry> {
+        let frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        frame.timeline.clone()
+    }
+
+    /// One timeline record's full body by stable id, when this root holds it.
+    pub fn timeline_record(&self, id: &str) -> Result<Option<TimelineRecord>, StoreError> {
+        if !id_is_path_safe(id) {
+            return Err(StoreError::PathUnsafe {
+                kind: "timeline record id",
+                id: id.to_string(),
+            });
+        }
+        let present = {
+            let frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+            frame.timeline.iter().any(|entry| entry.id == id)
+        };
+        if !present {
+            return Ok(None);
+        }
+        let path = self.dir.join("timeline").join(format!("{id}.json"));
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes)
+                    .map(Some)
+                    .map_err(|error| StoreError::Corrupt {
+                        root: self.root_chat_id.clone(),
+                        reason: format!("timeline record {id} could not be parsed: {error}"),
+                    })
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Every timeline record body, ordered by committed seq.
+    pub fn timeline_records(&self) -> Vec<TimelineRecord> {
+        let ids: Vec<String> = self
+            .timeline_index()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        let mut records: Vec<TimelineRecord> = ids
+            .iter()
+            .filter_map(|id| self.timeline_record(id).ok().flatten())
+            .collect();
+        records.sort_by_key(|record| record.seq);
+        records
+    }
+
+    /// The highest seq the main History consumed; 0 before anything.
+    pub fn timeline_cursor(&self) -> u64 {
+        let frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        frame.timeline_cursor
+    }
+
+    /// Advance the main timeline consumption cursor monotonically. A stale
+    /// lower cursor is a no-op; the cursor never moves backwards.
+    pub fn advance_timeline_cursor(&self, up_to: u64) -> Result<u64, StoreError> {
+        self.ensure_open()?;
+        let mut frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        if up_to <= frame.timeline_cursor {
+            return Ok(frame.timeline_cursor);
+        }
+        let previous = frame.clone();
+        frame.timeline_cursor = up_to;
+        frame.version += 1;
+        if let Err(error) = self.commit_frame_only(&frame) {
+            *frame = previous;
+            return Err(error.into());
+        }
+        Ok(frame.timeline_cursor)
+    }
+
+    /// Begin (or return) a timeline record under a stable id. A repeated
+    /// id returns the existing record and changes nothing — retries and
+    /// duplicate sends never mint a second row. The body lands first, the
+    /// index reference commits after it.
+    pub(crate) fn begin_timeline_record(
+        &self,
+        new: NewTimelineRecord,
+    ) -> Result<TimelineRecord, StoreError> {
+        self.ensure_open()?;
+        if !id_is_path_safe(&new.id) {
+            return Err(StoreError::PathUnsafe {
+                kind: "timeline record id",
+                id: new.id,
+            });
+        }
+        let mut frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = frame.timeline.iter().find(|entry| entry.id == new.id) {
+            let seq = existing.seq;
+            drop(frame);
+            return self
+                .timeline_record(&new.id)?
+                .ok_or_else(|| StoreError::Corrupt {
+                    root: self.root_chat_id.clone(),
+                    reason: format!("timeline {} is indexed without its body", new.id),
+                })
+                .map(|mut record| {
+                    record.seq = seq;
+                    record
+                });
+        }
+        let seq = frame
+            .timeline
+            .iter()
+            .map(|entry| entry.seq)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let record = TimelineRecord {
+            id: new.id.clone(),
+            seq,
+            kind: new.kind,
+            status: TimelineRecordStatus::Pending,
+            request_id: new.request_id,
+            task_id: new.task_id,
+            report_id: new.report_id,
+            prompt: new.prompt,
+            answer: None,
+            error: None,
+            actions: Vec::new(),
+            unmet: Vec::new(),
+            limits: Vec::new(),
+            error_kind: None,
+            request: new.request,
+            supersedes: new.supersedes,
+            retry_of: new.retry_of,
+            at: new.at,
+            visible: new.visible,
+        };
+        let body = serde_json::to_vec_pretty(&record)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        write_atomic(
+            &self.dir.join("timeline").join(format!("{}.json", new.id)),
+            &body,
+        )?;
+        let previous = frame.clone();
+        frame.timeline.push(TimelineIndexEntry::from(&record));
+        frame.version += 1;
+        if let Err(error) = self.commit(&frame) {
+            *frame = previous;
+            let _ =
+                std::fs::remove_file(self.dir.join("timeline").join(format!("{}.json", new.id)));
+            return Err(error.into());
+        }
+        Ok(record)
+    }
+
+    /// Update one timeline record's body and its index metadata in one
+    /// commit. Missing records are unknown, never silently created.
+    pub fn update_timeline_record(
+        &self,
+        id: &str,
+        update: impl FnOnce(&mut TimelineRecord),
+    ) -> Result<TimelineRecord, StoreError> {
+        self.ensure_open()?;
+        if !id_is_path_safe(id) {
+            return Err(StoreError::PathUnsafe {
+                kind: "timeline record id",
+                id: id.to_string(),
+            });
+        }
+        let mut frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        if !frame.timeline.iter().any(|entry| entry.id == id) {
+            return Err(StoreError::UnknownTimeline(id.to_string()));
+        }
+        let path = self.dir.join("timeline").join(format!("{id}.json"));
+        let mut record: TimelineRecord = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| StoreError::Corrupt {
+                root: self.root_chat_id.clone(),
+                reason: format!("timeline record {id} could not be parsed: {error}"),
+            })?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StoreError::UnknownTimeline(id.to_string()));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let before = record.clone();
+        update(&mut record);
+        if record == before {
+            return Ok(record);
+        }
+        let body = serde_json::to_vec_pretty(&record)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        write_atomic(&path, &body)?;
+        let previous = frame.clone();
+        if let Some(entry) = frame.timeline.iter_mut().find(|entry| entry.id == id) {
+            *entry = TimelineIndexEntry::from(&record);
+        }
+        frame.version += 1;
+        if let Err(error) = self.commit(&frame) {
+            *frame = previous;
+            let _ = write_atomic(
+                &path,
+                &serde_json::to_vec_pretty(&before).unwrap_or_default(),
+            );
+            return Err(error.into());
+        }
+        Ok(record)
+    }
+
+    /// The latest timeline record for a requestId (and optional kind).
+    pub fn timeline_for_request(
+        &self,
+        request_id: &str,
+        kind: Option<TimelineRecordKind>,
+    ) -> Option<TimelineRecord> {
+        let id = {
+            let frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+            frame
+                .timeline
+                .iter()
+                .rev()
+                .find(|entry| {
+                    entry.request_id.as_deref() == Some(request_id)
+                        && kind.is_none_or(|wanted| entry.kind == wanted)
+                })
+                .map(|entry| entry.id.clone())
+        }?;
+        self.timeline_record(&id).ok().flatten()
+    }
+
+    /// Write a report's body file (the large object) before its reference
+    /// commits. A retry overwrites the same stable reportId with identical
+    /// or newer content; the index commit is what publishes it.
+    pub(crate) fn write_report_body(&self, report: &TaskReportRecord) -> Result<(), StoreError> {
+        self.ensure_open()?;
+        if !id_is_path_safe(&report.report_id) {
+            return Err(StoreError::PathUnsafe {
+                kind: "report id",
+                id: report.report_id.clone(),
+            });
+        }
+        let bytes = serde_json::to_vec_pretty(report)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        write_atomic(
+            &self
+                .dir
+                .join("reports")
+                .join(format!("{}.json", report.report_id)),
+            &bytes,
+        )?;
+        Ok(())
+    }
+
+    /// One stored report by stable id, when this root published it.
+    pub fn report(&self, report_id: &str) -> Result<Option<TaskReportFields>, StoreError> {
+        if !id_is_path_safe(report_id) {
+            return Err(StoreError::PathUnsafe {
+                kind: "report id",
+                id: report_id.to_string(),
+            });
+        }
+        let indexed = {
+            let frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+            frame
+                .report_index
+                .iter()
+                .any(|entry| entry.report_id == report_id)
+        };
+        if !indexed {
+            return Ok(None);
+        }
+        let path = self.dir.join("reports").join(format!("{report_id}.json"));
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let record: TaskReportRecord =
+            serde_json::from_slice(&bytes).map_err(|error| StoreError::Corrupt {
+                root: self.root_chat_id.clone(),
+                reason: format!("report {report_id} could not be parsed: {error}"),
+            })?;
+        if record.root_chat_id != self.root_chat_id {
+            return Err(StoreError::Corrupt {
+                root: self.root_chat_id.clone(),
+                reason: format!(
+                    "report {report_id} names root {:?}, not this collection's root",
+                    record.root_chat_id
+                ),
+            });
+        }
+        Ok(Some(TaskReportFields {
+            report_id: record.report_id,
+            task_id: (!record.task_id.is_empty()).then_some(record.task_id),
+            task_title: (!record.task_title.is_empty()).then_some(record.task_title),
+            revision: record.revision,
+            run_id: record.run_id,
+            verdict: record.verdict,
+            effect: record.effect,
+            verification: record.verification,
+            unmet: record.unmet,
+            limits: record.limits,
+            evidence_refs: record.evidence_refs,
+            usage: record.usage,
+            overall_items: record.overall_items,
+            at: record.at,
+        }))
+    }
+
+    /// Stored reports for one task, newest first (review input reads prior
+    /// failures and setup, overall checks use the latest per task).
+    pub fn reports_for_task(&self, task_id: &str) -> Vec<TaskReportRecord> {
+        let ids: Vec<String> = {
+            let frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+            frame
+                .report_index
+                .iter()
+                .filter(|entry| entry.task_id.as_deref() == Some(task_id))
+                .map(|entry| entry.report_id.clone())
+                .collect()
+        };
+        let mut reports: Vec<TaskReportRecord> = ids
+            .iter()
+            .filter_map(|id| {
+                std::fs::read(self.dir.join("reports").join(format!("{id}.json")))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            })
+            .collect();
+        reports.sort_by_key(|report| std::cmp::Reverse(report.at));
+        reports
+    }
+
+    /// Rebuild any report's main-timeline projection that a crash between
+    /// its two writes could leave committed in the report index but absent
+    /// from the timeline (task 37: 重启补齐已提交但未发布的项). Idempotent:
+    /// every already-published report is untouched.
+    pub(crate) fn repair_report_timelines(&self) -> Result<(), StoreError> {
+        self.ensure_open()?;
+        let mut frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        let missing: Vec<ReportIndexEntry> = frame
+            .report_index
+            .iter()
+            .filter(|entry| {
+                !frame
+                    .timeline
+                    .iter()
+                    .any(|timeline| timeline.id == entry.timeline_id)
+            })
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let previous = frame.clone();
+        let mut next_seq = frame
+            .timeline
+            .iter()
+            .map(|entry| entry.seq)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        for entry in missing {
+            let path = self
+                .dir
+                .join("reports")
+                .join(format!("{}.json", entry.report_id));
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(report) = serde_json::from_slice::<TaskReportRecord>(&bytes) else {
+                continue;
+            };
+            let kind = if report.task_id.is_empty() {
+                TimelineRecordKind::OverallCheck
+            } else {
+                TimelineRecordKind::TaskReport
+            };
+            let record = TimelineRecord {
+                id: entry.timeline_id.clone(),
+                seq: next_seq,
+                kind,
+                status: TimelineRecordStatus::Completed,
+                request_id: None,
+                task_id: (!report.task_id.is_empty()).then(|| report.task_id.clone()),
+                report_id: Some(report.report_id.clone()),
+                prompt: None,
+                answer: Some(report.effect.clone()),
+                error: None,
+                actions: Vec::new(),
+                unmet: report.unmet.clone(),
+                limits: report.limits.clone(),
+                error_kind: None,
+                request: None,
+                supersedes: None,
+                retry_of: None,
+                at: report.at,
+                visible: true,
+            };
+            let body = serde_json::to_vec_pretty(&record)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            write_atomic(
+                &self
+                    .dir
+                    .join("timeline")
+                    .join(format!("{}.json", record.id)),
+                &body,
+            )?;
+            frame.timeline.push(TimelineIndexEntry::from(&record));
+            next_seq += 1;
+        }
+        if frame.timeline.len() == previous.timeline.len() {
+            return Ok(());
+        }
+        frame.version += 1;
+        if let Err(error) = self.commit(&frame) {
+            *frame = previous;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Publish a standalone report (an overall check, task 38) with its
+    /// timeline index entry in one frame commit. Replaying the same stable
+    /// report id updates the existing row rather than duplicating it.
+    pub(crate) fn publish_report(
+        &self,
+        report: &TaskReportRecord,
+        timeline: NewTimelineRecord,
+    ) -> Result<TimelineRecord, StoreError> {
+        self.ensure_open()?;
+        if report.root_chat_id != self.root_chat_id {
+            return Err(StoreError::Corrupt {
+                root: self.root_chat_id.clone(),
+                reason: format!(
+                    "report {} names root {:?}, not this collection's root",
+                    report.report_id, report.root_chat_id
+                ),
+            });
+        }
+        if !id_is_path_safe(&report.report_id) || !id_is_path_safe(&timeline.id) {
+            return Err(StoreError::PathUnsafe {
+                kind: "report id",
+                id: report.report_id.clone(),
+            });
+        }
+        let mut frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = frame.clone();
+        let existing_seq = frame
+            .timeline
+            .iter()
+            .find(|entry| entry.id == timeline.id)
+            .map(|entry| entry.seq);
+        let seq = existing_seq.unwrap_or_else(|| {
+            frame
+                .timeline
+                .iter()
+                .map(|entry| entry.seq)
+                .max()
+                .unwrap_or(0)
+                + 1
+        });
+        let record = TimelineRecord {
+            id: timeline.id.clone(),
+            seq,
+            kind: timeline.kind,
+            status: TimelineRecordStatus::Completed,
+            request_id: timeline.request_id,
+            task_id: timeline.task_id,
+            report_id: timeline.report_id,
+            prompt: timeline.prompt,
+            answer: Some(report.effect.clone()),
+            error: None,
+            actions: Vec::new(),
+            unmet: report.unmet.clone(),
+            limits: report.limits.clone(),
+            error_kind: None,
+            request: timeline.request,
+            supersedes: timeline.supersedes,
+            retry_of: timeline.retry_of,
+            at: timeline.at,
+            visible: timeline.visible,
+        };
+        self.write_report_body(report)?;
+        let timeline_bytes = serde_json::to_vec_pretty(&record)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        write_atomic(
+            &self
+                .dir
+                .join("timeline")
+                .join(format!("{}.json", timeline.id)),
+            &timeline_bytes,
+        )?;
+        let report_index_entry = ReportIndexEntry {
+            report_id: report.report_id.clone(),
+            task_id: (!report.task_id.is_empty()).then(|| report.task_id.clone()),
+            revision: report.revision,
+            run_id: report.run_id.clone(),
+            verdict: report.verdict,
+            timeline_id: record.id.clone(),
+            at: report.at,
+        };
+        if let Some(entry) = frame
+            .report_index
+            .iter_mut()
+            .find(|entry| entry.report_id == report.report_id)
+        {
+            *entry = report_index_entry;
+        } else {
+            frame.report_index.push(report_index_entry);
+        }
+        if let Some(entry) = frame
+            .timeline
+            .iter_mut()
+            .find(|entry| entry.id == record.id)
+        {
+            *entry = TimelineIndexEntry::from(&record);
+        } else {
+            frame.timeline.push(TimelineIndexEntry::from(&record));
+        }
+        frame.version += 1;
+        if let Err(error) = self.commit(&frame) {
+            *frame = previous;
+            return Err(error.into());
+        }
+        Ok(record)
+    }
+
+    /// Publish a report against a state-machine transition in ONE frame
+    /// commit: apply the action, land the timeline record (body first),
+    /// index the report, and commit everything together. A failure rolls
+    /// the frame back and leaves the report/timeline body files orphaned
+    /// (safe to ignore until overwritten). This is the atomic
+    /// verdict+report pair task 37 requires.
+    pub(crate) fn apply_task_action_with_report(
+        &self,
+        task_id: &str,
+        action: TaskAction,
+        report: &TaskReportRecord,
+        timeline: NewTimelineRecord,
+    ) -> Result<(ChatTask, TimelineRecord, TimelineRecord), StoreError> {
+        self.ensure_open()?;
+        if report.root_chat_id != self.root_chat_id {
+            return Err(StoreError::Corrupt {
+                root: self.root_chat_id.clone(),
+                reason: format!(
+                    "report {} names root {:?}, not this collection's root",
+                    report.report_id, report.root_chat_id
+                ),
+            });
+        }
+        if !id_is_path_safe(&report.report_id) || !id_is_path_safe(&timeline.id) {
+            return Err(StoreError::PathUnsafe {
+                kind: "report id",
+                id: report.report_id.clone(),
+            });
+        }
+        let mut frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = frame.clone();
+        let applied = {
+            let task = frame
+                .tasks
+                .iter_mut()
+                .find(|task| task.task_id == task_id)
+                .ok_or_else(|| StoreError::UnknownTask(task_id.to_string()))?;
+            let before = event_fingerprint(task);
+            task.apply(action)?;
+            record_event(task, before);
+            task.clone()
+        };
+        // Existing timeline record (e.g. a report updated under its stable
+        // id) or a fresh one with the next seq.
+        let existing_seq = frame
+            .timeline
+            .iter()
+            .find(|entry| entry.id == timeline.id)
+            .map(|entry| entry.seq);
+        let (timeline_record, timeline_record_for_task) = {
+            let seq = existing_seq.unwrap_or_else(|| {
+                frame
+                    .timeline
+                    .iter()
+                    .map(|entry| entry.seq)
+                    .max()
+                    .unwrap_or(0)
+                    + 1
+            });
+            let existing = existing_seq.and_then(|_| {
+                std::fs::read(
+                    self.dir
+                        .join("timeline")
+                        .join(format!("{}.json", timeline.id)),
+                )
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<TimelineRecord>(&bytes).ok())
+            });
+            let record = match existing {
+                Some(mut record) => {
+                    record.kind = timeline.kind;
+                    record.status = TimelineRecordStatus::Completed;
+                    record.task_id = timeline.task_id.clone();
+                    record.report_id = timeline.report_id.clone();
+                    record.answer = Some(report.effect.clone());
+                    record.unmet = report.unmet.clone();
+                    record.limits = report.limits.clone();
+                    record.at = timeline.at;
+                    record.visible = timeline.visible;
+                    record
+                }
+                None => TimelineRecord {
+                    id: timeline.id.clone(),
+                    seq,
+                    kind: timeline.kind,
+                    status: TimelineRecordStatus::Completed,
+                    request_id: timeline.request_id,
+                    task_id: timeline.task_id,
+                    report_id: timeline.report_id,
+                    prompt: timeline.prompt,
+                    answer: Some(report.effect.clone()),
+                    error: None,
+                    actions: Vec::new(),
+                    unmet: report.unmet.clone(),
+                    limits: report.limits.clone(),
+                    error_kind: None,
+                    request: timeline.request,
+                    supersedes: timeline.supersedes,
+                    retry_of: timeline.retry_of,
+                    at: timeline.at,
+                    visible: timeline.visible,
+                },
+            };
+            // Bodies first: report and timeline JSON land before the Frame
+            // commit references them.
+            self.write_report_body(report)?;
+            let timeline_bytes = serde_json::to_vec_pretty(&record)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            write_atomic(
+                &self
+                    .dir
+                    .join("timeline")
+                    .join(format!("{}.json", timeline.id)),
+                &timeline_bytes,
+            )?;
+            (record.clone(), record)
+        };
+        let report_index_entry = ReportIndexEntry {
+            report_id: report.report_id.clone(),
+            task_id: (!report.task_id.is_empty()).then(|| report.task_id.clone()),
+            revision: report.revision,
+            run_id: report.run_id.clone(),
+            verdict: report.verdict,
+            timeline_id: timeline_record.id.clone(),
+            at: report.at,
+        };
+        if let Some(entry) = frame
+            .report_index
+            .iter_mut()
+            .find(|entry| entry.report_id == report.report_id)
+        {
+            *entry = report_index_entry;
+        } else {
+            frame.report_index.push(report_index_entry);
+        }
+        if let Some(entry) = frame
+            .timeline
+            .iter_mut()
+            .find(|entry| entry.id == timeline_record.id)
+        {
+            *entry = TimelineIndexEntry::from(&timeline_record);
+        } else {
+            frame
+                .timeline
+                .push(TimelineIndexEntry::from(&timeline_record));
+        }
+        frame.version += 1;
+        if let Err(error) = self.commit(&frame) {
+            *frame = previous;
+            return Err(error.into());
+        }
+        Ok((applied, timeline_record, timeline_record_for_task))
+    }
+
+    /// Commit a frame without republishing the task-only snapshot? The
+    /// timeline cursor is main-chat state the task-list watch must see, so
+    /// every commit publishes the task snapshot as usual through `commit`.
+    fn commit_frame_only(&self, frame: &CollectionFrame) -> std::io::Result<()> {
+        self.commit(frame)
+    }
+
     /// Commit the frame atomically and durably: serialize, temp file,
     /// sync, atomic replace, directory flush — then publish the snapshot.
     /// The publish is the commit's last step, so a woken reader never sees
@@ -1078,6 +1816,14 @@ fn record_event(task: &mut ChatTask, before: (TaskPhase, Option<TaskWaitReason>,
 
 /// Why a record cannot be archived, in the user's terms.
 fn archive_refusal(task: &ChatTask) -> String {
+    // A live run is the first refusal even before its opening input is
+    // marked processed (the driver settles that mark right after BeginRun).
+    if matches!(
+        task.phase,
+        TaskPhase::Running | TaskPhase::Stopping | TaskPhase::Reworking
+    ) {
+        return "it is still running".into();
+    }
     if task.unprocessed_inputs() > 0 {
         return format!(
             "it still holds {} unprocessed supplement(s)",
@@ -1313,6 +2059,66 @@ fn validate_frame(frame: &CollectionFrame, root: &str) -> Result<(), StoreError>
             "the stored parallel limit {runs} is outside 1–{}",
             crate::subagents::MAX_RUNNING_CHILDREN
         )));
+    }
+    let mut timeline_ids = HashSet::new();
+    let mut last_seq = 0u64;
+    for entry in &frame.timeline {
+        if entry.id.is_empty() || !id_is_path_safe(&entry.id) {
+            return Err(corrupt(format!(
+                "timeline record {:?} is not path-safe",
+                entry.id
+            )));
+        }
+        if !timeline_ids.insert(entry.id.as_str()) {
+            return Err(corrupt(format!(
+                "timeline record {} appears more than once in the frame",
+                entry.id
+            )));
+        }
+        if entry.seq <= last_seq {
+            return Err(corrupt(format!(
+                "timeline record {} carries non-monotonic seq {}",
+                entry.id, entry.seq
+            )));
+        }
+        last_seq = entry.seq;
+        if let Some(task_id) = &entry.task_id
+            && !frame.tasks.iter().any(|task| task.task_id == *task_id)
+        {
+            return Err(corrupt(format!(
+                "timeline record {} names task {}, which the frame does not hold",
+                entry.id, task_id
+            )));
+        }
+    }
+    if frame.timeline_cursor > last_seq {
+        return Err(corrupt(format!(
+            "the timeline cursor {} is past the last record seq {last_seq}",
+            frame.timeline_cursor
+        )));
+    }
+    let mut report_ids = HashSet::new();
+    for report in &frame.report_index {
+        if report.report_id.is_empty() || !id_is_path_safe(&report.report_id) {
+            return Err(corrupt(format!(
+                "report {:?} is not path-safe",
+                report.report_id
+            )));
+        }
+        if !report_ids.insert(report.report_id.as_str()) {
+            return Err(corrupt(format!(
+                "report {} appears more than once in the frame",
+                report.report_id
+            )));
+        }
+        if let Some(task_id) = &report.task_id
+            && !frame.tasks.iter().any(|task| task.task_id == *task_id)
+        {
+            return Err(corrupt(format!(
+                "report {} names task {}, which the frame does not hold",
+                report.report_id, task_id
+            )));
+        }
     }
     Ok(())
 }

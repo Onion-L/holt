@@ -954,14 +954,14 @@ async fn orchestration_task_rpc_unsupported_sources_and_collection_commands_are_
     );
     assert!(error.to_string().contains("not registered"), "{error}");
 
-    let error = command(&engine, "req-collection", json!({"kind": "overallCheck"}))
+    // overallCheck is served now (task 38): an empty collection publishes
+    // one frozen needsUser report scoped to this root.
+    let overall = command(&engine, "req-collection", json!({"kind": "overallCheck"}))
         .await
-        .unwrap_err();
-    assert_eq!(
-        error.code(),
-        Some(RpcErrorCode::UnsupportedAction),
-        "{error}"
-    );
+        .unwrap();
+    assert_eq!(overall["reportId"], "overall-req-collection", "{overall}");
+    assert_eq!(overall["verdict"], "needsUser", "{overall}");
+    assert_eq!(overall["overallItems"], json!([]), "{overall}");
 
     // The root's own limit is served here (task 15) — and only this root's:
     // a command naming a task the collection does not hold is a plain

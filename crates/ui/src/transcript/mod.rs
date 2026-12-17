@@ -430,6 +430,24 @@ pub enum TranscriptEvent {
     RetryTurnNow { chat_id: String, retry_id: u64 },
     /// A running workflow row's Stop (ADR-workflows-run-scripts-in-the-background-and-report-by-continuation).
     StopWorkflow { chat_id: String, call_id: String },
+    /// A failed busy-time timeline reply's Retry (task 32): resend the
+    /// original ordinary send under its original requestId, attachments,
+    /// and options through `SendChatMessage`.
+    RetryTimelineRecord { chat_id: String, record_id: String },
+    /// A task-report timeline row's Open task affordance (task 32/37):
+    /// locate the original task in the right pane.
+    OpenTimelineTask {
+        chat_id: String,
+        task_id: String,
+        title: String,
+    },
+    /// A task-report timeline row's Recheck affordance (task 37): ask the
+    /// engine for a fresh independent review of the task's current evidence.
+    RecheckTimelineReport {
+        chat_id: String,
+        task_id: String,
+        revision: u32,
+    },
 }
 
 impl gpui::EventEmitter<TranscriptEvent> for Transcript {}
@@ -1607,9 +1625,25 @@ impl Transcript {
                     } else {
                         TranscriptReplayState::Populated
                     };
+                    let selected = s.selected_chat.clone();
+                    let mut entries = s.transcript.clone();
+                    // Main-timeline busy-time exchanges and reports merge
+                    // by stable id (task 32) — never by array position, so
+                    // the original streaming entry keeps its row while the
+                    // timeline rows splice in beside it. A reconnect
+                    // replaces the same ids, so re-opening duplicates
+                    // nothing.
+                    if let Some(chat_id) = selected.as_deref() {
+                        let views = s.tasks.timeline_views(chat_id);
+                        let mut timeline = crate::shell::task_state::timeline_entries(&views, s);
+                        if !timeline.is_empty() {
+                            entries.append(&mut timeline);
+                            entries.sort_by_key(|entry| entry.created_at);
+                        }
+                    }
                     (
-                        s.selected_chat.clone(),
-                        s.transcript.clone(),
+                        selected,
+                        entries,
                         s.pending_echoes().to_vec(),
                         replay,
                         s.turn_change_sets.clone(),

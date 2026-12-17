@@ -386,9 +386,11 @@ impl RpcService for EngineService {
             // the legacy continuation, the per-task commands, and the two
             // read-only watches.
             methods::CREATE_CHAT_TASK => self.create_chat_task(params).await,
+            methods::SEND_CHAT_MESSAGE => self.send_chat_message(params).await,
             methods::COMMAND_CHAT_TASK => self.command_chat_task(params).await,
             methods::WATCH_CHAT_TASKS => self.watch_chat_tasks(params),
             methods::WATCH_TASK_MESSAGES => self.watch_task_messages(params),
+            methods::GET_TASK_REPORT => self.get_task_report(params),
 
             methods::LIST_GIT_HISTORY => self.list_git_history(params).await,
             methods::FETCH_ALL => self.fetch_all(params).await,

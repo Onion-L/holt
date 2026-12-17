@@ -2444,6 +2444,117 @@ impl Shell {
         self.dispatch_task_rpc(id, engine, methods::COMMAND_CHAT_TASK, params, false, cx);
     }
 
+    /// Retry a failed main-timeline busy reply (task 32): resend the
+    /// original ordinary request through `SendChatMessage` under the same
+    /// requestId, keeping its attachments and model options. The engine
+    /// replays the recorded busy-reply destination and reuses the record.
+    pub(super) fn retry_timeline_record(
+        &mut self,
+        chat_id: String,
+        record_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.push_holt_notice(
+                super::HoltNoticeKind::Error,
+                crate::state::engine_not_connected().into(),
+                cx,
+            );
+            return;
+        };
+        let original = self
+            .state
+            .read(cx)
+            .tasks
+            .timeline_body(&chat_id, &record_id)
+            .and_then(|view| {
+                Some((
+                    view.record.request_id.clone()?,
+                    view.record.request.clone()?,
+                ))
+            });
+        let Some((request_id, request)) = original else {
+            return;
+        };
+        let mut params = serde_json::to_value(&request).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(object) = params.as_object_mut() {
+            object.insert("chatId".into(), serde_json::json!(chat_id));
+            object.insert("requestId".into(), serde_json::json!(request_id));
+            object.insert(
+                "request".into(),
+                serde_json::to_value(&request).unwrap_or_default(),
+            );
+        }
+        cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(methods::SEND_CHAT_MESSAGE, params)
+                .await;
+            if let Err(error) = result {
+                let _ = this.update(cx, |this, cx| {
+                    this.push_holt_notice(
+                        super::HoltNoticeKind::Error,
+                        format!("{error}").into(),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Recheck a task report's task from the main timeline (task 37):
+    /// asks the engine for a fresh independent review on the current
+    /// evidence, bound to the latest known revision.
+    pub(super) fn recheck_timeline_report(
+        &mut self,
+        chat_id: String,
+        task_id: String,
+        revision: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.push_holt_notice(
+                super::HoltNoticeKind::Error,
+                crate::state::engine_not_connected().into(),
+                cx,
+            );
+            return;
+        };
+        let revision = self
+            .state
+            .read(cx)
+            .tasks
+            .task_row(&chat_id, &task_id)
+            .map(|row| row.summary.revision)
+            .unwrap_or(revision);
+        let params = command_params(
+            &chat_id,
+            &uuid::Uuid::new_v4().to_string(),
+            "recheck",
+            &task_id,
+            revision,
+            None,
+            None,
+        );
+        cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(methods::COMMAND_CHAT_TASK, params)
+                .await;
+            if let Err(error) = result {
+                let _ = this.update(cx, |this, cx| {
+                    this.push_holt_notice(
+                        super::HoltNoticeKind::Error,
+                        format!("{error}").into(),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
     /// The tab's stop: ONE command naming THIS task. Closing the tab or
     /// the pane never reaches here.
     fn stop_task_tab(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -4050,6 +4161,7 @@ mod tests {
     ) {
         with_harness(cx, |harness, cx| {
             *harness.engine.list_unknown.lock().unwrap() = true;
+            *harness.engine.send_unknown.lock().unwrap() = true;
             harness
                 .state
                 .update(cx, |state, cx| state.select_chat(Some(CHAT.into()), cx));

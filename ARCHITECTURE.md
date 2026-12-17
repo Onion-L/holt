@@ -54,7 +54,7 @@ Method names live in `rpc::methods` (code is the contract). Each family's behavi
 | Background processes | `ListBackgroundProcesses`, `WatchBackgroundProcesses`, `SubscribeBackgroundProcess`, `KillBackgroundProcess` | [background-processes](docs/subsystems/background-processes.md) |
 | Transcript and subagent blobs | `WatchDocMessages`, `FetchToolBlob` | [persistence](docs/subsystems/persistence.md), [subagents](docs/subsystems/subagents.md) |
 | Workflow runs | `StopWorkflow` | [workflows](docs/subsystems/workflows.md) |
-| Task orchestration | `CreateChatTask`, `CommandChatTask`, `WatchChatTasks`, `WatchTaskMessages` | [task-orchestration](docs/subsystems/task-orchestration.md) |
+| Task orchestration | `SendChatMessage`, `CreateChatTask`, `CommandChatTask`, `WatchChatTasks`, `WatchTaskMessages`, `GetTaskReport` | [task-orchestration](docs/subsystems/task-orchestration.md) |
 | Usage | `WatchChatUsage`, `PreviewChatContext`, `UsageStats` | [persistence](docs/subsystems/persistence.md), [run-loop](docs/subsystems/run-loop.md) |
 | MCP settings and connections | `GetMcpSettings`, `SaveMcpServer`, `ConnectMcpPreset`, `UpdateMcpPreset`, `TestMcpServer`, `RemoveMcpServer` | [toolset-mechanics](docs/subsystems/toolset-mechanics.md) |
 | Web search settings | `GetWebSearchSettings` | [toolset-mechanics](docs/subsystems/toolset-mechanics.md) |
@@ -77,7 +77,7 @@ Plain JSON/JSONL under the data dir. The records below are engine-owned and writ
 - `provider-mode/<chatId>.json` — modes
 - `turn-changes/<chatId>/<messageId>.json` — workspace-git
 - `subagents/<parentChatId>/` — subagents; its `workflows/<runId>/` — workflows
-- `orchestration/<rootChatId>/` — task collections under a main chat: `state.json` (versioned task records, send and share receipts, the root's parallel limit), per-task documents (History, transcript, supplement payloads), background, run-indexed evidence, per-operation evidence objects and documents, and `conflicts.json` — persistence, [write-coordination](docs/subsystems/write-coordination.md)
+- `orchestration/<rootChatId>/` — task collections under a main chat: `state.json` (versioned task records, send and share receipts, the root's parallel limit, main-timeline index/cursor, report index), `timeline/` and `reports/` bodies, per-task documents (History, transcript, supplement payloads), background, run-indexed evidence, per-operation evidence objects and documents, and `conflicts.json` — persistence, [write-coordination](docs/subsystems/write-coordination.md)
 - `images/` — workspace-files
 - `mcp-presets.json` — engine-owned MCP preset installations, preferences (`enabled`, `disabledTools`, `readOnly`), and credentials (including optional DCR `clientSecret`) ([toolset-mechanics](docs/subsystems/toolset-mechanics.md)). Plaintext, private to the OS user (0600 on Unix, user data directory ACLs on Windows); other programs running as that user can read it. Excluded from import, export and diagnostics.
 - `mcp.json`, `web-search.json`, `search-backends.json` (user-written), `title-settings.json`, `goal-settings.json`, `skill-settings.json`, `permission-mode-default.json`, `routines.json` — their owning pages

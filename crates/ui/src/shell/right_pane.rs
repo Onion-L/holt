@@ -702,6 +702,36 @@ impl Shell {
             TranscriptEvent::StopWorkflow { chat_id, call_id } => {
                 self.stop_workflow(chat_id.clone(), call_id.clone(), cx);
             }
+            TranscriptEvent::RetryTimelineRecord { chat_id, record_id } => {
+                self.retry_timeline_record(chat_id.clone(), record_id.clone(), cx);
+            }
+            TranscriptEvent::OpenTimelineTask {
+                chat_id,
+                task_id,
+                title,
+            } => {
+                let access = self
+                    .state
+                    .read(cx)
+                    .tasks
+                    .task_row(chat_id, task_id)
+                    .map(|row| row.summary.access)
+                    .unwrap_or(holt_proto::TaskAccess::Development);
+                self.locate_task_surface(
+                    chat_id.clone(),
+                    task_id.clone(),
+                    title.clone(),
+                    access,
+                    cx,
+                );
+            }
+            TranscriptEvent::RecheckTimelineReport {
+                chat_id,
+                task_id,
+                revision,
+            } => {
+                self.recheck_timeline_report(chat_id.clone(), task_id.clone(), *revision, cx);
+            }
         }
     }
 

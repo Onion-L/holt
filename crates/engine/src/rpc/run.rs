@@ -165,6 +165,92 @@ impl EngineService {
         Ok(())
     }
 
+    /// If settled main-timeline records wait unconsumed and the main queue
+    /// is settled/empty (the previous main work ended), enqueue one
+    /// follow-up main Turn so the new records are absorbed and handled
+    /// instead of sitting until the user happens to send again (task 31).
+    /// No-op while a Turn is active/queued, paused, removed, or when the
+    /// first pending record still waits for its answer.
+    pub(crate) async fn continue_main_after_timeline(&self, chat_id: &str) {
+        let _single = self
+            .task_create_locks
+            .hold(&format!("timeline-followup:{chat_id}"))
+            .await;
+        let Some(chat) = self.runtime.live_chat(chat_id) else {
+            return;
+        };
+        if chat.is_removed() {
+            return;
+        }
+        let Some(collection) = self.runtime.existing_task_collection(chat_id) else {
+            return;
+        };
+        if crate::orchestration::timeline::pending_messages(&collection).is_empty() {
+            return;
+        }
+        {
+            let queue = chat.queue.lock().unwrap_or_else(|error| error.into_inner());
+            if queue.paused() || !queue.idle() || queue.has_queued_work() {
+                return;
+            }
+        }
+        if chat
+            .driver_running
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            // The worker calls this after finish_driver has cleared its
+            // active item but driver_running is still true for this task;
+            // a preparing admission also holds `has_queued_work`. Only an
+            // idle-between-iterations worker reaches here with no queued
+            // work; an outside caller with a live worker (between its
+            // head pop and begin_driver) is rare, and the worker's own
+            // post-settle call covers it.
+        }
+        let config = {
+            let chats = self
+                .runtime
+                .chats
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            chats
+                .iter()
+                .find(|row| row.id == chat_id)
+                .and_then(|row| row.config.clone())
+        };
+        let Some(config) = config else {
+            return;
+        };
+        let cwd = match self.resolve_task_cwd(chat_id).await {
+            Ok(cwd) => cwd,
+            Err(_) => return,
+        };
+        let request = RunRequest {
+            prompt: "New main-chat timeline records (busy-time exchanges and task reports) are \
+pending. Absorb them in intake order: acknowledge what was already discussed or executed, and \
+continue the main conversation without repeating any executed action."
+                .to_string(),
+            provider: config.provider.clone(),
+            model: config.model.clone(),
+            reasoning: config.reasoning,
+            model_options: serde_json::Map::new(),
+            cwd,
+            permission_mode: config.permission_mode,
+            auto_approve: false,
+            attachments: Vec::new(),
+            worktree: None,
+            workflow_requested: false,
+        };
+        let message_id = format!("timeline-followup-{}", uuid::Uuid::new_v4());
+        if let Err(error) = self.enqueue_run(chat, request, message_id) {
+            tracing::warn!(
+                target: "holt::orchestration",
+                chat_id,
+                %error,
+                "a main-chat timeline follow-up could not be queued"
+            );
+        }
+    }
+
     /// Persist the session-worktree isolation intent at acceptance: an unset
     /// intent fills, an equal one is idempotent, a different one is rejected —
     /// the intent is chat-owned and never overwritten. A registry row is
@@ -1767,6 +1853,8 @@ impl EngineService {
         system_prompt: String,
     ) -> (holt_core::ai::types::Context, holt_core::ai::types::Model) {
         let model = assembly.model.clone();
+        let runtime = assembly.runtime.clone();
+        let chat_id = assembly.chat_id.clone();
         let assembled = crate::agent::assemble_main_context(system_prompt, assembly).await;
         let crate::agent::AssembledMainContext {
             system_prompt,
@@ -1775,11 +1863,22 @@ impl EngineService {
             mcp_installations: _,
             mcp_revoked_grants: _,
         } = assembled;
-        let history = chat
+        let mut history = chat
             .history
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        // The Context preview uses the same timeline conversion/order as a
+        // real main request (task 31), but never advances the cursor or
+        // writes History: an unconsumed settled record shows up here as the
+        // next main request would see it.
+        if chat.is_main()
+            && let Some(collection) = runtime.existing_task_collection(&chat_id)
+        {
+            history.extend(crate::orchestration::timeline::pending_messages(
+                &collection,
+            ));
+        }
         let context = holt_core::ai::types::Context {
             system_prompt: Some(system_prompt),
             messages: crate::agent::convert_main_messages(history, mcp_bootstrap.as_deref()),

@@ -220,6 +220,10 @@ async fn orchestration_share_only_the_confirmed_conclusion_reaches_the_main_mode
     run_prompt(&engine, ROOT, &fixture.cwd(), SECOND_ASK).await;
     common::wait_for_requests(&provider, 4).await;
     common::wait_for_chat_status(&engine, ROOT, "idle").await;
+    // The queue frame goes idle before the worker releases the channel;
+    // wait for the finished Turn's worker to finish its last iteration so
+    // this share takes the idle ordinary-send path.
+    tokio::time::sleep(NO_EVENT).await;
     assert_eq!(prompt_of(&provider, 0), ASK);
     assert_eq!(
         prompt_of(&provider, 1),
@@ -295,16 +299,17 @@ async fn orchestration_share_only_the_confirmed_conclusion_reaches_the_main_mode
     );
 }
 
-/// AC-03 (queue semantics): a share that lands while a main Turn is still
-/// running queues like any send — it runs once, after that Turn settles,
-/// and never interleaves with it.
+/// AC-03 (busy semantics, task 33): a share that lands while a main Turn is
+/// still running takes the same unified ordinary-send route as any main
+/// message — a busy-time reply beside the live Turn, not a queued entry or
+/// a Steer; the main Turn stays untouched and the conclusion runs once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn orchestration_share_while_a_main_turn_runs_queues_like_any_send() {
+async fn orchestration_share_while_a_main_turn_runs_uses_busy_reply() {
     let fixture = Fixture::new();
     let (provider, resume) = ScriptedProvider::new(vec![
         ScriptedReply::text(REPLY),
         ScriptedReply::text(SECOND_REPLY),
-        ScriptedReply::text("Noted."),
+        ScriptedReply::text("BUSY-SHARE-ANSWER"),
     ])
     .with_chat_script(SIDE_ASK, vec![ScriptedReply::text(SIDE_REPLY)])
     .with_chat_script(FOLLOWUP, vec![ScriptedReply::text(FOLLOWUP_REPLY)])
@@ -319,41 +324,89 @@ async fn orchestration_share_while_a_main_turn_runs_queues_like_any_send() {
     common::wait_for_requests(&provider, 4).await;
     common::wait_for_chat_status(&engine, ROOT, "working").await;
 
-    // The share arrives mid-Turn: accepted, queued, not yet a request.
+    // The share arrives mid-Turn: busy-time reply, no queue entry and no
+    // cancel/steer of the paused Turn.
     let shared = share(&engine, ROOT, "req-share", &task_id, 1, CONCLUSION)
         .await
         .expect("the share refused");
     let message_id = shared["shared"]["messageId"].as_str().unwrap().to_owned();
-    tokio::time::sleep(NO_EVENT).await;
+    assert!(message_id.starts_with("share-"), "{shared}");
+    common::wait_for_requests(&provider, 5).await;
     assert_eq!(
-        provider.requests().len(),
-        4,
-        "a queued share makes no request while the Turn runs"
+        prompt_of(&provider, 4),
+        CONCLUSION,
+        "the busy reply carried the confirmed conclusion verbatim"
     );
-    // The live Turn's own row is the transcript's last; the queued share
-    // is not a transcript row until it runs — it sits in the queue the way
-    // an ordinary queued send does.
+    assert_eq!(
+        common::task_collection(fixture.data_dir.path(), ROOT)
+            .tasks
+            .iter()
+            .find(|task| task.task_id == task_id)
+            .map(|task| task.revision),
+        Some(1),
+        "the share changed nothing on the task"
+    );
+    // The share's confirmed text is not a queue row in the main transcript:
+    // the live Turn's own row is still the last.
     let rows = user_rows(&engine, ROOT).await;
     assert_eq!(rows.len(), rows_before + 1, "{rows:?}");
     assert!(rows.last().unwrap().contains(SECOND_ASK), "{rows:?}");
+    common::wait_for_chat_status(&engine, ROOT, "working").await;
 
-    // The Turn settles; the queued share runs exactly once, and its row
-    // lands behind the Turn's.
-    resume.notify_one();
-    common::wait_for_requests(&provider, 5).await;
-    common::wait_for_chat_status(&engine, ROOT, "idle").await;
-    assert_eq!(prompt_of(&provider, 4), CONCLUSION);
-    tokio::time::sleep(NO_EVENT).await;
-    assert_eq!(provider.requests().len(), 5, "the share ran once");
-    let rows = wait_for_user_rows(&engine, ROOT, rows_before + 2).await;
-
-    assert_eq!(rows.len(), rows_before + 2, "{rows:?}");
-    assert!(rows.last().unwrap().contains(CONCLUSION), "{rows:?}");
-    let snapshot = transcript_snapshot(&engine, ROOT).await;
+    // Let the busy reply settle: its timeline record has the answer and
+    // the main Turn is still the paused turn, not cancelled. Script a
+    // reply for the follow-up main Turn that absorbs the timeline record
+    // once the live Turn settles.
+    provider.push(ScriptedReply::text("Absorbed the shared conclusion."));
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        let collection =
+            holt_engine::orchestration::store::TaskCollection::open(fixture.data_dir.path(), ROOT)
+                .unwrap();
+        if let Some(record) = collection
+            .timeline_record(&format!("reply-{message_id}"))
+            .unwrap()
+            && record.status == holt_rpc::orchestration::TimelineRecordStatus::Completed
+        {
+            assert_eq!(record.prompt.as_deref(), Some(CONCLUSION));
+            assert_eq!(record.answer.as_deref(), Some("BUSY-SHARE-ANSWER"));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "busy share reply never settled"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(
-        snapshot.to_string().matches(&message_id).count(),
+        provider.requests().len(),
+        5,
+        "the live Turn stayed paused and the share made one request"
+    );
+
+    // The paused Turn resumes; the timeline record is absorbed by the next
+    // main request without re-sending the conclusion.
+    resume.notify_one();
+    common::wait_for_requests(&provider, 6).await;
+    common::wait_for_chat_status(&engine, ROOT, "idle").await;
+    assert_eq!(
+        provider.requests()[5]
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                holt_core::ai::types::Message::User(user) => Some(user.content.text()),
+                _ => None,
+            })
+            .filter(|text| text.contains(CONCLUSION))
+            .count(),
         1,
-        "one row under the share's message id: {snapshot}"
+        "the timeline absorption carries the conclusion once"
+    );
+    tokio::time::sleep(NO_EVENT).await;
+    assert_eq!(
+        provider.requests().len(),
+        6,
+        "the share conclusion was never sent a second time"
     );
 }
 

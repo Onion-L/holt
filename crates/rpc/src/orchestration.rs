@@ -7,8 +7,8 @@
 //!
 //! Targets are single-kind: the task-level actions carry a `taskId`, the
 //! collection-level actions do not — a mixed target is not a shape this
-//! wire can express, and the engine refuses what it does not serve yet
-//! (`RpcErrorCode::UnsupportedAction`) rather than guessing.
+//! wire can express, and the engine refuses what it does not serve rather
+//! than guessing.
 
 use std::path::PathBuf;
 
@@ -120,6 +120,11 @@ pub struct TaskListFrame {
     /// The root's booked task spend in total — the ledger's task-stamped
     /// records summed, the same figures the rows carry.
     pub usage: TaskUsageSummary,
+    /// The root's main-timeline index (task 32): busy-time replies and
+    /// published reports, metadata only — bodies are read by record id
+    /// through `GetTaskReport`. Independent discussion reports are hidden.
+    #[serde(default)]
+    pub timeline: Vec<TimelineIndexEntry>,
 }
 
 /// The root's attention counts (task 15).
@@ -293,17 +298,26 @@ pub enum ChatTaskAction {
     /// no-op — the newer event stays unread.
     MarkRead { task_id: String, event_id: String },
     /// Hand a user-confirmed conclusion to the main chat (task 16): ONLY
-    /// `payload` — the text the user edited and confirmed — goes, as an
-    /// ordinary message on the main chat's queue (it queues behind a live
-    /// Turn the way any send does). Nothing else leaves the task: no
-    /// discussion text, no approvals, no attachments, and the task's
-    /// management never changes. The MAIN chat's own stored configuration
-    /// sends it — no model fields ride the action. Deduplicated by
-    /// `requestId`.
+    /// `payload` — the text the user edited and confirmed — goes, through
+    /// the same one-shot ordinary send route as any main-chat send (queue
+    /// when the main channel is free, busy-time reply when it is busy).
+    /// Nothing else leaves the task: no discussion text, no approvals, no
+    /// attachments, and the task's management never changes. The MAIN
+    /// chat's own stored configuration sends it — no model fields ride the
+    /// action. Deduplicated by `requestId`.
     Share {
         task_id: String,
         target_revision: u32,
         payload: String,
+    },
+    /// Ask for a fresh review of a managed task's current evidence
+    /// (task 37). Allowed from `PendingCheck`, `Passed`, and a user wait;
+    /// clears the old review conclusion and re-runs the independent review
+    /// on the same revision. A task without reviewable evidence stays at
+    /// `PendingCheck` for the user's check.
+    Recheck {
+        task_id: String,
+        target_revision: u32,
     },
     /// Rule on one of the task's write conflicts (task 22): the refused
     /// change is applied onto the current content (`takeMine`) or dropped
@@ -330,8 +344,9 @@ pub enum ChatTaskAction {
         task_id: String,
         target_revision: u32,
     },
-    /// The root's overall check (dynamic-orchestration §3.7). Refused
-    /// until the review slice serves it.
+    /// The root's on-demand overall check (dynamic-orchestration §3.7,
+    /// task 38): freezes the current managed tasks/versions and reports
+    /// each verified, running, stale, or missing-evidence item.
     OverallCheck {},
 }
 
@@ -437,6 +452,357 @@ pub struct WatchTaskMessagesRequest {
 #[serde(rename_all = "camelCase")]
 pub struct WatchChatTasksRequest {
     pub chat_id: String,
+}
+
+/// Where an ordinary main-chat send went (dynamic-orchestration §3.4,
+/// task 29/30): the original queue, or the independent busy reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SendMessageDestination {
+    Queue,
+    BusyReply,
+}
+
+/// `SendChatMessage` params (dynamic-orchestration §3.8, §3.4): `chatId`,
+/// `requestId`, and the original [`holt_proto::RunRequest`] — flattened on
+/// the wire (the shape the composer already builds), with a nested
+/// `request` object also accepted for callers that carry the request whole.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SendChatMessageRequest {
+    pub chat_id: String,
+    pub request_id: String,
+    pub request: holt_proto::RunRequest,
+}
+
+impl<'de> Deserialize<'de> for SendChatMessageRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let chat_id = value
+            .get("chatId")
+            .or_else(|| value.get("chat_id"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| D::Error::missing_field("chatId"))?
+            .to_string();
+        let request_id = value
+            .get("requestId")
+            .or_else(|| value.get("request_id"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| D::Error::missing_field("requestId"))?
+            .to_string();
+        let request_value = if let Some(nested) = value.get("request") {
+            nested.clone()
+        } else {
+            let mut rest = value.clone();
+            if let Some(object) = rest.as_object_mut() {
+                object.remove("chatId");
+                object.remove("requestId");
+            }
+            rest
+        };
+        let request: holt_proto::RunRequest =
+            serde_json::from_value(request_value).map_err(D::Error::custom)?;
+        Ok(Self {
+            chat_id,
+            request_id,
+            request,
+        })
+    }
+}
+
+/// `SendChatMessage` reply: the acknowledged message id (the caller's
+/// requestId) and the one path the send took.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendChatMessageReply {
+    pub message_id: String,
+    pub destination: SendMessageDestination,
+    /// The main-timeline record the busy reply owns (task 30/31); absent
+    /// on the ordinary queue path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_id: Option<String>,
+}
+
+/// One ordered main-timeline record kind (dynamic-orchestration task 31,
+/// §3.4): a busy-time question/answer exchange or a published task report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TimelineRecordKind {
+    BusyReply,
+    TaskReport,
+    OverallCheck,
+}
+
+/// The lifecycle of one timeline record. A pending record blocks the
+/// consumption cursor until it settles, preserving intake order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TimelineRecordStatus {
+    Pending,
+    Completed,
+    Failed,
+    Superseded,
+}
+
+/// One action a busy reply executed through the restricted dispatch
+/// surface. A short engine-authored summary plus optional task identity —
+/// never a full tool payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineAction {
+    pub tool: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// The body of one timeline record: stored beside the index in the root
+/// collection (`timeline/<id>.json`), never inside the list frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineRecord {
+    pub id: String,
+    pub seq: u64,
+    pub kind: TimelineRecordKind,
+    pub status: TimelineRecordStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub actions: Vec<TimelineAction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmet: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
+    /// The original ordinary send request for a busy reply, kept so a
+    /// failed reply can retry with its original id, attachments, and
+    /// options (task 32/33).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<holt_proto::RunRequest>,
+    /// A correction that replaces an earlier record; the original remains
+    /// readable under its stable id but the replacement is authoritative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<String>,
+    pub at: i64,
+    #[serde(default)]
+    pub visible: bool,
+}
+
+/// The metadata form `WatchChatTasks` publishes for every visible timeline
+/// record — stable id, order, state, and references only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineIndexEntry {
+    pub id: String,
+    pub seq: u64,
+    pub kind: TimelineRecordKind,
+    pub status: TimelineRecordStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<String>,
+    pub at: i64,
+}
+
+impl From<&TimelineRecord> for TimelineIndexEntry {
+    fn from(record: &TimelineRecord) -> Self {
+        Self {
+            id: record.id.clone(),
+            seq: record.seq,
+            kind: record.kind,
+            status: record.status,
+            request_id: record.request_id.clone(),
+            task_id: record.task_id.clone(),
+            report_id: record.report_id.clone(),
+            supersedes: record.supersedes.clone(),
+            retry_of: record.retry_of.clone(),
+            at: record.at,
+        }
+    }
+}
+
+/// `GetTaskReport` params: `chatId` with either a `reportId` or a timeline
+/// `recordId` (busy Q&A bodies are read by the same record lookup). Both
+/// must belong to the given root; a report/record from another root is
+/// refused.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetTaskReportRequest {
+    pub chat_id: String,
+    #[serde(default)]
+    pub report_id: Option<String>,
+    #[serde(default)]
+    pub record_id: Option<String>,
+}
+
+/// One verification line a report carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportVerification {
+    pub label: String,
+    pub detail: String,
+    #[serde(default)]
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+/// One visible evidence pointer in a report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportEvidenceRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    pub run_id: String,
+    pub evidence_id: String,
+}
+
+/// What a review verdict was, in wire form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReportVerdict {
+    Approved,
+    Rework,
+    NeedsUser,
+    Pending,
+    Running,
+}
+
+/// One file version a report's verdict relied on (task 37/38): later disk
+/// changes mark the conclusion stale in an overall check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportFileVersion {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    pub len: u64,
+    #[serde(default)]
+    pub absent: bool,
+}
+
+/// One stored task report (dynamic-orchestration §3.7, task 37): its
+/// verdict, actual effect, verification evidence, unmet items, limits,
+/// usage, and the frozen task facts an overall check compares. Bodies stay
+/// out of the state frame; reports live under `reports/<reportId>.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskReportRecord {
+    pub report_id: String,
+    pub root_chat_id: String,
+    pub task_id: String,
+    pub task_title: String,
+    pub revision: u32,
+    pub run_id: String,
+    pub verdict: ReportVerdict,
+    pub effect: String,
+    #[serde(default)]
+    pub verification: Vec<ReportVerification>,
+    #[serde(default)]
+    pub unmet: Vec<String>,
+    #[serde(default)]
+    pub limits: Vec<String>,
+    #[serde(default)]
+    pub evidence_refs: Vec<ReportEvidenceRef>,
+    #[serde(default)]
+    pub usage: TaskUsageSummary,
+    /// File versions the report's evidence was verified against; an overall
+    /// check compares them with disk to mark a later edit stale.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_versions: Vec<ReportFileVersion>,
+    /// For an overall check: the per-task frozen items. Empty for a task's
+    /// own report.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overall_items: Vec<OverallCheckItem>,
+    pub at: i64,
+}
+
+/// One task's static posture frozen when an overall check started (task
+/// 38): the revision/evidence it relied on and whether later changes or
+/// disk edits made the conclusion stale.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverallCheckItem {
+    pub task_id: String,
+    pub title: String,
+    pub revision: u32,
+    pub run_id: Option<String>,
+    pub phase: holt_proto::TaskPhase,
+    pub verdict: ReportVerdict,
+    pub detail: String,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default)]
+    pub verified: bool,
+}
+
+/// `GetTaskReport` reply: a task/overall report, or a timeline record's
+/// readable body (busy Q&A), keyed by the same root.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetTaskReportReply {
+    #[serde(flatten)]
+    pub report: Option<TaskReportFields>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<TimelineRecord>,
+}
+
+/// The report fields flattened into the `GetTaskReport` reply for a report
+/// lookup. Repeating the report record's fields keeps clients from having
+/// to know a nested envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskReportFields {
+    pub report_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_title: Option<String>,
+    pub revision: u32,
+    pub run_id: String,
+    pub verdict: ReportVerdict,
+    pub effect: String,
+    #[serde(default)]
+    pub verification: Vec<ReportVerification>,
+    #[serde(default)]
+    pub unmet: Vec<String>,
+    #[serde(default)]
+    pub limits: Vec<String>,
+    #[serde(default)]
+    pub evidence_refs: Vec<ReportEvidenceRef>,
+    #[serde(default)]
+    pub usage: TaskUsageSummary,
+    #[serde(default)]
+    pub overall_items: Vec<OverallCheckItem>,
+    pub at: i64,
 }
 
 #[cfg(test)]
@@ -655,6 +1021,7 @@ mod tests {
                 records: 1,
             },
             conflicts: Vec::new(),
+            timeline: Vec::new(),
         };
         let value = serde_json::to_value(&frame).unwrap();
         assert_eq!(value["chatId"], "chat-1");
@@ -764,5 +1131,183 @@ mod tests {
             json!({ "conflictId": "conflict-1", "ruling": "takeMine", "applied": true })
         );
         assert!(reply.get("inputId").is_none() && reply.get("shared").is_none());
+    }
+
+    /// Task 30/32/37 wire shapes: `SendChatMessageRequest` takes both the
+    /// nested request object and the flattened RunRequest fields; the reply,
+    /// timeline records/reports and GetTaskReport reply are camelCase and
+    /// tolerate additive-optional fields.
+    #[test]
+    fn send_message_report_and_timeline_wire_shapes_round_trip() {
+        use holt_proto::RunRequest;
+
+        let nested: SendChatMessageRequest = serde_json::from_value(json!({
+            "chatId": "chat-1",
+            "requestId": "req-1",
+            "request": {
+                "prompt": "status?",
+                "provider": "openai",
+                "model": "openai/gpt-5.4",
+                "reasoning": null,
+                "modelOptions": { "temperature": "0.2" },
+                "cwd": "/tmp",
+                "sandbox": "workspace-write",
+                "attachments": ["/tmp/a.png"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(nested.chat_id, "chat-1");
+        assert_eq!(nested.request_id, "req-1");
+        assert_eq!(nested.request.prompt, "status?");
+        assert_eq!(nested.request.model_options["temperature"], "0.2");
+        assert_eq!(nested.request.attachments, vec!["/tmp/a.png".to_string()]);
+
+        let flat: SendChatMessageRequest = serde_json::from_value(json!({
+            "chatId": "chat-1",
+            "requestId": "req-2",
+            "prompt": "flat",
+            "provider": "openai",
+            "model": "openai/gpt-5.4",
+            "cwd": "/tmp",
+            "sandbox": "workspace-write"
+        }))
+        .unwrap();
+        assert_eq!(flat.request.prompt, "flat");
+        assert_eq!(flat.request.cwd, "/tmp");
+        assert_eq!(
+            flat.request,
+            serde_json::from_value::<RunRequest>(json!({
+                "prompt": "flat",
+                "provider": "openai",
+                "model": "openai/gpt-5.4",
+                "cwd": "/tmp",
+                "sandbox": "workspace-write"
+            }))
+            .unwrap()
+        );
+        assert!(
+            serde_json::from_value::<SendChatMessageRequest>(json!({
+                "chatId": "chat-1",
+                "prompt": "no id",
+                "provider": "openai",
+                "model": "openai/gpt-5.4",
+                "cwd": "/tmp"
+            }))
+            .is_err(),
+            "requestId is required"
+        );
+
+        let reply = SendChatMessageReply {
+            message_id: "req-2".into(),
+            destination: SendMessageDestination::BusyReply,
+            record_id: Some("reply-req-2".into()),
+        };
+        let value = serde_json::to_value(&reply).unwrap();
+        assert_eq!(value["messageId"], "req-2");
+        assert_eq!(value["destination"], "busyReply");
+        assert_eq!(value["recordId"], "reply-req-2");
+        let round: SendChatMessageReply = serde_json::from_value(value).unwrap();
+        assert_eq!(round, reply);
+
+        let request: GetTaskReportRequest = serde_json::from_value(json!({
+            "chatId": "chat-1",
+            "recordId": "reply-req-2"
+        }))
+        .unwrap();
+        assert_eq!(request.chat_id, "chat-1");
+        assert_eq!(request.record_id.as_deref(), Some("reply-req-2"));
+        assert_eq!(request.report_id, None);
+        let by_report: GetTaskReportRequest = serde_json::from_value(json!({
+            "chatId": "chat-1",
+            "reportId": "report-task-r1-a0"
+        }))
+        .unwrap();
+        assert_eq!(by_report.report_id.as_deref(), Some("report-task-r1-a0"));
+        assert_eq!(by_report.record_id, None);
+
+        let record = TimelineRecord {
+            id: "reply-req-2".into(),
+            seq: 1,
+            kind: TimelineRecordKind::BusyReply,
+            status: TimelineRecordStatus::Completed,
+            request_id: Some("req-2".into()),
+            task_id: None,
+            report_id: None,
+            prompt: Some("flat".into()),
+            answer: Some("done".into()),
+            error: None,
+            actions: vec![TimelineAction {
+                tool: "create_task".into(),
+                summary: "created a task".into(),
+                task_id: Some("task-1".into()),
+                request_id: Some("call-1".into()),
+            }],
+            unmet: Vec::new(),
+            limits: Vec::new(),
+            error_kind: None,
+            request: Some(flat.request.clone()),
+            supersedes: None,
+            retry_of: None,
+            at: 12,
+            visible: true,
+        };
+        let value = serde_json::to_value(&record).unwrap();
+        assert_eq!(value["requestId"], "req-2");
+        assert_eq!(value["actions"][0]["taskId"], "task-1");
+        assert_eq!(value["request"]["prompt"], "flat");
+        let round: TimelineRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(round, record);
+        let index = TimelineIndexEntry::from(&record);
+        let value = serde_json::to_value(&index).unwrap();
+        assert_eq!(value["id"], "reply-req-2");
+        assert_eq!(value["kind"], "busyReply");
+        assert_eq!(value["status"], "completed");
+        assert!(value.get("answer").is_none(), "index carries metadata only");
+
+        let report_reply: GetTaskReportReply = serde_json::from_value(json!({
+            "reportId": "report-task-r1-a0",
+            "taskId": "task-1",
+            "taskTitle": "Task",
+            "revision": 1,
+            "runId": "run-1",
+            "verdict": "approved",
+            "effect": "verified",
+            "verification": [{"label": "Test", "detail": "exit 0", "passed": true}],
+            "unmet": [],
+            "limits": ["manual check"],
+            "evidenceRefs": [],
+            "usage": {"grossTokens": 122, "records": 2},
+            "at": 20,
+            "overallItems": [],
+            "record": null
+        }))
+        .unwrap();
+        assert_eq!(
+            report_reply
+                .report
+                .as_ref()
+                .map(|report| report.report_id.as_str()),
+            Some("report-task-r1-a0")
+        );
+        assert_eq!(
+            report_reply.report.as_ref().map(|report| report.verdict),
+            Some(ReportVerdict::Approved)
+        );
+
+        let recheck: ChatTaskCommandRequest = serde_json::from_value(json!({
+            "chatId": "chat-1",
+            "requestId": "req-3",
+            "kind": "recheck",
+            "taskId": "task-1",
+            "targetRevision": 1
+        }))
+        .unwrap();
+        assert_eq!(
+            recheck.action,
+            ChatTaskAction::Recheck {
+                task_id: "task-1".into(),
+                target_revision: 1
+            }
+        );
     }
 }

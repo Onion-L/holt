@@ -536,6 +536,45 @@ conversation_transcript:
       en-US: Puzzling
     conjuring:
       en-US: Conjuring
+  timeline:
+    superseded:
+      en-US: "Corrected by a later message."
+    waiting_busy_reply:
+      en-US: "Waiting for the main agent's busy-time reply…"
+    busy_reply_failed:
+      en-US: "Busy-time reply failed:"
+    actions_taken:
+      en-US: "Actions taken:"
+    report_verdict:
+      en-US: "Verdict:"
+    verdict_approved:
+      en-US: "Approved"
+    verdict_rework:
+      en-US: "Rework"
+    verdict_needs_user:
+      en-US: "Needs user"
+    verdict_pending:
+      en-US: "Pending"
+    verdict_running:
+      en-US: "Running"
+    report_usage:
+      en-US: "Usage:"
+    report_effect:
+      en-US: "Effect:"
+    report_verification:
+      en-US: "Verification:"
+    report_unmet:
+      en-US: "Unmet:"
+    report_limit:
+      en-US: "Limit:"
+    retry_busy_reply:
+      en-US: "Retry"
+    open_task:
+      en-US: "Open task"
+    recheck:
+      en-US: "Recheck"
+    report_open_task_hint:
+      en-US: "Continue or re-check in task:"
   markdown:
     copied:
       en-US: Copied

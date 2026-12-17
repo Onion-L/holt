@@ -89,6 +89,8 @@ pub(crate) enum UsageKind {
     AutoReview,
     Title,
     GoalCheck,
+    BusyReply,
+    Review,
 }
 
 impl UsageKind {
@@ -104,6 +106,8 @@ impl UsageKind {
             Self::AutoReview => "auto-review",
             Self::Title => "title",
             Self::GoalCheck => "goal-check",
+            Self::BusyReply => "busy-reply",
+            Self::Review => "review",
         }
     }
 }
@@ -1493,6 +1497,78 @@ pub(crate) fn book_task_usage(
         }
         if let Err(error) = append_records(&root.data_dir, &root.chat_id, &fresh) {
             tracing::warn!(target: "holt::usage", %error, "task usage ledger append failed");
+        }
+    }
+    publish(&root);
+}
+
+/// Book an auxiliary main-agent call's records (busy-time reply or review
+/// check, §3.4/§3.7) into the root chat ledger. The records keep their
+/// per-call request ids for unique billing; their kind is restamped so the
+/// usage frame and ledger show the source. Fire-and-forget like every
+/// booking, with the same root-deletion and dedupe guards as task usage.
+pub(crate) fn book_auxiliary_usage(
+    runtime: &crate::agent::AgentRuntime,
+    root_chat_id: &str,
+    kind: UsageKind,
+    task_id: Option<&str>,
+    run_id: Option<&str>,
+    mut records: Vec<UsageRecord>,
+) {
+    if records.is_empty() {
+        return;
+    }
+    for record in &mut records {
+        record.kind = kind;
+        record.task_id = task_id.map(str::to_string);
+        record.run_id = run_id.map(str::to_string);
+    }
+    let Some(root) = runtime.live_chat(root_chat_id) else {
+        tracing::warn!(
+            target: "holt::usage",
+            root_chat_id,
+            "dropping an auxiliary usage batch: the root chat is gone"
+        );
+        return;
+    };
+    {
+        let _persistence = root.persistence.lock().unwrap_or_else(|e| e.into_inner());
+        if root.chat_id.is_empty()
+            || root.is_removed()
+            || !runtime
+                .chats
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .any(|chat| chat.id == root_chat_id)
+        {
+            return;
+        }
+        let booked: BTreeSet<String> = match load_records(&root.data_dir, &root.chat_id) {
+            Ok(records) => records
+                .iter()
+                .filter_map(|record| record.request_id.clone())
+                .collect(),
+            Err(_) => BTreeSet::new(),
+        };
+        let fresh: Vec<UsageRecord> = records
+            .into_iter()
+            .filter(|record| match &record.request_id {
+                Some(request_id) => !booked.contains(request_id),
+                None => true,
+            })
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        {
+            let mut totals = root.usage_totals.lock().unwrap_or_else(|e| e.into_inner());
+            for record in &fresh {
+                totals.add_record(record);
+            }
+        }
+        if let Err(error) = append_records(&root.data_dir, &root.chat_id, &fresh) {
+            tracing::warn!(target: "holt::usage", %error, "auxiliary usage ledger append failed");
         }
     }
     publish(&root);

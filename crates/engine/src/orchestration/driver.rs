@@ -1085,6 +1085,7 @@ async fn drive(
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(interrupt.clone());
         executor.in_flight.store(true, Ordering::Release);
+        let review_params = request.params.clone();
         let outcome = run_task_turn(
             runtime.clone(),
             root_chat_id.clone(),
@@ -1109,6 +1110,43 @@ async fn drive(
         // turn's last write — and the slots release only after it, so a
         // waiter wakes onto a settled record.
         settle_turn(&runtime, &root_chat_id, &task_id, &run_id, outcome);
+        // Managed work that landed at the check enters the independent
+        // review after its slots are released: the review never holds a
+        // task slot or the main chat's execution lock (§3.7, task 35).
+        // The executor stays busy for THIS task (one History writer); a
+        // stop cancels the review through `runtime.review_runs` and the
+        // late settle closes the stop below.
+        let review_due = {
+            let collection = runtime.task_collection(&root_chat_id).ok();
+            collection
+                .and_then(|collection| {
+                    collection
+                        .snapshot()
+                        .tasks
+                        .into_iter()
+                        .find(|task| task.task_id == task_id)
+                })
+                .is_some_and(|task| {
+                    task.managed
+                        && task.phase == TaskPhase::PendingCheck
+                        && task.unprocessed_inputs() == 0
+                })
+        };
+        if review_due && !interrupt.token.is_cancelled() {
+            interrupt
+                .slots
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .release();
+            crate::orchestration::review::review_pending(
+                runtime.clone(),
+                root_chat_id.clone(),
+                task_id.clone(),
+                review_params,
+            )
+            .await;
+            settle_pending_stop(&runtime, &root_chat_id, &task_id);
+        }
         executor.in_flight.store(false, Ordering::Release);
         executor.bump_done();
         // The slots go back only here, after the settle: a waiter wakes

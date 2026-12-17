@@ -93,6 +93,18 @@ composer_input:
       zh-CN: 停止并暂停消息队列
     stop_tooltip:
       zh-CN: 停止并暂停队列
+    send_aria:
+      zh-CN: 发送消息
+    send_tooltip:
+      zh-CN: 发送给主 Agent
+    queue_aria:
+      zh-CN: 将此消息排到运行中的轮次之后
+    queue_tooltip:
+      zh-CN: 明确排队，等待当前轮次结束
+    target_busy_reply:
+      zh-CN: 已发送给主 Agent — 忙时应答
+    target_queue:
+      zh-CN: 已排入主聊天队列
   queue:
     paused:
       zh-CN: 队列已暂停

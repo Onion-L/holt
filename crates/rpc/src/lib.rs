@@ -628,6 +628,17 @@ pub mod methods {
     /// conversation is captured, never the background it inherited, and
     /// every fresh requestId mints a new peer. Reply `CreateChatTaskReply`
     /// (taskId, created, revision, source boundary with its notices).
+    /// `SendChatMessage` (dynamic-orchestration §3.4/§3.8, task 30):
+    /// params `holt_rpc::orchestration::SendChatMessageRequest` — chatId,
+    /// requestId, and the original ordinary RunRequest. The engine records
+    /// one destination per requestId under the root's send record and
+    /// either hands the request to the original queue or runs the main
+    /// agent's independent short reply (never waiting for the main
+    /// execution lock or task slots). Only ordinary requests are accepted;
+    /// a scripted authorization is refused. Reply
+    /// `SendChatMessageReply` (message id, destination, optional timeline
+    /// record id).
+    pub const SEND_CHAT_MESSAGE: &str = "SendChatMessage";
     pub const CREATE_CHAT_TASK: &str = "CreateChatTask";
     /// One task or collection command (dynamic-orchestration §3.8): params
     /// `holt_rpc::orchestration::ChatTaskCommandRequest` — the tagged action
@@ -639,11 +650,12 @@ pub mod methods {
     /// 22: a ruling on one of the task's undecided write conflicts —
     /// `conflictId`, `keepTheirs`/`takeMine`, an optional `note`; decided
     /// once, and "take mine" is checked against the file before anything
-    /// moves), and `acceptCheck` (task 24: the user accepts a managed
-    /// task's finished work; the check closes as passed) — each but
-    /// `markRead` refusing an expired `targetRevision` with the `staleTask`
-    /// code. On the collection: `setParallelRuns`. `overallCheck` is
-    /// refused with `unsupportedAction` until the review slice. Reply
+    /// moves), `acceptCheck` (task 24: the user accepts a managed task's
+    /// finished work; the check closes as passed), and `recheck` (re-run
+    /// the independent review on current evidence) — each but `markRead`
+    /// refusing an expired `targetRevision` with the `staleTask` code. On
+    /// the collection: `setParallelRuns` and `overallCheck` (the frozen
+    /// overall-check report). Reply
     /// `ChatTaskCommandReply` (the record's summary, plus the send's input
     /// id, the share's landing, or the ruling's outcome). A dropped
     /// connection does not undo an accepted command.
@@ -651,9 +663,11 @@ pub mod methods {
     /// A chat's task-collection stream (dynamic-orchestration §3.8): params
     /// `{chatId}`; `holt_rpc::orchestration::TaskListFrame` — the full
     /// snapshot first, then a refreshed frame (next `seq`) per change to the
-    /// collection, to the chat's finished-child records, or to the root's
-    /// conflict ledger. Each row carries the record's summary and its
-    /// ledger-attributed spend; `continuable` lists the ended child documents
+    /// collection, to the chat's finished-child records, the root's
+    /// conflict ledger, or the main-timeline index. Each row carries the
+    /// record's summary and its ledger-attributed spend; `timeline` carries
+    /// metadata-only busy-reply/report rows (bodies read by
+    /// `GetTaskReport`); `continuable` lists the ended child documents
     /// the chat can continue, with the bound taskId where one exists —
     /// references only, never the old message bodies; `conflicts` (task 22)
     /// carries the root's undecided write conflicts as decision cards, short
@@ -667,6 +681,14 @@ pub mod methods {
     /// document rides as the read-only prefix. Read-only over the task's own
     /// documents — dropping the subscription never cancels a run.
     pub const WATCH_TASK_MESSAGES: &str = "WatchTaskMessages";
+    /// `GetTaskReport` (dynamic-orchestration §3.8, task 32/37): params
+    /// `holt_rpc::orchestration::GetTaskReportRequest` — chatId with a
+    /// reportId or a main-timeline recordId. Returns the stored report
+    /// (verdict, verification, limits, visible evidence refs, usage) or the
+    /// record's busy Q&A body, only when it belongs to this root. Cross-root
+    /// ids are refused.
+    pub const GET_TASK_REPORT: &str = "GetTaskReport";
+
     // Agent accounts (ControlRpc, relay-forwardable — CLI logins are per-device).
     // Uploads / attachments (ControlRpc, relay-forwardable — target the chat's host device).
     pub const UPLOAD_CHUNK: &str = "UploadChunk";
@@ -755,8 +777,7 @@ pub enum RpcErrorCode {
     /// A task command whose `targetRevision` no longer matches the record —
     /// the caller's view was built from an older requirements version.
     StaleTask,
-    /// A declared orchestration action no slice serves yet (a collection
-    /// command awaiting its slice).
+    /// Reserved for a declared action the current engine does not serve.
     UnsupportedAction,
 }
 

@@ -67,6 +67,9 @@ actions!(
         /// Chat composer only: send the draft now. While a Turn is live this
         /// steers; otherwise it is an ordinary send.
         SubmitNow,
+        /// Chat composer only: explicitly queue the draft behind the live
+        /// Turn (the dedicated queue entry distinct from ordinary Enter).
+        SubmitQueue,
         Undo,
         Redo,
         MentionTab,
@@ -396,11 +399,10 @@ pub fn init(cx: &mut App) {
     cx.bind_keys(bindings);
     // After the Composer map, so at the shared depth this binding wins on a
     // context that contains both identifiers (`Composer ChatComposer`).
-    cx.bind_keys([KeyBinding::new(
-        "cmd-enter",
-        SubmitNow,
-        Some("ChatComposer"),
-    )]);
+    cx.bind_keys([
+        KeyBinding::new("cmd-enter", SubmitNow, Some("ChatComposer")),
+        KeyBinding::new("alt-enter", SubmitQueue, Some("ChatComposer")),
+    ]);
 }
 /// Events the composer wrapper listens for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -408,6 +410,8 @@ pub enum ComposerInputEvent {
     Submitted,
     /// Cmd-Enter in the chat composer.
     SubmittedNow,
+    /// Explicit queue entry (Alt-Enter) in the chat composer.
+    SubmittedQueue,
     Edited,
     CursorMoved,
     ViewportChanged,
@@ -1406,6 +1410,14 @@ impl ComposerInput {
         });
     }
 
+    fn submit_queue(&mut self, _: &SubmitQueue, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(if self.mention_has_selection {
+            ComposerInputEvent::MentionAccept
+        } else {
+            ComposerInputEvent::SubmittedQueue
+        });
+    }
+
     fn mention_tab(&mut self, _: &MentionTab, _: &mut Window, cx: &mut Context<Self>) {
         if self.mention_has_selection {
             cx.emit(ComposerInputEvent::MentionAccept);
@@ -2147,6 +2159,7 @@ impl Render for ComposerInput {
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::submit_now))
+            .on_action(cx.listener(Self::submit_queue))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))

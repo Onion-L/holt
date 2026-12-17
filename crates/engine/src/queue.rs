@@ -2106,13 +2106,21 @@ impl EngineService {
                     )
                     .await;
                 }
-                let mut queue = worker_chat.queue.lock().unwrap_or_else(|e| e.into_inner());
-                worker_chat
-                    .goal_check_cancel
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
-                queue.finish_driver();
+                {
+                    let mut queue = worker_chat.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    worker_chat
+                        .goal_check_cancel
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    queue.finish_driver();
+                }
+                // Main-timeline records that settled while this Turn ran but
+                // reached no round boundary start one follow-up main Turn
+                // now that the channel is empty (task 31).
+                service
+                    .continue_main_after_timeline(&worker_chat.chat_id)
+                    .await;
             }
         });
         chat.track_task(&task);

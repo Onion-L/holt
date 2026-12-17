@@ -93,6 +93,18 @@ composer_input:
       en-US: Stop and pause message queue
     stop_tooltip:
       en-US: Stop and pause queue
+    send_aria:
+      en-US: Send message
+    send_tooltip:
+      en-US: Send to the main agent
+    queue_aria:
+      en-US: Queue this message behind the running turn
+    queue_tooltip:
+      en-US: Explicitly queue behind the current turn
+    target_busy_reply:
+      en-US: Sent to the main agent — busy-time reply
+    target_queue:
+      en-US: Queued for the main chat
   queue:
     paused:
       en-US: Queue paused

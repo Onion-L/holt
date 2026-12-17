@@ -68,11 +68,19 @@ pub(crate) mod support {
         /// releases it — the late receipt of a reply that outlived its item.
         pub(crate) answer_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
         pub(crate) list_unknown: Mutex<bool>,
+        /// When set, SEND_CHAT_MESSAGE answers UnknownMethod (an old backend
+        /// without the task-33 ordinary-send route).
+        pub(crate) send_unknown: Mutex<bool>,
         /// When set, WATCH_TASK_MESSAGES subscribes fail with this text —
         /// the wire shape of a real storage failure.
         pub(crate) message_error: Mutex<Option<String>>,
         /// When set, WATCH_CHAT_TASKS subscribes fail with this text.
         pub(crate) list_error: Mutex<Option<String>>,
+        /// Scripted `GetTaskReport` answers, keyed by reportId or recordId;
+        /// a missing key refuses like an unknown id.
+        pub(crate) report_replies: Mutex<HashMap<String, serde_json::Value>>,
+        /// Scripted `SendChatMessage` answers; empty → a busy-reply receipt.
+        pub(crate) send_replies: Mutex<VecDeque<Result<serde_json::Value, String>>>,
     }
 
     impl FakeEngine {
@@ -162,6 +170,8 @@ pub(crate) mod support {
                         | methods::QUEUE_COMMAND
                         | methods::RESOLVE_APPROVAL
                         | methods::SETTLE_QUESTION
+                        | methods::SEND_CHAT_MESSAGE
+                        | methods::GET_TASK_REPORT
                 ) {
                     calls.push((method.to_string(), params.clone()));
                 }
@@ -228,6 +238,40 @@ pub(crate) mod support {
                             Ok(serde_json::json!({
                                 "task": {"taskId": TASK, "phase": "idle", "revision": 1},
                                 "ruled": null,
+                            }))
+                        });
+                    match reply {
+                        Ok(reply) => RpcReply::value(&reply),
+                        Err(text) => Err(RpcError::Failed(text)),
+                    }
+                }
+                methods::GET_TASK_REPORT => {
+                    let key = params["reportId"]
+                        .as_str()
+                        .or_else(|| params["recordId"].as_str())
+                        .unwrap_or("");
+                    if let Some(reply) = self.report_replies.lock().unwrap().get(key).cloned() {
+                        RpcReply::value(&reply)
+                    } else {
+                        Err(RpcError::Failed(format!(
+                            "report or record {key} is not registered"
+                        )))
+                    }
+                }
+                methods::SEND_CHAT_MESSAGE => {
+                    if *self.send_unknown.lock().unwrap() {
+                        return Err(RpcError::UnknownMethod(method.to_string()));
+                    }
+                    let reply = self
+                        .send_replies
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| {
+                            Ok(serde_json::json!({
+                                "messageId": params["requestId"],
+                                "destination": "busyReply",
+                                "recordId": format!("reply-{}", params["requestId"].as_str().unwrap_or("req")),
                             }))
                         });
                     match reply {
@@ -486,6 +530,7 @@ pub(crate) mod support {
             counts: TaskCounts::default(),
             usage: TaskUsageSummary::default(),
             conflicts: Vec::new(),
+            timeline: Vec::new(),
         }
     }
 

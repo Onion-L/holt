@@ -1,6 +1,7 @@
 //! The orchestration task RPC slice (dynamic-orchestration tech design
-//! §3.8): `CreateChatTask`, `CommandChatTask`, `WatchChatTasks`, and
-//! `WatchTaskMessages` over the orchestration modules.
+//! §3.8): `SendChatMessage`, `CreateChatTask`, `CommandChatTask`,
+//! `WatchChatTasks`, `WatchTaskMessages`, and `GetTaskReport` over the
+//! orchestration modules.
 //!
 //! - **Create** composes the pieces the earlier slices own — the legacy
 //!   eligibility check ([`crate::orchestration::legacy`]), the inherited
@@ -25,9 +26,8 @@
 //!   continue, the delivery path, or the record's own bookkeeping. The
 //!   tagged action keeps task-level and collection-level targets distinct.
 //!   Served on one task: `send`, `stop`, `continue`, `archive`/`unarchive`,
-//!   `markRead`, `share`, `resolveConflict`, `acceptCheck`; on the
-//!   collection: `setParallelRuns`. `overallCheck` is the one action
-//!   refused as unsupported until its slice.
+//!   `markRead`, `share`, `resolveConflict`, `acceptCheck`, `recheck`; on
+//!   the collection: `setParallelRuns` and `overallCheck`.
 //! - **Watches** are strictly read-only — dropping one cancels nothing
 //!   that runs. The task list publishes on the collection's commit watch,
 //!   the chat's transcript watch, and the root's conflict ledger; the task
@@ -36,8 +36,7 @@
 //!   ahead as the read-only prefix.
 //!
 //! Error kinds a client can branch on: an expired `targetRevision` carries
-//! [`RpcErrorCode::StaleTask`]; the unserved `overallCheck` action carries
-//! [`RpcErrorCode::UnsupportedAction`]; storage failures and refusals
+//! [`RpcErrorCode::StaleTask`]; storage failures and refusals
 //! (unknown root or task, an unverified legacy record, an unconfigured
 //! provider, a source chat with nothing to inherit, a source task that is
 //! not this root's or holds no conversation yet, a refused development
@@ -57,8 +56,10 @@ use holt_doc::{
 use holt_proto::{ReasoningLevel, TaskSource};
 use holt_rpc::orchestration::{
     ChatTaskAction, ChatTaskCommandReply, ChatTaskCommandRequest, ContinuableLegacyDoc,
-    CreateChatTaskReply, CreateChatTaskRequest, TaskCounts, TaskListFrame, TaskListTask,
-    TaskSourceBoundary, TaskUsageSummary, WatchChatTasksRequest, WatchTaskMessagesRequest,
+    CreateChatTaskReply, CreateChatTaskRequest, GetTaskReportReply, GetTaskReportRequest,
+    SendChatMessageReply, SendChatMessageRequest, SendMessageDestination, TaskCounts,
+    TaskListFrame, TaskListTask, TaskSourceBoundary, TaskUsageSummary, WatchChatTasksRequest,
+    WatchTaskMessagesRequest,
 };
 use holt_rpc::{RpcError, RpcErrorCode, RpcReply, parse_params};
 
@@ -86,6 +87,124 @@ const OBJECTIVE_LIMIT: usize = 500;
 const PEER_TASK_TITLE: &str = "Peer task";
 
 impl EngineService {
+    /// `SendChatMessage` (dynamic-orchestration §3.4/§3.8): the ordinary
+    /// main-chat send entry. One destination per requestId is recorded and
+    /// either queued on the original path or answered by the busy-time
+    /// short reply (never queueing or steering a live Turn). Scripted
+    /// authorizations are refused before any record is written.
+    pub(super) async fn send_chat_message(
+        &self,
+        params: serde_json::Value,
+    ) -> Result<RpcReply, RpcError> {
+        let request: SendChatMessageRequest = parse_params(params)?;
+        crate::orchestration::reply::validate_ordinary_request(&request.request)?;
+        let request_id = request.request_id.trim().to_owned();
+        if request_id.is_empty() {
+            return Err(RpcError::BadParams("requestId is required".into()));
+        }
+        let (receipt, record_id) = self
+            .dispatch_ordinary_send(&request.chat_id, &request_id, request.request.clone())
+            .await?;
+        let destination = match receipt.destination {
+            crate::orchestration::store::SendDestination::Queue => SendMessageDestination::Queue,
+            crate::orchestration::store::SendDestination::BusyReply => {
+                SendMessageDestination::BusyReply
+            }
+        };
+        RpcReply::value(&SendChatMessageReply {
+            message_id: receipt.message_id,
+            destination,
+            record_id,
+        })
+    }
+
+    /// The one ordinary main-chat send path shared by `SendChatMessage`
+    /// and a confirmed task share (task 33, §3.4): record the one route
+    /// under requestId and either receive it on the original queue path or
+    /// start the busy-time reply. Returns the receipt and, for a busy
+    /// reply, its stable timeline record id.
+    pub(super) async fn dispatch_ordinary_send(
+        &self,
+        chat_id: &str,
+        request_id: &str,
+        request: holt_proto::RunRequest,
+    ) -> Result<(crate::orchestration::routing::SendReceipt, Option<String>), RpcError> {
+        let receipt = self.receive_ordinary_send(chat_id, request_id, request.clone())?;
+        let record_id = match receipt.destination {
+            crate::orchestration::store::SendDestination::Queue => None,
+            crate::orchestration::store::SendDestination::BusyReply => {
+                let run_params = self
+                    .resolve_task_params(&request.provider.0, &request.model, request.reasoning)
+                    .await?;
+                let cwd = self.resolve_task_cwd(chat_id).await?;
+                Some(
+                    crate::orchestration::reply::start_busy_reply(
+                        self.clone(),
+                        chat_id.to_string(),
+                        request_id.to_string(),
+                        request,
+                        run_params,
+                        cwd,
+                    )
+                    .await?,
+                )
+            }
+        };
+        Ok((receipt, record_id))
+    }
+
+    /// `GetTaskReport` (task 32/37): read a report or a main-timeline
+    /// record body by id under its root. Cross-root ids are unknown here
+    /// and refused; hidden independent discussion material never enters
+    /// the root's timeline index.
+    pub(super) fn get_task_report(&self, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        let request: GetTaskReportRequest = parse_params(params)?;
+        let collection = self.task_collection(&request.chat_id)?;
+        if let Some(report_id) = request.report_id.as_deref() {
+            if report_id.trim().is_empty() {
+                return Err(RpcError::BadParams("reportId is required".into()));
+            }
+            let report = collection
+                .report(report_id.trim())
+                .map_err(|error| RpcError::Failed(error.to_string()))?;
+            let Some(report) = report else {
+                return Err(RpcError::Failed(format!(
+                    "report {} is not registered in chat {}",
+                    report_id, request.chat_id
+                )));
+            };
+            return RpcReply::value(&GetTaskReportReply {
+                report: Some(report),
+                record: None,
+            });
+        }
+        let Some(record_id) = request.record_id.as_deref() else {
+            return Err(RpcError::BadParams(
+                "reportId or recordId is required".into(),
+            ));
+        };
+        if record_id.trim().is_empty() {
+            return Err(RpcError::BadParams("recordId is required".into()));
+        }
+        let record = collection
+            .timeline_record(record_id.trim())
+            .map_err(|error| RpcError::Failed(error.to_string()))?;
+        let Some(record) = record.filter(|record| record.visible) else {
+            return Err(RpcError::Failed(format!(
+                "timeline record {} is not registered in chat {}",
+                record_id, request.chat_id
+            )));
+        };
+        let report = record
+            .report_id
+            .as_deref()
+            .and_then(|id| collection.report(id).ok().flatten());
+        RpcReply::value(&GetTaskReportReply {
+            report,
+            record: Some(record),
+        })
+    }
+
     pub(super) async fn create_chat_task(
         &self,
         params: serde_json::Value,
@@ -527,13 +646,76 @@ impl EngineService {
                     ruled: Some(ruled),
                 })
             }
-            ChatTaskAction::OverallCheck {} => Err(RpcError::Coded {
-                code: RpcErrorCode::UnsupportedAction,
-                message: "the overall check arrives with the review slice; this surface serves \
-                          the per-task send, stop, continue, archive, share, a conflict ruling, \
-                          and the parallel limit"
-                    .into(),
-            }),
+            ChatTaskAction::Recheck {
+                task_id,
+                target_revision,
+            } => {
+                let record = self.task_record(&chat_id, &task_id)?;
+                Self::require_current_revision(&record, target_revision)?;
+                // The root chat's stored model configuration runs the
+                // independent review (no model pieces ride the action).
+                let config = {
+                    let chats = self
+                        .runtime
+                        .chats
+                        .read()
+                        .unwrap_or_else(|error| error.into_inner());
+                    chats
+                        .iter()
+                        .find(|row| row.id == chat_id)
+                        .and_then(|row| row.config.clone())
+                };
+                let Some(config) = config else {
+                    return Err(RpcError::BadParams(format!(
+                        "chat {chat_id} has no model configuration to recheck under"
+                    )));
+                };
+                let run_params = self
+                    .resolve_task_params(&config.provider.0, &config.model, config.reasoning)
+                    .await?;
+                let updated = collection
+                    .apply_task_action(&task_id, crate::orchestration::model::TaskAction::Recheck)
+                    .map_err(|error| RpcError::Failed(error.to_string()))?;
+                let review_runtime = runtime.clone();
+                let review_chat = chat_id.clone();
+                let review_task = task_id.clone();
+                tokio::spawn(async move {
+                    crate::orchestration::review::review_pending(
+                        review_runtime,
+                        review_chat,
+                        review_task,
+                        run_params,
+                    )
+                    .await;
+                });
+                RpcReply::value(&ChatTaskCommandReply {
+                    task: updated.summary(),
+                    input_id: None,
+                    shared: None,
+                    ruled: None,
+                })
+            }
+            ChatTaskAction::OverallCheck {} => {
+                let collection = self.task_collection(&chat_id)?;
+                let record_id = request_id.trim().to_string();
+                let report = crate::orchestration::review::run_overall_check(
+                    &self.runtime,
+                    &collection,
+                    &chat_id,
+                    &record_id,
+                )
+                .map_err(RpcError::Failed)?;
+                let fields = collection
+                    .report(&report.report_id)
+                    .map_err(|error| RpcError::Failed(error.to_string()))?
+                    .ok_or_else(|| {
+                        RpcError::Failed(format!(
+                            "report {} could not be read back",
+                            report.report_id
+                        ))
+                    })?;
+                RpcReply::value(&fields)
+            }
         }
     }
 
@@ -654,15 +836,24 @@ impl EngineService {
                 "chat {chat_id} has no model configuration to send the conclusion under"
             )));
         };
+        let _ = chat;
         let cwd = self.resolve_task_cwd(chat_id).await?;
         // The message is the confirmed body VERBATIM — the sheet previewed
         // exactly this text, so nothing else is added: no title, no framing
         // line, nothing copied from the private discussion.
         let run_request = Self::queued_run_request(&config, payload, cwd);
-        let message_id = format!("share-{}", uuid::Uuid::new_v4());
-        // The ordinary send entry: attended-send semantics, the durable
-        // queue, the admission's own model resolution.
-        self.enqueue_run(chat, run_request, message_id.clone())?;
+        // Stable per requestId: a lost receipt retries the same message id
+        // instead of enqueueing the conclusion twice.
+        let message_id = crate::orchestration::timeline::busy_record_id(request_id)
+            .strip_prefix("reply-")
+            .map(|suffix| format!("share-{suffix}"))
+            .unwrap_or_else(|| format!("share-{request_id}"));
+        // Confirmed shares take the same unified ordinary-send route as an
+        // ordinary main message (task 16/33): queue when idle or busy-time
+        // reply when the main channel is busy — only once per requestId.
+        let (_, _) = self
+            .dispatch_ordinary_send(chat_id, &message_id, run_request)
+            .await?;
         let receipt = collection
             .record_share(request_id, &fingerprint, task_id, &message_id)
             .map_err(|error| RpcError::Failed(error.to_string()))?;
@@ -1210,6 +1401,7 @@ impl TaskListWatch {
                 &self.collection,
             ),
             conflicts,
+            timeline: self.collection.timeline_index(),
         };
         serde_json::to_value(&frame).unwrap_or_else(|error| {
             // The frame is engine-authored types; a serialization failure

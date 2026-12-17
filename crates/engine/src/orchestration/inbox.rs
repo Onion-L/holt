@@ -45,6 +45,46 @@ pub(crate) struct SupplementOutcome {
     pub(crate) queued_rework: bool,
 }
 
+/// Deliver a supplement under caller-chosen input id and request id
+/// without queueing a drain turn — the review rework path composes its
+/// deterministic dedup id, delivers the defect note, commits the verdict,
+/// and then queues the drain turn only when the state machine kept the
+/// rework runnable. Replays return the original receipt; conflicts are
+/// refused without changing the inbox.
+pub(crate) fn deliver_with_ids(
+    runtime: &Arc<AgentRuntime>,
+    root_chat_id: &str,
+    task_id: &str,
+    request_id: &str,
+    input_id: &str,
+    payload: &str,
+) -> Result<DeliveryReceipt, String> {
+    let collection = runtime
+        .task_collection(root_chat_id)
+        .map_err(|error| error.to_string())?;
+    collection
+        .snapshot()
+        .tasks
+        .iter()
+        .find(|task| task.task_id == task_id)
+        .ok_or_else(|| format!("task {task_id} is not registered in this collection"))?;
+    collection
+        .write_input_payload(task_id, input_id, payload)
+        .map_err(|error| error.to_string())?;
+    match collection.deliver_input(request_id, task_id, input_id, payload) {
+        Ok(receipt) => {
+            if receipt.input_id != input_id {
+                collection.remove_input_payload(task_id, input_id);
+            }
+            Ok(receipt)
+        }
+        Err(error) => {
+            collection.remove_input_payload(task_id, input_id);
+            Err(error.to_string())
+        }
+    }
+}
+
 /// Deliver a supplement and transition a `PendingCheck` task to
 /// `Reworking` so the queued drain turn will run (shared by user RPC
 /// `Send` and main-agent `supplement_task`).
@@ -76,6 +116,22 @@ pub(crate) async fn send_supplement(
     // so the queued drain turn can start a rework pass on the same
     // objective.
     if current.phase == holt_proto::TaskPhase::PendingCheck {
+        let updated = collection
+            .apply_task_action(&receipt.task_id, TaskAction::SendRework)
+            .map_err(|error| error.to_string())?;
+        return Ok(SupplementOutcome {
+            task: updated,
+            receipt,
+            queued_rework: true,
+        });
+    }
+    // A supplement during an in-flight review wins over the old verdict
+    // (task 35/36): cancel the review, return from Reviewing to the check,
+    // and queue a rework pass on the same task so the new requirement is
+    // processed. A late verdict is dropped by the phase/version check.
+    if current.phase == holt_proto::TaskPhase::Reviewing {
+        crate::orchestration::review::cancel_review(runtime, &receipt.task_id);
+        let _ = collection.apply_task_action(&receipt.task_id, TaskAction::ReviewDeferred);
         let updated = collection
             .apply_task_action(&receipt.task_id, TaskAction::SendRework)
             .map_err(|error| error.to_string())?;

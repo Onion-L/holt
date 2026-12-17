@@ -227,7 +227,15 @@ pub(crate) fn root_background(
     let Some(chat) = runtime.live_chat(root_chat_id) else {
         return Err(CaptureError::SourceGone(root_chat_id.to_owned()));
     };
-    let captured = capture_chat(&chat)?;
+    let mut captured = capture_chat(&chat)?;
+    // Main-timeline records not yet consumed by a main request join the
+    // side-chat capture in the same order the next real request will see
+    // them (task 31); the cursor is untouched by this read.
+    if let Some(collection) = runtime.existing_task_collection(root_chat_id) {
+        captured.extend(crate::orchestration::timeline::pending_messages(
+            &collection,
+        ));
+    }
     if captured.is_empty() {
         return Err(CaptureError::EmptyRoot(root_chat_id.to_owned()));
     }

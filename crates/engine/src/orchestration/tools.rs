@@ -65,16 +65,18 @@ pub(crate) const CREATE_TOOL: &str = "create_task";
 pub(crate) const SUPPLEMENT_TOOL: &str = "supplement_task";
 pub(crate) const ADJUST_TOOL: &str = "adjust_task";
 pub(crate) const STOP_TOOL: &str = "stop_task";
+pub(crate) const OVERALL_CHECK_TOOL: &str = "request_overall_check";
 
 /// The five names, in prompt order — the mount condition's own test reads
 /// it to sweep the refusals over the whole surface.
 #[cfg(test)]
-pub(crate) const TOOL_NAMES: [&str; 5] = [
+pub(crate) const TOOL_NAMES: [&str; 6] = [
     LIST_TOOL,
     CREATE_TOOL,
     SUPPLEMENT_TOOL,
     ADJUST_TOOL,
     STOP_TOOL,
+    OVERALL_CHECK_TOOL,
 ];
 
 /// Whether an ordinary main Turn mounts the dispatch surface (§3.5: 现有
@@ -782,6 +784,9 @@ pub(crate) fn adjust_managed_task(
     let record = find_managed_at_revision(&collection, task_id, target_revision, ADJUST_TOOL)?;
     let requeued_from_check =
         matches!(record.phase, TaskPhase::PendingCheck | TaskPhase::Reviewing);
+    if requeued_from_check {
+        crate::orchestration::review::cancel_review(&handle.runtime, task_id);
+    }
     let updated = collection
         .apply_task_action(
             task_id,
@@ -943,8 +948,73 @@ pub(crate) fn dispatch_tools(handle: DispatchHandle) -> Vec<AgentTool> {
         create_tool(handle.clone()),
         supplement_tool(handle.clone()),
         adjust_tool(handle.clone()),
-        stop_tool(handle),
+        stop_tool(handle.clone()),
+        overall_check_tool(handle),
     ]
+}
+
+/// `request_overall_check`: run the shared overall-check service against the
+/// current managed task set (task 38). The user's request and this tool go
+/// through the same frozen report service; no automatic check runs without
+/// one of them.
+fn overall_check_tool(handle: DispatchHandle) -> AgentTool {
+    AgentTool {
+        name: OVERALL_CHECK_TOOL.into(),
+        label: "Overall Check".into(),
+        description: "Run one overall check over the managed tasks under this chat: freezes the current task set, revisions, and evidence references, and reports which items are verified, still running, stale, or missing evidence. It never treats one passing task as verification of the combination and never starts an overall check on its own.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+        constrained_sampling: None,
+        prepare_arguments: None,
+        execution_mode: None,
+        execute: Arc::new(
+            move |tool_call_id: &str,
+                  _params: &serde_json::Value,
+                  signal: Option<&CancellationToken>,
+                  _on_update: Option<&AgentToolUpdateCallback>| {
+                let handle = handle.clone();
+                let result = if signal.is_some_and(CancellationToken::is_cancelled) {
+                    Err(format!("{OVERALL_CHECK_TOOL} cancelled"))
+                } else {
+                    handle
+                        .runtime
+                        .task_collection(&handle.root_chat_id)
+                        .map_err(|error| error.to_string())
+                        .and_then(|collection| {
+                            crate::orchestration::review::run_overall_check(
+                                &handle.runtime,
+                                &collection,
+                                &handle.root_chat_id,
+                                tool_call_id,
+                            )
+                        })
+                        .and_then(|report| {
+                            let mut text = report.effect.clone();
+                            for item in &report.overall_items {
+                                text.push_str(&format!(
+                                    "
+- {} ({}): {:?} — {}",
+                                    item.title, item.task_id, item.verdict, item.detail
+                                ));
+                            }
+                            text_result(
+                                text,
+                                json!({
+                                    "reportId": report.report_id,
+                                    "verdict": report.verdict,
+                                    "overallItems": report.overall_items,
+                                }),
+                            )
+                        })
+                };
+                Box::pin(async move { result })
+                    as BoxFuture<'static, Result<AgentToolResult, String>>
+            },
+        ),
+    }
 }
 
 /// `list_tasks`: the managed summaries, peers only. The TEXT content is
@@ -1849,6 +1919,13 @@ mod tests {
     async fn orchestration_tools_deduplication_and_revision_rules() {
         let dir = tempfile::tempdir().unwrap();
         let handle = sample_handle(dir.path());
+        // Hold every engine-wide child slot so the task driver parks after
+        // queueing its turn (record at Waiting/Slot) instead of racing the
+        // assertions below by failing or completing the mock run.
+        let slots = handle.runtime.subagents.slots();
+        let _held_slots: Vec<_> = (0..crate::subagents::MAX_RUNNING_CHILDREN)
+            .map(|_| slots.clone().try_acquire_owned().expect("free slot"))
+            .collect();
         // Seed one message into root chat so root_background capture succeeds.
         handle
             .runtime
@@ -1872,6 +1949,27 @@ mod tests {
             .unwrap();
         assert!(!first.replayed);
         assert_eq!(first.task.revision, 1);
+        // The delivery wakes a task driver; wait until it has queued the
+        // turn in the record (and parked at the held slots) so the stop
+        // below acts on a deterministic queued task, not a pre-pop Idle.
+        let collection = handle.runtime.task_collection("root-1").unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let phase = collection
+                .snapshot()
+                .tasks
+                .into_iter()
+                .find(|task| task.task_id == first.task.task_id)
+                .map(|task| task.phase);
+            if phase == Some(TaskPhase::Waiting) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the task driver never queued the first turn: {phase:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
 
         // Exact replay under ("call-1", "create") succeeds without minting a second task.
         let replay = create_managed_task(&handle, "call-1", &input)

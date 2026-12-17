@@ -536,6 +536,45 @@ conversation_transcript:
       zh-CN: 推敲中
     conjuring:
       zh-CN: 召唤中
+  timeline:
+    superseded:
+      zh-CN: "已被后续消息纠正。"
+    waiting_busy_reply:
+      zh-CN: "正等待主 Agent 忙时应答…"
+    busy_reply_failed:
+      zh-CN: "忙时应答失败："
+    actions_taken:
+      zh-CN: "已执行操作："
+    report_verdict:
+      zh-CN: "判定："
+    verdict_approved:
+      zh-CN: "已通过"
+    verdict_rework:
+      zh-CN: "需返工"
+    verdict_needs_user:
+      zh-CN: "待处理"
+    verdict_pending:
+      zh-CN: "待审核"
+    verdict_running:
+      zh-CN: "进行中"
+    report_usage:
+      zh-CN: "用量："
+    report_effect:
+      zh-CN: "效果："
+    report_verification:
+      zh-CN: "验证依据："
+    report_unmet:
+      zh-CN: "未满足："
+    report_limit:
+      zh-CN: "限制："
+    retry_busy_reply:
+      zh-CN: "重试"
+    open_task:
+      zh-CN: "打开任务"
+    recheck:
+      zh-CN: "重新检查"
+    report_open_task_hint:
+      zh-CN: "可回到任务继续或重验："
   markdown:
     copied:
       zh-CN: 已复制

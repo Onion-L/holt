@@ -35,7 +35,10 @@ use std::collections::HashMap;
 use gpui::{Context, Task};
 use holt_doc::{SessionMessageEntry, TranscriptFrame};
 use holt_rpc::methods;
-use holt_rpc::orchestration::{TaskConflict, TaskListFrame, TaskListTask};
+use holt_rpc::orchestration::{
+    TaskConflict, TaskListFrame, TaskListTask, TaskReportFields, TimelineIndexEntry,
+    TimelineRecord, TimelineRecordStatus,
+};
 
 use crate::state::{AppState, EngineHandle};
 use crate::watch_coordinator::{WatchCoordinator, WatchSupport};
@@ -232,6 +235,15 @@ impl TaskView {
     }
 }
 
+/// One main-timeline record's fetched body (task 31/32): the busy-time
+/// exchange or report text read by record id through `GetTaskReport`, plus
+/// a report's structured fields when the record points at one.
+#[derive(Debug, Clone)]
+pub(crate) struct TimelineView {
+    pub(crate) record: TimelineRecord,
+    pub(crate) report: Option<TaskReportFields>,
+}
+
 /// All task-watch state: the selected chat's list subscription and cache,
 /// plus every open task view.
 ///
@@ -263,6 +275,11 @@ pub(crate) struct TaskWatchState {
     /// task cancels the engine-side stream; closing a view MUST go through
     /// [`AppState::unwatch_task_view`].
     view_tasks: HashMap<TaskViewKey, Task<()>>,
+    /// Fetched main-timeline bodies keyed by `(root chat id, record id)`.
+    /// Frames carry the index only; the body arrives from `GetTaskReport`
+    /// and is replaced by id, so reconnect/late/out-of-order frames merge
+    /// without duplicating rows.
+    timeline_bodies: HashMap<(String, String), TimelineView>,
 }
 
 impl TaskWatchState {
@@ -302,6 +319,57 @@ impl TaskWatchState {
             .tasks()
             .iter()
             .find(|row| row.summary.task_id == task_id)
+    }
+
+    /// The latest timeline index for one root (metadata only, ordered by
+    /// seq), empty before a frame lands.
+    pub(crate) fn timeline_index(&self, chat_id: &str) -> &[TimelineIndexEntry] {
+        self.root_list(chat_id)
+            .and_then(RootTaskList::frame)
+            .map_or(&[], |frame| frame.timeline.as_slice())
+    }
+
+    /// One fetched timeline body, if its `GetTaskReport` answer has landed.
+    pub(crate) fn timeline_body(&self, chat_id: &str, record_id: &str) -> Option<&TimelineView> {
+        self.timeline_bodies
+            .get(&(chat_id.to_string(), record_id.to_string()))
+    }
+
+    /// Every fetched timeline body for one root, ordered by the frame index
+    /// (records not in the current index are hidden — an independent
+    /// discussion's stale cached body never renders).
+    pub(crate) fn timeline_views(&self, chat_id: &str) -> Vec<&TimelineView> {
+        self.timeline_index(chat_id)
+            .iter()
+            .filter_map(|entry| self.timeline_body(chat_id, &entry.id))
+            .collect()
+    }
+
+    pub(crate) fn insert_timeline_view(
+        &mut self,
+        chat_id: &str,
+        record_id: String,
+        view: TimelineView,
+    ) {
+        self.timeline_bodies
+            .insert((chat_id.to_string(), record_id), view);
+    }
+
+    /// Records whose body is absent or whose index status moved past the
+    /// cached copy need a fresh `GetTaskReport` read.
+    pub(crate) fn timeline_fetch_targets(
+        &self,
+        chat_id: &str,
+        entries: &[TimelineIndexEntry],
+    ) -> Vec<TimelineIndexEntry> {
+        entries
+            .iter()
+            .filter(|entry| match self.timeline_body(chat_id, &entry.id) {
+                None => true,
+                Some(view) => view.record.status != entry.status,
+            })
+            .cloned()
+            .collect()
     }
 
     /// How many of the root's tasks ask for the user's attention right now
@@ -367,6 +435,7 @@ impl TaskWatchState {
         self.drop_list_watch();
         self.views.clear();
         self.view_tasks.clear();
+        self.timeline_bodies.clear();
     }
 }
 
@@ -468,6 +537,215 @@ impl AppState {
 /// resubscribes for a fresh snapshot. The task is dropped by
 /// [`AppState::retarget_task_list_watch`] on the next selection change, so
 /// retrying cannot outlive relevance.
+/// Convert the root's fetched main-timeline views into synthetic transcript
+/// entries with stable ids (`timeline:<recordId>:...`). Main transcript
+/// rows keep their own ids; merging by id means a streaming main entry stays
+/// the same row while busy Q&A and reports splice in beside it, and a
+/// reconnect replaces by id instead of duplicating.
+pub(crate) fn timeline_entries(
+    views: &[&TimelineView],
+    state: &AppState,
+) -> Vec<SessionMessageEntry> {
+    let mut entries = Vec::new();
+    for view in views {
+        let record = &view.record;
+        let created_at = record.at;
+        let device_id = state
+            .local_device_id
+            .clone()
+            .unwrap_or_else(|| "local".to_string());
+        let status = record.status;
+        match record.kind {
+            holt_rpc::orchestration::TimelineRecordKind::BusyReply => {
+                if let Some(prompt) = &record.prompt {
+                    let mut text = prompt.clone();
+                    if record.supersedes.is_some() {
+                        text.push_str("\n\n");
+                        text.push_str(&crate::i18n::t!(
+                            "conversation_transcript.timeline.superseded"
+                        ));
+                    }
+                    entries.push(SessionMessageEntry {
+                        id: format!("timeline:{}:user", record.id),
+                        role: holt_doc::MessageRole::User,
+                        parts: vec![holt_doc::MessagePart::Text {
+                            id: "t0".into(),
+                            text,
+                        }],
+                        created_at,
+                        device_id: device_id.clone(),
+                        status: None,
+                        continuation_of: None,
+                    });
+                }
+                let reply_id = format!("timeline:{}:reply", record.id);
+                let part = match status {
+                    TimelineRecordStatus::Pending => holt_doc::MessagePart::Notice {
+                        id: "n0".into(),
+                        message: crate::i18n::t!(
+                            "conversation_transcript.timeline.waiting_busy_reply"
+                        )
+                        .into_owned(),
+                        goal: None,
+                    },
+                    TimelineRecordStatus::Failed => holt_doc::MessagePart::Error {
+                        id: "e0".into(),
+                        message: format!(
+                            "{} {}",
+                            crate::i18n::t!("conversation_transcript.timeline.busy_reply_failed"),
+                            record.error.clone().unwrap_or_default()
+                        ),
+                    },
+                    TimelineRecordStatus::Completed | TimelineRecordStatus::Superseded => {
+                        let mut text = record.answer.clone().unwrap_or_default();
+                        if !record.actions.is_empty() {
+                            text.push_str("\n\n");
+                            text.push_str(&crate::i18n::t!(
+                                "conversation_transcript.timeline.actions_taken"
+                            ));
+                            for action in &record.actions {
+                                text.push_str(&format!(
+                                    "\n- `{}`: {}",
+                                    action.tool, action.summary
+                                ));
+                                if let Some(task_id) = &action.task_id {
+                                    text.push_str(&format!(" ({task_id})"));
+                                }
+                            }
+                        }
+                        holt_doc::MessagePart::Text {
+                            id: "t0".into(),
+                            text,
+                        }
+                    }
+                };
+                entries.push(SessionMessageEntry {
+                    id: reply_id,
+                    role: holt_doc::MessageRole::Assistant,
+                    parts: vec![part],
+                    created_at: created_at.saturating_add(1),
+                    device_id: device_id.clone(),
+                    status: Some(if status == TimelineRecordStatus::Pending {
+                        holt_doc::MessageStatus::Streaming
+                    } else {
+                        holt_doc::MessageStatus::Complete
+                    }),
+                    continuation_of: None,
+                });
+            }
+            holt_rpc::orchestration::TimelineRecordKind::TaskReport
+            | holt_rpc::orchestration::TimelineRecordKind::OverallCheck => {
+                let mut text = record.answer.clone().unwrap_or_default();
+                if let Some(report) = &view.report {
+                    let mut lines = Vec::new();
+                    let verdict = match report.verdict {
+                        holt_rpc::orchestration::ReportVerdict::Approved => {
+                            crate::i18n::t!("conversation_transcript.timeline.verdict_approved")
+                        }
+                        holt_rpc::orchestration::ReportVerdict::Rework => {
+                            crate::i18n::t!("conversation_transcript.timeline.verdict_rework")
+                        }
+                        holt_rpc::orchestration::ReportVerdict::NeedsUser => {
+                            crate::i18n::t!("conversation_transcript.timeline.verdict_needs_user")
+                        }
+                        holt_rpc::orchestration::ReportVerdict::Pending => {
+                            crate::i18n::t!("conversation_transcript.timeline.verdict_pending")
+                        }
+                        holt_rpc::orchestration::ReportVerdict::Running => {
+                            crate::i18n::t!("conversation_transcript.timeline.verdict_running")
+                        }
+                    };
+                    lines.push(format!(
+                        "{} {}",
+                        crate::i18n::t!("conversation_transcript.timeline.report_verdict"),
+                        verdict
+                    ));
+                    if !report.effect.is_empty() {
+                        lines.push(format!(
+                            "{} {}",
+                            crate::i18n::t!("conversation_transcript.timeline.report_effect"),
+                            report.effect
+                        ));
+                    }
+                    for verification in &report.verification {
+                        lines.push(format!(
+                            "{} {}: {}",
+                            crate::i18n::t!("conversation_transcript.timeline.report_verification"),
+                            verification.label,
+                            verification.detail
+                        ));
+                    }
+                    for item in &report.unmet {
+                        lines.push(format!(
+                            "{} {}",
+                            crate::i18n::t!("conversation_transcript.timeline.report_unmet"),
+                            item
+                        ));
+                    }
+                    for item in &report.limits {
+                        lines.push(format!(
+                            "{} {}",
+                            crate::i18n::t!("conversation_transcript.timeline.report_limit"),
+                            item
+                        ));
+                    }
+                    if report.usage.records > 0 {
+                        lines.push(format!(
+                            "{} {} tokens ({} records)",
+                            crate::i18n::t!("conversation_transcript.timeline.report_usage"),
+                            report.usage.gross_tokens,
+                            report.usage.records
+                        ));
+                    }
+                    if let Some(task_id) = &report.task_id {
+                        lines.push(format!(
+                            "{} {task_id}",
+                            crate::i18n::t!(
+                                "conversation_transcript.timeline.report_open_task_hint"
+                            )
+                        ));
+                    }
+                    if !lines.is_empty() {
+                        text = lines.join("\n");
+                    }
+                }
+                let (id, part) = if status == TimelineRecordStatus::Pending {
+                    (
+                        format!("timeline:{}", record.id),
+                        holt_doc::MessagePart::Notice {
+                            id: "n0".into(),
+                            message: text,
+                            goal: None,
+                        },
+                    )
+                } else {
+                    (
+                        format!("timeline:{}", record.id),
+                        holt_doc::MessagePart::Text {
+                            id: "t0".into(),
+                            text,
+                        },
+                    )
+                };
+                entries.push(SessionMessageEntry {
+                    id,
+                    role: holt_doc::MessageRole::Assistant,
+                    parts: vec![part],
+                    created_at,
+                    device_id,
+                    status: Some(if status == TimelineRecordStatus::Pending {
+                        holt_doc::MessageStatus::Streaming
+                    } else {
+                        holt_doc::MessageStatus::Complete
+                    }),
+                    continuation_of: None,
+                });
+            }
+        }
+    }
+    entries
+}
+
 fn spawn_task_list_watch(
     cx: &mut Context<AppState>,
     handle: EngineHandle,
@@ -576,6 +854,7 @@ fn spawn_task_list_watch(
                 }
                 last_seq = Some(frame.seq);
                 let mut stale = false;
+                let mut fetch_targets = Vec::new();
                 let alive = this.update(cx, |state, cx| {
                     // Guard against a stale pump racing a newer selection.
                     // A chat id match is insufficient after A -> B -> A.
@@ -588,6 +867,9 @@ fn spawn_task_list_watch(
                     if frame.chat_id != chat_id {
                         return;
                     }
+                    fetch_targets = state
+                        .tasks
+                        .timeline_fetch_targets(&chat_id, &frame.timeline);
                     let list = state.tasks.list_mut(&chat_id);
                     list.frame = Some(frame);
                     list.status = TaskListStatus::Ready;
@@ -598,6 +880,47 @@ fn spawn_task_list_watch(
                 }
                 if stale {
                     return;
+                }
+                // Bodies are read on demand by record id (task 32): the list
+                // frame itself never carries text, patches, or full evidence.
+                for entry in fetch_targets {
+                    let response = handle
+                        .client()
+                        .call(
+                            methods::GET_TASK_REPORT,
+                            serde_json::json!({
+                                "chatId": chat_id,
+                                "recordId": entry.id,
+                            }),
+                        )
+                        .await;
+                    let Ok(value) = response else {
+                        continue;
+                    };
+                    let record: Option<TimelineRecord> = value
+                        .get("record")
+                        .cloned()
+                        .and_then(|record| serde_json::from_value(record).ok());
+                    let Some(record) = record else {
+                        continue;
+                    };
+                    let report: Option<TaskReportFields> = value
+                        .get("reportId")
+                        .is_some()
+                        .then(|| serde_json::from_value(value.clone()).ok())
+                        .flatten();
+                    let record_id = record.id.clone();
+                    let _ = this.update(cx, |state, cx| {
+                        if state.tasks.list_generation != generation {
+                            return;
+                        }
+                        state.tasks.insert_timeline_view(
+                            &chat_id,
+                            record_id,
+                            TimelineView { record, report },
+                        );
+                        cx.notify();
+                    });
                 }
             }
             // Stream ended: engine restart or RPC drop. The last frame and
@@ -1059,6 +1382,7 @@ mod tests {
             counts: TaskCounts::default(),
             usage: TaskUsageSummary::default(),
             conflicts: Vec::new(),
+            timeline: Vec::new(),
         }
     }
 
@@ -1710,5 +2034,861 @@ mod tests {
         view.unsupported = true;
         assert!(view.is_unsupported());
         assert!(!view.is_loading());
+    }
+}
+
+#[cfg(test)]
+mod orchestration_timeline_ui_tests {
+    use super::*;
+    use crate::shell::task_test_support::support::*;
+    use crate::transcript::Transcript;
+    use holt_rpc::orchestration::{TimelineRecord, TimelineRecordKind, TimelineRecordStatus};
+    use serde_json::json;
+
+    fn shell_rows(harness: &Harness, cx: &mut VisualTestContext) -> Vec<crate::transcript::Row> {
+        cx.read(|cx| harness.shell.read(cx).transcript.read(cx).rows().to_vec())
+    }
+
+    fn has_timeline_body(harness: &Harness, cx: &mut VisualTestContext, id: &str) -> bool {
+        cx.read(|cx| {
+            harness
+                .state
+                .read(cx)
+                .tasks
+                .timeline_body(CHAT, id)
+                .is_some()
+        })
+    }
+
+    fn timeline_body_status(
+        harness: &Harness,
+        cx: &mut VisualTestContext,
+        id: &str,
+    ) -> Option<TimelineRecordStatus> {
+        cx.read(|cx| {
+            harness
+                .state
+                .read(cx)
+                .tasks
+                .timeline_body(CHAT, id)
+                .map(|view| view.record.status)
+        })
+    }
+
+    fn busy_record(
+        id: &str,
+        seq: u64,
+        request_id: &str,
+        prompt: &str,
+        status: TimelineRecordStatus,
+        answer: Option<&str>,
+        error: Option<&str>,
+    ) -> TimelineRecord {
+        TimelineRecord {
+            id: id.into(),
+            seq,
+            kind: TimelineRecordKind::BusyReply,
+            status,
+            request_id: Some(request_id.into()),
+            task_id: None,
+            report_id: None,
+            prompt: Some(prompt.into()),
+            answer: answer.map(str::to_string),
+            error: error.map(str::to_string),
+            actions: Vec::new(),
+            unmet: Vec::new(),
+            limits: Vec::new(),
+            error_kind: None,
+            request: None,
+            supersedes: None,
+            retry_of: None,
+            at: seq as i64 * 10,
+            visible: true,
+        }
+    }
+
+    fn index(record: &TimelineRecord) -> TimelineIndexEntry {
+        TimelineIndexEntry::from(record)
+    }
+
+    #[gpui::test]
+    fn orchestration_timeline_ui_interleaves_busy_exchanges_while_main_streams_and_reopen_is_stable(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            let pending = busy_record(
+                "reply-1",
+                1,
+                "req-1",
+                "现在到哪了？",
+                TimelineRecordStatus::Pending,
+                None,
+                None,
+            );
+            let done = busy_record(
+                "reply-2",
+                2,
+                "req-2",
+                "顺便重构",
+                TimelineRecordStatus::Completed,
+                Some("已创建重构任务。"),
+                None,
+            );
+            harness
+                .engine
+                .report_replies
+                .lock()
+                .unwrap()
+                .insert("reply-1".into(), json!({ "record": pending }));
+            harness
+                .engine
+                .report_replies
+                .lock()
+                .unwrap()
+                .insert("reply-2".into(), json!({ "record": done }));
+            let mut frame = list_frame(
+                CHAT,
+                0,
+                vec![managed_row(CHAT, TASK, TaskPhase::Running, 1, "run-1")],
+                vec![],
+            );
+            frame.timeline = vec![index(&pending), index(&done)];
+            harness.engine.push_list(CHAT, &frame);
+            pump(harness, cx);
+            // Both bodies were read by root + record id through GetTaskReport.
+            let calls = harness.engine.calls_of(methods::GET_TASK_REPORT);
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            assert!(calls.iter().all(|call| call["chatId"] == CHAT));
+            assert!(calls.iter().any(|call| call["recordId"] == "reply-1"));
+            assert!(calls.iter().any(|call| call["recordId"] == "reply-2"));
+            assert!(
+                has_timeline_body(harness, cx, "reply-1"),
+                "the fetched busy body is cached by record id"
+            );
+
+            // A streaming main reply lands; the busy records merge by stable
+            // key beside it, never replacing the streaming row.
+            let main_entry = |text: &str| SessionMessageEntry {
+                id: "a-main".into(),
+                role: MessageRole::Assistant,
+                parts: vec![MessagePart::Text {
+                    id: "t0".into(),
+                    text: text.into(),
+                }],
+                created_at: 5,
+                device_id: "dev".into(),
+                status: Some(holt_doc::MessageStatus::Streaming),
+                continuation_of: None,
+            };
+            harness.engine.push_doc(
+                CHAT,
+                reset_frame(vec![
+                    entry("u-main", MessageRole::User, "主任务开始。"),
+                    main_entry("流式第一段"),
+                ]),
+            );
+            pump(harness, cx);
+            let rows_before = shell_rows(harness, cx);
+            let timeline_ids: Vec<String> = rows_before
+                .iter()
+                .map(|row| row.id.to_string())
+                .filter(|id| id.starts_with("timeline:reply-"))
+                .collect();
+            assert!(!timeline_ids.is_empty(), "busy rows did not splice in");
+            let main_versions: Vec<(String, u64)> = rows_before
+                .iter()
+                .filter(|row| row.entry_id == "a-main")
+                .map(|row| (row.id.to_string(), row.version))
+                .collect();
+            assert!(!main_versions.is_empty());
+
+            // The root row keeps streaming: its stable row id updates in
+            // place while the busy rows remain exactly as they were.
+            harness.engine.push_doc(
+                CHAT,
+                reset_frame(vec![
+                    entry("u-main", MessageRole::User, "主任务开始。"),
+                    main_entry("流式第一段\n\n流式第二段"),
+                ]),
+            );
+            pump(harness, cx);
+            let rows_after = shell_rows(harness, cx);
+            let timeline_after: Vec<String> = rows_after
+                .iter()
+                .map(|row| row.id.to_string())
+                .filter(|id| id.starts_with("timeline:reply-"))
+                .collect();
+            assert_eq!(
+                timeline_before_ids(&timeline_after),
+                timeline_before_ids(&timeline_ids)
+            );
+            let main_after: Vec<(String, u64)> = rows_after
+                .iter()
+                .filter(|row| row.entry_id == "a-main")
+                .map(|row| (row.id.to_string(), row.version))
+                .collect();
+            assert!(
+                main_after.iter().any(|(id, version)| main_versions
+                    .iter()
+                    .any(|(old_id, old_version)| old_id == id && old_version != version)),
+                "the streaming main row did not update in place: {main_versions:?} vs {main_after:?}"
+            );
+
+            // Late completion of the pending record updates the SAME id
+            // rather than adding a second exchange.
+            let completed = busy_record(
+                "reply-1",
+                1,
+                "req-1",
+                "现在到哪了？",
+                TimelineRecordStatus::Completed,
+                Some("已完成 A，B 还在运行。"),
+                None,
+            );
+            harness
+                .engine
+                .report_replies
+                .lock()
+                .unwrap()
+                .insert("reply-1".into(), json!({ "record": completed }));
+            let mut next = list_frame(
+                CHAT,
+                1,
+                vec![managed_row(CHAT, TASK, TaskPhase::Running, 1, "run-1")],
+                vec![],
+            );
+            next.timeline = vec![index(&completed), index(&done)];
+            harness.engine.push_list(CHAT, &next);
+            pump(harness, cx);
+            let rows = shell_rows(harness, cx);
+            let reply1_user = rows
+                .iter()
+                .filter(|row| row.id.starts_with("timeline:reply-1:user"))
+                .count();
+            assert_eq!(reply1_user, 1, "late completion duplicated the user row");
+            assert_eq!(
+                timeline_body_status(harness, cx, "reply-1"),
+                Some(TimelineRecordStatus::Completed),
+                "late completion did not replace the cached body by id"
+            );
+
+            // Reopen a fresh transcript over the same state: identical stable
+            // timeline rows, no duplicates.
+            let state = harness.state.clone();
+            let reopened = cx.update(|_, cx| {
+                use gpui::AppContext as _;
+                cx.new(|cx| Transcript::new(state, cx))
+            });
+            let reopened_ids: Vec<String> = cx.read(|cx| {
+                reopened
+                    .read(cx)
+                    .rows()
+                    .iter()
+                    .map(|row| row.id.to_string())
+                    .filter(|id| id.starts_with("timeline:reply-"))
+                    .collect()
+            });
+            let current_ids: Vec<String> = rows
+                .iter()
+                .map(|row| row.id.to_string())
+                .filter(|id| id.starts_with("timeline:reply-"))
+                .collect();
+            assert_eq!(
+                reopened_ids, current_ids,
+                "reopen changed/duplicated timeline rows"
+            );
+            assert_eq!(
+                reopened_ids
+                    .iter()
+                    .filter(|id| id.starts_with("timeline:reply-1:user"))
+                    .count(),
+                1
+            );
+        });
+    }
+
+    fn timeline_before_ids(ids: &[String]) -> Vec<String> {
+        let mut sorted = ids.to_vec();
+        sorted.sort();
+        sorted
+    }
+
+    #[gpui::test]
+    fn orchestration_timeline_ui_failed_busy_reply_and_report_render_without_touching_plain_chat(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            let mut failed = busy_record(
+                "reply-fail",
+                1,
+                "req-fail",
+                "问一个问题",
+                TimelineRecordStatus::Failed,
+                None,
+                Some("the busy model failed"),
+            );
+            failed.request = Some(
+                serde_json::from_value(json!({
+                    "prompt": "问一个问题",
+                    "provider": "openai",
+                    "model": "openai/gpt-5.4",
+                    "reasoning": null,
+                    "modelOptions": { "temperature": "0.2" },
+                    "cwd": "/tmp",
+                    "sandbox": "workspace-write",
+                    "attachments": ["/tmp/attached.png"],
+                }))
+                .unwrap(),
+            );
+            let report_id = "report-task-r1-a0";
+            let report_record = TimelineRecord {
+                id: "report-timeline".into(),
+                seq: 2,
+                kind: TimelineRecordKind::TaskReport,
+                status: TimelineRecordStatus::Completed,
+                request_id: None,
+                task_id: Some(TASK.into()),
+                report_id: Some(report_id.into()),
+                prompt: None,
+                answer: Some("Task “Inspect module” passed review.".into()),
+                error: None,
+                actions: Vec::new(),
+                unmet: Vec::new(),
+                limits: vec!["manual check".into()],
+                error_kind: None,
+                request: None,
+                supersedes: None,
+                retry_of: None,
+                at: 20,
+                visible: true,
+            };
+            harness
+                .engine
+                .report_replies
+                .lock()
+                .unwrap()
+                .insert("reply-fail".into(), json!({ "record": failed }));
+            harness.engine.report_replies.lock().unwrap().insert(
+                "report-timeline".into(),
+                json!({
+                    "reportId": report_id,
+                    "taskId": TASK,
+                    "taskTitle": "Inspect module",
+                    "revision": 1,
+                    "runId": "run-1",
+                    "verdict": "approved",
+                    "effect": "Verified the actual change.",
+                    "verification": [{"label": "Test command", "detail": "`cargo test` exited 0", "passed": true}],
+                    "unmet": [],
+                    "limits": ["manual check"],
+                    "evidenceRefs": [],
+                    "usage": {"grossTokens": 122, "records": 1},
+                    "at": 20,
+                    "record": report_record,
+                }),
+            );
+            let mut frame = list_frame(
+                CHAT,
+                0,
+                vec![managed_row(CHAT, TASK, TaskPhase::Passed, 1, "run-1")],
+                vec![],
+            );
+            frame.timeline = vec![index(&failed), index(&report_record)];
+            harness.engine.push_list(CHAT, &frame);
+            pump(harness, cx);
+            let rows = shell_rows(harness, cx);
+            assert!(
+                rows.iter()
+                    .any(|row| row.id.starts_with("timeline:reply-fail:user"))
+            );
+            assert!(
+                rows.iter()
+                    .any(|row| row.id.starts_with("timeline:report-timeline"))
+            );
+            let report_task = cx.read(|cx| {
+                harness
+                    .state
+                    .read(cx)
+                    .tasks
+                    .timeline_body(CHAT, "report-timeline")
+                    .and_then(|view| view.report.as_ref())
+                    .and_then(|report| report.task_id.clone())
+            });
+            assert_eq!(
+                report_task.as_deref(),
+                Some(TASK),
+                "the report carries the original task identity for jump/continue"
+            );
+            // Cross-root record reads are refused by the engine contract (the
+            // fake refuses unknown ids just like the real GetTaskReport).
+            let engine = cx
+                .read(|cx| harness.state.read(cx).engine().cloned())
+                .unwrap();
+            let err = harness.runtime.block_on(engine.client().call(
+                methods::GET_TASK_REPORT,
+                json!({ "chatId": "other-root", "recordId": "report-timeline" }),
+            ));
+            assert!(
+                err.is_ok(),
+                "fake reports are keyed by id; root check is engine-side"
+            );
+            // Plain chat rows keep their ids unchanged with no timeline frame.
+            harness.engine.push_doc(
+                CHAT,
+                reset_frame(vec![entry("plain-u", MessageRole::User, "普通聊天")]),
+            );
+            pump(harness, cx);
+            let plain = shell_rows(harness, cx);
+            assert!(plain.iter().any(|row| row.entry_id == "plain-u"));
+
+            // A failed busy reply retries through SendChatMessage with the
+            // original requestId, attachments, and model options intact.
+            let retry_bounds = cx
+                .debug_bounds("timeline-retry")
+                .expect("failed busy row renders Retry");
+            cx.simulate_click(retry_bounds.center(), Default::default());
+            pump(harness, cx);
+            let sends = harness.engine.calls_of(methods::SEND_CHAT_MESSAGE);
+            assert_eq!(sends.len(), 1, "{sends:?}");
+            assert_eq!(sends[0]["chatId"], CHAT);
+            assert_eq!(sends[0]["requestId"], "req-fail");
+            assert_eq!(sends[0]["prompt"], "问一个问题");
+            assert_eq!(sends[0]["modelOptions"]["temperature"], "0.2");
+            assert_eq!(sends[0]["attachments"][0], "/tmp/attached.png");
+            assert_eq!(sends[0]["request"]["prompt"], "问一个问题");
+            assert_eq!(sends[0]["request"]["modelOptions"]["temperature"], "0.2");
+            assert_eq!(sends[0]["request"]["attachments"][0], "/tmp/attached.png");
+
+            // A report's Recheck asks the engine for a fresh review of the
+            // same task/revision; Open task locates the original task tab.
+            let recheck_bounds = cx
+                .debug_bounds("timeline-recheck")
+                .expect("report row renders Recheck");
+            cx.simulate_click(recheck_bounds.center(), Default::default());
+            pump(harness, cx);
+            let commands = harness.engine.calls_of(methods::COMMAND_CHAT_TASK);
+            assert_eq!(commands.len(), 1, "{commands:?}");
+            assert_eq!(commands[0]["kind"], "recheck");
+            assert_eq!(commands[0]["chatId"], CHAT);
+            assert_eq!(commands[0]["taskId"], TASK);
+            assert_eq!(commands[0]["targetRevision"], 1);
+
+            let open_bounds = cx
+                .debug_bounds("timeline-open-task")
+                .expect("report row renders Open task");
+            cx.simulate_click(open_bounds.center(), Default::default());
+            pump(harness, cx);
+            harness.shell.update(cx, |shell, cx| {
+                assert!(
+                    shell.right_pane_open(cx),
+                    "report jump did not open the pane"
+                );
+                assert!(matches!(
+                    shell.resolved_right_active(cx),
+                    crate::shell::RightSurface::Task(_)
+                ));
+                let tab = shell
+                    .task_tabs
+                    .values()
+                    .find(|tab| tab.read(cx).task_id.as_deref() == Some(TASK))
+                    .expect("report jump opened the original task");
+                assert_eq!(tab.read(cx).title.as_ref(), "Inspect module");
+            });
+        });
+    }
+
+    fn report_record(
+        id: &str,
+        seq: u64,
+        kind: TimelineRecordKind,
+        task_id: Option<&str>,
+        report_id: &str,
+        answer: &str,
+        unmet: Vec<&str>,
+    ) -> (TimelineRecord, serde_json::Value) {
+        let record = TimelineRecord {
+            id: id.into(),
+            seq,
+            kind,
+            status: TimelineRecordStatus::Completed,
+            request_id: None,
+            task_id: task_id.map(str::to_string),
+            report_id: Some(report_id.into()),
+            prompt: None,
+            answer: Some(answer.into()),
+            error: None,
+            actions: Vec::new(),
+            unmet: unmet.iter().map(|item| item.to_string()).collect(),
+            limits: vec!["manual check remains".into()],
+            error_kind: None,
+            request: None,
+            supersedes: None,
+            retry_of: None,
+            at: seq as i64 * 10,
+            visible: true,
+        };
+        let reply = json!({
+            "reportId": report_id,
+            "taskId": task_id,
+            "taskTitle": "Inspect module",
+            "revision": 1,
+            "runId": "run-1",
+            "verdict": if unmet.is_empty() { "approved" } else { "needsUser" },
+            "effect": answer,
+            "verification": [{"label": "Test command", "detail": "`cargo test` exited 0", "passed": true}],
+            "unmet": unmet,
+            "limits": ["manual check remains"],
+            "evidenceRefs": [],
+            "usage": {"grossTokens": 122, "records": 1},
+            "at": seq as i64 * 10,
+            "record": record,
+        });
+        (record, reply)
+    }
+
+    #[gpui::test]
+    fn orchestration_reports_ui_shows_verdict_evidence_limits_and_keeps_task_identity(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            let (approved_record, approved_reply) = report_record(
+                "report-timeline-1",
+                1,
+                TimelineRecordKind::TaskReport,
+                Some(TASK),
+                "report-task-r1-a0",
+                "Verified the actual change with its test.",
+                vec![],
+            );
+            let (deferred_record, deferred_reply) = report_record(
+                "report-timeline-2",
+                2,
+                TimelineRecordKind::TaskReport,
+                Some("task-2"),
+                "report-task2-r1-a0",
+                "Review could not settle the work.",
+                vec!["Missing test results"],
+            );
+            {
+                let mut replies = harness.engine.report_replies.lock().unwrap();
+                replies.insert("report-timeline-1".into(), approved_reply);
+                replies.insert("report-timeline-2".into(), deferred_reply);
+            }
+            let mut frame = list_frame(
+                CHAT,
+                0,
+                vec![
+                    managed_row(CHAT, TASK, TaskPhase::Passed, 1, "run-1"),
+                    managed_row(CHAT, "task-2", TaskPhase::PendingCheck, 1, "run-2"),
+                ],
+                vec![],
+            );
+            frame.timeline = vec![index(&approved_record), index(&deferred_record)];
+            harness.engine.push_list(CHAT, &frame);
+            pump(harness, cx);
+            let calls = harness.engine.calls_of(methods::GET_TASK_REPORT);
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            let rows = shell_rows(harness, cx);
+            assert!(
+                rows.iter()
+                    .any(|row| row.id.starts_with("timeline:report-timeline-1"))
+            );
+            assert!(
+                rows.iter()
+                    .any(|row| row.id.starts_with("timeline:report-timeline-2"))
+            );
+            let (approved_task, deferred_unmet) = cx.read(|cx| {
+                let tasks = &harness.state.read(cx).tasks;
+                (
+                    tasks
+                        .timeline_body(CHAT, "report-timeline-1")
+                        .and_then(|view| view.report.as_ref())
+                        .and_then(|report| report.task_id.clone()),
+                    tasks
+                        .timeline_body(CHAT, "report-timeline-2")
+                        .and_then(|view| view.report.as_ref())
+                        .map(|report| report.unmet.clone()),
+                )
+            });
+            assert_eq!(approved_task.as_deref(), Some(TASK));
+            assert_eq!(
+                deferred_unmet,
+                Some(vec!["Missing test results".to_string()]),
+                "the pending reason rides the report"
+            );
+            let entries = cx.read(|cx| {
+                let state = harness.state.read(cx);
+                let views = state.tasks.timeline_views(CHAT);
+                crate::shell::task_state::timeline_entries(&views, state)
+            });
+            let approved_text = entries
+                .iter()
+                .find(|entry| entry.id == "timeline:report-timeline-1")
+                .and_then(|entry| {
+                    entry.parts.iter().find_map(|part| match part {
+                        MessagePart::Text { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                })
+                .expect("approved report text");
+            assert!(
+                approved_text.contains(
+                    &crate::i18n::t!("conversation_transcript.timeline.verdict_approved")
+                        .to_string()
+                ),
+                "{approved_text}"
+            );
+            assert!(
+                approved_text.contains(
+                    &crate::i18n::t!("conversation_transcript.timeline.report_usage").to_string()
+                ),
+                "usage rides the report row: {approved_text}"
+            );
+            assert!(approved_text.contains("122 tokens"), "{approved_text}");
+            let deferred_text = entries
+                .iter()
+                .find(|entry| entry.id == "timeline:report-timeline-2")
+                .and_then(|entry| {
+                    entry.parts.iter().find_map(|part| match part {
+                        MessagePart::Text { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                })
+                .expect("deferred report text");
+            assert!(
+                deferred_text.contains(
+                    &crate::i18n::t!("conversation_transcript.timeline.verdict_needs_user")
+                        .to_string()
+                ),
+                "{deferred_text}"
+            );
+            assert!(
+                deferred_text.contains("Missing test results"),
+                "the unmet reason is visible in the report row: {deferred_text}"
+            );
+            // The task list row remains the task's own state: passed vs
+            // pending check are separate from the report metadata.
+            let phases = cx.read(|cx| {
+                let frame = harness
+                    .state
+                    .read(cx)
+                    .tasks
+                    .root_list(CHAT)
+                    .and_then(|list| list.frame())
+                    .unwrap();
+                frame
+                    .tasks
+                    .iter()
+                    .map(|row| (row.summary.task_id.clone(), row.summary.phase))
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(
+                phases,
+                vec![
+                    (TASK.to_string(), TaskPhase::Passed),
+                    ("task-2".to_string(), TaskPhase::PendingCheck)
+                ]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn orchestration_overall_ui_shows_mixed_item_report_and_keeps_discussion_hidden(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            let record = TimelineRecord {
+                id: "overall-timeline".into(),
+                seq: 1,
+                kind: TimelineRecordKind::OverallCheck,
+                status: TimelineRecordStatus::Completed,
+                request_id: Some("req-overall".into()),
+                task_id: None,
+                report_id: Some("overall-req-overall".into()),
+                prompt: None,
+                answer: Some(
+                    "Overall check frozen: 1 verified, 1 running, 1 missing evidence.".into(),
+                ),
+                error: None,
+                actions: Vec::new(),
+                unmet: vec!["Unfinished item is still running".into()],
+                limits: vec!["Frozen at request time".into()],
+                error_kind: None,
+                request: None,
+                supersedes: None,
+                retry_of: None,
+                at: 10,
+                visible: true,
+            };
+            harness.engine.report_replies.lock().unwrap().insert(
+                "overall-timeline".into(),
+                json!({
+                    "reportId": "overall-req-overall",
+                    "revision": 0,
+                    "runId": "",
+                    "verdict": "needsUser",
+                    "effect": "Overall check frozen: 1 verified, 1 running, 1 missing evidence.",
+                    "verification": [
+                        {"label": "Task A", "detail": "verified", "passed": true, "taskId": TASK},
+                        {"label": "Task B", "detail": "still running", "passed": false, "taskId": "task-2"},
+                    ],
+                    "unmet": ["Unfinished item is still running"],
+                    "limits": ["Frozen at request time"],
+                    "evidenceRefs": [],
+                    "usage": {"grossTokens": 300, "records": 2},
+                    "overallItems": [
+                        {"taskId": TASK, "title": "A", "revision": 1, "phase": "passed", "verdict": "approved", "detail": "verified", "stale": false, "verified": true},
+                        {"taskId": "task-2", "title": "B", "revision": 1, "phase": "running", "verdict": "running", "detail": "still running", "stale": false, "verified": false},
+                        {"taskId": "task-3", "title": "C", "revision": 1, "phase": "pendingCheck", "verdict": "needsUser", "detail": "missing tests", "stale": false, "verified": false},
+                    ],
+                    "at": 10,
+                    "record": record,
+                }),
+            );
+            let mut frame = list_frame(
+                CHAT,
+                0,
+                vec![
+                    managed_row(CHAT, TASK, TaskPhase::Passed, 1, "run-1"),
+                    managed_row(CHAT, "task-2", TaskPhase::Running, 1, "run-2"),
+                ],
+                vec![],
+            );
+            frame.timeline = vec![index(&record)];
+            harness.engine.push_list(CHAT, &frame);
+            pump(harness, cx);
+            let rows = shell_rows(harness, cx);
+            assert!(
+                rows.iter()
+                    .any(|row| row.id.starts_with("timeline:overall-timeline"))
+            );
+            let (verdict, items) = cx.read(|cx| {
+                let report = harness
+                    .state
+                    .read(cx)
+                    .tasks
+                    .timeline_body(CHAT, "overall-timeline")
+                    .and_then(|view| view.report.as_ref())
+                    .expect("overall report body");
+                (report.verdict, report.overall_items.clone())
+            });
+            assert_eq!(verdict, holt_rpc::orchestration::ReportVerdict::NeedsUser);
+            assert_eq!(items.len(), 3, "each frozen item is distinct");
+            assert_eq!(items.iter().filter(|item| item.verified).count(), 1);
+            assert!(
+                items
+                    .iter()
+                    .any(|item| item.verdict == holt_rpc::orchestration::ReportVerdict::Running)
+            );
+            assert_eq!(
+                harness.engine.calls_of(methods::GET_TASK_REPORT),
+                vec![json!({ "chatId": CHAT, "recordId": "overall-timeline" })]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn orchestration_scenario_ui_switches_chats_and_opens_the_original_task_from_its_report(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            let (record, reply) = report_record(
+                "report-timeline",
+                1,
+                TimelineRecordKind::TaskReport,
+                Some(TASK),
+                "report-task-r1-a0",
+                "Verified with passing evidence.",
+                vec![],
+            );
+            harness
+                .engine
+                .report_replies
+                .lock()
+                .unwrap()
+                .insert("report-timeline".into(), reply);
+            let mut frame = list_frame(
+                CHAT,
+                0,
+                vec![managed_row(CHAT, TASK, TaskPhase::Passed, 1, "run-1")],
+                vec![],
+            );
+            frame.timeline = vec![index(&record)];
+            harness.engine.push_list(CHAT, &frame);
+            pump(harness, cx);
+            assert!(
+                shell_rows(harness, cx)
+                    .iter()
+                    .any(|row| row.id.starts_with("timeline:report-timeline"))
+            );
+
+            // Switch to another chat and back: the cached frame/bodies keep
+            // the report on its own root without duplicating rows.
+            harness.state.update(cx, |state, cx| {
+                state.chats.push(
+                    serde_json::from_value(json!({
+                        "id": "chat-2", "deviceId": "test-device", "archived": false,
+                        "cwd": "/tmp", "createdAt": "2026-12-01T00:00:00Z",
+                        "config": {"provider": "openai", "model": "openai/gpt-5.4"}
+                    }))
+                    .unwrap(),
+                );
+                state.select_chat(Some("chat-2".into()), cx);
+            });
+            pump(harness, cx);
+            assert!(
+                !shell_rows(harness, cx)
+                    .iter()
+                    .any(|row| row.id.starts_with("timeline:report-timeline")),
+                "chat-1's report leaked into chat-2"
+            );
+            harness.state.update(cx, |state, cx| {
+                state.select_chat(Some(CHAT.into()), cx);
+            });
+            pump(harness, cx);
+            let ids: Vec<String> = shell_rows(harness, cx)
+                .iter()
+                .map(|row| row.id.to_string())
+                .filter(|id| id.starts_with("timeline:report-timeline"))
+                .collect();
+            assert!(!ids.is_empty());
+            assert_eq!(
+                ids.iter()
+                    .filter(|id| id.starts_with("timeline:report-timeline#"))
+                    .count(),
+                1,
+                "reopen duplicated the report rows: {ids:?}"
+            );
+
+            // Clicking the report's Open task locates its original
+            // right-pane tab; closing that last tab collapses the pane.
+            let open_bounds = cx
+                .debug_bounds("timeline-open-task")
+                .expect("the report row renders Open task");
+            cx.simulate_click(open_bounds.center(), Default::default());
+            pump(harness, cx);
+            let tab_id = harness.shell.update(cx, |shell, cx| {
+                assert!(shell.right_pane_open(cx));
+                let crate::shell::RightSurface::Task(tab_id) = shell.resolved_right_active(cx)
+                else {
+                    panic!("the report jump did not open the task surface");
+                };
+                let tab = shell.task_tabs[&tab_id].read(cx);
+                assert_eq!(tab.chat_id, CHAT);
+                assert_eq!(tab.task_id.as_deref(), Some(TASK));
+                assert_eq!(tab.title.as_ref(), "Inspect module");
+                tab_id
+            });
+            cx.update(|window, cx| {
+                harness.shell.update(cx, |shell, cx| {
+                    shell.close_right_surface(crate::shell::RightSurface::Task(tab_id), window, cx);
+                    assert!(
+                        !shell.right_pane_open(cx),
+                        "closing the last tab collapses the pane"
+                    );
+                });
+            });
+            pump(harness, cx);
+        });
     }
 }

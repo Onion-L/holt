@@ -11,7 +11,7 @@ use super::send_mode::{
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
-use gpui::{App, Context, div, prelude::*, px};
+use gpui::{App, Context, SharedString, div, prelude::*, px};
 
 use holt_doc::SessionCommandPayload;
 use holt_proto::RunRequest;
@@ -98,16 +98,23 @@ impl Composer {
     }
 
     pub(super) fn on_submit(&mut self, cx: &mut Context<Self>) {
-        self.finish_submit(false, cx);
+        self.finish_submit(false, false, cx);
     }
 
     /// Cmd-Enter. While a Turn is live this steers; otherwise it is an
     /// ordinary send. An empty draft stays inert, same as Enter.
     pub(super) fn on_submit_now(&mut self, cx: &mut Context<Self>) {
-        self.finish_submit(true, cx);
+        self.finish_submit(true, false, cx);
     }
 
-    fn finish_submit(&mut self, immediate: bool, cx: &mut Context<Self>) {
+    /// Explicit queue entry (the Queue button on a live Turn, or Alt-Enter):
+    /// always the old queue path, never the busy-time reply and never a
+    /// steer.
+    pub(super) fn on_submit_queue(&mut self, cx: &mut Context<Self>) {
+        self.finish_submit(false, true, cx);
+    }
+
+    fn finish_submit(&mut self, immediate: bool, explicit_queue: bool, cx: &mut Context<Self>) {
         if self.approval_bar.is_some() {
             // Enter inside the approval bar's note row sends the typed
             // note with the kind's negative verdict (blank degrades
@@ -129,17 +136,23 @@ impl Composer {
         // below lands on submit_text's no-content guard. The keyboard stop
         // is Esc alone; Enter only submits or queues actual content.
         let text = self.input.read(cx).text().trim().to_string();
-        self.queue_submission(text, immediate, cx);
+        self.queue_submission(text, immediate, explicit_queue, cx);
     }
 
     /// Submit text that may have come from the slash popup instead of the
     /// input. Keeping this separate lets commands such as `/compact` dispatch
     /// without briefly filling the composer first.
     pub(super) fn submit_text(&mut self, text: String, cx: &mut Context<Self>) {
-        self.queue_submission(text, false, cx);
+        self.queue_submission(text, false, false, cx);
     }
 
-    fn queue_submission(&mut self, text: String, immediate: bool, cx: &mut Context<Self>) {
+    fn queue_submission(
+        &mut self,
+        text: String,
+        immediate: bool,
+        explicit_queue: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.sending {
             return;
         }
@@ -278,7 +291,9 @@ impl Composer {
             SendButtonMode::Stop => {}
             _ if no_content => {}
             _ if self.send_blocked(cx) => {}
-            SendButtonMode::Send | SendButtonMode::Queue => self.send(text, immediate, cx),
+            SendButtonMode::Send | SendButtonMode::Queue => {
+                self.send(text, immediate, explicit_queue, cx)
+            }
         }
     }
     /// Whether `/side` is offered for the selected chat (an existing chat
@@ -429,7 +444,13 @@ impl Composer {
     /// thread the picked config in: worktree creation (when the isolated toggle
     /// is on), `Mutate createChat` with the `ChatConfig` + cwd, and the model /
     /// reasoning / options on the Run request itself.
-    fn send(&mut self, mut text: String, immediate: bool, cx: &mut Context<Self>) {
+    fn send(
+        &mut self,
+        mut text: String,
+        immediate: bool,
+        explicit_queue: bool,
+        cx: &mut Context<Self>,
+    ) {
         // A bare `/` is the open-all popup, not a message (issue #86):
         // pressing Enter there used to send a literal slash. Nothing has
         // been mutated at this point — the draft stays as the user left it.
@@ -667,9 +688,17 @@ impl Composer {
             cx.notify();
         });
 
+        let send_special_mode = self.state.read(cx).selected_chat_row().is_some_and(|row| {
+            row.plan_mode.is_some()
+                || row.provider_mode
+                || row.routine_run.is_some()
+                || row.goal.is_some()
+        });
+        let send_skill_invocation = !super::mentions::skill_mention_names(&text).is_empty();
         self.input.update(cx, |input, cx| input.set_text("", cx));
         self.drafts.remove(&self.current_key);
         self.failure = None;
+        self.send_target = None;
         self.sending = true;
         cx.notify();
 
@@ -677,7 +706,8 @@ impl Composer {
         let err_chat_id = chat_id.clone();
         let err_message_id = message_id.clone();
         self.send_task = Some(cx.spawn(async move |this, cx| {
-            let result: Result<(), String> = async {
+            let result: Result<Option<SharedString>, String> = async {
+                let mut target_notice: Option<SharedString> = None;
                 // Attachments stage FIRST — before the chat row or anything
                 // else exists. Staging is chat-independent (keyed by
                 // uploadId), and ordering it first makes a new-chat send
@@ -879,23 +909,59 @@ impl Composer {
                     worktree: run_worktree,
                     workflow_requested,
                 };
+                // Ordinary main-chat sends use `SendChatMessage` (task 33):
+                // Enter or an idle Cmd-Enter gets the one-shot routing choice
+                // (queue when the main channel is free, busy-time short reply
+                // when it is busy). Explicit queue, Steer, specialized modes,
+                // script/skill entries, and a brand-new chat keep the original
+                // QueueCommand path; an old backend falls back ONLY on an
+                // explicit UnknownMethod, never on a timeout.
+                let special_mode = send_special_mode;
+                let skill_invocation = send_skill_invocation;
+                let ordinary_send = !is_new
+                    && !explicit_queue
+                    && !steer
+                    && !compact
+                    && goal_set.is_none()
+                    && !workflow_requested
+                    && !plan_enter
+                    && !provider_enter
+                    && !matches!(slash, super::slash::Parsed::Init)
+                    && !special_mode
+                    && !skill_invocation;
                 let (method, mut params) = if let Some(goal_text) = &goal_set {
                     (
                         methods::CREATE_GOAL,
                         crate::goal::create_params(&chat_id, goal_text, &message_id, Some(request)),
                     )
+                } else if ordinary_send {
+                    let mut request_json = serde_json::to_value(&request).map_err(|error| {
+                        submission_error(methods::SEND_CHAT_MESSAGE, error.to_string())
+                    })?;
+                    if let Some(object) = request_json.as_object_mut() {
+                        object.insert("chatId".into(), serde_json::json!(chat_id));
+                        object.insert(
+                            "requestId".into(),
+                            serde_json::json!(message_id.clone()),
+                        );
+                        object.insert(
+                            "request".into(),
+                            serde_json::to_value(&request).unwrap_or_default(),
+                        );
+                    }
+                    (methods::SEND_CHAT_MESSAGE, request_json)
                 } else {
                     let command = if compact {
-                        SessionCommandPayload::Compact { request, message_id }
+                        SessionCommandPayload::Compact { request, message_id: message_id.clone() }
                     } else if steer {
                         let prompt = request.prompt.clone();
                         SessionCommandPayload::Steer {
                             prompt,
-                            message_id: Some(message_id),
+                            message_id: Some(message_id.clone()),
                             request: Some(request),
                         }
                     } else {
-                        SessionCommandPayload::Run { request, message_id }
+                        SessionCommandPayload::Run { request, message_id: message_id.clone() }
                     };
                     let command = serde_json::to_value(&command).map_err(|error| {
                         submission_error(methods::QUEUE_COMMAND, error.to_string())
@@ -923,64 +989,152 @@ impl Composer {
                 // Deadline-bounded: QueueCommand is a local write, but a
                 // parked backend handle can stall forever —
                 // the send task must never grind silently (2026-08-19).
-                attachments::call_with_timeout(
-                    &engine,
-                    cx.background_executor(),
-                    method,
-                    params,
-                    std::time::Duration::from_secs(30),
-                )
-                .await
-                .map_err(|e| {
-                    submission_error(method, e)
-                })?;
-                Ok(())
+                if method == methods::SEND_CHAT_MESSAGE {
+                    let result = attachments::call_rpc_with_timeout(
+                        &engine,
+                        cx.background_executor(),
+                        method,
+                        params.clone(),
+                        std::time::Duration::from_secs(30),
+                    )
+                    .await;
+                    match result {
+                        Ok(reply) => {
+                            let label = if reply["destination"] == "busyReply" {
+                                t!("composer_input.send_button.target_busy_reply")
+                            } else {
+                                t!("composer_input.send_button.target_queue")
+                            };
+                            target_notice = Some(SharedString::from(label.into_owned()));
+                        }
+                        Err(holt_rpc::RpcError::UnknownMethod(_)) => {
+                            // Old backend: only an explicit UnknownMethod
+                            // falls back to the original queue command with
+                            // the same request identity. A timeout or any
+                            // other transport failure keeps the new route.
+                            let request: RunRequest =
+                                serde_json::from_value(params.clone()).map_err(|error| {
+                                    submission_error(methods::QUEUE_COMMAND, error.to_string())
+                                })?;
+                            let command = SessionCommandPayload::Run {
+                                request,
+                                message_id: message_id.clone(),
+                            };
+                            let command = serde_json::to_value(&command).map_err(|error| {
+                                submission_error(methods::QUEUE_COMMAND, error.to_string())
+                            })?;
+                            let fallback = serde_json::json!({
+                                "chatId": chat_id,
+                                "command": command,
+                            });
+                            this.update(cx, |composer, _| {
+                                composer.failed_submissions.insert(
+                                    chat_id.clone(),
+                                    FailedSubmission {
+                                        text: submission_text.clone(),
+                                        method: methods::QUEUE_COMMAND,
+                                        params: fallback.clone(),
+                                        managed_refs: failed_managed_refs.clone(),
+                                    },
+                                );
+                            })
+                            .ok();
+                            attachments::call_rpc_with_timeout(
+                                &engine,
+                                cx.background_executor(),
+                                methods::QUEUE_COMMAND,
+                                fallback,
+                                std::time::Duration::from_secs(30),
+                            )
+                            .await
+                            .map_err(|e| {
+                                submission_error(
+                                    methods::QUEUE_COMMAND,
+                                    e.to_string(),
+                                )
+                            })?;
+                            target_notice = Some(SharedString::from(
+                                t!("composer_input.send_button.target_queue").into_owned(),
+                            ));
+                        }
+                        Err(error) => {
+                            return Err(submission_error(method, error.to_string()));
+                        }
+                    }
+                } else {
+                    attachments::call_with_timeout(
+                        &engine,
+                        cx.background_executor(),
+                        method,
+                        params.clone(),
+                        std::time::Duration::from_secs(30),
+                    )
+                    .await
+                    .map_err(|e| {
+                        submission_error(method, e)
+                    })?;
+                    if method == methods::QUEUE_COMMAND
+                        && params["command"]["kind"] == "run"
+                    {
+                        target_notice = Some(SharedString::from(
+                            t!("composer_input.send_button.target_queue").into_owned(),
+                        ));
+                    }
+                }
+                Ok(target_notice)
             }
             .await;
             this.update(cx, |composer, cx| {
                 composer.sending = false;
-                if result.is_ok() { composer.failed_submissions.remove(&err_chat_id); }
                 composer
                     .state
                     .update(cx, |s, _| s.end_upload_progress());
-                if let Err(message) = result {
-                    // A lost acknowledgement may follow a durable enqueue.
-                    // Preserve the chat and retry the original message ID.
-                    let restore_key = err_chat_id.clone();
-                    composer.failure = Some(message.into());
-                    composer.failure_key = Some(restore_key.clone());
-                    composer.state.update(cx, |s, cx| {
-                        s.remove_echo(&err_chat_id, &err_message_id);
-                        s.end_pending_send(&err_chat_id, &err_message_id);
-                        if !composer.failed_submissions.contains_key(&restore_key) {
-                            for comment in &comments { s.add_diff_comment(&restore_key, comment.clone()); }
-                        }
-                        cx.notify();
-                    });
-                    if let Some(restore_text) = restore_text {
-                        if composer.current_key != restore_key {
-                            composer.drafts.entry(restore_key.clone()).or_insert(restore_text);
-                        } else {
-                            let fresh = composer.input.read(cx).text().to_string();
-                            if fresh.is_empty() {
-                                composer.input.update(cx, |input, cx| input.set_text(restore_text, cx));
-                            }
+                match result {
+                    Ok(target) => {
+                        composer.failed_submissions.remove(&err_chat_id);
+                        if let Some(target) = target {
+                            composer.send_target = Some((err_chat_id.clone(), target));
                         }
                     }
-                    if !references.is_empty() && !composer.failed_submissions.contains_key(&restore_key) {
-                        // References staged while the send was in flight
-                        // survive the restore, deduped by target path.
-                        let mut merged = references.clone();
-                        for key in [err_chat_id.clone(), restore_key.clone()] {
-                            if let Some(slot) = composer.path_refs.get_mut(&key) {
-                                let fresh: Vec<_> = slot
-                                    .drain(..)
-                                    .filter(|e| !merged.iter().any(|f| f.path == e.path))
-                                    .collect();
-                                merged.extend(fresh);
+                    Err(message) => {
+                        // A lost acknowledgement may follow a durable enqueue.
+                        // Preserve the chat and retry the original message ID.
+                        let restore_key = err_chat_id.clone();
+                        composer.failure = Some(message.into());
+                        composer.failure_key = Some(restore_key.clone());
+                        composer.state.update(cx, |s, cx| {
+                            s.remove_echo(&err_chat_id, &err_message_id);
+                            s.end_pending_send(&err_chat_id, &err_message_id);
+                            if !composer.failed_submissions.contains_key(&restore_key) {
+                                for comment in &comments { s.add_diff_comment(&restore_key, comment.clone()); }
+                            }
+                            cx.notify();
+                        });
+                        if let Some(restore_text) = restore_text {
+                            if composer.current_key != restore_key {
+                                composer.drafts.entry(restore_key.clone()).or_insert(restore_text);
+                            } else {
+                                let fresh = composer.input.read(cx).text().to_string();
+                                if fresh.is_empty() {
+                                    composer.input.update(cx, |input, cx| input.set_text(restore_text, cx));
+                                }
                             }
                         }
-                        composer.path_refs.insert(restore_key.clone(), merged);
+                        if !references.is_empty() && !composer.failed_submissions.contains_key(&restore_key) {
+                            // References staged while the send was in flight
+                            // survive the restore, deduped by target path.
+                            let mut merged = references.clone();
+                            for key in [err_chat_id.clone(), restore_key.clone()] {
+                                if let Some(slot) = composer.path_refs.get_mut(&key) {
+                                    let fresh: Vec<_> = slot
+                                        .drain(..)
+                                        .filter(|e| !merged.iter().any(|f| f.path == e.path))
+                                        .collect();
+                                    merged.extend(fresh);
+                                }
+                            }
+                            composer.path_refs.insert(restore_key.clone(), merged);
+                        }
                     }
                 }
                 cx.notify();
@@ -1312,8 +1466,27 @@ impl Composer {
                 // runnable (`send_blocked` also gates `on_submit`, so Enter
                 // is a no-op too).
                 let blocked = self.send_blocked(cx);
+                let queue_mode = matches!(mode, SendButtonMode::Queue);
+                let aria: SharedString = if queue_mode {
+                    t!("composer_input.send_button.queue_aria").into()
+                } else {
+                    t!("composer_input.send_button.send_aria").into()
+                };
+                let tooltip_text: SharedString = if queue_mode {
+                    t!("composer_input.send_button.queue_tooltip").into()
+                } else {
+                    t!("composer_input.send_button.send_tooltip").into()
+                };
                 div()
                     .id("composer-send")
+                    .debug_selector(|| "composer-send".into())
+                    .role(gpui::Role::Button)
+                    .aria_label(aria)
+                    .focusable()
+                    .tooltip(move |_, cx| {
+                        let text = tooltip_text.clone();
+                        cx.new(move |_| crate::popover::TextTooltip(text)).into()
+                    })
                     .size(px(28.0))
                     .flex_none()
                     .rounded_full()
@@ -1325,7 +1498,16 @@ impl Composer {
                     .when(!blocked, |el| {
                         el.cursor_pointer()
                             .hover(|s| s.opacity(0.85))
-                            .on_click(cx.listener(|this, _, _, cx| this.on_submit(cx)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                // The Queue-mode button is the explicit queue
+                                // entry (task 33); an idle/Stop-less Send button
+                                // takes the ordinary route.
+                                if matches!(mode, SendButtonMode::Queue) {
+                                    this.on_submit_queue(cx);
+                                } else {
+                                    this.on_submit(cx);
+                                }
+                            }))
                     })
                     .child(
                         crate::icons::icon(crate::icons::ARROW_UP)
@@ -1346,6 +1528,7 @@ mod tests {
     use crate::i18n::t;
     use crate::theme::Theme;
     use gpui::AppContext as _;
+    use holt_rpc::methods;
     use std::time::Duration;
 
     #[test]
@@ -1834,40 +2017,27 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn cmd_enter_steers_a_live_turn_and_enter_queues(cx: &mut gpui::TestAppContext) {
+    /// Build a composer over a fake engine that records (method, params),
+    /// run `body` with the visual context, then drop the window view.
+    fn with_composer(
+        cx: &mut gpui::TestAppContext,
+        engine: std::sync::Arc<dyn holt_rpc::RpcService>,
+        configure_state: impl FnOnce(&mut crate::state::AppState),
+        body: impl FnOnce(
+            &gpui::Entity<Composer>,
+            &gpui::Entity<crate::state::AppState>,
+            &tokio::runtime::Runtime,
+            &mut gpui::VisualTestContext,
+        ),
+    ) {
         use gpui::Focusable as _;
-        use holt_rpc::methods;
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Default)]
-        struct Engine {
-            calls: Mutex<Vec<serde_json::Value>>,
-        }
-
-        #[async_trait::async_trait]
-        impl holt_rpc::RpcService for Engine {
-            async fn handle(
-                &self,
-                method: &str,
-                params: serde_json::Value,
-            ) -> Result<holt_rpc::RpcReply, holt_rpc::RpcError> {
-                if method != methods::QUEUE_COMMAND {
-                    return Err(holt_rpc::RpcError::UnknownMethod(method.to_owned()));
-                }
-                self.calls.lock().unwrap().push(params);
-                holt_rpc::RpcReply::value(&serde_json::json!({}))
-            }
-        }
-
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let engine = Arc::new(Engine::default());
         let client = {
             let _guard = runtime.enter();
-            holt_rpc::memory_client(engine.clone())
+            holt_rpc::memory_client(engine)
         };
         cx.update(|cx| {
             cx.set_global(Theme::default());
@@ -1885,62 +2055,500 @@ mod tests {
             );
             state.selected_chat = Some("c".into());
             state.begin_pending_send("c", "m-live", chrono::Utc::now());
+            configure_state(&mut state);
             state
         });
         state.update(cx, |state, cx| state.attach_test_engine(client, cx));
-        let (composer, cx) = cx.add_window_view(|_, cx| Composer::new(state.clone(), cx));
-        let drive = |cx: &mut gpui::VisualTestContext| {
-            for _ in 0..8 {
-                runtime.block_on(tokio::task::yield_now());
-                cx.run_until_parked();
-            }
-        };
-
-        cx.update(|window, cx| {
+        let (composer, vcx) = cx.add_window_view(|_, cx| Composer::new(state.clone(), cx));
+        vcx.update(|window, cx| {
             composer.update(cx, |composer, cx| {
                 window.focus(&composer.focus_handle(cx), cx);
             });
         });
-        cx.run_until_parked();
+        vcx.run_until_parked();
+        body(&composer, &state, &runtime, vcx);
+    }
 
-        composer.update(cx, |composer, cx| {
-            composer
-                .input
-                .update(cx, |input, cx| input.set_text("queued", cx));
-            composer.on_submit(cx);
-        });
-        drive(cx);
+    fn drive(runtime: &tokio::runtime::Runtime, cx: &mut gpui::VisualTestContext) {
+        for _ in 0..10 {
+            runtime.block_on(async { tokio::task::yield_now().await });
+            cx.run_until_parked();
+        }
+    }
 
-        composer.update(cx, |composer, cx| {
-            composer
-                .input
-                .update(cx, |input, cx| input.set_text("now", cx));
-        });
-        cx.simulate_keystrokes("cmd-enter");
-        drive(cx);
+    #[gpui::test]
+    fn cmd_enter_steers_a_live_turn_and_enter_queues(cx: &mut gpui::TestAppContext) {
+        use std::sync::{Arc, Mutex};
 
-        state.update(cx, |state, _| state.end_pending_send("c", "m-live"));
-        composer.update(cx, |composer, cx| {
-            composer
-                .input
-                .update(cx, |input, cx| input.set_text("idle", cx));
-        });
-        cx.simulate_keystrokes("cmd-enter");
-        drive(cx);
+        #[derive(Default)]
+        struct Engine {
+            calls: Mutex<Vec<(String, serde_json::Value)>>,
+        }
 
-        let calls = engine.calls.lock().unwrap();
-        assert_eq!(calls.len(), 3, "{calls:?}");
-        assert_eq!(calls[0]["command"]["kind"], "run");
-        assert_eq!(calls[0]["command"]["request"]["prompt"], "queued");
-        assert_eq!(calls[1]["command"]["kind"], "steer");
-        assert_eq!(calls[1]["command"]["prompt"], "now");
-        assert_eq!(calls[1]["command"]["request"]["prompt"], "now");
-        assert!(
-            calls[1]["command"]["messageId"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty())
+        #[async_trait::async_trait]
+        impl holt_rpc::RpcService for Engine {
+            async fn handle(
+                &self,
+                method: &str,
+                params: serde_json::Value,
+            ) -> Result<holt_rpc::RpcReply, holt_rpc::RpcError> {
+                if !matches!(method, methods::QUEUE_COMMAND | methods::SEND_CHAT_MESSAGE) {
+                    return Err(holt_rpc::RpcError::UnknownMethod(method.to_owned()));
+                }
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((method.to_owned(), params.clone()));
+                holt_rpc::RpcReply::value(&serde_json::json!({
+                    "messageId": params["requestId"],
+                    "destination": "busyReply",
+                }))
+            }
+        }
+
+        let engine = Arc::new(Engine::default());
+        let engine_for_body = engine.clone();
+        with_composer(
+            cx,
+            engine.clone(),
+            |_| {},
+            move |composer, state, runtime, cx| {
+                // Live Enter: ordinary send -> SendChatMessage (busy reply path).
+                composer.update(cx, |composer, cx| {
+                    composer
+                        .input
+                        .update(cx, |input, cx| input.set_text("busy question", cx));
+                    composer.on_submit(cx);
+                });
+                drive(runtime, cx);
+                let logged = engine_for_body.calls.lock().unwrap().clone();
+                assert_eq!(logged.len(), 1, "{logged:?}");
+                assert_eq!(logged[0].0, methods::SEND_CHAT_MESSAGE);
+                assert_eq!(logged[0].1["prompt"], "busy question");
+                assert_eq!(logged[0].1["request"]["prompt"], "busy question");
+                assert!(
+                    logged[0].1["requestId"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty())
+                );
+                let target = cx.read(|cx| {
+                    composer
+                        .read(cx)
+                        .send_target
+                        .as_ref()
+                        .map(|(key, text)| (key.clone(), text.to_string()))
+                });
+                assert_eq!(
+                    target,
+                    Some((
+                        "c".to_string(),
+                        t!("composer_input.send_button.target_busy_reply").into_owned()
+                    )),
+                    "the landed busy reply names its destination"
+                );
+
+                // Live Cmd-Enter: explicit Steer through the original queue command.
+                composer.update(cx, |composer, cx| {
+                    composer
+                        .input
+                        .update(cx, |input, cx| input.set_text("now", cx));
+                });
+                cx.simulate_keystrokes("cmd-enter");
+                drive(runtime, cx);
+                let logged = engine_for_body.calls.lock().unwrap().clone();
+                assert_eq!(logged.len(), 2, "{logged:?}");
+                assert_eq!(logged[1].0, methods::QUEUE_COMMAND);
+                assert_eq!(logged[1].1["command"]["kind"], "steer");
+                assert_eq!(logged[1].1["command"]["prompt"], "now");
+                assert_eq!(logged[1].1["command"]["request"]["prompt"], "now");
+
+                // Live Alt-Enter: dedicated explicit queue entry -> old QueueCommand.
+                composer.update(cx, |composer, cx| {
+                    composer
+                        .input
+                        .update(cx, |input, cx| input.set_text("queued explicitly", cx));
+                });
+                cx.simulate_keystrokes("alt-enter");
+                drive(runtime, cx);
+                let logged = engine_for_body.calls.lock().unwrap().clone();
+                assert_eq!(logged.len(), 3, "{logged:?}");
+                assert_eq!(logged[2].0, methods::QUEUE_COMMAND);
+                assert_eq!(logged[2].1["command"]["kind"], "run");
+                assert_eq!(
+                    logged[2].1["command"]["request"]["prompt"],
+                    "queued explicitly"
+                );
+
+                // The Queue button on a live Turn is the explicit queue entry too:
+                // it sends the old queue command and shows the queued target.
+                composer.update(cx, |composer, cx| {
+                    composer
+                        .input
+                        .update(cx, |input, cx| input.set_text("queue button", cx));
+                });
+                cx.run_until_parked();
+                let send_bounds = cx
+                    .debug_bounds("composer-send")
+                    .expect("live composer renders its Queue button");
+                cx.simulate_click(send_bounds.center(), Default::default());
+                drive(runtime, cx);
+                let logged = engine_for_body.calls.lock().unwrap().clone();
+                assert_eq!(logged.len(), 4, "{logged:?}");
+                assert_eq!(logged[3].0, methods::QUEUE_COMMAND);
+                assert_eq!(logged[3].1["command"]["kind"], "run");
+                assert_eq!(logged[3].1["command"]["request"]["prompt"], "queue button");
+                let target = cx.read(|cx| {
+                    composer
+                        .read(cx)
+                        .send_target
+                        .as_ref()
+                        .map(|(key, text)| (key.clone(), text.to_string()))
+                });
+                assert_eq!(
+                    target,
+                    Some((
+                        "c".to_string(),
+                        t!("composer_input.send_button.target_queue").into_owned()
+                    )),
+                    "the queued send names its destination"
+                );
+
+                // Idle Cmd-Enter is an ordinary send again.
+                cx.update(|window, cx| {
+                    use gpui::Focusable as _;
+                    composer.update(cx, |composer, cx| {
+                        window.focus(&composer.focus_handle(cx), cx);
+                    });
+                });
+                state.update(cx, |state, _| state.end_pending_send("c", "m-live"));
+                composer.update(cx, |composer, cx| {
+                    composer
+                        .input
+                        .update(cx, |input, cx| input.set_text("idle", cx));
+                });
+                cx.simulate_keystrokes("cmd-enter");
+                drive(runtime, cx);
+                let logged = engine_for_body.calls.lock().unwrap().clone();
+                assert_eq!(logged.len(), 5, "{logged:?}");
+                assert_eq!(logged[4].0, methods::SEND_CHAT_MESSAGE);
+                assert_eq!(logged[4].1["prompt"], "idle");
+            },
         );
-        assert_eq!(calls[2]["command"]["kind"], "run");
-        assert_eq!(calls[2]["command"]["request"]["prompt"], "idle");
+    }
+
+    #[gpui::test]
+    fn orchestration_composer_routing_falls_back_only_on_unknown_method_and_preserves_retry_identity(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Engine {
+            calls: Mutex<Vec<(String, serde_json::Value)>>,
+            mode: Mutex<&'static str>,
+        }
+
+        #[async_trait::async_trait]
+        impl holt_rpc::RpcService for Engine {
+            async fn handle(
+                &self,
+                method: &str,
+                params: serde_json::Value,
+            ) -> Result<holt_rpc::RpcReply, holt_rpc::RpcError> {
+                if matches!(method, methods::SEND_CHAT_MESSAGE | methods::QUEUE_COMMAND) {
+                    self.calls
+                        .lock()
+                        .unwrap()
+                        .push((method.to_owned(), params.clone()));
+                }
+                match (*self.mode.lock().unwrap(), method) {
+                    ("old", methods::SEND_CHAT_MESSAGE) => {
+                        Err(holt_rpc::RpcError::UnknownMethod(method.to_owned()))
+                    }
+                    ("old", methods::QUEUE_COMMAND) => {
+                        holt_rpc::RpcReply::value(&serde_json::json!({}))
+                    }
+                    ("fail", methods::SEND_CHAT_MESSAGE) => {
+                        Err(holt_rpc::RpcError::Failed("transient failure".into()))
+                    }
+                    ("fail", methods::QUEUE_COMMAND) => {
+                        holt_rpc::RpcReply::value(&serde_json::json!({}))
+                    }
+                    (_, methods::SEND_CHAT_MESSAGE) => {
+                        holt_rpc::RpcReply::value(&serde_json::json!({
+                            "messageId": params["requestId"],
+                            "destination": "busyReply",
+                        }))
+                    }
+                    _ => holt_rpc::RpcReply::value(&serde_json::json!({})),
+                }
+            }
+        }
+
+        // Old backend: only explicit UnknownMethod falls back to QueueCommand
+        // with the same request identity and prompt.
+        let engine = Arc::new(Engine::default());
+        *engine.mode.lock().unwrap() = "old";
+        let old_engine = engine.clone();
+        with_composer(
+            cx,
+            engine,
+            |_| {},
+            move |composer, _state, runtime, cx| {
+                composer.update(cx, |composer, cx| {
+                    composer
+                        .input
+                        .update(cx, |input, cx| input.set_text("old backend", cx));
+                    composer.on_submit(cx);
+                });
+                drive(runtime, cx);
+                let logged = old_engine.calls.lock().unwrap().clone();
+                assert_eq!(logged.len(), 2, "{logged:?}");
+                assert_eq!(logged[0].0, methods::SEND_CHAT_MESSAGE);
+                assert_eq!(logged[1].0, methods::QUEUE_COMMAND);
+                let request_id = logged[0].1["requestId"].as_str().unwrap().to_owned();
+                assert_eq!(logged[1].1["command"]["messageId"], request_id);
+                assert_eq!(logged[1].1["command"]["request"]["prompt"], "old backend");
+            },
+        );
+
+        // Transport/model failure: no silent route switch; retry re-sends the
+        // SAME SendChatMessage requestId and prompt (attachments/options ride
+        // the stored params).
+        let engine2 = Arc::new(Engine::default());
+        *engine2.mode.lock().unwrap() = "fail";
+        let fail_engine = engine2.clone();
+        with_composer(
+            cx,
+            engine2,
+            |_| {},
+            move |composer, _state, runtime, cx| {
+                composer.update(cx, |composer, cx| {
+                    composer
+                        .input
+                        .update(cx, |input, cx| input.set_text("retry me", cx));
+                    composer.on_submit(cx);
+                });
+                drive(runtime, cx);
+                let first = fail_engine.calls.lock().unwrap().clone();
+                assert_eq!(first.len(), 1, "{first:?}");
+                assert_eq!(first[0].0, methods::SEND_CHAT_MESSAGE);
+                let id = first[0].1["requestId"].as_str().unwrap().to_owned();
+                composer.update(cx, |composer, cx| composer.retry_submission(cx));
+                drive(runtime, cx);
+                let retried = fail_engine.calls.lock().unwrap().clone();
+                assert_eq!(retried.len(), 2, "{retried:?}");
+                assert_eq!(retried[1].0, methods::SEND_CHAT_MESSAGE);
+                assert_eq!(retried[1].1["requestId"], id);
+                assert_eq!(retried[1].1["prompt"], "retry me");
+                assert_eq!(retried[1].1["modelOptions"], first[0].1["modelOptions"]);
+            },
+        );
+
+        // Special mode keeps the original queue path.
+        let engine3 = Arc::new(Engine::default());
+        *engine3.mode.lock().unwrap() = "new";
+        let mode_engine = engine3.clone();
+        with_composer(
+            cx,
+            engine3,
+            |state| {
+                state.chats[0].provider_mode = true;
+            },
+            move |composer, _state, runtime, cx| {
+                composer.update(cx, |composer, cx| {
+                    composer
+                        .input
+                        .update(cx, |input, cx| input.set_text("provider mode", cx));
+                    composer.on_submit(cx);
+                });
+                drive(runtime, cx);
+                let logged = mode_engine.calls.lock().unwrap().clone();
+                assert_eq!(logged.len(), 1, "{logged:?}");
+                assert_eq!(logged[0].0, methods::QUEUE_COMMAND);
+                assert_eq!(logged[0].1["command"]["request"]["prompt"], "provider mode");
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn orchestration_composer_routing_empty_enter_stays_inert_and_shift_enter_newlines(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct Engine {
+            calls: Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl holt_rpc::RpcService for Engine {
+            async fn handle(
+                &self,
+                method: &str,
+                _params: serde_json::Value,
+            ) -> Result<holt_rpc::RpcReply, holt_rpc::RpcError> {
+                if matches!(method, methods::SEND_CHAT_MESSAGE | methods::QUEUE_COMMAND) {
+                    self.calls.lock().unwrap().push(method.to_owned());
+                }
+                holt_rpc::RpcReply::value(&serde_json::json!({}))
+            }
+        }
+        let engine = Arc::new(Engine::default());
+        let calls_engine = engine.clone();
+        with_composer(
+            cx,
+            engine,
+            |_| {},
+            move |composer, _state, runtime, cx| {
+                cx.simulate_keystrokes("enter");
+                drive(runtime, cx);
+                assert!(
+                    calls_engine.calls.lock().unwrap().is_empty(),
+                    "empty Enter sent"
+                );
+                composer.update(cx, |composer, cx| {
+                    composer
+                        .input
+                        .update(cx, |input, cx| input.set_text("line1", cx));
+                });
+                cx.simulate_keystrokes("shift-enter");
+                drive(runtime, cx);
+                assert!(
+                    calls_engine.calls.lock().unwrap().is_empty(),
+                    "Shift-Enter sent instead of inserting a newline"
+                );
+                assert_eq!(
+                    cx.read(|cx| composer.read(cx).input.read(cx).text().to_string()),
+                    "line1\n"
+                );
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn orchestration_composer_routing_new_chat_skills_and_workflow_keep_old_queue_path(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Engine {
+            calls: Mutex<Vec<(String, serde_json::Value)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl holt_rpc::RpcService for Engine {
+            async fn handle(
+                &self,
+                method: &str,
+                params: serde_json::Value,
+            ) -> Result<holt_rpc::RpcReply, holt_rpc::RpcError> {
+                if matches!(
+                    method,
+                    methods::SEND_CHAT_MESSAGE | methods::QUEUE_COMMAND | methods::MUTATE
+                ) {
+                    self.calls
+                        .lock()
+                        .unwrap()
+                        .push((method.to_owned(), params.clone()));
+                    holt_rpc::RpcReply::value(&serde_json::json!({}))
+                } else {
+                    Err(holt_rpc::RpcError::UnknownMethod(method.to_owned()))
+                }
+            }
+        }
+
+        // Existing chat: a skill mention and `/workflow` are specialized
+        // entries and stay on the old queue path.
+        let engine = Arc::new(Engine::default());
+        let calls_engine = engine.clone();
+        with_composer(
+            cx,
+            engine,
+            |_| {},
+            move |composer, _state, runtime, cx| {
+                composer.update(cx, |composer, cx| {
+                    composer
+                        .input
+                        .update(cx, |input, cx| input.set_text("$security-audit go", cx));
+                    composer.on_submit(cx);
+                });
+                drive(runtime, cx);
+                composer.update(cx, |composer, cx| {
+                    composer
+                        .input
+                        .update(cx, |input, cx| input.set_text("/workflow audit engine", cx));
+                    composer.on_submit(cx);
+                });
+                drive(runtime, cx);
+                let calls = calls_engine.calls.lock().unwrap().clone();
+                assert_eq!(calls.len(), 2, "{calls:?}");
+                assert_eq!(calls[0].0, methods::QUEUE_COMMAND);
+                assert!(
+                    calls[0].1["command"]["request"]["prompt"]
+                        .as_str()
+                        .is_some_and(|prompt| prompt.contains("security-audit")),
+                    "{}",
+                    calls[0].1
+                );
+                assert_eq!(calls[1].0, methods::QUEUE_COMMAND);
+                assert_eq!(calls[1].1["command"]["request"]["workflowRequested"], true);
+            },
+        );
+
+        // New chat (no selected chat): the first send keeps createChat and
+        // the original QueueCommand path, never SendChatMessage.
+        let engine2 = Arc::new(Engine::default());
+        let calls_engine2 = engine2.clone();
+        let dir = std::env::temp_dir().join(format!("holt-composer-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let defaults_dir = dir.clone();
+        with_composer(
+            cx,
+            engine2,
+            move |state| {
+                state.data_dir = Some(defaults_dir.clone());
+                let defaults = crate::settings::composer::ComposerDefaults {
+                    provider: Some("openai".into()),
+                    ..Default::default()
+                };
+                let mut defaults = defaults;
+                defaults.remember_model("openai".into(), "openai/gpt-5.4".into(), "GPT-5.4".into());
+                defaults.save(&defaults_dir).unwrap();
+                state.selected_chat = None;
+                state.spaces.push(
+                    serde_json::from_value(serde_json::json!({
+                        "id": "space-1", "deviceId": "test-device",
+                        "path": "/tmp", "createdAt": "2026-12-01T00:00:00Z"
+                    }))
+                    .unwrap(),
+                );
+                state.selected_space = Some("space-1".into());
+            },
+            move |composer, _state, runtime, cx| {
+                composer.update(cx, |composer, cx| {
+                    composer
+                        .input
+                        .update(cx, |input, cx| input.set_text("first message", cx));
+                    composer.on_submit(cx);
+                });
+                drive(runtime, cx);
+                let calls = calls_engine2.calls.lock().unwrap().clone();
+                let queued: Vec<_> = calls
+                    .iter()
+                    .filter(|(method, _)| method == methods::QUEUE_COMMAND)
+                    .collect();
+                assert_eq!(queued.len(), 1, "{calls:?}");
+                assert_eq!(queued[0].1["command"]["kind"], "run");
+                assert_eq!(queued[0].1["command"]["request"]["prompt"], "first message");
+                assert!(
+                    calls
+                        .iter()
+                        .all(|(method, _)| method != methods::SEND_CHAT_MESSAGE),
+                    "a new chat went through SendChatMessage: {calls:?}"
+                );
+            },
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

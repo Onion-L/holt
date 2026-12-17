@@ -135,6 +135,16 @@ pub enum TaskAction {
         revision: u32,
         verdict: ReviewVerdict,
     },
+    /// A review could not settle the work (model failure, malformed or
+    /// fabricated verdict, stale evidence, timeout): the record returns to
+    /// the pending check visibly, never to passed. Refused outside a live
+    /// review.
+    ReviewDeferred,
+    /// The user asked for a fresh review of the current evidence (task
+    /// 37). Clears the prior review conclusion and returns to the check
+    /// checkpoint; the engine re-runs the independent review on the same
+    /// revision.
+    Recheck,
     /// The user explicitly reopens a stopped, failed, interrupted, or
     /// passed task: same record, same revision and attempt, and a fresh
     /// run id at the next `BeginRun`. Explicit continuation is
@@ -394,8 +404,34 @@ impl TaskStateMachine for ChatTask {
             TaskAction::SubmitReview { revision, verdict } => {
                 return submit_review(self, revision, verdict);
             }
+            TaskAction::ReviewDeferred => {
+                if self.phase != TaskPhase::Reviewing {
+                    return Err(invalid_phase(self, "defer the review"));
+                }
+                self.phase = TaskPhase::PendingCheck;
+                self.review = None;
+            }
+            TaskAction::Recheck => {
+                if !self.managed {
+                    return Err(TransitionError::NotManaged { action: "review" });
+                }
+                let user_wait = self.phase == TaskPhase::Waiting
+                    && matches!(self.waiting_for, Some(TaskWaitReason::User));
+                if !matches!(self.phase, TaskPhase::PendingCheck | TaskPhase::Passed) && !user_wait
+                {
+                    return Err(invalid_phase(self, "recheck"));
+                }
+                self.phase = TaskPhase::PendingCheck;
+                self.waiting_for = None;
+                self.review = None;
+            }
             TaskAction::Continue => {
-                if self.phase == TaskPhase::Idle || !self.phase.is_at_rest() {
+                // A task parked on the user's decision (rework cap,
+                // insufficient evidence) reopens explicitly too: the
+                // user's Continue is the decision the wait asked for.
+                let user_wait = self.phase == TaskPhase::Waiting
+                    && matches!(self.waiting_for, Some(TaskWaitReason::User));
+                if self.phase == TaskPhase::Idle || (!self.phase.is_at_rest() && !user_wait) {
                     return Err(invalid_phase(self, "continue"));
                 }
                 start_waiting(self, TaskWaitReason::Slot);
