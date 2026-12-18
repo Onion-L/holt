@@ -83,6 +83,49 @@ fn vercel_gateway_catalog_matches_published_pricing_and_output_limit() {
 }
 
 #[test]
+fn mistral_5_preview_routes_use_their_gateways_own_reasoning_controls() {
+    for variant in ["flash", "nano"] {
+        for (provider, prefix, api, levels) in [
+            (
+                "openrouter",
+                "mistralai",
+                "openai-completions",
+                vec![
+                    ModelThinkingLevel::Low,
+                    ModelThinkingLevel::High,
+                    ModelThinkingLevel::Max,
+                ],
+            ),
+            (
+                "vercel-ai-gateway",
+                "mistral",
+                "openai-responses",
+                vec![ModelThinkingLevel::Low, ModelThinkingLevel::High],
+            ),
+        ] {
+            let model = get_model(provider, &format!("{prefix}/mistral-5-{variant}"));
+            assert_eq!(model.api, api);
+            assert_eq!(model.context_window, 1_048_576);
+            assert_eq!(model.max_tokens, 262_144);
+            assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+            assert_eq!(get_supported_thinking_levels(&model), levels);
+        }
+    }
+}
+
+#[test]
+fn vercel_inkling_2_small_and_gemma_4_31b_use_gateway_token_limits() {
+    assert_eq!(
+        get_model("vercel-ai-gateway", "thinkingmachines/inkling-2-small").max_tokens,
+        131_072
+    );
+    assert_eq!(
+        get_model("vercel-ai-gateway", "google/gemma-4-31b-it").context_window,
+        256_000
+    );
+}
+
+#[test]
 fn muse_ember_1_1_uses_each_gateways_own_output_limit_and_transport() {
     let id = "meta/muse-ember-1.1";
     for (provider, api, output) in [

@@ -33261,6 +33261,72 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 65535
+			},
+			"mistralai/mistral-5-flash": {
+				"id": "mistralai/mistral-5-flash",
+				"name": "Mistral 5 Flash",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.21,
+					"output": 0.6,
+					"cacheRead": 0.025,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 262144
+			},
+			"mistralai/mistral-5-nano": {
+				"id": "mistralai/mistral-5-nano",
+				"name": "Mistral 5 Nano",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.105,
+					"output": 0.3,
+					"cacheRead": 0.0125,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 262144
 			}
 		},
 		"qwen-token-plan": {
@@ -37591,7 +37657,7 @@
 					"cacheRead": 0,
 					"cacheWrite": 0
 				},
-				"contextWindow": 262144,
+				"contextWindow": 256000,
 				"maxTokens": 131072
 			},
 			"inception/mercury-2": {
@@ -42777,7 +42843,7 @@
 					"cacheWrite": 0
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 262144
+				"maxTokens": 131072
 			},
 			"anthropic/claude-fable-5.2": {
 				"id": "anthropic/claude-fable-5.2",
@@ -43759,6 +43825,64 @@
 				},
 				"contextWindow": 1000000,
 				"maxTokens": 64000
+			},
+			"mistral/mistral-5-flash": {
+				"id": "mistral/mistral-5-flash",
+				"name": "Mistral 5 Flash",
+				"api": "openai-responses",
+				"provider": "vercel-ai-gateway",
+				"baseUrl": "https://ai-gateway.vercel.sh/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": null
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.21,
+					"output": 0.6,
+					"cacheRead": 0.025,
+					"cacheWrite": 0
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 262144
+			},
+			"mistral/mistral-5-nano": {
+				"id": "mistral/mistral-5-nano",
+				"name": "Mistral 5 Nano",
+				"api": "openai-responses",
+				"provider": "vercel-ai-gateway",
+				"baseUrl": "https://ai-gateway.vercel.sh/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": null
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.105,
+					"output": 0.3,
+					"cacheRead": 0.0125,
+					"cacheWrite": 0
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 262144
 			}
 		},
 		"xai": {
