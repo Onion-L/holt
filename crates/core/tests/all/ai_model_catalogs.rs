@@ -1370,6 +1370,65 @@ fn embedded_catalog_matches_exact_generated_allowlists() {
 }
 
 #[test]
+fn refreshed_routes_keep_their_verified_protocols_and_caps() {
+    for (provider, id, api, max_tokens) in [
+        (
+            "google",
+            "gemini-3.1-flash-lite",
+            "google-generative-ai",
+            65_536,
+        ),
+        (
+            "openrouter",
+            "google/gemini-helium",
+            "openai-completions",
+            65_536,
+        ),
+        (
+            "openrouter",
+            "deepseek/deepseek-v4.1-flash-1214:tee",
+            "openai-completions",
+            393_216,
+        ),
+        ("opencode", "muse-ember-1.1", "openai-responses", 270_000),
+        (
+            "baseten",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214-Fast",
+            "openai-completions",
+            262_144,
+        ),
+        (
+            "vercel-ai-gateway",
+            "deepseek/deepseek-v4.1-flash-1214-fast",
+            "anthropic-messages",
+            262_144,
+        ),
+    ] {
+        let model = get_model(provider, id);
+        assert_eq!(model.api, api, "{provider}/{id}");
+        assert_eq!(model.context_window, 1_048_576, "{provider}/{id}");
+        assert_eq!(model.max_tokens, max_tokens, "{provider}/{id}");
+        assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+    }
+
+    let helium = get_model("openrouter", "google/gemini-helium");
+    assert_eq!(
+        get_supported_thinking_levels(&helium),
+        vec![
+            ModelThinkingLevel::Minimal,
+            ModelThinkingLevel::Low,
+            ModelThinkingLevel::Medium,
+            ModelThinkingLevel::High,
+            ModelThinkingLevel::Xhigh,
+        ]
+    );
+    assert_eq!(
+        get_model("opencode", "muse-ember-1.1").base_url,
+        "https://opencode.ai/inference/openai/v1"
+    );
+}
+
+#[test]
 fn embedded_copilot_catalog_drops_confirmed_retirements() {
     let models = get_models("github-copilot");
     for id in [
@@ -1387,11 +1446,13 @@ fn embedded_copilot_catalog_drops_confirmed_retirements() {
         "gpt-5.6-terra",
         "grok-4.6",
         "kimi-k2.7-code",
+        "kimi-k3",
+        "mai-code-1.1-flash",
     ] {
         assert!(models.iter().all(|model| model.id != id), "{id}");
     }
     // The published Fable ZDR exception covers 5.1 and 5.2, not Fable 5.
-    // Preserve annual plans, the runtime fallback, and Kimi until retirement.
+    // Preserve the annual plans, the runtime fallback, and separate MAI IDs.
     for id in [
         "claude-fable-5.1",
         "claude-fable-5.2",
@@ -1399,7 +1460,8 @@ fn embedded_copilot_catalog_drops_confirmed_retirements() {
         "claude-opus-4.8",
         "claude-sonnet-4.6",
         "claude-opus-5",
-        "kimi-k3",
+        "mai-code-1-flash-picker",
+        "mai-code-2-flash",
     ] {
         assert!(models.iter().any(|model| model.id == id), "{id}");
     }
