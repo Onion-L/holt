@@ -5743,9 +5743,9 @@
 					"image"
 				],
 				"cost": {
-					"input": 0.3,
-					"output": 1.2,
-					"cacheRead": 0.007,
+					"input": 0.25,
+					"output": 1,
+					"cacheRead": 0.005,
 					"cacheWrite": 0
 				},
 				"compat": {
@@ -33419,6 +33419,170 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 262144
+			},
+			"prime-intellect/intellect-4": {
+				"id": "prime-intellect/intellect-4",
+				"name": "INTELLECT-4",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0.1,
+					"output": 0.4,
+					"cacheRead": 0.01,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 131072
+			},
+			"prime-intellect/intellect-4:free": {
+				"id": "prime-intellect/intellect-4:free",
+				"name": "INTELLECT-4 (free)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0,
+					"output": 0,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 131072
+			},
+			"meta/muse-glimmer-1.5": {
+				"id": "meta/muse-glimmer-1.5",
+				"name": "Muse Glimmer 1.5",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": null
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.3,
+					"output": 1.2,
+					"cacheRead": 0.04,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 943718
+			},
+			"mistralai/mistral-medium-3-5": {
+				"id": "mistralai/mistral-medium-3-5",
+				"name": "Mistral Medium 3.5",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": null,
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": null
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 1.5,
+					"output": 7.5,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 262144,
+				"maxTokens": 209715
+			},
+			"moonshotai/kimi-k3:tee": {
+				"id": "moonshotai/kimi-k3:tee",
+				"name": "Kimi K3 (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 1.85,
+					"output": 9.5,
+					"cacheRead": 0.140045,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter",
+					"requiresReasoningContentOnAssistantMessages": true
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 65535
 			}
 		},
 		"qwen-token-plan": {

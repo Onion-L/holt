@@ -1429,6 +1429,63 @@ fn refreshed_routes_keep_their_verified_protocols_and_caps() {
 }
 
 #[test]
+fn openrouter_catalog_bounds_new_tool_routes_to_their_live_limits() {
+    use ModelThinkingLevel::{High, Low, Max, Medium, Off, Xhigh};
+
+    for (id, context, output, levels) in [
+        (
+            "prime-intellect/intellect-4",
+            1_048_576,
+            131_072,
+            vec![Low, High, Max],
+        ),
+        (
+            "prime-intellect/intellect-4:free",
+            1_048_576,
+            131_072,
+            vec![Low, High, Max],
+        ),
+        (
+            "meta/muse-glimmer-1.5",
+            1_048_576,
+            943_718,
+            vec![Low, Medium, High, Xhigh],
+        ),
+        (
+            "mistralai/mistral-medium-3-5",
+            262_144,
+            209_715,
+            vec![Off, High],
+        ),
+        (
+            "moonshotai/kimi-k3:tee",
+            1_048_576,
+            65_535,
+            vec![Off, Low, High, Max],
+        ),
+    ] {
+        let model = get_model("openrouter", id);
+        assert_eq!(model.api, "openai-completions", "{id}");
+        assert_eq!(model.context_window, context, "{id}");
+        assert_eq!(model.max_tokens, output, "{id}");
+        assert_eq!(get_supported_thinking_levels(&model), levels, "{id}");
+    }
+
+    assert_eq!(
+        get_model("openrouter", "prime-intellect/intellect-4:free").cost,
+        cost(0.0, 0.0, 0.0, 0.0)
+    );
+}
+
+#[test]
+fn baseten_1214_reference_uses_the_standard_model_api_tariff() {
+    assert_eq!(
+        get_model("baseten", "deepseek-ai/DeepSeek-V4.1-Flash-1214").cost,
+        cost(0.25, 1.0, 0.005, 0.0)
+    );
+}
+
+#[test]
 fn embedded_copilot_catalog_drops_confirmed_retirements() {
     let models = get_models("github-copilot");
     for id in [
