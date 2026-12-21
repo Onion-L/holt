@@ -92,7 +92,10 @@ task's writes go through (see write-coordination).
    discussion's run calls `request_development` citing that message: the
    record flips and is published, the development run queues behind it,
    and its writes land through the write guard behind the permission gate.
-   It finishes on `PendingCheck`; the user sends it back or accepts it.
+   It finishes on `PendingCheck`. The user can accept it or send it back.
+   A new send moves the task to `Reworking` before the driver takes the
+   note. Replaying the same request returns its receipt without starting
+   another pass.
 9. The watches ride along: the task list re-snapshots on collection,
    transcript, or conflict-ledger changes; a task's messages diff per
    subscriber over the merged (prefix + own) view. Dropping either

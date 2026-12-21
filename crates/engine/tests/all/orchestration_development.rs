@@ -600,15 +600,13 @@ async fn direct_development(git: bool) {
 
     // "Keep revising": the note goes in as a supplement and a rework pass
     // runs on the same objective, then the work is back at the check.
-    send(&engine, &fixture, "req-rework", &task_id, REWORK_NOTE)
+    let sent = send(&engine, &fixture, "req-rework", &task_id, REWORK_NOTE)
         .await
         .unwrap();
-    let reworking = wait_task(fixture.data_dir.path(), ROOT, &task_id, |task| {
-        task.phase == TaskPhase::Reworking
-    })
-    .await;
-    assert_eq!(reworking.attempt, 1);
-    assert_eq!(reworking.revision, 2, "the objective stands");
+    // The driver can already have advanced past Reworking by the next read.
+    assert_eq!(sent["task"]["phase"], "reworking");
+    assert_eq!(sent["task"]["attempt"], 1);
+    assert_eq!(sent["task"]["revision"], 2, "the objective stands");
     let again = at_check(&fixture, &task_id).await;
     assert_eq!(again.attempt, 1);
     assert_ne!(again.run_id, checked.run_id, "the pass was its own run");
@@ -619,6 +617,13 @@ async fn direct_development(git: bool) {
         }),
         "the rework run read the user's note as a supplement"
     );
+
+    // A lost receipt replayed after the pass must not start another one.
+    let replay = send(&engine, &fixture, "req-rework", &task_id, REWORK_NOTE)
+        .await
+        .unwrap();
+    assert_eq!(replay["inputId"], sent["inputId"]);
+    assert_eq!(record(&fixture, &task_id), again);
 
     // "Confirm done": accepted once, at the checked revision.
     accept(&engine, "req-accept", &task_id, 2).await.unwrap();

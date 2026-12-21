@@ -96,8 +96,15 @@ pub(crate) async fn send_supplement(
     payload: &str,
     params: TaskRunParams,
 ) -> Result<SupplementOutcome, String> {
-    let receipt =
-        deliver_supplement(runtime, root_chat_id, task_id, request_id, payload, params).await?;
+    let input_id = uuid::Uuid::new_v4().to_string();
+    let receipt = deliver_with_ids(
+        runtime,
+        root_chat_id,
+        task_id,
+        request_id,
+        &input_id,
+        payload,
+    )?;
     let collection = runtime
         .task_collection(root_chat_id)
         .map_err(|error| error.to_string())?;
@@ -112,39 +119,38 @@ pub(crate) async fn send_supplement(
                 receipt.task_id
             )
         })?;
-    // A send on a task waiting for check moves it to Reworking (task 24)
-    // so the queued drain turn can start a rework pass on the same
-    // objective.
-    if current.phase == holt_proto::TaskPhase::PendingCheck {
-        let updated = collection
-            .apply_task_action(&receipt.task_id, TaskAction::SendRework)
-            .map_err(|error| error.to_string())?;
+    // A replay can arrive after the requested pass has finished. Its receipt
+    // must not send the now-PendingCheck task back for another pass.
+    if receipt.input_id != input_id {
         return Ok(SupplementOutcome {
-            task: updated,
+            task: current,
             receipt,
-            queued_rework: true,
+            queued_rework: false,
         });
     }
-    // A supplement during an in-flight review wins over the old verdict
-    // (task 35/36): cancel the review, return from Reviewing to the check,
-    // and queue a rework pass on the same task so the new requirement is
-    // processed. A late verdict is dropped by the phase/version check.
-    if current.phase == holt_proto::TaskPhase::Reviewing {
-        crate::orchestration::review::cancel_review(runtime, &receipt.task_id);
-        let _ = collection.apply_task_action(&receipt.task_id, TaskAction::ReviewDeferred);
-        let updated = collection
-            .apply_task_action(&receipt.task_id, TaskAction::SendRework)
-            .map_err(|error| error.to_string())?;
-        return Ok(SupplementOutcome {
-            task: updated,
-            receipt,
-            queued_rework: true,
-        });
-    }
+
+    // The driver rejects PendingCheck and Reviewing. Make the task runnable
+    // before waking it, or it can discard the only turn for this input.
+    let queued_rework = matches!(
+        current.phase,
+        holt_proto::TaskPhase::PendingCheck | holt_proto::TaskPhase::Reviewing
+    );
+    let task = if queued_rework {
+        if current.phase == holt_proto::TaskPhase::Reviewing {
+            crate::orchestration::review::cancel_review(runtime, task_id);
+            let _ = collection.apply_task_action(task_id, TaskAction::ReviewDeferred);
+        }
+        collection
+            .apply_task_action(task_id, TaskAction::SendRework)
+            .map_err(|error| error.to_string())?
+    } else {
+        current
+    };
+    queue_drain(runtime, root_chat_id, task_id, params);
     Ok(SupplementOutcome {
-        task: current,
+        task,
         receipt,
-        queued_rework: false,
+        queued_rework,
     })
 }
 
@@ -164,62 +170,41 @@ pub(crate) async fn deliver_supplement(
     payload: &str,
     params: TaskRunParams,
 ) -> Result<DeliveryReceipt, String> {
-    let collection = runtime
-        .task_collection(root_chat_id)
-        .map_err(|error| error.to_string())?;
-    // Send-side check before anything is written: the task must be
-    // registered here. Its access is the record's business — a development
-    // run's writes land through the shared-write protection slice (§3.6)
-    // and wait on the permission gate.
-    collection
-        .snapshot()
-        .tasks
-        .iter()
-        .find(|task| task.task_id == task_id)
-        .ok_or_else(|| format!("task {task_id} is not registered in this collection"))?;
     let input_id = uuid::Uuid::new_v4().to_string();
-    // The payload is the large object: it lands before the inbox entry
-    // commits (§3.2), so a failure leaves at most an orphan file — never
-    // an entry without its text.
-    collection
-        .write_input_payload(task_id, &input_id, payload)
-        .map_err(|error| error.to_string())?;
-    let receipt = match collection.deliver_input(request_id, task_id, &input_id, payload) {
-        Ok(receipt) => {
-            if receipt.input_id != input_id {
-                // A replayed send: the ORIGINAL payload document stands and
-                // the receipt answers from it — the bytes just written are
-                // a duplicate of an input the record never took, cleaned
-                // up best-effort like any orphan.
-                collection.remove_input_payload(task_id, &input_id);
-            }
-            receipt
-        }
-        Err(error) => {
-            // A replayed or conflicting request took no inbox entry: the
-            // bytes just written are an orphan, cleaned up best-effort.
-            collection.remove_input_payload(task_id, &input_id);
-            return Err(error.to_string());
-        }
-    };
-    if receipt.input_id == input_id
-        && let Ok(table) = runtime.task_driver(root_chat_id)
-    {
-        // No absorb boundary may be left in the live run — the round in
-        // flight could be its last, and a settle racing a delivery routes
-        // the record to waiting-with-unprocessed-inputs. The queued drain
-        // turn turns the supplement into a follow-up round after the run
-        // settles, and skips itself when the boundary did absorb it.
-        if let Err(error) = table.enqueue_inbox_turn(task_id, params) {
-            tracing::warn!(
-                target: "holt::orchestration",
-                task_id = %task_id,
-                %error,
-                "a delivered supplement could not queue its follow-up turn"
-            );
-        }
+    let receipt = deliver_with_ids(
+        runtime,
+        root_chat_id,
+        task_id,
+        request_id,
+        &input_id,
+        payload,
+    )?;
+    if receipt.input_id == input_id {
+        queue_drain(runtime, root_chat_id, task_id, params);
     }
     Ok(receipt)
+}
+
+fn queue_drain(
+    runtime: &Arc<AgentRuntime>,
+    root_chat_id: &str,
+    task_id: &str,
+    params: TaskRunParams,
+) {
+    // A live run may have no round boundary left. The drain skips itself
+    // if the run already absorbed the supplement.
+    if let Err(error) = runtime
+        .task_driver(root_chat_id)
+        .map_err(|error| error.to_string())
+        .and_then(|table| table.enqueue_inbox_turn(task_id, params))
+    {
+        tracing::warn!(
+            target: "holt::orchestration",
+            task_id = %task_id,
+            %error,
+            "a delivered supplement could not queue its follow-up turn"
+        );
+    }
 }
 
 /// Absorb the task's unprocessed supplements into a LIVE turn at a
