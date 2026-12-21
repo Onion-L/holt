@@ -867,6 +867,32 @@ pub async fn run_prompt(engine: &LocalEngine, chat_id: &str, cwd: &str, prompt: 
         .unwrap();
 }
 
+/// Wait for this prompt's durable completion. An idle session snapshot can
+/// still belong to the previous Turn, and a timeline follow-up has its own id.
+pub async fn run_prompt_to_completion(
+    engine: &LocalEngine,
+    chat_id: &str,
+    cwd: &str,
+    prompt: &str,
+) {
+    let RpcReply::Stream(mut events) = engine
+        .handle(methods::WATCH_TURN_TERMINAL_EVENTS, serde_json::json!({}))
+        .await
+        .unwrap()
+    else {
+        panic!("WatchTurnTerminalEvents did not return a stream");
+    };
+    let id = message_id(prompt);
+    run_prompt(engine, chat_id, cwd, prompt).await;
+    loop {
+        let event = next_frame(&mut events).await;
+        if event["chatId"] == chat_id && event["messageId"] == id {
+            assert_eq!(event["outcome"], "succeeded", "{prompt}: {event}");
+            return;
+        }
+    }
+}
+
 /// Queue an explicit `/workflow <task>` command, keeping the message id bound
 /// to the raw `task` so existing rewind/transcript assertions stay aligned.
 pub async fn run_workflow_prompt(engine: &LocalEngine, chat_id: &str, cwd: &str, task: &str) {

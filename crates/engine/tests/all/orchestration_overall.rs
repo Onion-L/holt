@@ -117,19 +117,13 @@ async fn dispatch(
     ask: &str,
     objective: &str,
 ) -> String {
-    common::run_prompt(engine, ROOT, &fixture.cwd(), ask).await;
-    let deadline = Instant::now() + WAIT;
-    loop {
-        if let Some(task) = common::task_collection(fixture.data_dir.path(), ROOT)
-            .tasks
-            .into_iter()
-            .find(|task| task.managed && task.title == objective)
-        {
-            return task.task_id;
-        }
-        assert!(Instant::now() < deadline, "task {objective} not created");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    common::run_prompt_to_completion(engine, ROOT, &fixture.cwd(), ask).await;
+    common::task_collection(fixture.data_dir.path(), ROOT)
+        .tasks
+        .into_iter()
+        .find(|task| task.managed && task.title == objective)
+        .unwrap_or_else(|| panic!("task {objective} not created"))
+        .task_id
 }
 
 async fn overall_check(engine: &holt_engine::LocalEngine, request_id: &str) -> Value {
@@ -158,6 +152,7 @@ async fn orchestration_overall_freezes_items_and_distinguishes_verified_running_
     let pass_file = fixture.project_dir.path().join("pass.txt");
     let missing_file = fixture.project_dir.path().join("missing.txt");
     let run_gate = Arc::new(Notify::new());
+    let finish_pass = Arc::new(Notify::new());
     let provider = ScriptedProvider::new(Vec::new())
         .with_chat_script(
             ASK_PASS,
@@ -220,7 +215,7 @@ async fn orchestration_overall_freezes_items_and_distinguishes_verified_running_
                     "bash",
                     json!({ "command": "grep -q fixed pass.txt" }),
                 ),
-                ScriptedReply::text("Pass task implemented."),
+                ScriptedReply::gated(finish_pass.clone(), "Pass task implemented."),
             ],
         )
         .with_chat_script(
@@ -244,27 +239,31 @@ async fn orchestration_overall_freezes_items_and_distinguishes_verified_running_
             }
         });
     let engine = boot(&fixture, &provider).await;
-    let pass_id = dispatch(&engine, &fixture, ASK_PASS, PASS_OBJECTIVE).await;
-    let run_id = dispatch(&engine, &fixture, ASK_RUN, RUN_OBJECTIVE).await;
+    // Finish the untested write before opening the passing task's exclusive
+    // command window. Only the running task should still be in flight at check time.
     let missing_id = dispatch(&engine, &fixture, ASK_MISSING, MISSING_OBJECTIVE).await;
+    wait_task(&fixture, &missing_id, |task| {
+        task.phase == holt_proto::TaskPhase::PendingCheck
+    })
+    .await;
+    let run_id = dispatch(&engine, &fixture, ASK_RUN, RUN_OBJECTIVE).await;
+    wait_task(&fixture, &run_id, |task| {
+        task.phase == holt_proto::TaskPhase::Running
+    })
+    .await;
+    let pass_id = dispatch(&engine, &fixture, ASK_PASS, PASS_OBJECTIVE).await;
+    // Keep the review report out of the dispatch Turn.
+    finish_pass.notify_one();
+    wait_task(&fixture, &pass_id, |task| {
+        task.phase == holt_proto::TaskPhase::Passed
+    })
+    .await;
     let discussion = common::create_root_task(&engine, ROOT, "req-discussion", ASK_DISCUSSION)
         .await
         .unwrap();
     let discussion_id = discussion["taskId"].as_str().unwrap().to_owned();
     common::wait_task(fixture.data_dir.path(), ROOT, &discussion_id, |task| {
-        task.phase == holt_proto::TaskPhase::Idle
-    })
-    .await;
-    wait_task(&fixture, &pass_id, |task| {
-        task.phase == holt_proto::TaskPhase::Passed
-    })
-    .await;
-    wait_task(&fixture, &missing_id, |task| {
-        task.phase == holt_proto::TaskPhase::PendingCheck
-    })
-    .await;
-    wait_task(&fixture, &run_id, |task| {
-        task.phase == holt_proto::TaskPhase::Running
+        task.phase == holt_proto::TaskPhase::Idle && task.outcome.is_some()
     })
     .await;
 
@@ -343,65 +342,8 @@ async fn orchestration_overall_freezes_items_and_distinguishes_verified_running_
     assert_eq!(fetched["taskId"], pass_id.as_str());
     assert_eq!(fetched["verdict"], "approved");
 
-    // The main agent's tool uses the same frozen service. The overall
-    // record it publishes is absorbed at the next round boundary, so the
-    // follow-up request after the tool result carries the report and draws
-    // this shared fallback reply.
-    provider.push(ScriptedReply::text("Checked overall."));
-    common::run_prompt(&engine, ROOT, &fixture.cwd(), ASK_TOOL).await;
-    // The opening idle frame can still belong to the preceding Turn.
-    // Publishing the report also precedes the model's tool-result round.
-    common::wait_for_transcript(&engine, ROOT, "Checked overall.").await;
-    common::wait_for_chat_status(&engine, ROOT, "idle").await;
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let collection =
-            holt_engine::orchestration::store::TaskCollection::open(fixture.data_dir.path(), ROOT)
-                .unwrap();
-        let overall: Vec<_> = collection
-            .timeline_index()
-            .into_iter()
-            .filter(|entry| entry.kind == TimelineRecordKind::OverallCheck)
-            .collect();
-        if overall.len() >= 3 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "main tool overall check never published"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let tool_request = provider
-        .requests()
-        .into_iter()
-        .rfind(|request| {
-            request
-                .system_prompt
-                .as_deref()
-                .is_some_and(|system| system.contains("coding agent"))
-                && request.messages.iter().any(|message| match message {
-                    holt_core::ai::types::Message::ToolResult(result) => result
-                        .content
-                        .iter()
-                        .filter_map(|block| match block {
-                            holt_core::ai::types::BlockContent::Text(text) => {
-                                Some(text.text.clone())
-                            }
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                        .contains("Overall check frozen"),
-                    _ => false,
-                })
-        })
-        .expect("the main tool result reached the model");
-    let _ = tool_request;
-    // A progress question is answered immediately even while the running
-    // task remains gated. Let the finished tool Turn's worker release the
-    // main channel first so the ordinary send chooses the idle queue path.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Ask while only the background task is running, before the next
+    // main Turn takes the channel for the tool call.
     let progress = common::call_value(
         &engine,
         methods::SEND_CHAT_MESSAGE,
@@ -427,5 +369,37 @@ async fn orchestration_overall_freezes_items_and_distinguishes_verified_running_
         task.phase == holt_proto::TaskPhase::Running
     })
     .await;
+
+    // The main agent's tool uses the same frozen service. The overall
+    // record it publishes is absorbed at the next round boundary, so the
+    // follow-up request after the tool result carries the report and draws
+    // this shared fallback reply.
+    provider.push(ScriptedReply::text("Checked overall."));
+    common::run_prompt_to_completion(&engine, ROOT, &fixture.cwd(), ASK_TOOL).await;
+    let collection =
+        holt_engine::orchestration::store::TaskCollection::open(fixture.data_dir.path(), ROOT)
+            .unwrap();
+    assert_eq!(
+        collection
+            .timeline_index()
+            .iter()
+            .filter(|entry| entry.kind == TimelineRecordKind::OverallCheck)
+            .count(),
+        3,
+        "the main tool should publish one more overall check"
+    );
+    assert!(
+        provider.requests().iter().any(|request| {
+            request
+                .system_prompt
+                .as_deref()
+                .is_some_and(|system| system.contains("coding agent"))
+                && common::summarize(&request.messages).iter().any(|message| {
+                    message.starts_with("toolresult:o-1:")
+                        && message.contains("Overall check frozen")
+                })
+        }),
+        "the main tool result never reached the model"
+    );
     run_gate.notify_one();
 }

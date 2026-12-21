@@ -156,6 +156,8 @@ async fn run_scenario(git: bool) {
     let search_file_hook = search_file.clone();
     let settings_review_gate = Arc::new(Notify::new());
     let settings_review_gate_hook = settings_review_gate.clone();
+    let search_review_gate = Arc::new(Notify::new());
+    let search_review_gate_hook = search_review_gate.clone();
     let provider = ScriptedProvider::new(Vec::new())
         .with_chat_script(
             ASK,
@@ -242,10 +244,9 @@ async fn run_scenario(git: bool) {
                     .to_string()
                 };
                 if is_settings && input["supplements"].as_array().is_some_and(|s| s.is_empty()) {
-                    *reply = ScriptedReply::Gated {
-                        gate: settings_review_gate_hook.clone(),
-                        text,
-                    };
+                    *reply = ScriptedReply::gated(settings_review_gate_hook.clone(), text);
+                } else if !is_settings && failed {
+                    *reply = ScriptedReply::gated(search_review_gate_hook.clone(), text);
                 } else {
                     *reply = ScriptedReply::Text(text);
                 }
@@ -275,21 +276,9 @@ async fn run_scenario(git: bool) {
             }
         });
     let engine = boot(&fixture, &provider).await;
-    common::run_prompt(&engine, ROOT, &fixture.cwd(), ASK).await;
-    let deadline = Instant::now() + WAIT;
-    let tasks = loop {
-        let snapshot = common::task_collection(fixture.data_dir.path(), ROOT);
-        let managed: Vec<_> = snapshot
-            .tasks
-            .into_iter()
-            .filter(|task| task.managed)
-            .collect();
-        if managed.len() == 2 {
-            break managed;
-        }
-        assert!(Instant::now() < deadline, "two managed tasks never created");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    common::run_prompt_to_completion(&engine, ROOT, &fixture.cwd(), ASK).await;
+    let tasks = common::task_collection(fixture.data_dir.path(), ROOT).tasks;
+    assert_eq!(tasks.iter().filter(|task| task.managed).count(), 2);
     let settings_id = tasks
         .iter()
         .find(|task| task.title == SETTINGS_OBJECTIVE)
@@ -303,20 +292,16 @@ async fn run_scenario(git: bool) {
         .task_id
         .clone();
 
-    // Hold the settings review until the search task has already entered
-    // rework: the settings report may arrive first, the search pass only
-    // after its fix is verified.
-    let deadline = Instant::now() + WAIT;
-    while !provider.requests().iter().any(|request| {
-        review_input_from_request(request)
-            .is_some_and(|input| input["objective"] == json!(SEARCH_OBJECTIVE))
-    }) {
-        assert!(Instant::now() < deadline, "search review never requested");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    // A progress question is answered while background tasks run.
-    common::run_prompt(&engine, ROOT, &fixture.cwd(), PROGRESS).await;
+    // Hold both verdicts while the main chat answers. Otherwise a report
+    // can start an unscripted timeline follow-up ahead of the progress turn.
+    wait_task(&fixture, &search_id, |task| {
+        task.phase == holt_proto::TaskPhase::Reviewing
+    })
+    .await;
+    common::run_prompt_to_completion(&engine, ROOT, &fixture.cwd(), PROGRESS).await;
     common::wait_for_transcript(&engine, ROOT, PROGRESS_REPLY).await;
+    search_review_gate.notify_one();
+    wait_task(&fixture, &search_id, |task| task.attempt == 1).await;
     settings_review_gate.notify_one();
     let settings = wait_task(&fixture, &settings_id, |task| {
         task.phase == holt_proto::TaskPhase::Passed
@@ -351,7 +336,7 @@ async fn run_scenario(git: bool) {
         .unwrap();
     let discussion_id = discussion["taskId"].as_str().unwrap().to_owned();
     common::wait_task(fixture.data_dir.path(), ROOT, &discussion_id, |task| {
-        task.phase == holt_proto::TaskPhase::Idle
+        task.phase == holt_proto::TaskPhase::Idle && task.outcome.is_some()
     })
     .await;
 
@@ -479,8 +464,7 @@ async fn run_scenario(git: bool) {
         "reopen changed the usage ledger"
     );
     // Ordinary chat continues after the restart.
-    common::run_prompt(&engine, ROOT, &fixture.cwd(), AFTER_REOPEN).await;
-    common::wait_for_chat_status(&engine, ROOT, "idle").await;
+    common::run_prompt_to_completion(&engine, ROOT, &fixture.cwd(), AFTER_REOPEN).await;
     let reply = provider2
         .requests()
         .into_iter()
