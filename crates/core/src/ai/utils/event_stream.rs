@@ -80,31 +80,30 @@ impl<T: Send + Clone + 'static, R: Send + 'static> EventStream<T, R> {
     /// dropped.
     pub fn push(&self, event: T) {
         let is_complete = (self.shared.is_complete)(&event);
-        {
-            let mut state = lock(&self.shared.state);
-            if state.done {
-                return;
-            }
-            if is_complete {
-                state.done = true;
-                let extract = self
-                    .shared
-                    .extract_result
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                if let Some(extract) = extract {
-                    state.result = Some(extract(event.clone()));
-                }
-                state.wake_result_waiters();
-            }
-        }
-
+        // Publish completion and the event under one lock. Otherwise a
+        // concurrent next() can see an empty, completed queue and return
+        // EOF before the terminal event reaches a forwarding stream.
         let mut state = lock(&self.shared.state);
+        if state.done {
+            return;
+        }
+        if is_complete {
+            state.done = true;
+            let extract = self
+                .shared
+                .extract_result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(extract) = extract {
+                state.result = Some(extract(event.clone()));
+            }
+            state.wake_result_waiters();
+        }
+        state.queue.push_back(event);
         if let Some(waker) = state.next_wakers.pop_front() {
             waker.wake();
         }
-        state.queue.push_back(event);
     }
 
     /// Port of `end`: marks the stream complete, optionally resolving the

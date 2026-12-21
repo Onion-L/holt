@@ -16,6 +16,27 @@ fn pending_message() -> AssistantMessage {
 }
 
 #[tokio::test]
+async fn concurrent_reader_receives_terminal_event_before_eof() {
+    // Race the reader against the last push. A forwarder that sees EOF
+    // first loses the only event that resolves its downstream result.
+    let streams: Vec<_> = (0..4096)
+        .map(|_| EventStream::new(|_| true, |n| n))
+        .collect();
+    let writers = streams.clone();
+    let producer = std::thread::spawn(move || {
+        for stream in writers {
+            stream.push(1);
+        }
+    });
+    for stream in streams {
+        assert_eq!(stream.next().await, Some(1));
+        assert_eq!(stream.next().await, None);
+        assert_eq!(stream.result().await, 1);
+    }
+    producer.join().unwrap();
+}
+
+#[tokio::test]
 async fn yields_events_in_order_and_resolves_result_on_done() {
     let stream = create_assistant_message_event_stream();
 

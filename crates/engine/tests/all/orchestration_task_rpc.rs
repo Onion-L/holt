@@ -63,8 +63,8 @@ async fn engine_with_settled_child(
     );
     let engine = fixture.engine(&provider);
     setup_chat(&engine, ROOT).await;
-    common::run_prompt(&engine, ROOT, &fixture.cwd(), ASK).await;
-    common::wait_for_chat_status(&engine, ROOT, "idle").await;
+    // Session heartbeats keep arriving even when the child stalls.
+    common::run_prompt_to_completion(&engine, ROOT, &fixture.cwd(), ASK).await;
     let doc = settled_doc_id(&engine).await;
     (engine, provider, doc)
 }
@@ -436,12 +436,13 @@ async fn orchestration_task_rpc_the_tasks_frame_offers_the_ended_child_then_its_
         let Some(row) = rows.iter().find(|row| row["taskId"] == task_id.as_str()) else {
             continue;
         };
-        if row["usage"]["grossTokens"].as_u64().unwrap_or(0) > 0 {
+        // Usage is booked before the settlement publishes the idle phase.
+        if row["phase"] == "idle" && row["usage"]["grossTokens"].as_u64().unwrap_or(0) > 0 {
             break (frame, row.clone());
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "the bound task's usage never arrived: {frame}"
+            "the bound task never settled with usage: {frame}"
         );
     };
     let (frame, row) = bound;
@@ -452,7 +453,6 @@ async fn orchestration_task_rpc_the_tasks_frame_offers_the_ended_child_then_its_
         frame["continuable"][0].get("role").is_none(),
         "a bound entry carries the binding, not a re-verified role: {frame}"
     );
-    assert_eq!(row["phase"], "idle", "{row}");
     assert_eq!(row["usage"]["records"], 1, "{row}");
     assert_no_new_requests(&provider, 4).await;
 }

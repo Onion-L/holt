@@ -119,15 +119,8 @@ async fn boot(fixture: &Fixture, provider: &ScriptedProvider) -> holt_engine::Lo
     engine
 }
 
-/// One main-chat Turn, settled: the session watch is opened BEFORE the
-/// send, so the Working frame proves the send was admitted (an idle
-/// frame alone could be the send still queued), and the later idle frame
-/// proves it settled.
 async fn run_turn(engine: &holt_engine::LocalEngine, fixture: &Fixture, prompt: &str) {
-    let (_, mut sessions) = common::subscribe(engine, ROOT).await;
-    common::run_prompt(engine, ROOT, &fixture.cwd(), prompt).await;
-    common::wait_for_session_status(&mut sessions, ROOT, "working").await;
-    wait_for_chat_status(engine, ROOT, "idle").await;
+    common::run_prompt_to_completion(engine, ROOT, &fixture.cwd(), prompt).await;
 }
 
 fn records(fixture: &Fixture) -> Vec<holt_proto::ChatTask> {
