@@ -7,11 +7,11 @@ import ChangelogController from '../components/ChangelogController';
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Holt Changelog — All Releases, Features & Fixes</title>
-<meta name="description" content="Every Holt release: features and fixes, version by version. See what's new in v0.11.1 and all previous releases." />
-<meta name="keywords" content="Holt changelog, software releases, feature updates, bug fixes, release notes, v0.11.1, v0.11.0, developer tools" />
+<meta name="description" content="Every Holt release: features and fixes, version by version. See what's new in v0.11.2 and all previous releases." />
+<meta name="keywords" content="Holt changelog, software releases, feature updates, bug fixes, release notes, v0.11.2, v0.11.1, developer tools" />
 <link rel="canonical" href="https://holt.onionl5236.workers.dev/changelog" />
 <meta property="og:title" content="Holt Changelog — All Releases, Features & Fixes" />
-<meta property="og:description" content="Every Holt release: features and fixes, version by version. See what's new in v0.11.1 and all previous releases." />
+<meta property="og:description" content="Every Holt release: features and fixes, version by version. See what's new in v0.11.2 and all previous releases." />
 <meta property="og:url" content="https://holt.onionl5236.workers.dev/changelog" />
 <meta property="og:type" content="website" />
 <meta property="og:image" content="https://holt.onionl5236.workers.dev/assets/og.png" />
@@ -21,7 +21,7 @@ import ChangelogController from '../components/ChangelogController';
 <meta property="og:site_name" content="Holt" />
 <meta name="twitter:card" content="summary_large_image" />
 <meta name="twitter:title" content="Holt Changelog — All Releases, Features & Fixes" />
-<meta name="twitter:description" content="Every Holt release: features and fixes, version by version. See what's new in v0.11.1 and all previous releases." />
+<meta name="twitter:description" content="Every Holt release: features and fixes, version by version. See what's new in v0.11.2 and all previous releases." />
 <meta name="twitter:image" content="https://holt.onionl5236.workers.dev/assets/og.png" />
 <meta name="theme-color" content="#121316" />
 <link rel="icon" type="image/png" href="/assets/favicon.png" />
@@ -36,7 +36,7 @@ import ChangelogController from '../components/ChangelogController';
         "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
         "url": "https://holt.onionl5236.workers.dev/changelog",
         "dateCreated": "2026-09-20",
-        "version": "0.11.1"
+        "version": "0.11.2"
     }
 </script>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -153,11 +153,36 @@ import ChangelogController from '../components/ChangelogController';
 <div class="wrap">
   <ol class="vers">
 
+    <li class="ver" id="v0.11.2">
+      <div class="vhead">
+        <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.11.2">0.11.2</a>
+        <span class="vdate mono">Dec 21, 2026</span>
+        <span class="stamp mono">current</span>
+      </div>
+      <div class="vgrid">
+        <section class="vcol f">
+          <h3 class="cat mono">Features</h3>
+          <ul>
+            <li>Redesigned the Context Usage report as a theme-adaptive Kanso Voronoi garden with convex stone cells, inward sand ripples for free headroom, Setup &amp; rules and Session groupings, per-server MCP rows, hover tooltips, unreported token gap readouts, and click-to-reveal section scrolling.</li>
+            <li>Close the right pane automatically when its last open tab closes, including terminal tabs and retired background process log tabs, instead of leaving an empty picker behind.</li>
+            <li>Added verified catalog routes for DeepSeek V4.1 Flash 1214 (Baseten, Baseten Fast, Cloudflare Workers AI, OpenCode Zen/Go Fast, OpenRouter <code>:tee</code>, and Vercel AI Gateway Fast), Muse Ember 1.1 and Muse Glimmer 1.5, Qwen3.8 Flash Next, Mistral 5 Flash/Nano previews and Mistral Medium 3.5, Gemini 3.1 Flash-Lite and Gemini Helium, Prime Intellect INTELLECT-4, Kimi K3 <code>:tee</code>, and MiniMax M3.1 Flash on OpenCode Zen.</li>
+          </ul>
+        </section>
+        <section class="vcol x">
+          <h3 class="cat mono">Fixes</h3>
+          <ul>
+            <li>Surface durable storage failures as a composer banner even when the queue panel is closed, pausing new runs until a save succeeds, and automatically clear exited background process rows (and their log tabs) from Chat Controls while leaving Workflow rows untouched.</li>
+            <li>Wake the turn change-set watch stream when new attributed paths arrive so live frames are not missed, and retry transient Windows file-lock errors (<code>ERROR_SHARING_VIOLATION</code> and <code>ERROR_USER_MAPPED_FILE</code>) during atomic writes and rewind removals.</li>
+            <li>Removed retired routes on OpenRouter (<code>inclusionai/ling-3.0-flash-vl</code>), GitHub Copilot (<code>gemini-3.8-flash</code>, <code>gemini-4-argon</code>, <code>grok-4.6</code>, <code>claude-fable-5</code>, <code>kimi-k3</code>, and <code>mai-code-1.1-flash</code>), and OpenCode Go (<code>deepseek-v4-flash</code>, <code>glm-5.1</code>, <code>kimi-k2.7-code</code>, and <code>muse-ember-1.1-free</code>); adjusted Vercel AI Gateway limits for DeepSeek V4.1 Flash 1214 (<code>262,144</code> max output), Inkling 2 Small (<code>131,072</code> max output), and Gemma 4 31B (<code>256,000</code> context); refreshed Baseten 1214 standard pricing; and upgraded <code>gpui-kit</code> to <code>1.0.0</code> (GPUI <code>0.3.0</code>).</li>
+          </ul>
+        </section>
+      </div>
+    </li>
+
     <li class="ver" id="v0.11.1">
       <div class="vhead">
         <a class="vnum" href="https://github.com/Onion-L/holt/releases/tag/v0.11.1">0.11.1</a>
         <span class="vdate mono">Dec 15, 2026</span>
-        <span class="stamp mono">current</span>
       </div>
       <div class="vgrid">
         <section class="vcol f">
