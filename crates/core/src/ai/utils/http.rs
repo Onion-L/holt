@@ -157,15 +157,75 @@ pub enum HttpFetchError {
     Request(String),
     /// The response body failed mid-stream.
     Body(String),
+    /// A request or body failure accompanied by structured transport diagnostics.
+    Transport {
+        phase: HttpErrorPhase,
+        message: String,
+        diagnostics: Box<HttpTransportDiagnostics>,
+    },
     /// The operation was cancelled.
     Cancelled,
+}
+
+/// Phase in which a transport failure occurred.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpErrorPhase {
+    Request,
+    Body,
+}
+
+/// Structured, secret-free transport failure details captured at the HTTP layer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpTransportDiagnostics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<HttpErrorPhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Redacted target: scheme, host, port, and path (userinfo, query, and fragment stripped).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_encoding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer_encoding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_received: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sse_events_received: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cause_chain: Vec<String>,
+}
+
+impl HttpFetchError {
+    /// Returns the structured transport diagnostics attached to this error, if any.
+    pub fn diagnostics(&self) -> Option<&HttpTransportDiagnostics> {
+        match self {
+            HttpFetchError::Transport { diagnostics, .. } => Some(diagnostics),
+            HttpFetchError::Request(_) | HttpFetchError::Body(_) | HttpFetchError::Cancelled => {
+                None
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for HttpFetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            HttpFetchError::Request(message) => write!(f, "{message}"),
-            HttpFetchError::Body(message) => write!(f, "{message}"),
+            HttpFetchError::Request(message)
+            | HttpFetchError::Body(message)
+            | HttpFetchError::Transport { message, .. } => write!(f, "{message}"),
             HttpFetchError::Cancelled => write!(f, "The operation was aborted"),
         }
     }

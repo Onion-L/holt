@@ -13,6 +13,8 @@ conversation_transcript:
       en-US: workspace
     error:
       en-US: Error
+    copy:
+      en-US: Copy
     copied:
       en-US: Copied
   retry:

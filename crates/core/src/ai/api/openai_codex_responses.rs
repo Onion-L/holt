@@ -544,6 +544,7 @@ type CodexSseState = (
     bool,
     Arc<std::sync::Mutex<Option<bool>>>,
     Option<tokio_util::sync::CancellationToken>,
+    Arc<std::sync::Mutex<Option<crate::ai::utils::http::HttpTransportDiagnostics>>>,
 );
 
 /// Terminal `Err("Request was aborted")` item carrying the unfold state.
@@ -551,10 +552,13 @@ fn aborted_codex_item(
     sse: crate::ai::utils::sse::SseStream,
     end_turn: Arc<std::sync::Mutex<Option<bool>>>,
     signal: Option<tokio_util::sync::CancellationToken>,
+    last_transport_error: Arc<
+        std::sync::Mutex<Option<crate::ai::utils::http::HttpTransportDiagnostics>>,
+    >,
 ) -> Option<(Result<Value, String>, CodexSseState)> {
     Some((
         Err("Request was aborted".to_string()),
-        (sse, true, end_turn, signal),
+        (sse, true, end_turn, signal, last_transport_error),
     ))
 }
 
@@ -575,33 +579,44 @@ fn codex_sse_event_stream(
     >,
     signal: Option<tokio_util::sync::CancellationToken>,
     end_turn: Arc<std::sync::Mutex<Option<bool>>>,
+    last_transport_error: Arc<
+        std::sync::Mutex<Option<crate::ai::utils::http::HttpTransportDiagnostics>>,
+    >,
 ) -> impl futures::Stream<Item = Result<Value, String>> {
     let sse = crate::ai::utils::sse::SseStream::new(body);
     futures::stream::unfold(
-        (sse, false, end_turn, signal),
-        |(mut sse, done, end_turn, signal)| async move {
+        (sse, false, end_turn, signal, last_transport_error),
+        |(mut sse, done, end_turn, signal, last_transport_error)| async move {
             if done {
                 return None;
             }
             loop {
                 if signal.as_ref().is_some_and(|token| token.is_cancelled()) {
-                    return aborted_codex_item(sse, end_turn, signal);
+                    return aborted_codex_item(sse, end_turn, signal, last_transport_error);
                 }
                 let sse_event = match signal.as_ref() {
                     Some(token) => tokio::select! {
                         event = futures::StreamExt::next(&mut sse) => event,
                         () = token.cancelled() => {
-                            return aborted_codex_item(sse, end_turn, signal);
+                            return aborted_codex_item(sse, end_turn, signal, last_transport_error);
                         }
                     },
                     None => futures::StreamExt::next(&mut sse).await,
                 };
                 if signal.as_ref().is_some_and(|token| token.is_cancelled()) {
-                    return aborted_codex_item(sse, end_turn, signal);
+                    return aborted_codex_item(sse, end_turn, signal, last_transport_error);
                 }
                 let sse_event = sse_event?;
                 if sse_event.event.as_deref() == Some("__error__") {
-                    return Some((Err(sse_event.data), (sse, true, end_turn, signal)));
+                    if let Some(diagnostics) = sse.take_last_error_diagnostics() {
+                        *last_transport_error
+                            .lock()
+                            .expect("transport diagnostic lock poisoned") = Some(diagnostics);
+                    }
+                    return Some((
+                        Err(sse_event.data),
+                        (sse, true, end_turn, signal, last_transport_error),
+                    ));
                 }
                 let data = sse_event.data.trim();
                 if data.is_empty() || data == "[DONE]" {
@@ -640,7 +655,7 @@ fn codex_sse_event_stream(
                             "code": code.unwrap_or_default(),
                             "message": format!("Codex error: {detail}"),
                         })),
-                        (sse, true, end_turn, signal),
+                        (sse, true, end_turn, signal, last_transport_error),
                     ));
                 }
 
@@ -660,7 +675,7 @@ fn codex_sse_event_stream(
                             "code": code.unwrap_or_default(),
                             "message": message,
                         })),
-                        (sse, true, end_turn, signal),
+                        (sse, true, end_turn, signal, last_transport_error),
                     ));
                 }
 
@@ -692,10 +707,16 @@ fn codex_sse_event_stream(
                         }
                     }
                     event["type"] = json!("response.completed");
-                    return Some((Ok(event), (sse, true, end_turn, signal)));
+                    return Some((
+                        Ok(event),
+                        (sse, true, end_turn, signal, last_transport_error),
+                    ));
                 }
 
-                return Some((Ok(event), (sse, false, end_turn, signal)));
+                return Some((
+                    Ok(event),
+                    (sse, false, end_turn, signal, last_transport_error),
+                ));
             }
         },
     )
@@ -1584,11 +1605,13 @@ async fn run_stream(
                     if let Some(timeout_ms) = header_timeout_ms {
                         tokio::select! {
                             result = pending => result.map_err(|error| {
-                                crate::ai::utils::provider_retry::ProviderHttpError::new(
+                                let mut http_error = crate::ai::utils::provider_retry::ProviderHttpError::new(
                                     error.to_string(),
                                     None,
                                     Vec::new(),
-                                )
+                                );
+                                http_error.diagnostics = error.diagnostics().cloned().map(Box::new);
+                                http_error
                             }),
                             () = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)) => {
                                 Err(crate::ai::utils::provider_retry::ProviderHttpError::new(
@@ -1600,11 +1623,13 @@ async fn run_stream(
                         }
                     } else {
                         pending.await.map_err(|error| {
-                            crate::ai::utils::provider_retry::ProviderHttpError::new(
+                            let mut http_error = crate::ai::utils::provider_retry::ProviderHttpError::new(
                                 error.to_string(),
                                 None,
                                 Vec::new(),
-                            )
+                            );
+                            http_error.diagnostics = error.diagnostics().cloned().map(Box::new);
+                            http_error
                         })
                     }
                 }
@@ -1686,6 +1711,12 @@ async fn run_stream(
                     abortable_sleep(BASE_DELAY_MS * 2u64.pow(attempt), signal.as_ref()).await?;
                     continue;
                 }
+                if let Some(diagnostics) = error.diagnostics.as_ref() {
+                    crate::ai::utils::diagnostics::append_http_transport_diagnostic(
+                        output,
+                        diagnostics,
+                    );
+                }
                 return Err(error.message);
             }
         }
@@ -1718,9 +1749,22 @@ async fn run_stream(
     // body stays open, and so body-read errors/aborts surface mid-stream.
     let signal = options.and_then(|options| options.base.base.signal.clone());
     let end_turn: Arc<std::sync::Mutex<Option<bool>>> = Arc::new(std::sync::Mutex::new(None));
-    let mapped = codex_sse_event_stream(response.body, signal, Arc::clone(&end_turn));
+    let last_transport_error = Arc::new(std::sync::Mutex::new(None));
+    let mapped = codex_sse_event_stream(
+        response.body,
+        signal,
+        Arc::clone(&end_turn),
+        Arc::clone(&last_transport_error),
+    );
     let processed =
         process_responses_stream(mapped, output, producer, model, Some(&stream_options)).await;
+    if let Some(diagnostics) = last_transport_error
+        .lock()
+        .expect("transport diagnostic lock poisoned")
+        .take()
+    {
+        crate::ai::utils::diagnostics::append_http_transport_diagnostic(output, &diagnostics);
+    }
     if let Some(end_turn) = end_turn.lock().expect("lock poisoned").take() {
         output.end_turn = Some(end_turn);
     }

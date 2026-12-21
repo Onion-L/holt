@@ -342,6 +342,9 @@ pub struct Transcript {
     /// the companion task after ~1.2s.
     copied_code: Option<(SharedString, usize)>,
     copied_clear: Option<Task<()>>,
+    /// Error toast row showing "Copied" feedback, cleared after ~1.2s.
+    copied_error: Option<SharedString>,
+    copied_error_clear: Option<Task<()>>,
     /// Entry whose hover action is showing transient copied-check feedback.
     copied_message: Option<SharedString>,
     copied_message_clear: Option<Task<()>>,
@@ -560,6 +563,8 @@ impl Transcript {
             hovered_entry: None,
             copied_code: None,
             copied_clear: None,
+            copied_error: None,
+            copied_error_clear: None,
             copied_message: None,
             copied_message_clear: None,
             attachment_preview: None,
@@ -2692,6 +2697,7 @@ mod tests {
                 parts: vec![holt_doc::MessagePart::Error {
                     id: "e0".into(),
                     message: message.into(),
+                    details: None,
                 }],
                 created_at: 7,
                 device_id: "dev".into(),
@@ -2733,6 +2739,83 @@ mod tests {
                 Some(holt_doc::MessagePart::Error { message: actual, .. }) if actual == message
             ));
         });
+    }
+
+    #[gpui::test]
+    fn error_toast_shows_structured_details_and_copies_them(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        cx.update(|cx| cx.set_global(crate::theme::Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let (_, cx) = cx.add_window_view(|_, cx| Transcript::new(state.clone(), cx));
+        let details = serde_json::json!({
+            "provider": "zai",
+            "model": "glm-5.4",
+            "api": "anthropic-messages",
+            "stopReason": "error",
+            "diagnostics": [{
+                "type": "http_transport_error",
+                "timestamp": 1,
+                "details": {
+                    "phase": "body",
+                    "method": "POST",
+                    "endpoint": "https://api.example.com/v1/messages",
+                    "status": 200,
+                    "contentType": "text/event-stream",
+                    "requestId": "x-request-id: req-42",
+                    "bytesReceived": 512,
+                    "sseEventsReceived": 3,
+                    "elapsedMs": 1200,
+                    "flags": ["decode"],
+                    "causeChain": ["unexpected EOF"]
+                }
+            }]
+        });
+        state.update(cx, |s, cx| {
+            s.selected_chat = Some("chat-1".into());
+            s.transcript = vec![holt_doc::SessionMessageEntry {
+                id: "a-1".into(),
+                role: holt_doc::MessageRole::Assistant,
+                parts: vec![holt_doc::MessagePart::Error {
+                    id: "e0".into(),
+                    message: "error decoding response body".into(),
+                    details: Some(details),
+                }],
+                created_at: 7,
+                device_id: "dev".into(),
+                status: Some(holt_doc::MessageStatus::Complete),
+                continuation_of: None,
+            }];
+            s.transcript_replayed = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let toggle = cx
+            .debug_bounds("error-details-toggle")
+            .expect("Details toggle drawn");
+        cx.simulate_click(toggle.center(), Default::default());
+        cx.run_until_parked();
+
+        let copy = cx
+            .debug_bounds("error-copy-button")
+            .expect("Copy button drawn");
+        cx.simulate_click(copy.center(), Default::default());
+        cx.run_until_parked();
+
+        let copied = cx.update(|_, cx| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default()
+        });
+        assert!(copied.contains("error decoding response body"), "{copied}");
+        assert!(copied.contains("cause: unexpected EOF"), "{copied}");
+        assert!(
+            copied.contains("request_id: x-request-id: req-42"),
+            "{copied}"
+        );
+        assert!(copied.contains("bytes=512"), "{copied}");
+        assert!(copied.contains("provider=zai"), "{copied}");
+        assert!(copied.contains("model=glm-5.4"), "{copied}");
     }
 
     /// A skill invocation's "Open SKILL.md" affordance emits the

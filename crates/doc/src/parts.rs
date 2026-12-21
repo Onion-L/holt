@@ -429,6 +429,10 @@ pub enum MessagePart {
     Error {
         id: String,
         message: String,
+        /// Optional structured diagnostics (provider, model, HTTP transport cause chain,
+        /// headers, byte/event counts, elapsed time) persisted alongside the error.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<serde_json::Value>,
     },
     /// A quiet housekeeping row addressed to the reader, never the model
     /// (ADR-history-is-a-separate-persisted-record): the legacy-chat and damaged-History notices here — the
@@ -608,9 +612,15 @@ impl MessagePart {
                 content,
                 ..
             } => name.len() + file.len() + content.as_ref().map_or(0, String::len),
-            MessagePart::Error { message, .. } | MessagePart::Notice { message, .. } => {
+            MessagePart::Error {
+                message, details, ..
+            } => {
                 message.len()
+                    + details
+                        .as_ref()
+                        .map_or(0, |d| serde_json::to_vec(d).map_or(0, |v| v.len()))
             }
+            MessagePart::Notice { message, .. } => message.len(),
             MessagePart::GoalRound { reason, .. } => reason.len() + 8,
             MessagePart::WorkflowResult { name, .. } => name.len() + 8,
             MessagePart::CompactionDivider { summary, .. } => summary.len(),
@@ -808,6 +818,7 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
             out.push(MessagePart::Error {
                 id,
                 message: message.clone(),
+                details: None,
             });
         }
         AgentEvent::Done { error, .. } => {
@@ -816,6 +827,7 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                 out.push(MessagePart::Error {
                     id,
                     message: message.clone(),
+                    details: None,
                 });
             }
         }

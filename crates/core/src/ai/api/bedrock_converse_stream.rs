@@ -77,6 +77,8 @@ pub struct BedrockError {
     pub request_id: Option<String>,
     /// `error instanceof BedrockRuntimeServiceException`.
     pub service_exception: bool,
+    /// Structured HTTP transport failure details, when the call failed below HTTP.
+    pub transport_diagnostics: Option<Box<crate::ai::utils::http::HttpTransportDiagnostics>>,
 }
 
 impl BedrockError {
@@ -84,6 +86,15 @@ impl BedrockError {
     pub fn transport(message: impl Into<String>) -> Self {
         BedrockError {
             message: message.into(),
+            ..Default::default()
+        }
+    }
+
+    fn from_http_error(error: crate::ai::utils::http::HttpFetchError) -> Self {
+        let transport_diagnostics = error.diagnostics().cloned().map(Box::new);
+        BedrockError {
+            message: error.to_string(),
+            transport_diagnostics,
             ..Default::default()
         }
     }
@@ -932,6 +943,13 @@ fn append_bedrock_failure_diagnostic(
     error: &BedrockError,
     fallback_request_id: Option<&str>,
 ) {
+    if let Some(transport_diagnostics) = error.transport_diagnostics.as_ref() {
+        crate::ai::utils::diagnostics::append_http_transport_diagnostic(
+            output,
+            transport_diagnostics,
+        );
+        return;
+    }
     let mut details = serde_json::Map::new();
     if let Some(status) = error.http_status_code {
         details.insert("status".to_string(), json!(status));
@@ -2684,7 +2702,7 @@ async fn dispatch_wire(
             body: HttpBody::Bytes(bytes::Bytes::from(body)),
         })
         .await
-        .map_err(|error| BedrockError::transport(error.to_string()))?;
+        .map_err(BedrockError::from_http_error)?;
 
     let status = response.status;
     let raw_headers: HeadersMap<String, String> = response
@@ -2695,7 +2713,7 @@ async fn dispatch_wire(
     let body_bytes = response
         .bytes()
         .await
-        .map_err(|error| BedrockError::transport(error.to_string()))?;
+        .map_err(BedrockError::from_http_error)?;
     if !(200..300).contains(&status) {
         let error_type = raw_headers
             .get("x-amzn-errortype")
@@ -2710,6 +2728,7 @@ async fn dispatch_wire(
             http_status_code: Some(status),
             request_id: raw_headers.get("x-amzn-requestid").cloned(),
             service_exception: true,
+            transport_diagnostics: None,
         });
     }
 

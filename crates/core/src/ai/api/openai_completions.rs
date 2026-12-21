@@ -1785,7 +1785,8 @@ async fn request_completions(
     session_id: Option<&str>,
     compat: &ResolvedCompletionsCompat,
     params: Value,
-) -> Result<crate::ai::utils::http::HttpResponse, String> {
+) -> Result<crate::ai::utils::http::HttpResponse, crate::ai::utils::provider_retry::ProviderHttpError>
+{
     let headers = build_request_headers(
         model,
         context,
@@ -1817,7 +1818,6 @@ async fn request_completions(
         },
     )
     .await
-    .map_err(|error| error.message)
 }
 
 /// Port of the `stream` stream function.
@@ -1971,7 +1971,13 @@ async fn run_stream(
         &compat,
         params,
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        if let Some(diagnostics) = error.diagnostics.as_ref() {
+            crate::ai::utils::diagnostics::append_http_transport_diagnostic(output, diagnostics);
+        }
+        error.message
+    })?;
 
     if !(200..300).contains(&response.status) {
         let status = response.status;
@@ -2012,6 +2018,12 @@ async fn run_stream(
     );
     while let Some(sse_event) = futures::StreamExt::next(&mut sse).await {
         if sse_event.event.as_deref() == Some("__error__") {
+            if let Some(diagnostics) = sse.take_last_error_diagnostics() {
+                crate::ai::utils::diagnostics::append_http_transport_diagnostic(
+                    output,
+                    &diagnostics,
+                );
+            }
             return Err(sse_event.data);
         }
         let Ok(chunk) = serde_json::from_str::<Value>(&sse_event.data) else {

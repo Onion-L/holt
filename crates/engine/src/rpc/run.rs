@@ -337,6 +337,7 @@ impl EngineService {
             parts: vec![MessagePart::Error {
                 id: "e0".into(),
                 message: reason.to_string(),
+                details: None,
             }],
             created_at: timestamp,
             device_id: self.engine_info.device_id.clone(),

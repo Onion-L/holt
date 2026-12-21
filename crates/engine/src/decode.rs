@@ -486,10 +486,59 @@ pub(crate) fn assistant_parts(
             parts.push(MessagePart::Error {
                 id: format!("e{}", id_base + parts.len()),
                 message: error.clone(),
+                details: error_details_for(message),
             });
         }
     }
     parts
+}
+
+/// Captures secret-free provider and transport diagnostics attached to a failed
+/// assistant message so the persisted error card stays self-explanatory.
+fn error_details_for(
+    message: &holt_core::ai::types::AssistantMessage,
+) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    let mut details = serde_json::Map::new();
+    if !message.provider.is_empty() {
+        details.insert("provider".into(), Value::String(message.provider.clone()));
+    }
+    if !message.model.is_empty() {
+        details.insert("model".into(), Value::String(message.model.clone()));
+    }
+    if !message.api.is_empty() {
+        details.insert("api".into(), Value::String(message.api.clone()));
+    }
+    if let Ok(stop_reason) = serde_json::to_value(message.stop_reason) {
+        details.insert("stopReason".into(), stop_reason);
+    }
+    if let Some(response_id) = message.response_id.as_deref().filter(|s| !s.is_empty()) {
+        details.insert("responseId".into(), Value::String(response_id.to_string()));
+    }
+    if let Some(response_model) = message.response_model.as_deref().filter(|s| !s.is_empty()) {
+        details.insert(
+            "responseModel".into(),
+            Value::String(response_model.to_string()),
+        );
+    }
+    if let Some(raw_stop_reason) = message.raw_stop_reason.as_deref().filter(|s| !s.is_empty()) {
+        details.insert(
+            "rawStopReason".into(),
+            Value::String(raw_stop_reason.to_string()),
+        );
+    }
+    if message.timestamp > 0 {
+        details.insert("timestamp".into(), Value::from(message.timestamp));
+    }
+    if let Some(diagnostics) = message
+        .diagnostics
+        .as_ref()
+        .filter(|items| !items.is_empty())
+        && let Ok(value) = serde_json::to_value(diagnostics)
+    {
+        details.insert("diagnostics".into(), value);
+    }
+    (!details.is_empty()).then_some(Value::Object(details))
 }
 
 /// A read-tool call on a catalog skill's `SKILL.md`, collapsed to the skill
@@ -713,9 +762,72 @@ mod tests {
                 MessagePart::Error {
                     id: "e1".into(),
                     message: "The operation was aborted".into(),
+                    details: Some(serde_json::json!({ "stopReason": "aborted" })),
                 },
             ]
         );
+    }
+
+    #[test]
+    fn assistant_error_persists_provider_and_transport_diagnostics() {
+        let mut assistant = AssistantMessage {
+            api: "anthropic-messages".into(),
+            provider: "zai".into(),
+            model: "glm-5.4".into(),
+            response_id: Some("resp-1".into()),
+            stop_reason: holt_core::ai::types::StopReason::Error,
+            error_message: Some("error decoding response body".into()),
+            timestamp: 42,
+            ..Default::default()
+        };
+        holt_core::ai::utils::diagnostics::append_http_transport_diagnostic(
+            &mut assistant,
+            &holt_core::ai::utils::http::HttpTransportDiagnostics {
+                phase: Some(holt_core::ai::utils::http::HttpErrorPhase::Body),
+                method: Some("POST".into()),
+                endpoint: Some("https://api.example.com/v1/messages".into()),
+                status: Some(200),
+                content_type: Some("text/event-stream".into()),
+                request_id: Some("x-request-id: req-99".into()),
+                bytes_received: Some(128),
+                sse_events_received: Some(2),
+                elapsed_ms: Some(450),
+                flags: vec!["decode".into()],
+                cause_chain: vec!["unexpected EOF".into()],
+                ..Default::default()
+            },
+        );
+        let parts = assistant_parts(
+            &AgentMessage::Assistant(Box::new(assistant)),
+            0,
+            "/tmp/x",
+            &HashMap::new(),
+            false,
+            false,
+        );
+        assert_eq!(parts.len(), 1);
+        match &parts[0] {
+            MessagePart::Error {
+                message, details, ..
+            } => {
+                assert_eq!(message, "error decoding response body");
+                let details = details.as_ref().expect("details persisted");
+                assert_eq!(details["provider"], "zai");
+                assert_eq!(details["model"], "glm-5.4");
+                assert_eq!(details["api"], "anthropic-messages");
+                assert_eq!(details["responseId"], "resp-1");
+                assert_eq!(details["diagnostics"][0]["type"], "http_transport_error");
+                assert_eq!(
+                    details["diagnostics"][0]["details"]["causeChain"][0],
+                    "unexpected EOF"
+                );
+                assert_eq!(
+                    details["diagnostics"][0]["details"]["requestId"],
+                    "x-request-id: req-99"
+                );
+            }
+            other => panic!("expected error part, got {other:?}"),
+        }
     }
 
     #[test]

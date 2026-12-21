@@ -156,6 +156,9 @@ struct DocPartJson {
     /// Proposed-plan Markdown for `kind: "planApproval"` cards (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plan_content: Option<String>,
+    /// Optional structured error diagnostics on `kind: "error"` rows (additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error_details: Option<serde_json::Value>,
     /// The whole card for `kind: "modelProposal"` / `"keyRequest"`
     /// (additive, ADR-provider-mode-is-a-chat-mode). Never `text`: old readers must degrade these
     /// to an invisible empty part, not prose.
@@ -247,10 +250,15 @@ fn to_doc_part(part: &MessagePart) -> Result<DocPartJson, DocError> {
             skill_content: content.clone(),
             ..Default::default()
         },
-        MessagePart::Error { id, message } => DocPartJson {
+        MessagePart::Error {
+            id,
+            message,
+            details,
+        } => DocPartJson {
             id: id.clone(),
             kind: "error".into(),
             message: Some(message.clone()),
+            error_details: details.clone(),
             ..Default::default()
         },
         MessagePart::Notice { id, message, goal } => DocPartJson {
@@ -386,6 +394,7 @@ fn from_doc_part(p: DocPartJson) -> MessagePart {
         "error" => MessagePart::Error {
             id: p.id,
             message: p.message.unwrap_or_default(),
+            details: p.error_details,
         },
         "notice" => MessagePart::Notice {
             id: p.id,
@@ -721,6 +730,7 @@ impl SessionDoc {
                 &MessagePart::Error {
                     id: part_id.to_string(),
                     message: message.to_string(),
+                    details: None,
                 },
             )?;
             self.doc.commit();
@@ -1101,6 +1111,7 @@ fn salvage_part(part: &serde_json::Value, entry_id: &str, ix: usize) -> Option<M
         return Some(MessagePart::Error {
             id,
             message: message.to_owned(),
+            details: obj.get("errorDetails").cloned(),
         });
     }
     None
@@ -2224,5 +2235,62 @@ mod tests {
         });
         let entry = entry_from_json(v).expect("strict");
         assert_eq!(entry.id, "m1");
+    }
+
+    #[test]
+    fn error_details_round_trip_and_default_absent_for_legacy_rows() {
+        let details = serde_json::json!({
+            "provider": "zai",
+            "model": "glm-5.4",
+            "diagnostics": [{
+                "type": "http_transport_error",
+                "details": { "causeChain": ["unexpected EOF"], "status": 200 }
+            }]
+        });
+        let entry = SessionMessageEntry {
+            id: "a-err".into(),
+            role: MessageRole::Assistant,
+            parts: vec![MessagePart::Error {
+                id: "e0".into(),
+                message: "error decoding response body".into(),
+                details: Some(details.clone()),
+            }],
+            created_at: 9,
+            device_id: "d".into(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+        };
+        let encoded_part = serde_json::to_value(to_doc_part(&entry.parts[0]).expect("to_doc_part"))
+            .expect("serialize doc part");
+        assert_eq!(encoded_part["errorDetails"], details);
+        let encoded = serde_json::json!({
+            "id": entry.id,
+            "role": "assistant",
+            "createdAt": entry.created_at,
+            "deviceId": entry.device_id,
+            "status": "complete",
+            "parts": [encoded_part],
+        });
+        let decoded = entry_from_json(encoded).expect("decode");
+        assert_eq!(decoded.parts, entry.parts);
+
+        let direct_json = serde_json::to_value(&entry.parts[0]).expect("part json");
+        assert_eq!(direct_json["details"], details);
+        let direct_decoded: MessagePart = serde_json::from_value(direct_json).expect("part decode");
+        assert_eq!(direct_decoded, entry.parts[0]);
+
+        let legacy = serde_json::json!({
+            "id": "a-old", "role": "assistant", "createdAt": 1, "deviceId": "d",
+            "parts": [{ "id": "e0", "kind": "error", "message": "boom" }]
+        });
+        let decoded_legacy = entry_from_json(legacy).expect("legacy decode");
+        assert_eq!(
+            decoded_legacy.parts,
+            vec![MessagePart::Error {
+                id: "e0".into(),
+                message: "boom".into(),
+                details: None,
+            }]
+        );
     }
 }

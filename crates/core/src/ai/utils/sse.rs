@@ -187,12 +187,14 @@ pub struct SseStream {
     decoder: SseDecoder,
     body: futures::stream::BoxStream<'static, Result<bytes::Bytes, super::http::HttpFetchError>>,
     buffer: Arc<Mutex<SseBuffer>>,
+    events_emitted: u64,
 }
 
 #[derive(Default)]
 struct SseBuffer {
     events: VecDeque<ServerSentEvent>,
     error: Option<String>,
+    last_error_diagnostics: Option<super::http::HttpTransportDiagnostics>,
     done: bool,
     wakers: VecDeque<Waker>,
 }
@@ -219,7 +221,13 @@ impl SseStream {
             decoder: SseDecoder::new(),
             body,
             buffer: Arc::new(Mutex::new(SseBuffer::default())),
+            events_emitted: 0,
         }
+    }
+
+    /// Takes structured transport diagnostics attached to the latest `__error__` event.
+    pub fn take_last_error_diagnostics(&mut self) -> Option<super::http::HttpTransportDiagnostics> {
+        lock(&self.buffer).last_error_diagnostics.take()
     }
 
     /// Polls the next event, driving the byte stream.
@@ -228,6 +236,7 @@ impl SseStream {
             {
                 let mut buffer = lock(&self.buffer);
                 if let Some(event) = buffer.events.pop_front() {
+                    self.events_emitted = self.events_emitted.saturating_add(1);
                     return Poll::Ready(Some(event));
                 }
                 if buffer.done {
@@ -260,8 +269,13 @@ impl SseStream {
                     }
                 }
                 Some(Err(error)) => {
+                    let mut diagnostics = error.diagnostics().cloned();
+                    if let Some(diagnostics) = diagnostics.as_mut() {
+                        diagnostics.sse_events_received = Some(self.events_emitted);
+                    }
                     let mut buffer = lock(&self.buffer);
                     buffer.error = Some(error.to_string());
+                    buffer.last_error_diagnostics = diagnostics;
                     for waker in buffer.wakers.drain(..) {
                         waker.wake();
                     }

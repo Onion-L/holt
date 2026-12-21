@@ -4,6 +4,7 @@ use std::any::type_name;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ai::types::{AssistantMessage, AssistantMessageDiagnostic, DiagnosticErrorInfo};
+use crate::ai::utils::http::HttpTransportDiagnostics;
 
 fn short_type_name<E: ?Sized>() -> String {
     let full = type_name::<E>();
@@ -69,4 +70,31 @@ pub fn append_assistant_message_diagnostic(
         .diagnostics
         .get_or_insert_with(Vec::new)
         .push(diagnostic);
+}
+
+/// Appends structured HTTP transport failure details onto `message`.
+pub fn append_http_transport_diagnostic(
+    message: &mut AssistantMessage,
+    diagnostics: &HttpTransportDiagnostics,
+) {
+    let summary = diagnostics
+        .cause_chain
+        .first()
+        .cloned()
+        .or_else(|| message.error_message.clone())
+        .unwrap_or_else(|| "HTTP transport error".to_string());
+    let diagnostic = AssistantMessageDiagnostic {
+        kind: "http_transport_error".to_string(),
+        timestamp: now_millis(),
+        error: Some(DiagnosticErrorInfo {
+            name: Some("HttpTransportError".to_string()),
+            message: summary,
+            stack: None,
+            code: diagnostics
+                .status
+                .map(|status| crate::ai::types::DiagnosticErrorCode::Number(status as f64)),
+        }),
+        details: serde_json::to_value(diagnostics).ok(),
+    };
+    append_assistant_message_diagnostic(message, diagnostic);
 }

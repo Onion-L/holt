@@ -13,6 +13,8 @@ conversation_transcript:
       zh-CN: 工作区
     error:
       zh-CN: 错误
+    copy:
+      zh-CN: 复制
     copied:
       zh-CN: 已复制
   retry:
