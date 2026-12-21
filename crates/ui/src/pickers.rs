@@ -1142,18 +1142,23 @@ impl Pickers {
                 div()
                     .flex()
                     .flex_row()
-                    .items_baseline()
-                    .gap(px(14.0))
+                    .items_center()
+                    .gap(px(8.0))
                     .child(
                         div()
                             .text_size(crate::typography::ui_rems(13.0))
-                            .text_color(theme.text_muted)
+                            .text_color(theme.text)
                             .child(t!("conversation_transcript.usage.title")),
                     )
+                    .child(div().flex_none().w(px(1.0)).h(px(11.0)).bg(theme.border))
                     .child(
                         div()
                             .id("chat-usage-view-report")
                             .debug_selector(|| "chat-usage-view-report".into())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
                             .text_size(crate::typography::ui_rems(12.5))
                             .text_color(theme.text_muted)
                             .cursor_pointer()
@@ -1164,7 +1169,12 @@ impl Pickers {
                                     cx,
                                 );
                             })
-                            .child(t!("conversation_transcript.usage.view_report")),
+                            .child(t!("conversation_transcript.usage.view_report"))
+                            .child(
+                                crate::icons::icon(crate::icons::CARET_RIGHT)
+                                    .size(px(10.0))
+                                    .text_color(theme.text_faint),
+                            ),
                     ),
             )
             .child(

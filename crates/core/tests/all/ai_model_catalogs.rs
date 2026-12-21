@@ -146,7 +146,6 @@ fn muse_ember_1_1_uses_each_gateways_own_output_limit_and_transport() {
     assert_eq!(go.context_window, 1_048_576);
     assert_eq!(go.max_tokens, 270_000);
     assert_eq!(go.cost, cost(0.07, 0.35, 0.002, 0.0));
-    assert!(get_model("opencode-go", "muse-ember-1.1-free").reasoning);
 }
 
 #[test]
@@ -1587,4 +1586,63 @@ fn codex_catalog_replaces_chatgpt_sign_in_retirements() {
         assert_eq!(model.api, "openai-codex-responses");
     }
     assert!(get_model("openai", "gpt-5.5").reasoning);
+}
+
+#[test]
+fn zen_minimax_and_vercel_glimmer_use_gateway_specific_caps_and_effort() {
+    use ModelThinkingLevel::{High, Low, Max, Medium, Xhigh};
+
+    for (provider, id, api, url, context, output, levels) in [
+        (
+            "opencode",
+            "minimax-m3.1-flash",
+            "openai-completions",
+            "https://opencode.ai/inference/openai/v1",
+            1_000_000,
+            524_288,
+            vec![Low, Medium, High, Xhigh, Max],
+        ),
+        (
+            "vercel-ai-gateway",
+            "meta/muse-glimmer-1.5",
+            "openai-responses",
+            "https://ai-gateway.vercel.sh/v1",
+            1_048_576,
+            1_048_576,
+            vec![Low, Medium, High, Xhigh],
+        ),
+    ] {
+        let model = get_model(provider, id);
+        assert_eq!(model.api, api, "{provider}/{id}");
+        assert_eq!(model.base_url, url, "{provider}/{id}");
+        assert_eq!(model.context_window, context, "{provider}/{id}");
+        assert_eq!(model.max_tokens, output, "{provider}/{id}");
+        assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+        assert_eq!(
+            get_supported_thinking_levels(&model),
+            levels,
+            "{provider}/{id}"
+        );
+    }
+}
+
+#[test]
+fn opencode_go_catalog_omits_confirmed_retired_or_zen_only_ids() {
+    let models = get_models("opencode-go");
+    for id in [
+        "deepseek-v4-flash",
+        "glm-5.1",
+        "kimi-k2.7-code",
+        "muse-ember-1.1-free",
+    ] {
+        assert!(models.iter().all(|model| model.id != id), "{id}");
+    }
+    for id in [
+        "deepseek-v4.1-flash",
+        "glm-5.3",
+        "kimi-k3",
+        "muse-ember-1.1",
+    ] {
+        assert!(models.iter().any(|model| model.id == id), "{id}");
+    }
 }
