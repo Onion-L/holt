@@ -379,14 +379,14 @@ conversation_transcript:
     full:
       zh-CN: "已用 %{percent}"
     tokens_of_window:
-      zh-CN: "%{tokens} / %{window} Tokens"
+      zh-CN: "%{tokens} / %{window}"
     tokens_only:
-      zh-CN: "%{tokens} Tokens"
+      zh-CN: "%{tokens} token"
     cache_hit:
       zh-CN: "缓存 %{percent}"
     category:
       system_prompt:
-        zh-CN: System prompt
+        zh-CN: 系统提示词
       tool_definitions:
         zh-CN: 工具定义
       rules:
@@ -406,6 +406,15 @@ conversation_transcript:
         zh-CN: "下一次请求预览 · %{model}"
       mcp_loading:
         zh-CN: "正在加载 MCP 服务：%{servers}"
+      mcp_server:
+        zh-CN: "MCP · %{server}"
+      mcp_servers_title:
+        one:
+          zh-CN: "MCP · %{count} 个服务"
+        other:
+          zh-CN: "MCP · %{count} 个服务"
+      project_instructions:
+        zh-CN: 项目指令
       repo:
         zh-CN: 仓库
       model:
@@ -420,8 +429,111 @@ conversation_transcript:
         zh-CN: 未选择仓库
       chart_title:
         zh-CN: 各类估算 token
+      chart_used_title:
+        zh-CN: 已用分布
+      latest_badge:
+        zh-CN: 最近请求
+      next_badge:
+        zh-CN: 下一次预览
+      garden_summary_with_free:
+        zh-CN: "已用 %{used} · 余量 %{free}"
+      garden_summary_used_only:
+        zh-CN: "已用 %{used}"
+      empty_garden_with_free:
+        zh-CN: "暂无内容 · %{free} 余量"
+      empty_garden:
+        zh-CN: "暂无内容"
+      unreported_gap:
+        zh-CN: "+%{gap} 其他开销 · 占比基于 %{entries}"
+      unreported_gap_only:
+        zh-CN: "+%{gap} 其他开销"
+      occupancy_with_window:
+        zh-CN: "%{used} / %{window}"
+      occupancy_with_cache:
+        zh-CN: "%{occupancy} · 缓存命中 %{cache}"
+      cache_hit_label:
+        zh-CN: "缓存命中 %{cache}"
+      group_session:
+        zh-CN: 会话
+      group_setup:
+        zh-CN: 配置与规则
+      session_shell:
+        zh-CN: Shell
+      session_files:
+        zh-CN: 文件与工具
+      session_dialogue:
+        zh-CN: 对话
+      tools_stone:
+        zh-CN: 工具
+      sys_rules_stone:
+        zh-CN: 系统与规则
+      sys_rules_stone_full:
+        zh-CN: 系统提示、规则与技能
+      free_stone:
+        zh-CN: 余量
+      free_stone_hint:
+        zh-CN: 可用余量
+      shell_hint:
+        zh-CN: 命令执行输出
+      files_hint:
+        zh-CN: 文件读取、检索与工具返回
+      dialogue_hint:
+        zh-CN: 用户提问与助手回复
+      tools_hint:
+        one:
+          zh-CN: "%{count} 个内置工具定义"
+        other:
+          zh-CN: "%{count} 个内置工具定义"
+      mcp_loaded_ratio:
+        zh-CN: "已加载 %{loaded}/%{total}"
+      mcp_tools_count:
+        one:
+          zh-CN: "%{count} 个工具"
+        other:
+          zh-CN: "%{count} 个工具"
+      outputs_count:
+        one:
+          zh-CN: "%{count} 次输出"
+        other:
+          zh-CN: "%{count} 次输出"
+      results_count:
+        one:
+          zh-CN: "%{count} 条结果"
+        other:
+          zh-CN: "%{count} 条结果"
+      turns_count:
+        one:
+          zh-CN: "%{count} 轮"
+        other:
+          zh-CN: "%{count} 轮"
+      tools_count:
+        one:
+          zh-CN: "%{count} 个工具"
+        other:
+          zh-CN: "%{count} 个工具"
+      files_count:
+        one:
+          zh-CN: "%{count} 份文件"
+        other:
+          zh-CN: "%{count} 份文件"
+      rules_count:
+        one:
+          zh-CN: "%{count} 条规则"
+        other:
+          zh-CN: "%{count} 条规则"
+      skills_count:
+        one:
+          zh-CN: "%{count} 个技能"
+        other:
+          zh-CN: "%{count} 个技能"
+      stone_of_used:
+        zh-CN: "占已用 %{percent}"
+      stone_free_pct:
+        zh-CN: "余量 %{percent}"
+      less_than_point_one_pct:
+        zh-CN: "<0.1%"
       system_prompt:
-        zh-CN: System prompt
+        zh-CN: 系统提示词
       tool_definitions:
         zh-CN: "工具定义 · %{count}"
       tool_definitions_label:
@@ -453,7 +565,7 @@ conversation_transcript:
       tool_loaded:
         zh-CN: 已加载
       tool_deferred:
-        zh-CN: 未加载
+        zh-CN: 待加载
       desc:
         system_prompt:
           zh-CN: "系统提示词是 Holt 在每次对话开始时提供给智能体的基础指令，用于定义智能体的语气、基本准则以及工具使用方式。"

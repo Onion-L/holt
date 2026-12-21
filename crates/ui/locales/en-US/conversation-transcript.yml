@@ -379,9 +379,9 @@ conversation_transcript:
     full:
       en-US: "%{percent} Full"
     tokens_of_window:
-      en-US: "%{tokens} / %{window} Tokens"
+      en-US: "%{tokens} / %{window} tokens"
     tokens_only:
-      en-US: "%{tokens} Tokens"
+      en-US: "%{tokens} tokens"
     cache_hit:
       en-US: "Cache %{percent}"
     category:
@@ -406,6 +406,15 @@ conversation_transcript:
         en-US: "Next request preview · %{model}"
       mcp_loading:
         en-US: "Loading MCP servers: %{servers}"
+      mcp_server:
+        en-US: "MCP · %{server}"
+      mcp_servers_title:
+        one:
+          en-US: "MCP · %{count} server"
+        other:
+          en-US: "MCP · %{count} servers"
+      project_instructions:
+        en-US: Project instructions
       repo:
         en-US: Repo
       model:
@@ -420,6 +429,109 @@ conversation_transcript:
         en-US: No repository
       chart_title:
         en-US: Estimated tokens by category
+      chart_used_title:
+        en-US: Context used
+      latest_badge:
+        en-US: Latest
+      next_badge:
+        en-US: Next preview
+      garden_summary_with_free:
+        en-US: "%{used} used · %{free} free"
+      garden_summary_used_only:
+        en-US: "%{used} used"
+      empty_garden_with_free:
+        en-US: "No entries yet · %{free} free"
+      empty_garden:
+        en-US: "No entries yet"
+      unreported_gap:
+        en-US: "+%{gap} unreported · shares of %{entries}"
+      unreported_gap_only:
+        en-US: "+%{gap} unreported"
+      occupancy_with_window:
+        en-US: "%{used} / %{window}"
+      occupancy_with_cache:
+        en-US: "%{occupancy} · Cache hit %{cache}"
+      cache_hit_label:
+        en-US: "Cache hit %{cache}"
+      group_session:
+        en-US: Session
+      group_setup:
+        en-US: "Setup & rules"
+      session_shell:
+        en-US: Shell
+      session_files:
+        en-US: "Files & Tools"
+      session_dialogue:
+        en-US: Dialogue
+      tools_stone:
+        en-US: Tools
+      sys_rules_stone:
+        en-US: "Sys & Rules"
+      sys_rules_stone_full:
+        en-US: "System, Rules & Skills"
+      free_stone:
+        en-US: Free
+      free_stone_hint:
+        en-US: Window headroom
+      shell_hint:
+        en-US: Command execution outputs
+      files_hint:
+        en-US: "File reads, search & tool results"
+      dialogue_hint:
+        en-US: "User prompts & assistant replies"
+      tools_hint:
+        one:
+          en-US: "%{count} built-in tool schema"
+        other:
+          en-US: "%{count} built-in tool schemas"
+      mcp_loaded_ratio:
+        en-US: "%{loaded}/%{total} loaded"
+      mcp_tools_count:
+        one:
+          en-US: "%{count} tool"
+        other:
+          en-US: "%{count} tools"
+      outputs_count:
+        one:
+          en-US: "%{count} output"
+        other:
+          en-US: "%{count} outputs"
+      results_count:
+        one:
+          en-US: "%{count} result"
+        other:
+          en-US: "%{count} results"
+      turns_count:
+        one:
+          en-US: "%{count} turn"
+        other:
+          en-US: "%{count} turns"
+      tools_count:
+        one:
+          en-US: "%{count} tool"
+        other:
+          en-US: "%{count} tools"
+      files_count:
+        one:
+          en-US: "%{count} file"
+        other:
+          en-US: "%{count} files"
+      rules_count:
+        one:
+          en-US: "%{count} rule"
+        other:
+          en-US: "%{count} rules"
+      skills_count:
+        one:
+          en-US: "%{count} skill"
+        other:
+          en-US: "%{count} skills"
+      stone_of_used:
+        en-US: "%{percent} of used"
+      stone_free_pct:
+        en-US: "%{percent} free"
+      less_than_point_one_pct:
+        en-US: "<0.1%"
       system_prompt:
         en-US: System prompt
       tool_definitions:
