@@ -14,6 +14,7 @@
 //! one on the same segment parks its task while an independent task runs
 //! on, and a rewind planned before a task wrote is refused whole.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{
@@ -27,6 +28,7 @@ use holt_proto::{
 };
 use holt_rpc::{RpcError, RpcReply, RpcService, methods};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use crate::common;
 
@@ -461,13 +463,16 @@ async fn direct_development(git: bool) {
     const TEST: &str = "src/search.test.ts";
     const TEST_CONTENT: &str = "test('filters', () => {});\n";
     let fixture = fixture(git);
+    // Keep the asking run open until we have observed its marker. The
+    // development run clears it as soon as it starts.
+    let finish_asking = Arc::new(Notify::new());
     let provider = ScriptedProvider::new(vec![ScriptedReply::text("Handled the empty query.")])
         .with_chat_script(MAIN_ASK, vec![ScriptedReply::text(MAIN_REPLY)])
         .with_chat_script(
             ASK,
             vec![
                 request(OBJECTIVE, &CRITERIA),
-                ScriptedReply::text(DEV_OPENED),
+                ScriptedReply::gated(finish_asking.clone(), DEV_OPENED),
             ],
         )
         .with_chat_script(
@@ -512,6 +517,7 @@ async fn direct_development(git: bool) {
         1,
         "development opens in the same task"
     );
+    finish_asking.notify_one();
 
     // The development run is another run of the same task, behind the
     // gate: its first write waits on the user, and its approval belongs

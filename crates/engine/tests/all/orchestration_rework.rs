@@ -199,7 +199,7 @@ async fn orchestration_rework_failure_returns_to_the_same_task_and_two_failures_
                 ScriptedReply::tool_call(
                     "b-1",
                     "bash",
-                    json!({ "command": format!("grep -q fixed {}", file.display()) }),
+                    json!({ "command": "grep -q fixed fix.txt" }),
                 ),
                 ScriptedReply::text("Claimed done, tests pass."),
             ],
@@ -256,7 +256,7 @@ async fn orchestration_rework_failure_returns_to_the_same_task_and_two_failures_
                     *reply = ScriptedReply::tool_call(
                         "b-fix",
                         "bash",
-                        json!({ "command": format!("grep -q fixed {}", file.display()) }),
+                        json!({ "command": "grep -q fixed fix.txt" }),
                     );
                 } else {
                     *reply = ScriptedReply::text("Fixed the defect and reran the test.");

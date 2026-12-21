@@ -365,17 +365,15 @@ impl Session {
     }
 
     fn finish(&self, code: i32) {
+        // Match the reader and subscriber lock order. A subscriber that
+        // sees an exited session must also see the final replay event.
+        let mut replay = self.replay.lock().unwrap_or_else(|e| e.into_inner());
         let mut exited = self.exited.lock().unwrap_or_else(|e| e.into_inner());
         if *exited {
             return;
         }
+        let seq = replay.push_exit(code);
         *exited = true;
-        drop(exited);
-        let seq = self
-            .replay
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_exit(code);
         self.changed.send_replace(seq);
     }
 

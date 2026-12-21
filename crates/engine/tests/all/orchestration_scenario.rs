@@ -194,7 +194,7 @@ async fn run_scenario(git: bool) {
                 ScriptedReply::tool_call(
                     "b-settings",
                     "bash",
-                    json!({ "command": format!("grep -q fixed {}", settings_file.display()) }),
+                    json!({ "command": "grep -q fixed settings.txt" }),
                 ),
                 ScriptedReply::text("Settings implemented and verified."),
             ],
@@ -210,7 +210,7 @@ async fn run_scenario(git: bool) {
                 ScriptedReply::tool_call(
                     "b-search",
                     "bash",
-                    json!({ "command": format!("grep -q fixed {}", search_file_hook.display()) }),
+                    json!({ "command": "grep -q fixed search.txt" }),
                 ),
                 ScriptedReply::text("Search claimed done."),
             ],
@@ -267,7 +267,7 @@ async fn run_scenario(git: bool) {
                     *reply = ScriptedReply::tool_call(
                         "b-search-fix",
                         "bash",
-                        json!({ "command": format!("grep -q fixed {}", search_file_hook.display()) }),
+                        json!({ "command": "grep -q fixed search.txt" }),
                     );
                 } else {
                     *reply = ScriptedReply::text("Pinyin search fixed and verified.");

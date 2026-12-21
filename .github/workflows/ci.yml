@@ -53,8 +53,11 @@ jobs:
       - name: Install gpui build dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype6-dev \
+          # All dependencies come from Ubuntu. Ignore unrelated third-party
+          # feeds preinstalled on the runner.
+          sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${sources[@]}" update
+          sudo apt-get "${sources[@]}" install -y pkg-config libfontconfig1-dev libfreetype6-dev \
             libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
 
       - name: Cache Rust build

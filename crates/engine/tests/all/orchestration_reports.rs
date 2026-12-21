@@ -223,7 +223,7 @@ async fn orchestration_reports_b_reports_first_and_a_reports_pass_only_after_fix
                 ScriptedReply::tool_call(
                     "b-a1",
                     "bash",
-                    json!({ "command": format!("grep -q fixed {}", a_file.display()) }),
+                    json!({ "command": "grep -q fixed a.txt" }),
                 ),
                 ScriptedReply::text("A claimed done."),
             ],
@@ -239,7 +239,7 @@ async fn orchestration_reports_b_reports_first_and_a_reports_pass_only_after_fix
                 ScriptedReply::tool_call(
                     "b-b1",
                     "bash",
-                    json!({ "command": format!("grep -q fixed {}", b_file.display()) }),
+                    json!({ "command": "grep -q fixed b.txt" }),
                 ),
                 ScriptedReply::text("B implemented and verified."),
             ],
@@ -287,7 +287,7 @@ async fn orchestration_reports_b_reports_first_and_a_reports_pass_only_after_fix
                     *reply = ScriptedReply::tool_call(
                         "b-a2",
                         "bash",
-                        json!({ "command": format!("grep -q fixed {}", a_file.display()) }),
+                        json!({ "command": "grep -q fixed a.txt" }),
                     );
                 } else {
                     *reply = ScriptedReply::text("A fixed and verified.");
@@ -454,7 +454,7 @@ async fn orchestration_reports_reconnect_reopen_is_single_and_usage_sums_the_uni
                 ScriptedReply::tool_call(
                     "b-1",
                     "bash",
-                    json!({ "command": format!("grep -q fixed {}", file.display()) }),
+                    json!({ "command": "grep -q fixed reported.txt" }),
                 ),
                 ScriptedReply::text("Implemented."),
             ],

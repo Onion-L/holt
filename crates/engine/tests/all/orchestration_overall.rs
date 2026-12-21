@@ -218,7 +218,7 @@ async fn orchestration_overall_freezes_items_and_distinguishes_verified_running_
                 ScriptedReply::tool_call(
                     "b-pass",
                     "bash",
-                    json!({ "command": format!("grep -q fixed {}", pass_file.display()) }),
+                    json!({ "command": "grep -q fixed pass.txt" }),
                 ),
                 ScriptedReply::text("Pass task implemented."),
             ],
@@ -349,6 +349,9 @@ async fn orchestration_overall_freezes_items_and_distinguishes_verified_running_
     // this shared fallback reply.
     provider.push(ScriptedReply::text("Checked overall."));
     common::run_prompt(&engine, ROOT, &fixture.cwd(), ASK_TOOL).await;
+    // The opening idle frame can still belong to the preceding Turn.
+    // Publishing the report also precedes the model's tool-result round.
+    common::wait_for_transcript(&engine, ROOT, "Checked overall.").await;
     common::wait_for_chat_status(&engine, ROOT, "idle").await;
     let deadline = Instant::now() + WAIT;
     loop {
