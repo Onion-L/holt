@@ -47,6 +47,17 @@ const STEP_SIZE: f32 = 20.0;
 /// frame names the root's setting.
 const DEFAULT_PARALLEL_RUNS: usize = 3;
 
+/// Scope `Shell::task_list_error` (an `Option<SharedString>` owned by
+/// `shell.rs`) to the chat whose command failed, using the same NUL separator
+/// convention as `TaskViewKey::encoded`.
+fn encode_task_list_error(chat_id: &str, error: &str) -> gpui::SharedString {
+    format!("{chat_id}\u{0}{error}").into()
+}
+
+fn decode_task_list_error(raw: &str) -> Option<(&str, &str)> {
+    raw.split_once('\u{0}')
+}
+
 impl Shell {
     /// The selected chat's task section — `None` while the engine has not
     /// answered for the root's list yet (nothing honest to show) or on an
@@ -253,15 +264,21 @@ impl Shell {
                 .into_any_element()
         });
         // A refused command's reason (an archive the engine declined, an
-        // out-of-range limit).
-        let command_error = self.task_list_error.clone().map(|error| {
-            div()
-                .debug_selector(|| "chat-controls-tasks-error".into())
-                .text_size(crate::typography::ui_rems(11.0))
-                .text_color(theme.danger_muted.opacity(0.9))
-                .child(error)
-                .into_any_element()
-        });
+        // out-of-range limit), shown only for the chat that issued it.
+        let command_error = self
+            .task_list_error
+            .as_deref()
+            .and_then(decode_task_list_error)
+            .filter(|(err_chat_id, _)| *err_chat_id == chat_id)
+            .map(|(_, error)| {
+                let error = gpui::SharedString::from(error.to_owned());
+                div()
+                    .debug_selector(|| "chat-controls-tasks-error".into())
+                    .text_size(crate::typography::ui_rems(11.0))
+                    .text_color(theme.danger_muted.opacity(0.9))
+                    .child(error)
+                    .into_any_element()
+            });
 
         let row_elements: Vec<AnyElement> = rows
             .iter()
@@ -800,10 +817,22 @@ impl Shell {
                 .call(methods::COMMAND_CHAT_TASK, params)
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.task_list_error = match result {
-                    Ok(_) => None,
-                    Err(error) => Some(error.to_string().into()),
-                };
+                match result {
+                    Ok(_) => {
+                        if this
+                            .task_list_error
+                            .as_deref()
+                            .and_then(decode_task_list_error)
+                            .is_some_and(|(err_chat_id, _)| err_chat_id == chat_id)
+                        {
+                            this.task_list_error = None;
+                        }
+                    }
+                    Err(error) => {
+                        this.task_list_error =
+                            Some(encode_task_list_error(&chat_id, &error.to_string()));
+                    }
+                }
                 cx.notify();
             });
         })
@@ -1313,8 +1342,11 @@ mod tests {
             assert!(cx.debug_bounds("chat-controls-tasks-error").is_some());
             harness.shell.update(cx, |shell, _| {
                 assert_eq!(
-                    shell.task_list_error.as_deref(),
-                    Some("it still holds 1 unprocessed supplement(s)")
+                    shell
+                        .task_list_error
+                        .as_deref()
+                        .and_then(decode_task_list_error),
+                    Some((CHAT, "it still holds 1 unprocessed supplement(s)"))
                 );
             });
             click(cx, "chat-controls-tasks-parallel-up");
@@ -1492,5 +1524,77 @@ mod tests {
                 assert!(cx.debug_bounds("side-chats-trigger").is_none());
             },
         );
+    }
+
+    #[gpui::test]
+    fn orchestration_task_list_command_error_is_scoped_to_its_chat(cx: &mut TestAppContext) {
+        with_harness(cx, |harness, cx| {
+            harness.state.update(cx, |state, _cx| {
+                state.chats.push(
+                    serde_json::from_value(serde_json::json!({
+                        "id": "chat-2", "deviceId": "test-device", "archived": false,
+                        "cwd": "/tmp", "createdAt": "2026-12-01T00:00:00Z",
+                        "config": {"provider": "openai", "model": "openai/gpt-5.4"}
+                    }))
+                    .unwrap(),
+                );
+            });
+            harness.engine.push_list(
+                CHAT,
+                &list_frame(
+                    CHAT,
+                    0,
+                    vec![task_row(CHAT, TASK, TaskPhase::Idle, 1, DOC)],
+                    vec![],
+                ),
+            );
+            pump(harness, cx);
+            open_controls(harness, cx);
+            harness
+                .engine
+                .command_replies
+                .lock()
+                .unwrap()
+                .push_back(Err("limit rejected".into()));
+            click(cx, "chat-controls-tasks-parallel-up");
+            pump(harness, cx);
+            assert!(cx.debug_bounds("chat-controls-tasks-error").is_some());
+
+            // Switching to chat-2 hides chat-1's refusal, and a success on
+            // chat-2 does not clear chat-1's refusal.
+            harness
+                .state
+                .update(cx, |state, cx| state.select_chat(Some("chat-2".into()), cx));
+            pump(harness, cx);
+            harness
+                .engine
+                .push_list("chat-2", &list_frame("chat-2", 0, vec![], vec![]));
+            pump(harness, cx);
+            assert!(cx.debug_bounds("chat-controls-tasks-error").is_none());
+            click(cx, "chat-controls-tasks-parallel-up");
+            pump(harness, cx);
+
+            harness
+                .state
+                .update(cx, |state, cx| state.select_chat(Some(CHAT.into()), cx));
+            pump(harness, cx);
+            harness.engine.push_list(
+                CHAT,
+                &list_frame(
+                    CHAT,
+                    0,
+                    vec![task_row(CHAT, TASK, TaskPhase::Idle, 1, DOC)],
+                    vec![],
+                ),
+            );
+            pump(harness, cx);
+            assert!(
+                cx.debug_bounds("chat-controls-tasks-error").is_some(),
+                "chat-2's success must not clear chat-1's refusal"
+            );
+            click(cx, "chat-controls-tasks-parallel-up");
+            pump(harness, cx);
+            assert!(cx.debug_bounds("chat-controls-tasks-error").is_none());
+        });
     }
 }

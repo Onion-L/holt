@@ -244,6 +244,9 @@ fn collect_research(history: &[AgentMessage]) -> (Vec<ReviewResearch>, String) {
                 }
             }
             AgentMessage::ToolResult(result) => {
+                if result.is_error {
+                    continue;
+                }
                 let text = result
                     .content
                     .iter()
@@ -1146,5 +1149,43 @@ mod tests {
         assert!(empty_input.approval_blocker().is_some());
         let rendered = render_prompt(&input);
         assert!(!rendered.contains("independent discussion secret"));
+    }
+
+    #[test]
+    fn collect_research_skips_errored_tool_results() {
+        use holt_core::ai::types::{
+            AssistantMessage, BlockContent, TextContent, ToolCall, ToolResultMessage,
+        };
+        let messages = vec![
+            AgentMessage::Assistant(Box::new(AssistantMessage {
+                content: vec![AssistantContent::ToolCall(ToolCall {
+                    content_type: holt_core::ai::types::TypeToolCall,
+                    id: "call-err".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path": "missing.txt"})
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                    thought_signature: None,
+                    namespace: None,
+                })],
+                ..Default::default()
+            })),
+            AgentMessage::ToolResult(Box::new(ToolResultMessage {
+                tool_call_id: "call-err".into(),
+                tool_name: "read".into(),
+                content: vec![BlockContent::Text(TextContent {
+                    text: "No such file or directory".into(),
+                    ..Default::default()
+                })],
+                is_error: true,
+                ..Default::default()
+            })),
+        ];
+        let (research, _) = collect_research(&messages);
+        assert!(
+            research.is_empty(),
+            "errored tool results must not become research evidence: {research:?}"
+        );
     }
 }

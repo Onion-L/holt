@@ -19,7 +19,6 @@ use holt_rpc::orchestration::{
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentRun, AgentRuntime, ChatRuntime, TurnEnd, run_agent_command};
-use crate::orchestration::inbox;
 use crate::orchestration::model::TaskAction;
 use crate::orchestration::review_input::{self, ParsedVerdict, ReviewInput};
 use crate::orchestration::runtime::TaskRunParams;
@@ -58,28 +57,53 @@ ids present in the material. Working directory: {cwd}.\n\n{}",
 
 use crate::skills::Catalog;
 
-/// Cancel an in-flight review for one task (stop/delete path). The review
+/// One in-flight review tracked with its owning root and a unique generation
+/// id so root deletion never cancels sibling roots and a late unwind never
+/// removes a newer review's token.
+pub(crate) struct ActiveReview {
+    pub(crate) root_chat_id: String,
+    pub(crate) id: u64,
+    pub(crate) cancel: CancellationToken,
+}
+
+/// Cancel an in-flight review for one task (stop/recheck path). The review
 /// run observes its token and returns without submitting anything.
 pub(crate) fn cancel_review(runtime: &AgentRuntime, task_id: &str) {
-    if let Some(token) = runtime
+    if let Some(entry) = runtime
         .review_runs
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(task_id)
-        .cloned()
     {
-        token.cancel();
+        entry.cancel.cancel();
     }
 }
 
-/// Cancel every in-flight review of the runtime (quit / delete fence).
-pub(crate) fn cancel_all_reviews(runtime: &AgentRuntime) {
-    for token in runtime
+/// Cancel every in-flight review belonging to one root chat (delete fence).
+pub(crate) fn cancel_root_reviews(runtime: &AgentRuntime, root_chat_id: &str) {
+    let tokens: Vec<_> = runtime
         .review_runs
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .values()
-    {
+        .filter(|entry| entry.root_chat_id == root_chat_id)
+        .map(|entry| entry.cancel.clone())
+        .collect();
+    for token in tokens {
+        token.cancel();
+    }
+}
+
+/// Cancel every in-flight review of the runtime (quit path).
+pub(crate) fn cancel_all_reviews(runtime: &AgentRuntime) {
+    let tokens: Vec<_> = runtime
+        .review_runs
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .values()
+        .map(|entry| entry.cancel.clone())
+        .collect();
+    for token in tokens {
         token.cancel();
     }
 }
@@ -166,11 +190,47 @@ pub(crate) async fn review_pending(
     }
     let rendered = review_input::render_prompt(&input);
     let cancel = CancellationToken::new();
-    runtime
-        .review_runs
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(task_id.clone(), cancel.clone());
+    let review_id = runtime
+        .next_review_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut runs = runtime
+            .review_runs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(previous) = runs.insert(
+            task_id.clone(),
+            ActiveReview {
+                root_chat_id: root_chat_id.clone(),
+                id: review_id,
+                cancel: cancel.clone(),
+            },
+        ) {
+            previous.cancel.cancel();
+        }
+    }
+    // Re-check after publishing our token: if stop/adjust/supplement landed
+    // between `BeginReview` and `review_runs.insert`, unwind immediately
+    // instead of running the model for up to 120 seconds.
+    let still_reviewing = collection.snapshot().tasks.into_iter().any(|current| {
+        current.task_id == task_id
+            && current.phase == TaskPhase::Reviewing
+            && current.revision == task.revision
+            && current.run_id.as_deref() == Some(run_id.as_str())
+    });
+    if !still_reviewing || cancel.is_cancelled() {
+        let mut runs = runtime
+            .review_runs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if runs
+            .get(&task_id)
+            .is_some_and(|entry| entry.id == review_id)
+        {
+            runs.remove(&task_id);
+        }
+        return;
+    }
     let review_chat = Arc::new({
         let mut chat = ChatRuntime::new();
         chat.review = Some(Arc::new(ReviewRunLink {
@@ -225,11 +285,18 @@ pub(crate) async fn review_pending(
         background: Vec::new(),
     });
     let timed = tokio::time::timeout(REVIEW_TIMEOUT, run_future).await;
-    runtime
-        .review_runs
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .remove(&task_id);
+    {
+        let mut runs = runtime
+            .review_runs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if runs
+            .get(&task_id)
+            .is_some_and(|entry| entry.id == review_id)
+        {
+            runs.remove(&task_id);
+        }
+    }
     let usage = std::mem::take(
         &mut *review_chat
             .usage_pending
@@ -555,11 +622,13 @@ fn defer_review(
     };
     let timeline_id = format!("{report_id}-timeline");
     let new_timeline = timeline_new_for_report(&report, &timeline_id, at);
-    if let Err(error) = collection.apply_task_action_with_report(
+    if let Err(error) = collection.apply_task_action_with_report_and_rework(
         &task.task_id,
         TaskAction::ReviewDeferred,
         &report,
         new_timeline,
+        Some(run_id),
+        None,
     ) {
         tracing::warn!(
             target: "holt::orchestration",
@@ -590,7 +659,7 @@ async fn submit_verdict(
             evidence_refs,
         } => {
             let effect = if !summary.is_empty() {
-                summary
+                summary.clone()
             } else if !reason.is_empty() {
                 reason
             } else {
@@ -616,30 +685,53 @@ async fn submit_verdict(
             limits,
             evidence_refs,
         } => {
-            let attempt = task.attempt + 1;
-            let input_id = format!("rework-{}-r{}-a{attempt}", task.task_id, task.revision);
-            let payload = rework_payload(&unmet, &reason, &summary);
             let effect = if !summary.is_empty() {
-                summary
+                summary.clone()
             } else if !reason.is_empty() {
                 reason.clone()
             } else {
                 unmet.join("; ")
             };
-            (
-                TaskAction::SubmitReview {
-                    revision: task.revision,
-                    verdict: ReviewVerdict::Rework {
-                        input_id: input_id.clone(),
+            if task.attempt >= crate::orchestration::model::MAX_AUTO_REWORKS {
+                // Past the automatic rework cap: park visibly on the user
+                // without queuing a phantom `rework-...-a3` defect note.
+                (
+                    TaskAction::SubmitReview {
+                        revision: task.revision,
+                        verdict: ReviewVerdict::NeedsUser {
+                            reason: if reason.is_empty() {
+                                "automatic rework cap reached".into()
+                            } else {
+                                reason
+                            },
+                        },
                     },
-                },
-                ReportVerdict::Rework,
-                effect,
-                unmet,
-                limits,
-                cited_refs(input, &evidence_refs),
-                Some((input_id, payload)),
-            )
+                    ReportVerdict::NeedsUser,
+                    effect,
+                    unmet,
+                    limits,
+                    cited_refs(input, &evidence_refs),
+                    None,
+                )
+            } else {
+                let attempt = task.attempt + 1;
+                let input_id = format!("rework-{}-r{}-a{attempt}", task.task_id, task.revision);
+                let payload = rework_payload(&unmet, &reason, &summary);
+                (
+                    TaskAction::SubmitReview {
+                        revision: task.revision,
+                        verdict: ReviewVerdict::Rework {
+                            input_id: input_id.clone(),
+                        },
+                    },
+                    ReportVerdict::Rework,
+                    effect,
+                    unmet,
+                    limits,
+                    cited_refs(input, &evidence_refs),
+                    Some((input_id, payload)),
+                )
+            }
         }
         ParsedVerdict::NeedsUser {
             reason,
@@ -649,7 +741,7 @@ async fn submit_verdict(
             evidence_refs,
         } => {
             let effect = if !summary.is_empty() {
-                summary
+                summary.clone()
             } else if !reason.is_empty() {
                 reason.clone()
             } else {
@@ -671,43 +763,6 @@ async fn submit_verdict(
             )
         }
     };
-    // Rework defects land in the SAME task's inbox under the deterministic
-    // input id before the verdict commits. A replay of the same verdict
-    // replays the receipt and never adds a second input; a stale commit
-    // leaves the input visible in the task record for the explicit continue.
-    if let Some((input_id, payload)) = &action_verdict {
-        let request_id = format!(
-            "review-rework-{}-r{}-a{}",
-            task.task_id,
-            task.revision,
-            task.attempt + 1
-        );
-        if let Err(error) = inbox::deliver_with_ids(
-            runtime,
-            root_chat_id,
-            &task.task_id,
-            &request_id,
-            input_id,
-            payload,
-        ) {
-            tracing::warn!(
-                target: "holt::orchestration",
-                task_id = %task.task_id,
-                %error,
-                "a rework defect note could not be delivered"
-            );
-            defer_review(
-                runtime,
-                collection,
-                root_chat_id,
-                task,
-                run_id,
-                params,
-                &format!("the rework note could not be delivered: {error}"),
-            );
-            return;
-        }
-    }
     let report_id = timeline::report_record_id(&task.task_id, task.revision, task.attempt);
     let report = TaskReportRecord {
         report_id: report_id.clone(),
@@ -729,8 +784,36 @@ async fn submit_verdict(
     };
     let timeline_id = format!("{report_id}-timeline");
     let new_timeline = timeline_new_for_report(&report, &timeline_id, at);
-    let committed =
-        collection.apply_task_action_with_report(&task.task_id, action, &report, new_timeline);
+    // Commit the optional rework defect note (payload, receipt, inbox entry),
+    // the review transition, the report body, and the timeline record together
+    // under one frame lock so a stale/stopped/failed verdict never leaves a
+    // stray rework note in the task inbox.
+    let rework_request_id = action_verdict.as_ref().map(|_| {
+        format!(
+            "review-rework-{}-r{}-a{}",
+            task.task_id,
+            task.revision,
+            task.attempt + 1
+        )
+    });
+    let rework = match (&action_verdict, &rework_request_id) {
+        (Some((input_id, payload)), Some(request_id)) => {
+            Some(crate::orchestration::store::PendingRework {
+                request_id,
+                input_id,
+                payload,
+            })
+        }
+        _ => None,
+    };
+    let committed = collection.apply_task_action_with_report_and_rework(
+        &task.task_id,
+        action,
+        &report,
+        new_timeline,
+        Some(run_id),
+        rework,
+    );
     let (updated, _timeline, _) = match committed {
         Ok(committed) => committed,
         Err(error) => {
@@ -810,10 +893,27 @@ fn latest_report_is_current(
     task: &holt_proto::ChatTask,
     report: &TaskReportRecord,
 ) -> Result<(), String> {
+    if report.verdict != ReportVerdict::Approved {
+        return Err(format!(
+            "the last report verdict is {:?}, not approved",
+            report.verdict
+        ));
+    }
     if report.revision != task.revision {
         return Err(format!(
             "the last report judged revision {}, but the task moved to revision {}",
             report.revision, task.revision
+        ));
+    }
+    if task
+        .run_id
+        .as_deref()
+        .is_some_and(|run| report.run_id != run)
+    {
+        return Err(format!(
+            "the last report judged run {}, but the task is on run {}",
+            report.run_id,
+            task.run_id.as_deref().unwrap_or("none")
         ));
     }
     for version in &report.file_versions {
@@ -1078,11 +1178,14 @@ pub(crate) fn run_overall_check(
                 })
         })
         .collect();
+    let managed_ids: std::collections::HashSet<&str> =
+        items.iter().map(|item| item.task_id.as_str()).collect();
     let usage = crate::usage::task_usage_totals(&runtime.data_dir, root_chat_id)
-        .values()
+        .into_iter()
+        .filter(|(task_id, _)| managed_ids.contains(task_id.as_str()))
         .fold(
             holt_rpc::orchestration::TaskUsageSummary::default(),
-            |sum, totals| holt_rpc::orchestration::TaskUsageSummary {
+            |sum, (_, totals)| holt_rpc::orchestration::TaskUsageSummary {
                 gross_tokens: sum.gross_tokens + totals.gross,
                 records: sum.records + totals.records,
             },
@@ -1135,4 +1238,107 @@ pub(crate) fn run_overall_check(
 fn collection_dir_for(runtime: &AgentRuntime, root_chat_id: &str) -> std::path::PathBuf {
     crate::orchestration::store::collection_dir(&runtime.data_dir, root_chat_id)
         .unwrap_or_else(|| runtime.data_dir.join("orchestration").join(root_chat_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_task(phase: TaskPhase, revision: u32, run_id: Option<&str>) -> holt_proto::ChatTask {
+        let mut task = holt_proto::ChatTask::new(
+            "chat-1".into(),
+            "task-1".into(),
+            holt_proto::TaskSeed {
+                title: "Task".into(),
+                source: holt_proto::TaskSource::Root,
+                source_revision: 0,
+                created_by: holt_proto::TaskCreator::MainAgent,
+                access: holt_proto::TaskAccess::Development,
+                managed: true,
+                objective: "obj".into(),
+                criteria: vec!["ok".into()],
+                depends_on: Vec::new(),
+            },
+        );
+        task.phase = phase;
+        task.revision = revision;
+        task.run_id = run_id.map(str::to_string);
+        task
+    }
+
+    fn sample_report(verdict: ReportVerdict, revision: u32, run_id: &str) -> TaskReportRecord {
+        TaskReportRecord {
+            report_id: "report-1".into(),
+            root_chat_id: "chat-1".into(),
+            task_id: "task-1".into(),
+            task_title: "Task".into(),
+            revision,
+            run_id: run_id.into(),
+            verdict,
+            effect: "done".into(),
+            verification: Vec::new(),
+            unmet: Vec::new(),
+            limits: Vec::new(),
+            evidence_refs: Vec::new(),
+            usage: Default::default(),
+            file_versions: Vec::new(),
+            overall_items: Vec::new(),
+            at: 1,
+        }
+    }
+
+    #[test]
+    fn latest_report_is_current_requires_approved_verdict_and_matching_run() {
+        let task = sample_task(TaskPhase::Passed, 2, Some("run-2"));
+        assert!(
+            latest_report_is_current(&task, &sample_report(ReportVerdict::NeedsUser, 2, "run-2"))
+                .is_err()
+        );
+        assert!(
+            latest_report_is_current(&task, &sample_report(ReportVerdict::Approved, 2, "run-1"))
+                .is_err()
+        );
+        assert!(
+            latest_report_is_current(&task, &sample_report(ReportVerdict::Approved, 2, "run-2"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn cancel_root_reviews_leaves_other_roots_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::new(
+            "dev-1".into(),
+            holt_proto::WorkspaceScope::Local,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            None,
+            crate::mcp::McpPool::load(dir.path()).unwrap(),
+            None,
+        );
+        let root_a = CancellationToken::new();
+        let root_b = CancellationToken::new();
+        {
+            let mut runs = runtime.review_runs.lock().unwrap();
+            runs.insert(
+                "task-a".into(),
+                ActiveReview {
+                    root_chat_id: "root-a".into(),
+                    id: 1,
+                    cancel: root_a.clone(),
+                },
+            );
+            runs.insert(
+                "task-b".into(),
+                ActiveReview {
+                    root_chat_id: "root-b".into(),
+                    id: 2,
+                    cancel: root_b.clone(),
+                },
+            );
+        }
+        cancel_root_reviews(&runtime, "root-a");
+        assert!(root_a.is_cancelled());
+        assert!(!root_b.is_cancelled());
+    }
 }

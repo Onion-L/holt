@@ -198,6 +198,16 @@ impl InheritedSource {
     }
 }
 
+/// Which RPC slot a task-tab request occupies. Follow-ups, shares, and
+/// lifecycle commands (`stop` / `continue` / `acceptCheck`) are tracked
+/// separately so closing a sheet or settling one kind never clobbers another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskRpcKind {
+    Followup,
+    Share,
+    Command,
+}
+
 /// One task tab. An entity: it owns the follow-up input and the transcript
 /// and emits the intents; the shell holds the map (like `subagent_tabs`)
 /// and the RPC paths.
@@ -217,11 +227,19 @@ pub(super) struct TaskTab {
     /// the main composer or another tab's draft.
     pub(super) staged_refs: Vec<crate::path_refs::PathRef>,
     transcript: Entity<Transcript>,
-    /// A create/send/stop/continue RPC is in flight.
-    pub(super) sending: bool,
-    /// The last failed attempt's message, rendered beside a Retry when the
-    /// attempt carried a first message (`pending`).
+    /// Monotonic token generator for in-flight RPCs on this tab, so late
+    /// replies can never settle or fail a newer request.
+    next_rpc_token: u64,
+    /// Active follow-up (`CreateChatTask` / `send`) RPC token.
+    followup_rpc: Option<u64>,
+    /// Active lifecycle command (`stop` / `continue` / `acceptCheck`) RPC token.
+    command_rpc: Option<u64>,
+    /// The last failed follow-up's message, rendered beside a Retry when the
+    /// attempt carried a message (`pending`).
     pub(super) failure: Option<SharedString>,
+    /// The last failed lifecycle command's message, kept separate from
+    /// `failure` so a command error never overwrites a retryable follow-up.
+    pub(super) command_failure: Option<SharedString>,
     pub(super) pending: Option<TaskPending>,
     /// The share sheet (task 16): `Some` while the user edits a conclusion
     /// to hand the main agent. Holds the editable text; `None` once sent
@@ -247,15 +265,22 @@ pub(super) struct TaskTab {
 /// about to hand the main agent, and whether the send is in flight.
 pub(super) struct ShareSheet {
     pub(super) text: String,
-    pub(super) sending: bool,
+    /// Active `share` RPC token, `None` when idle.
+    pub(super) sending_token: Option<u64>,
     pub(super) failure: Option<SharedString>,
-    /// The requestId a retried share rides — the engine replays the
-    /// original delivery under it instead of sending twice.
+    /// The requestId a retried share rides — rotated whenever `text` changes
+    /// and kept unchanged when retrying the exact same text after a failure.
     pub(super) request_id: String,
     /// The sheet's own editable input.
     pub(super) input: Entity<ComposerInput>,
     /// The sheet's events (confirm on Enter, repaint on edit).
     pub(super) subscription: Option<Subscription>,
+}
+
+impl ShareSheet {
+    fn is_sending(&self) -> bool {
+        self.sending_token.is_some()
+    }
 }
 
 impl EventEmitter<TaskTabEvent> for TaskTab {}
@@ -333,8 +358,11 @@ impl TaskTab {
             input,
             staged_refs: Vec::new(),
             transcript,
-            sending: false,
+            next_rpc_token: 0,
+            followup_rpc: None,
+            command_rpc: None,
             failure: None,
+            command_failure: None,
             pending: None,
             share: None,
             focus_pending: false,
@@ -439,8 +467,11 @@ impl TaskTab {
                 }
                 ComposerInputEvent::Edited => {
                     let text = this.share_input_text(cx);
-                    if let Some(share) = this.share.as_mut() {
+                    if let Some(share) = this.share.as_mut()
+                        && share.text != text
+                    {
                         share.text = text;
+                        share.request_id = uuid::Uuid::new_v4().to_string();
                     }
                     cx.notify();
                 }
@@ -449,7 +480,7 @@ impl TaskTab {
         );
         self.share = Some(ShareSheet {
             text: latest,
-            sending: false,
+            sending_token: None,
             failure: None,
             request_id: uuid::Uuid::new_v4().to_string(),
             input,
@@ -461,48 +492,150 @@ impl TaskTab {
     fn share_input_text(&self, cx: &App) -> String {
         self.share
             .as_ref()
-            .map(|share| share.input.read(cx).text().trim().to_string())
+            .map(|share| share.input.read(cx).text().to_string())
             .unwrap_or_default()
     }
 
-    /// Close the share sheet. `sent` clears the main composer's matching
-    /// draft only when the sheet's send succeeded; a cancel leaves it.
+    /// Close the share sheet without touching any unrelated in-flight RPC.
     pub(super) fn close_share_sheet(&mut self, cx: &mut Context<Self>) {
         if let Some(mut share) = self.share.take() {
             share.subscription.take();
         }
-        self.sending = false;
         cx.notify();
     }
 
-    fn fail(&mut self, message: SharedString, cx: &mut Context<Self>) {
-        self.sending = false;
-        if let Some(share) = self.share.as_mut() {
-            share.sending = false;
-            share.failure = Some(message.clone());
-        }
-        self.failure = Some(message);
-        cx.notify();
+    fn followup_sending(&self) -> bool {
+        self.followup_rpc.is_some()
     }
 
-    fn succeed(&mut self, cx: &mut Context<Self>) {
-        self.sending = false;
+    fn command_sending(&self) -> bool {
+        self.command_rpc.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_sending(&self) -> bool {
+        self.followup_rpc.is_some()
+            || self.command_rpc.is_some()
+            || self.share.as_ref().is_some_and(ShareSheet::is_sending)
+    }
+
+    fn next_token(&mut self) -> u64 {
+        self.next_rpc_token = self.next_rpc_token.wrapping_add(1).max(1);
+        self.next_rpc_token
+    }
+
+    fn begin_followup(&mut self, pending: TaskPending) -> u64 {
+        let token = self.next_token();
+        self.followup_rpc = Some(token);
         self.failure = None;
-        // Clear the draft only when the input still holds the message that
-        // just went out — text typed while the send was in flight (a
-        // submission the in-flight guard defers) must survive the reply.
-        // A stop/continue success (`pending` None) never touches the draft.
-        let sent = self
-            .pending
-            .take()
-            .map(|attempt| attempt.text().to_string());
-        let clear = sent
-            .as_ref()
-            .is_some_and(|sent| self.outbound_message(cx).trim() == sent.trim());
-        if clear {
-            self.input.update(cx, |input, cx| input.set_text("", cx));
-            // The references rode the message that just left.
-            self.staged_refs.clear();
+        self.pending = Some(pending);
+        token
+    }
+
+    fn begin_followup_retry(&mut self) -> u64 {
+        let token = self.next_token();
+        self.followup_rpc = Some(token);
+        self.failure = None;
+        token
+    }
+
+    fn begin_command(&mut self) -> u64 {
+        let token = self.next_token();
+        self.command_rpc = Some(token);
+        self.command_failure = None;
+        token
+    }
+
+    fn begin_share(&mut self, text: String) -> Option<(u64, String)> {
+        let token = self.next_token();
+        let share = self.share.as_mut()?;
+        if share.text != text {
+            share.text = text;
+            share.request_id = uuid::Uuid::new_v4().to_string();
+        }
+        share.sending_token = Some(token);
+        share.failure = None;
+        Some((token, share.request_id.clone()))
+    }
+
+    fn fail_rpc(
+        &mut self,
+        kind: TaskRpcKind,
+        token: Option<u64>,
+        message: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            TaskRpcKind::Followup => {
+                if token.is_some() && self.followup_rpc != token {
+                    return;
+                }
+                self.followup_rpc = None;
+                self.failure = Some(message);
+            }
+            TaskRpcKind::Command => {
+                if token.is_some() && self.command_rpc != token {
+                    return;
+                }
+                self.command_rpc = None;
+                self.command_failure = Some(message);
+            }
+            TaskRpcKind::Share => {
+                let Some(share) = self.share.as_mut() else {
+                    return;
+                };
+                if token.is_some() && share.sending_token != token {
+                    return;
+                }
+                share.sending_token = None;
+                share.failure = Some(message);
+            }
+        }
+        cx.notify();
+    }
+
+    fn succeed_rpc(&mut self, kind: TaskRpcKind, token: u64, cx: &mut Context<Self>) {
+        match kind {
+            TaskRpcKind::Followup => {
+                if self.followup_rpc != Some(token) {
+                    return;
+                }
+                self.followup_rpc = None;
+                self.failure = None;
+                // Clear the draft only when the input still holds the message
+                // that just went out — text typed while the send was in flight
+                // must survive the reply.
+                let sent = self
+                    .pending
+                    .take()
+                    .map(|attempt| attempt.text().to_string());
+                let clear = sent
+                    .as_ref()
+                    .is_some_and(|sent| self.outbound_message(cx).trim() == sent.trim());
+                if clear {
+                    self.input.update(cx, |input, cx| input.set_text("", cx));
+                    // The references rode the message that just left.
+                    self.staged_refs.clear();
+                }
+            }
+            TaskRpcKind::Command => {
+                if self.command_rpc != Some(token) {
+                    return;
+                }
+                self.command_rpc = None;
+                self.command_failure = None;
+            }
+            TaskRpcKind::Share => {
+                if !self
+                    .share
+                    .as_ref()
+                    .is_some_and(|share| share.sending_token == Some(token))
+                {
+                    return;
+                }
+                self.close_share_sheet(cx);
+                return;
+            }
         }
         cx.notify();
     }
@@ -636,15 +769,42 @@ impl Render for TaskTab {
             );
         }
 
+        // A failed lifecycle command stands separately so it never overwrites
+        // a failed follow-up waiting on Retry.
+        if let Some(failure) = self.command_failure.clone() {
+            footer = footer.child(
+                div()
+                    .debug_selector(|| "task-tab-command-failure".into())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(theme.danger.opacity(0.16))
+                    .bg(theme.danger.opacity(0.05))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .text_size(crate::typography::ui_rems(11.0))
+                    .text_color(theme.danger_muted.opacity(0.9))
+                    .child(
+                        crate::icons::icon(crate::icons::DANGER_TRIANGLE)
+                            .size(px(12.0))
+                            .flex_none(),
+                    )
+                    .child(div().min_w_0().flex_1().truncate().child(failure)),
+            );
+        }
+
         // The source of a task opened from another task (task 26): how it
         // stands in the cached list — named while the frame holds it, gone
         // once a landed frame no longer does, and unresolved while nothing
         // has landed (never "gone" on a list still loading or one that
-        // failed before its first frame).
+        // failed before its first frame). Once bound, the peer task is
+        // independent even if its source later drops from the list.
         let standing = self.origin.lineage().map(|(source_task_id, _)| {
             source_standing(self.state.read(cx), &self.chat_id, source_task_id)
         });
-        let source_gone = matches!(standing, Some(SourceStanding::Gone));
+        let source_gone = self.task_id.is_none() && matches!(standing, Some(SourceStanding::Gone));
         let source_title = self
             .origin
             .lineage()
@@ -757,7 +917,7 @@ impl Render for TaskTab {
         let sheet_state = self.share.as_ref().map(|share| {
             (
                 share.input.clone(),
-                share.sending,
+                share.is_sending(),
                 share.failure.clone(),
                 !share.text.trim().is_empty(),
             )
@@ -934,8 +1094,9 @@ impl Render for TaskTab {
         if !view_supported {
             return footer.into_any_element();
         }
-        let can_send =
-            !self.sending && !source_gone && !self.outbound_message(cx).trim().is_empty();
+        let can_send = !self.followup_sending()
+            && !source_gone
+            && !self.outbound_message(cx).trim().is_empty();
         // A finished managed task waits for the user's check (task 24):
         // the input is "keep revising" (its send queues a rework pass) and
         // the button is "confirm done".
@@ -962,10 +1123,10 @@ impl Render for TaskTab {
             .is_some_and(|row| continue_offered(row.summary.phase));
         // The share entry (task 16): a bound task's conclusion can be
         // handed to the main agent through the editable sheet.
-        let can_share = self.task_id.is_some() && self.share.is_none() && !self.sending;
+        let can_share = self.task_id.is_some() && self.share.is_none();
         // The "new task from this one" entry (task 26): on every bound task
         // — running or finished — the one way a peer draft opens.
-        let can_open_peer = self.task_id.is_some() && !self.sending;
+        let can_open_peer = self.task_id.is_some();
         footer = footer.child(
             div()
                 .flex()
@@ -1074,7 +1235,7 @@ impl Render for TaskTab {
                             .child(crate::icons::icon(crate::icons::PLAY).size(px(14.0))),
                     )
                 })
-                .when(at_check && !self.sending, |row| {
+                .when(at_check && !self.command_sending(), |row| {
                     row.child(
                         div()
                             .id("task-tab-accept")
@@ -1171,7 +1332,16 @@ impl Render for TaskTab {
                                 let text = this.input.read(cx).text().trim().to_string();
                                 cx.emit(TaskTabEvent::Followup { text });
                             }))
-                        }),
+                        })
+                        .child(
+                            crate::icons::icon(crate::icons::ARROW_UP)
+                                .size(px(14.0))
+                                .text_color(if can_send {
+                                    theme.on_solid
+                                } else {
+                                    theme.text_faint
+                                }),
+                        ),
                 ),
         );
         footer.into_any_element()
@@ -1391,20 +1561,27 @@ fn source_lines(
                 theme.text_muted,
             ));
         }
-        // Bound: what the reply said came across, and what did not.
-        Some(SourceStanding::Known { title, .. }) => {
+        // Bound: what the reply said came across, and what did not — kept
+        // visible even if the source later drops from the list frame.
+        Some(SourceStanding::Known { .. } | SourceStanding::Gone) if bound => {
+            let title = match standing {
+                Some(SourceStanding::Known { title, .. }) => title.as_str(),
+                _ => fallback_title,
+            };
             lines.push(note(
                 "task-tab-source-inherited",
                 match inherited {
                     Some(inherited) => t!(
                         "terminal_panel.task.peer_inherited",
-                        source = title.clone(),
+                        source = title.to_owned(),
                         count = inherited.messages as u64
                     )
                     .into_owned(),
-                    None => {
-                        t!("terminal_panel.task.peer_lineage", source = title.clone()).into_owned()
-                    }
+                    None => t!(
+                        "terminal_panel.task.peer_lineage",
+                        source = title.to_owned()
+                    )
+                    .into_owned(),
                 },
                 theme.text_faint,
             ));
@@ -1736,11 +1913,10 @@ impl Shell {
         if !self.right_pane_open(cx) {
             self.toggle_right_pane(cx);
         }
-        if let Some((&id, existing)) = self
-            .task_tabs
-            .iter()
-            .find(|(_, tab)| tab.read(cx).origin.doc_id() == Some(doc_id.as_str()))
-        {
+        if let Some((&id, existing)) = self.task_tabs.iter().find(|(_, tab)| {
+            let tab = tab.read(cx);
+            tab.chat_id == chat_id && tab.origin.doc_id() == Some(doc_id.as_str())
+        }) {
             let needs_bind = existing.read(cx).task_id.is_none() && bound_task.is_some();
             self.set_right_active(RightSurface::Task(id), cx);
             if needs_bind {
@@ -2192,21 +2368,25 @@ impl Shell {
                 tab.task_id.clone(),
             )
         };
-        if text.trim().is_empty() || tab.read(cx).sending {
+        if text.trim().is_empty() || tab.read(cx).followup_sending() {
             return;
         }
         // A draft whose source a landed frame no longer holds (task 26:
         // 失效来源保留草稿并报错): the draft stays, the refusal names the
         // source, and nothing is sent for an engine to refuse again. A list
-        // still opening says nothing — the engine decides then.
-        if let Some((source_task_id, source_title)) = origin.lineage()
+        // still opening says nothing — the engine decides then. Once bound,
+        // the peer task is independent and remains sendable.
+        if task_id.is_none()
+            && let Some((source_task_id, source_title)) = origin.lineage()
             && matches!(
                 source_standing(self.state.read(cx), &chat_id, source_task_id),
                 SourceStanding::Gone
             )
         {
             tab.update(cx, |tab, cx| {
-                tab.fail(
+                tab.fail_rpc(
+                    TaskRpcKind::Followup,
+                    None,
                     SharedString::from(
                         t!(
                             "terminal_panel.task.source_gone",
@@ -2222,14 +2402,18 @@ impl Shell {
         let engine = match self.task_engine(cx) {
             Ok(engine) => engine,
             Err(message) => {
-                tab.update(cx, |tab, cx| tab.fail(message, cx));
+                tab.update(cx, |tab, cx| {
+                    tab.fail_rpc(TaskRpcKind::Followup, None, message, cx)
+                });
                 return;
             }
         };
         let pieces = match self.task_model_pieces(cx) {
             Ok(pieces) => pieces,
             Err(message) => {
-                tab.update(cx, |tab, cx| tab.fail(message, cx));
+                tab.update(cx, |tab, cx| {
+                    tab.fail_rpc(TaskRpcKind::Followup, None, message, cx)
+                });
                 return;
             }
         };
@@ -2247,15 +2431,25 @@ impl Shell {
                     }
                     TaskTabOrigin::Legacy { .. } => title,
                 };
-                tab.update(cx, |tab, _| {
-                    tab.sending = true;
-                    tab.pending = Some(TaskPending::Create {
+                let token = tab.update(cx, |tab, cx| {
+                    let token = tab.begin_followup(TaskPending::Create {
                         request_id: request_id.clone(),
                         text: text.clone(),
                     });
+                    cx.notify();
+                    token
                 });
                 let params = create_params(&chat_id, &request_id, &origin, &title, &text, &pieces);
-                self.dispatch_task_rpc(id, engine, methods::CREATE_CHAT_TASK, params, true, cx);
+                self.dispatch_task_rpc(
+                    id,
+                    engine,
+                    methods::CREATE_CHAT_TASK,
+                    params,
+                    TaskRpcKind::Followup,
+                    token,
+                    true,
+                    cx,
+                );
             }
             Some(task_id) => {
                 let Some(revision) = self
@@ -2266,19 +2460,22 @@ impl Shell {
                     .map(|row| row.summary.revision)
                 else {
                     tab.update(cx, |tab, cx| {
-                        tab.fail(
+                        tab.fail_rpc(
+                            TaskRpcKind::Followup,
+                            None,
                             SharedString::from(t!("terminal_panel.task.list_not_ready")),
                             cx,
                         )
                     });
                     return;
                 };
-                tab.update(cx, |tab, _| {
-                    tab.sending = true;
-                    tab.pending = Some(TaskPending::Send {
+                let token = tab.update(cx, |tab, cx| {
+                    let token = tab.begin_followup(TaskPending::Send {
                         request_id: request_id.clone(),
                         text: text.clone(),
                     });
+                    cx.notify();
+                    token
                 });
                 let params = command_params(
                     &chat_id,
@@ -2289,7 +2486,16 @@ impl Shell {
                     Some(&pieces),
                     Some(&text),
                 );
-                self.dispatch_task_rpc(id, engine, methods::COMMAND_CHAT_TASK, params, false, cx);
+                self.dispatch_task_rpc(
+                    id,
+                    engine,
+                    methods::COMMAND_CHAT_TASK,
+                    params,
+                    TaskRpcKind::Followup,
+                    token,
+                    false,
+                    cx,
+                );
             }
         }
     }
@@ -2306,13 +2512,15 @@ impl Shell {
         let Some(pending) = tab.read(cx).pending.clone() else {
             return;
         };
-        if tab.read(cx).sending {
+        if tab.read(cx).followup_sending() {
             return;
         }
         let engine = match self.task_engine(cx) {
             Ok(engine) => engine,
             Err(message) => {
-                tab.update(cx, |tab, cx| tab.fail(message, cx));
+                tab.update(cx, |tab, cx| {
+                    tab.fail_rpc(TaskRpcKind::Followup, None, message, cx)
+                });
                 return;
             }
         };
@@ -2321,7 +2529,9 @@ impl Shell {
         let pieces = match self.task_model_pieces(cx) {
             Ok(pieces) => pieces,
             Err(message) => {
-                tab.update(cx, |tab, cx| tab.fail(message, cx));
+                tab.update(cx, |tab, cx| {
+                    tab.fail_rpc(TaskRpcKind::Followup, None, message, cx)
+                });
                 return;
             }
         };
@@ -2335,8 +2545,22 @@ impl Shell {
                         tab.title.to_string(),
                     )
                 };
+                let token = tab.update(cx, |tab, cx| {
+                    let token = tab.begin_followup_retry();
+                    cx.notify();
+                    token
+                });
                 let params = create_params(&chat_id, &request_id, &origin, &title, &text, &pieces);
-                self.dispatch_task_rpc(id, engine, methods::CREATE_CHAT_TASK, params, true, cx);
+                self.dispatch_task_rpc(
+                    id,
+                    engine,
+                    methods::CREATE_CHAT_TASK,
+                    params,
+                    TaskRpcKind::Followup,
+                    token,
+                    true,
+                    cx,
+                );
             }
             TaskPending::Send { .. } => {
                 let Some(task_id) = tab.read(cx).task_id.clone() else {
@@ -2351,13 +2575,20 @@ impl Shell {
                     .map(|row| row.summary.revision)
                 else {
                     tab.update(cx, |tab, cx| {
-                        tab.fail(
+                        tab.fail_rpc(
+                            TaskRpcKind::Followup,
+                            None,
                             SharedString::from(t!("terminal_panel.task.list_not_ready")),
                             cx,
                         )
                     });
                     return;
                 };
+                let token = tab.update(cx, |tab, cx| {
+                    let token = tab.begin_followup_retry();
+                    cx.notify();
+                    token
+                });
                 let params = command_params(
                     &chat_id,
                     &request_id,
@@ -2367,8 +2598,16 @@ impl Shell {
                     Some(&pieces),
                     Some(&text),
                 );
-                tab.update(cx, |tab, _| tab.sending = true);
-                self.dispatch_task_rpc(id, engine, methods::COMMAND_CHAT_TASK, params, false, cx);
+                self.dispatch_task_rpc(
+                    id,
+                    engine,
+                    methods::COMMAND_CHAT_TASK,
+                    params,
+                    TaskRpcKind::Followup,
+                    token,
+                    false,
+                    cx,
+                );
             }
         }
     }
@@ -2389,14 +2628,16 @@ impl Shell {
             .read(cx)
             .share
             .as_ref()
-            .is_none_or(|share| share.sending);
+            .is_none_or(ShareSheet::is_sending);
         if sending || text.trim().is_empty() {
             return;
         }
         let engine = match self.task_engine(cx) {
             Ok(engine) => engine,
             Err(message) => {
-                tab.update(cx, |tab, cx| tab.fail(message, cx));
+                tab.update(cx, |tab, cx| {
+                    tab.fail_rpc(TaskRpcKind::Share, None, message, cx)
+                });
                 return;
             }
         };
@@ -2411,27 +2652,24 @@ impl Shell {
             .map(|row| row.summary.revision)
         else {
             tab.update(cx, |tab, cx| {
-                tab.fail(
+                tab.fail_rpc(
+                    TaskRpcKind::Share,
+                    None,
                     SharedString::from(t!("terminal_panel.task.list_not_ready")),
                     cx,
                 )
             });
             return;
         };
-        let request_id = tab
-            .read(cx)
-            .share
-            .as_ref()
-            .map(|share| share.request_id.clone())
-            .unwrap_or_default();
-        tab.update(cx, |tab, _| {
-            tab.sending = true;
-            if let Some(share) = tab.share.as_mut() {
-                share.sending = true;
-                share.failure = None;
-                share.text = text.clone();
+        let Some((token, request_id)) = tab.update(cx, |tab, cx| {
+            let started = tab.begin_share(text.clone());
+            if started.is_some() {
+                cx.notify();
             }
-        });
+            started
+        }) else {
+            return;
+        };
         let params = command_params(
             &chat_id,
             &request_id,
@@ -2441,7 +2679,16 @@ impl Shell {
             None,
             Some(&text),
         );
-        self.dispatch_task_rpc(id, engine, methods::COMMAND_CHAT_TASK, params, false, cx);
+        self.dispatch_task_rpc(
+            id,
+            engine,
+            methods::COMMAND_CHAT_TASK,
+            params,
+            TaskRpcKind::Share,
+            token,
+            false,
+            cx,
+        );
     }
 
     /// Retry a failed main-timeline busy reply (task 32): resend the
@@ -2568,7 +2815,9 @@ impl Shell {
             Ok(pieces) => pieces,
             Err(message) => {
                 if let Some(tab) = self.task_tabs.get(&id).cloned() {
-                    tab.update(cx, |tab, cx| tab.fail(message, cx));
+                    tab.update(cx, |tab, cx| {
+                        tab.fail_rpc(TaskRpcKind::Command, None, message, cx)
+                    });
                 }
                 return;
             }
@@ -2588,13 +2837,15 @@ impl Shell {
         let Some(tab) = self.task_tabs.get(&id).cloned() else {
             return;
         };
-        if tab.read(cx).sending {
+        if tab.read(cx).command_sending() {
             return;
         }
         let engine = match self.task_engine(cx) {
             Ok(engine) => engine,
             Err(message) => {
-                tab.update(cx, |tab, cx| tab.fail(message, cx));
+                tab.update(cx, |tab, cx| {
+                    tab.fail_rpc(TaskRpcKind::Command, None, message, cx)
+                });
                 return;
             }
         };
@@ -2610,7 +2861,9 @@ impl Shell {
             .map(|row| row.summary.revision)
         else {
             tab.update(cx, |tab, cx| {
-                tab.fail(
+                tab.fail_rpc(
+                    TaskRpcKind::Command,
+                    None,
                     SharedString::from(t!("terminal_panel.task.list_not_ready")),
                     cx,
                 )
@@ -2626,13 +2879,26 @@ impl Shell {
             model_pieces.as_ref(),
             None,
         );
-        tab.update(cx, |tab, _| tab.sending = true);
-        self.dispatch_task_rpc(id, engine, methods::COMMAND_CHAT_TASK, params, false, cx);
+        let token = tab.update(cx, |tab, cx| {
+            let token = tab.begin_command();
+            cx.notify();
+            token
+        });
+        self.dispatch_task_rpc(
+            id,
+            engine,
+            methods::COMMAND_CHAT_TASK,
+            params,
+            TaskRpcKind::Command,
+            token,
+            false,
+            cx,
+        );
     }
 
-    /// One task RPC in flight. `creates` marks the create (the reply binds
-    /// the tab); every reply clears the attempt and the failure, every
-    /// error lands on the tab with the attempt kept for retry.
+    /// One task RPC in flight. `kind` + `token` isolate follow-ups, shares,
+    /// and lifecycle commands so a late reply or sheet cancel never settles
+    /// or overwrites another request's state.
     #[allow(clippy::too_many_arguments)]
     fn dispatch_task_rpc(
         &mut self,
@@ -2640,6 +2906,8 @@ impl Shell {
         engine: crate::state::EngineHandle,
         method: &'static str,
         params: serde_json::Value,
+        kind: TaskRpcKind,
+        token: u64,
         creates: bool,
         cx: &mut Context<Self>,
     ) {
@@ -2652,13 +2920,18 @@ impl Shell {
                 match result {
                     Ok(value) => {
                         if creates {
+                            if tab.read(cx).followup_rpc != Some(token) {
+                                return;
+                            }
                             let Some(task_id) = value
                                 .get("taskId")
                                 .and_then(serde_json::Value::as_str)
                                 .map(str::to_owned)
                             else {
                                 tab.update(cx, |tab, cx| {
-                                    tab.fail(
+                                    tab.fail_rpc(
+                                        kind,
+                                        Some(token),
                                         SharedString::from(t!(
                                             "terminal_panel.task.reply_malformed"
                                         )),
@@ -2672,19 +2945,11 @@ impl Shell {
                             // its source (task 26): the tab keeps it to show.
                             tab.update(cx, |tab, cx| tab.record_inherited(&value, cx));
                         }
-                        tab.update(cx, |tab, cx| {
-                            let share_sent = tab.share.as_ref().is_some_and(|share| share.sending);
-                            tab.succeed(cx);
-                            // A share that landed closes its sheet; the
-                            // message it sent is the main chat's now.
-                            if share_sent {
-                                tab.close_share_sheet(cx);
-                            }
-                        });
+                        tab.update(cx, |tab, cx| tab.succeed_rpc(kind, token, cx));
                     }
                     Err(error) => {
                         let message: SharedString = error.to_string().into();
-                        tab.update(cx, |tab, cx| tab.fail(message, cx));
+                        tab.update(cx, |tab, cx| tab.fail_rpc(kind, Some(token), message, cx));
                     }
                 }
                 cx.notify();
@@ -2939,7 +3204,7 @@ mod tests {
             harness.shell.update(cx, |shell, cx| {
                 let tab = shell.task_tabs[&tab_id].read(cx);
                 assert_eq!(tab.task_id.as_deref(), Some(TASK));
-                assert!(!tab.sending);
+                assert!(!tab.is_sending());
                 assert!(tab.failure.is_none());
             });
 
@@ -3557,7 +3822,7 @@ mod tests {
                     "{:?}",
                     tab.failure
                 );
-                assert!(!tab.sending);
+                assert!(!tab.is_sending());
                 assert!(tab.pending.is_some(), "the attempt is kept for retry");
                 assert_eq!(
                     tab.input.read(cx).text(),
@@ -5181,7 +5446,7 @@ mod tests {
                     Some(PEER),
                     "a new id, never the source's"
                 );
-                assert!(!tab.sending);
+                assert!(!tab.is_sending());
                 assert_eq!(
                     tab.title.as_ref(),
                     "Draft the greet() test",
@@ -5454,7 +5719,7 @@ mod tests {
             harness.shell.update(cx, |shell, cx| {
                 let peer = shell.task_tabs[&peer_id].read(cx);
                 assert_eq!(peer.task_id.as_deref(), Some(PEER), "the new task stands");
-                assert!(!peer.sending);
+                assert!(!peer.is_sending());
             });
 
             // Its own stop is its own.
@@ -5614,7 +5879,7 @@ mod tests {
                     tab.failure
                 );
                 assert_eq!(tab.input.read(cx).text(), "Draft the greet() test");
-                assert!(!tab.sending);
+                assert!(!tab.is_sending());
             });
         });
     }
@@ -5729,5 +5994,191 @@ mod tests {
         );
         assert_eq!(t!("terminal_panel.task.new_from_task"), "基于这项任务新建");
         assert_eq!(t!("chat_controls.tasks_new_from"), "基于这项任务新建");
+    }
+
+    #[gpui::test]
+    fn orchestration_source_ui_bound_peer_stays_sendable_and_shows_lineage_when_source_gone(
+        cx: &mut TestAppContext,
+    ) {
+        const PEER: &str = "task-2";
+        with_harness(cx, |harness, cx| {
+            push_rows(harness, 0, vec![side_row(TASK, TaskPhase::Running, 1)]);
+            pump(harness, cx);
+            let draft_id = harness.shell.update(cx, |shell, cx| {
+                shell.add_peer_surface(CHAT.into(), TASK.into(), cx)
+            });
+            pump(harness, cx);
+            harness
+                .engine
+                .create_replies
+                .lock()
+                .unwrap()
+                .push_back(Ok(serde_json::json!({
+                    "taskId": PEER, "created": true, "revision": 1,
+                    "sourceBoundary": {
+                        "source": {"kind": "task", "taskId": TASK},
+                        "capturedAt": 0, "sourceMessages": 4, "notices": []
+                    }
+                })));
+            type_into_active(harness, cx, "Start peer");
+            cx.simulate_keystrokes("enter");
+            pump(harness, cx);
+            assert_eq!(creates(harness).len(), 1);
+
+            // The source vanishes from a later list frame while the bound peer remains.
+            push_rows(harness, 1, vec![peer_row(PEER, TASK, TaskPhase::Idle)]);
+            pump(harness, cx);
+            assert!(
+                cx.debug_bounds("task-tab-source-gone").is_none(),
+                "a bound peer is independent once created"
+            );
+            assert!(
+                cx.debug_bounds("task-tab-source-inherited").is_some(),
+                "lineage summary remains visible after source disappears"
+            );
+            type_into_active(harness, cx, "Follow-up after source gone");
+            click(cx, "task-tab-send");
+            pump(harness, cx);
+            let sends: Vec<_> = harness
+                .engine
+                .calls_of(methods::COMMAND_CHAT_TASK)
+                .into_iter()
+                .filter(|params| params["kind"] == "send")
+                .collect();
+            assert_eq!(sends.len(), 1, "{sends:?}");
+            assert_eq!(sends[0]["taskId"], PEER);
+            assert_eq!(sends[0]["payload"], "Follow-up after source gone");
+            harness.shell.update(cx, |shell, cx| {
+                assert!(shell.task_tabs[&draft_id].read(cx).failure.is_none());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn orchestration_share_rotates_request_id_on_edit_and_isolates_failures_and_commands(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            let id = bound_tab_with_discussion(harness, cx);
+            let input = open_share(harness, cx, id);
+
+            // Editing share text preserves verbatim whitespace and rotates requestId.
+            let initial_id = harness.shell.update(cx, |shell, cx| {
+                shell.task_tabs[&id]
+                    .read(cx)
+                    .share
+                    .as_ref()
+                    .unwrap()
+                    .request_id
+                    .clone()
+            });
+            input.update(cx, |input, cx| input.set_text("  edited verbatim  ", cx));
+            pump(harness, cx);
+            let edited_id = harness.shell.update(cx, |shell, cx| {
+                let share = shell.task_tabs[&id].read(cx).share.as_ref().unwrap();
+                assert_eq!(share.text, "  edited verbatim  ");
+                share.request_id.clone()
+            });
+            assert_ne!(
+                edited_id, initial_id,
+                "changing share text rotates requestId"
+            );
+
+            // A failed share stays on share.failure and never touches tab.failure.
+            harness
+                .engine
+                .command_replies
+                .lock()
+                .unwrap()
+                .push_back(Err("share refused".into()));
+            click(cx, "task-share-confirm");
+            pump(harness, cx);
+            let sent = shares(harness);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["payload"], "  edited verbatim  ");
+            assert_eq!(sent[0]["requestId"], edited_id.as_str());
+            harness.shell.update(cx, |shell, cx| {
+                let tab = shell.task_tabs[&id].read(cx);
+                assert!(
+                    tab.failure.is_none(),
+                    "share error stays out of tab.failure"
+                );
+                assert_eq!(
+                    tab.share.as_ref().and_then(|s| s.failure.as_deref()),
+                    Some("share refused")
+                );
+            });
+
+            // Closing the share sheet clears only share state; a concurrent
+            // follow-up in flight stays sending, and a command failure/success
+            // never wipes a failed follow-up's pending retry or draft.
+            let tab = harness
+                .shell
+                .update(cx, |shell, _| shell.task_tabs[&id].clone());
+            tab.update(cx, |tab, cx| {
+                let followup_token = tab.begin_followup(TaskPending::Send {
+                    request_id: "followup-req".into(),
+                    text: "Keep me".into(),
+                });
+                tab.input
+                    .update(cx, |input, cx| input.set_text("Keep me", cx));
+                tab.close_share_sheet(cx);
+                assert_eq!(tab.followup_rpc, Some(followup_token));
+                tab.fail_rpc(
+                    TaskRpcKind::Followup,
+                    Some(followup_token),
+                    "send failed".into(),
+                    cx,
+                );
+                let cmd_token = tab.begin_command();
+                tab.fail_rpc(
+                    TaskRpcKind::Command,
+                    Some(cmd_token),
+                    "stop failed".into(),
+                    cx,
+                );
+                assert_eq!(tab.failure.as_deref(), Some("send failed"));
+                assert_eq!(tab.command_failure.as_deref(), Some("stop failed"));
+                assert!(tab.pending.is_some());
+                let ok_cmd = tab.begin_command();
+                tab.succeed_rpc(TaskRpcKind::Command, ok_cmd, cx);
+                assert!(tab.command_failure.is_none());
+                assert_eq!(tab.failure.as_deref(), Some("send failed"));
+                assert!(tab.pending.is_some());
+                assert_eq!(tab.input.read(cx).text(), "Keep me");
+            });
+            pump(harness, cx);
+            assert!(cx.debug_bounds("task-tab-retry").is_some());
+
+            // A stale share reply after close+reopen does not close the new sheet.
+            let reopened = open_share(harness, cx, id);
+            reopened.update(cx, |input, cx| input.set_text("New share", cx));
+            pump(harness, cx);
+            tab.update(cx, |tab, cx| {
+                tab.succeed_rpc(TaskRpcKind::Share, 9999, cx);
+                assert!(tab.share.is_some());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn orchestration_add_task_surface_matches_chat_id_and_doc_id(cx: &mut TestAppContext) {
+        with_harness(cx, |harness, cx| {
+            harness.shell.update(cx, |shell, cx| {
+                shell.add_task_surface(CHAT.into(), DOC.into(), None, "Chat 1".into(), cx);
+                shell.add_task_surface("chat-2".into(), DOC.into(), None, "Chat 2".into(), cx);
+                assert_eq!(
+                    shell.task_tabs.len(),
+                    2,
+                    "tabs with the same doc_id in different chats stay distinct"
+                );
+                shell.add_task_surface(CHAT.into(), DOC.into(), None, "Chat 1".into(), cx);
+                assert_eq!(
+                    shell.task_tabs.len(),
+                    2,
+                    "same chat_id + doc_id reuses the existing tab"
+                );
+            });
+        });
     }
 }

@@ -148,20 +148,66 @@ impl Composer {
         self.sending = true;
         cx.notify();
         self.send_task = Some(cx.spawn(async move |this, cx| {
-            let result = crate::attachments::call_with_timeout(
+            let mut effective_method = method;
+            let mut effective_params = params;
+            let result = match crate::attachments::call_rpc_with_timeout(
                 &engine,
                 cx.background_executor(),
                 method,
-                params,
+                effective_params.clone(),
                 std::time::Duration::from_secs(30),
             )
-            .await;
+            .await
+            {
+                Err(holt_rpc::RpcError::UnknownMethod(_))
+                    if method == methods::SEND_CHAT_MESSAGE =>
+                {
+                    let parsed = (|| -> Result<serde_json::Value, String> {
+                        let request: holt_proto::RunRequest =
+                            serde_json::from_value(effective_params.clone())
+                                .map_err(|error| error.to_string())?;
+                        let request_id = effective_params
+                            .get("requestId")
+                            .or_else(|| effective_params.get("request_id"))
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| "missing requestId on retry".to_string())?
+                            .to_owned();
+                        let command = holt_doc::SessionCommandPayload::Run {
+                            request,
+                            message_id: request_id,
+                        };
+                        let command =
+                            serde_json::to_value(&command).map_err(|error| error.to_string())?;
+                        Ok(serde_json::json!({
+                            "chatId": chat_id,
+                            "command": command,
+                        }))
+                    })();
+                    match parsed {
+                        Ok(fallback) => {
+                            effective_method = methods::QUEUE_COMMAND;
+                            effective_params = fallback.clone();
+                            crate::attachments::call_rpc_with_timeout(
+                                &engine,
+                                cx.background_executor(),
+                                effective_method,
+                                fallback,
+                                std::time::Duration::from_secs(30),
+                            )
+                            .await
+                            .map_err(|error| error.to_string())
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                other => other.map_err(|error| error.to_string()),
+            };
             this.update(cx, |this, cx| {
                 this.sending = false;
                 match result {
                     Ok(value) => {
                         this.failed_submissions.remove(&chat_id);
-                        let target = if method == methods::SEND_CHAT_MESSAGE {
+                        let target = if effective_method == methods::SEND_CHAT_MESSAGE {
                             if value["destination"] == "busyReply" {
                                 Some(
                                     t!("composer_input.send_button.target_busy_reply").into_owned(),
@@ -169,7 +215,7 @@ impl Composer {
                             } else {
                                 Some(t!("composer_input.send_button.target_queue").into_owned())
                             }
-                        } else if method == methods::QUEUE_COMMAND {
+                        } else if effective_method == methods::QUEUE_COMMAND {
                             Some(t!("composer_input.send_button.target_queue").into_owned())
                         } else {
                             None
@@ -193,7 +239,12 @@ impl Composer {
                         }
                     }
                     Err(error) => {
-                        this.failure = Some(super::send::submission_error(method, error).into());
+                        if let Some(entry) = this.failed_submissions.get_mut(&chat_id) {
+                            entry.method = effective_method;
+                            entry.params = effective_params;
+                        }
+                        this.failure =
+                            Some(super::send::submission_error(effective_method, error).into());
                         this.failure_key = Some(chat_id);
                     }
                 }

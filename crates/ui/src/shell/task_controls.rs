@@ -376,7 +376,7 @@ pub(crate) fn press(
         return match control.kind {
             BarKind::Gate => decision(Action::Approval(ApprovalVerdict::Deny { note }), None),
             BarKind::Question => note.map_or(Press::Nothing, |text| {
-                decision(Action::Answer(vec![text]), None)
+                stash_question_answer(item, bar, text)
             }),
             BarKind::Conflict => note.map_or(Press::Nothing, |text| {
                 decision(Action::Rule(ConflictRuling::KeepTheirs), Some(text))
@@ -387,25 +387,8 @@ pub(crate) fn press(
     // A question's option fills its page; the card submits when the last
     // page is answered.
     if let (Action::Answer(answers), BarKind::Question) = (&option.action, control.kind) {
-        let Some(slot) = bar.answers.get_mut(bar.page) else {
-            return Press::Nothing;
-        };
-        *slot = answers.first().cloned();
-        let Some(answers) = bar.answers.iter().cloned().collect::<Option<Vec<_>>>() else {
-            let page = bar.page;
-            let next = (page + 1..bar.answers.len())
-                .find(|&index| bar.answers[index].is_none())
-                .or((0..page).find(|&index| bar.answers[index].is_none()));
-            if let Some(target) = next {
-                bar.page = target;
-                bar.selection = 0;
-            }
-            return Press::Stashed;
-        };
-        return Press::Send(Decision {
-            item_id: item.id().to_owned(),
-            action: Action::Answer(answers),
-            note: None,
+        return answers.first().cloned().map_or(Press::Nothing, |text| {
+            stash_question_answer(item, bar, text)
         });
     }
     // A conflict's "keep" ruling carries the note, whichever row sends it.
@@ -416,6 +399,29 @@ pub(crate) fn press(
         item_id: item.id().to_owned(),
         action: option.action.clone(),
         note,
+    })
+}
+
+fn stash_question_answer(item: &Pending, bar: &mut ApprovalBar, answer: String) -> Press {
+    let Some(slot) = bar.answers.get_mut(bar.page) else {
+        return Press::Nothing;
+    };
+    *slot = Some(answer);
+    let Some(answers) = bar.answers.iter().cloned().collect::<Option<Vec<_>>>() else {
+        let page = bar.page;
+        let next = (page + 1..bar.answers.len())
+            .find(|&index| bar.answers[index].is_none())
+            .or((0..page).find(|&index| bar.answers[index].is_none()));
+        if let Some(target) = next {
+            bar.page = target;
+            bar.selection = 0;
+        }
+        return Press::Stashed;
+    };
+    Press::Send(Decision {
+        item_id: item.id().to_owned(),
+        action: Action::Answer(answers),
+        note: None,
     })
 }
 
@@ -1392,6 +1398,38 @@ mod tests {
             Press::Send(Decision {
                 item_id: "q-2".into(),
                 action: Action::Answer(vec!["suffix".into(), "top".into()]),
+                note: None,
+            })
+        );
+
+        // A free-text note on a multi-question card stashes only its page and
+        // advances to the next unanswered page before submitting all answers.
+        let mut bar = double.bar();
+        let first = control_for(&double, 0);
+        assert_eq!(
+            press(
+                &double,
+                &mut bar,
+                &first,
+                first.note_row(),
+                Some("  custom first  ".into())
+            ),
+            Press::Stashed
+        );
+        assert_eq!(bar.answers, vec![Some("custom first".into()), None]);
+        assert_eq!((bar.page, bar.selection), (1, 0));
+        let second = control_for(&double, 1);
+        assert_eq!(
+            press(
+                &double,
+                &mut bar,
+                &second,
+                second.note_row(),
+                Some("custom second".into())
+            ),
+            Press::Send(Decision {
+                item_id: "q-2".into(),
+                action: Action::Answer(vec!["custom first".into(), "custom second".into()]),
                 note: None,
             })
         );

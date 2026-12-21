@@ -13,7 +13,6 @@
 //! the same requestId, and a settled one replays without another model
 //! call.
 
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use holt_core::agent::types::AgentMessage;
@@ -54,6 +53,97 @@ pub(crate) fn validate_ordinary_request(request: &holt_proto::RunRequest) -> Res
     Ok(())
 }
 
+/// Live handle for one driving busy reply, so delete/quit can cancel it
+/// and `RetryTurnNow` can wake its retry backoff.
+pub(crate) struct ActiveBusyReply {
+    pub(crate) root_chat_id: String,
+    pub(crate) cancel: tokio_util::sync::CancellationToken,
+    pub(crate) chat: Mutex<Option<Arc<ChatRuntime>>>,
+}
+
+impl ActiveBusyReply {
+    fn new(root_chat_id: String) -> Self {
+        Self {
+            root_chat_id,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            chat: Mutex::new(None),
+        }
+    }
+}
+
+pub(crate) fn cancel_root_busy_replies(runtime: &AgentRuntime, root_chat_id: &str) {
+    let tokens: Vec<_> = runtime
+        .busy_replies
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .values()
+        .filter(|entry| entry.root_chat_id == root_chat_id)
+        .map(|entry| entry.cancel.clone())
+        .collect();
+    for token in tokens {
+        token.cancel();
+    }
+}
+
+pub(crate) fn cancel_all_busy_replies(runtime: &AgentRuntime) {
+    let tokens: Vec<_> = runtime
+        .busy_replies
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .values()
+        .map(|entry| entry.cancel.clone())
+        .collect();
+    for token in tokens {
+        token.cancel();
+    }
+}
+
+pub(crate) fn retry_busy_reply_now(
+    runtime: &AgentRuntime,
+    root_chat_id: &str,
+    retry_id: u64,
+) -> bool {
+    let chats: Vec<_> = runtime
+        .busy_replies
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .values()
+        .filter(|entry| entry.root_chat_id == root_chat_id)
+        .filter_map(|entry| {
+            entry
+                .chat
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        })
+        .collect();
+    chats.into_iter().any(|chat| chat.retry_now(retry_id))
+}
+
+struct BusyReplyReservation {
+    runtime: Arc<AgentRuntime>,
+    record_id: String,
+    active: bool,
+}
+
+impl Drop for BusyReplyReservation {
+    fn drop(&mut self) {
+        if self.active {
+            self.runtime
+                .busy_replies
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&self.record_id);
+        }
+    }
+}
+
+struct BusyReplyFailure {
+    message: String,
+    kind: &'static str,
+    actions: Vec<TimelineAction>,
+}
+
 /// Start (or replay) the busy reply for a recorded send. The caller has
 /// already persisted the send's destination; this function owns the
 /// timeline row's lifecycle:
@@ -76,6 +166,25 @@ pub(crate) async fn start_busy_reply(
         .task_collection(&root_chat_id)
         .map_err(|error| RpcError::Failed(error.to_string()))?;
     let record_id = timeline::busy_record_id(&request_id);
+    // Reserve the slot before inspecting or creating the record so two racing
+    // calls for one requestId never both see `Failed` or `!existed` and spawn
+    // duplicate model runs.
+    let active = Arc::new(ActiveBusyReply::new(root_chat_id.clone()));
+    {
+        let mut running = runtime
+            .busy_replies
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if running.contains_key(&record_id) {
+            return Ok(record_id);
+        }
+        running.insert(record_id.clone(), active.clone());
+    }
+    let mut reservation = BusyReplyReservation {
+        runtime: runtime.clone(),
+        record_id: record_id.clone(),
+        active: true,
+    };
     let existed = collection
         .timeline_record(&record_id)
         .map_err(|error| RpcError::Failed(error.to_string()))?
@@ -88,22 +197,16 @@ pub(crate) async fn start_busy_reply(
             return Ok(record.id);
         }
         TimelineRecordStatus::Pending if existed => {
-            let running = runtime
-                .busy_replies
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .contains(&record.id);
-            if running {
-                return Ok(record.id);
-            }
-            // A pending row from a previous process has no live driver:
-            // nothing re-executes on its own (§3.2, §3.4). The failure is
-            // visible and a fresh retry can continue under this id.
+            // We hold the unique in-process reservation for this record id, so
+            // a pending row on disk came from a previous process and has no
+            // live driver: nothing re-executes on its own (§3.2, §3.4). The
+            // failure is visible and a fresh retry can continue under this id.
             timeline::fail_busy_record(
                 &collection,
                 &record.id,
                 "The busy-time reply was interrupted when the app closed; retry to try again.",
                 "interrupted",
+                Vec::new(),
             )
             .map_err(|error| RpcError::Failed(error.to_string()))?;
             return Ok(record.id);
@@ -116,18 +219,11 @@ pub(crate) async fn start_busy_reply(
                 .map_err(|error| RpcError::Failed(error.to_string()))?;
         }
     }
-    {
-        let mut running = runtime
-            .busy_replies
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if !running.insert(record.id.clone()) {
-            return Ok(record.id);
-        }
-    }
+    reservation.active = false;
     let record_id_for_task = record.id.clone();
     let runtime_for_task = runtime.clone();
     let service_for_task = service.clone();
+    let cancel_for_task = active.cancel.clone();
     tokio::spawn(async move {
         let outcome = run_busy_reply(
             runtime_for_task.clone(),
@@ -137,10 +233,18 @@ pub(crate) async fn start_busy_reply(
             request,
             params,
             cwd,
+            active,
+            cancel_for_task,
         )
         .await;
-        if let Err(error) = outcome {
-            let _ = timeline::fail_busy_record(&collection, &record_id_for_task, &error, "model");
+        if let Err(failure) = outcome {
+            let _ = timeline::fail_busy_record(
+                &collection,
+                &record_id_for_task,
+                &failure.message,
+                failure.kind,
+                failure.actions,
+            );
         }
         runtime_for_task
             .busy_replies
@@ -162,6 +266,7 @@ pub(crate) async fn start_busy_reply(
 /// the main chat's complete snapshot (no half-written tool calls), never
 /// touches the main documents, and is marked non-main so no Session,
 /// title, Goal, Routine, or terminal event sees it.
+#[allow(clippy::too_many_arguments)]
 async fn run_busy_reply(
     runtime: Arc<AgentRuntime>,
     collection: Arc<TaskCollection>,
@@ -170,9 +275,21 @@ async fn run_busy_reply(
     request: holt_proto::RunRequest,
     params: TaskRunParams,
     cwd: String,
-) -> Result<(), String> {
+    active: Arc<ActiveBusyReply>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(), BusyReplyFailure> {
+    let fail =
+        |message: String, kind: &'static str, actions: Vec<TimelineAction>| BusyReplyFailure {
+            message,
+            kind,
+            actions,
+        };
     let Some(main_chat) = runtime.live_chat(&root_chat_id) else {
-        return Err("the main chat is no longer registered".into());
+        return Err(fail(
+            "the main chat is no longer registered".into(),
+            "model",
+            Vec::new(),
+        ));
     };
     let (permission_mode, _config) = {
         let chats = runtime
@@ -182,7 +299,13 @@ async fn run_busy_reply(
         let row = chats
             .iter()
             .find(|row| row.id == root_chat_id)
-            .ok_or_else(|| "the main chat is not registered".to_string())?;
+            .ok_or_else(|| {
+                fail(
+                    "the main chat is not registered".into(),
+                    "model",
+                    Vec::new(),
+                )
+            })?;
         (
             row.config
                 .as_ref()
@@ -193,10 +316,11 @@ async fn run_busy_reply(
     };
     // The safe snapshot: the main chat's effective History replayed under
     // its persistence lock, paired/trimmed by the same extraction side
-    // chats use — no half-written tool call, no pending approval.
+    // chats use — no half-written tool call, no pending approval — plus any
+    // earlier settled timeline records not yet absorbed by the main Turn.
     let captured = crate::orchestration::snapshot::capture_chat(&main_chat)
-        .map_err(|error| error.to_string())?;
-    let background = if captured.is_empty() {
+        .map_err(|error| fail(error.to_string(), "model", Vec::new()))?;
+    let mut background = if captured.is_empty() {
         Vec::new()
     } else {
         crate::orchestration::snapshot::extract(
@@ -206,6 +330,7 @@ async fn run_busy_reply(
         )
         .messages
     };
+    background.extend(timeline::pending_messages(&collection));
     let work_summary = work_summary(&runtime, &root_chat_id, &collection, &main_chat);
     let mut reply_chat = ChatRuntime::new();
     let history_base = background.len();
@@ -216,19 +341,16 @@ async fn run_busy_reply(
     *reply_chat
         .cancel
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) =
-        Some(tokio_util::sync::CancellationToken::new());
+        .unwrap_or_else(|error| error.into_inner()) = Some(cancel.clone());
     reply_chat.busy_reply = Some(Arc::new(BusyReplyLink {
         root_chat_id: root_chat_id.clone(),
         work_summary,
     }));
     let reply_chat = Arc::new(reply_chat);
-    let cancel = reply_chat
-        .cancel
+    *active
+        .chat
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone()
-        .expect("just installed");
+        .unwrap_or_else(|error| error.into_inner()) = Some(reply_chat.clone());
     // The dispatch tools a busy reply may call need the root model pieces
     // resolved at send time; the runtime keeps no providers adapter, so
     // the capability rides the link via the static tool handle created in
@@ -278,14 +400,22 @@ async fn run_busy_reply(
     match end {
         TurnEnd::Succeeded => {
             if answer.trim().is_empty() {
-                return Err("the busy-time reply ended without any content".into());
+                return Err(fail(
+                    "the busy-time reply ended without any content".into(),
+                    "model",
+                    actions,
+                ));
             }
-            timeline::complete_busy_record(&collection, &record_id, &answer, actions)
-                .map_err(|error| error.to_string())?;
+            timeline::complete_busy_record(&collection, &record_id, &answer, actions.clone())
+                .map_err(|error| fail(error.to_string(), "model", actions))?;
             Ok(())
         }
-        TurnEnd::Interrupted => Err("the busy-time reply was cancelled".into()),
-        TurnEnd::Failed { reason } => Err(reason),
+        TurnEnd::Interrupted => Err(fail(
+            "the busy-time reply was cancelled".into(),
+            "interrupted",
+            actions,
+        )),
+        TurnEnd::Failed { reason } => Err(fail(reason, "model", actions)),
     }
 }
 
@@ -430,6 +560,10 @@ fn work_summary(
     main_chat: &ChatRuntime,
 ) -> String {
     let mut text = String::new();
+    let driver_running = runtime.live_chat(root_chat_id).is_some_and(|chat| {
+        chat.driver_running
+            .load(std::sync::atomic::Ordering::Acquire)
+    });
     {
         let queue = main_chat
             .queue
@@ -438,10 +572,14 @@ fn work_summary(
         let snapshot = queue.snapshot();
         text.push_str(&format!(
             "- Main channel: {}\n",
-            if snapshot.active_message_id.is_some() || snapshot.paused {
+            if snapshot.active_message_id.is_some()
+                || snapshot.paused
+                || !snapshot.pending.is_empty()
+                || driver_running
+            {
                 format!(
                     "busy (active message {}, {} queued, paused: {})",
-                    snapshot.active_message_id.as_deref().unwrap_or("unknown"),
+                    snapshot.active_message_id.as_deref().unwrap_or("none"),
                     snapshot.pending.len(),
                     snapshot.paused
                 )
@@ -450,10 +588,7 @@ fn work_summary(
             }
         ));
     }
-    if runtime.live_chat(root_chat_id).is_some_and(|chat| {
-        chat.driver_running
-            .load(std::sync::atomic::Ordering::Acquire)
-    }) {
+    if driver_running {
         text.push_str("- The main Turn is preparing or running.\n");
     }
     let tasks = collection.snapshot().tasks;
@@ -526,11 +661,9 @@ action you did not call a tool for; do not repeat an action already listed as ex
     prompt
 }
 
-/// Ensure the `busy_replies` in-flight set type is visible to the RPC
-/// handler's replay check (kept here so the helper's contract lives with
-/// the module that owns it).
+/// Ensure the `busy_replies` in-flight map type stays wired to the RPC layer.
 #[allow(dead_code)]
-type RunningReplies = Arc<Mutex<HashSet<String>>>;
+type RunningReplies = Arc<Mutex<std::collections::HashMap<String, Arc<ActiveBusyReply>>>>;
 
 #[allow(dead_code)]
 const _: Option<&str> = Some(methods::SEND_CHAT_MESSAGE);

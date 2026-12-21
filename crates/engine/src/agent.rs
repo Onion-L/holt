@@ -4,7 +4,7 @@
 //! transcript translation in [`crate::decode`].
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock, Weak},
     time::{Duration, Instant},
@@ -986,20 +986,28 @@ impl ChatRuntime {
     /// end, so a crash mid-Turn loses nothing that had completed.
     /// Best-effort like the transcript snapshot — an unreadable tail is
     /// absorbed on load.
-    pub(crate) fn append_history(&self, message: AgentMessage) {
+    /// Persist one message to the chat's History JSONL and return any I/O
+    /// error so callers with a separate durable cursor (the main timeline)
+    /// can hold the cursor back on failure.
+    pub(crate) fn try_append_history(&self, message: AgentMessage) -> std::io::Result<()> {
         crate::subagents::record_usage(&self.usage, &message);
         let _persistence = self.persistence.lock().unwrap_or_else(|e| e.into_inner());
         if self.chat_id.is_empty() || self.is_removed() {
-            return;
+            return Ok(());
         }
-        if let Err(error) = crate::history::append_message(&self.data_dir, &self.chat_id, &message)
-        {
+        let result = crate::history::append_message(&self.data_dir, &self.chat_id, &message);
+        if let Err(error) = &result {
             tracing::warn!(target: "holt::history", %error, "history append failed");
             *self
                 .persistence_error
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(error.to_string());
         }
+        result
+    }
+
+    pub(crate) fn append_history(&self, message: AgentMessage) {
+        let _ = self.try_append_history(message);
     }
 
     /// Journal a tool call the gate let through, durably, before it runs
@@ -1151,11 +1159,16 @@ pub(crate) struct AgentRuntime {
     /// Busy-time short replies currently driving in this process, keyed by
     /// their stable timeline record id — a duplicate SendChatMessage never
     /// starts a second model call, while a pending row after restart has
-    /// no entry here and settles visibly instead of re-running.
-    pub(crate) busy_replies: Mutex<HashSet<String>>,
-    /// In-flight review checks currently driving, keyed like busy replies so
-    /// a stop can cancel them and a duplicate never runs two.
-    pub(crate) review_runs: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
+    /// no entry here and settles visibly instead of re-running. Each entry
+    /// holds its root id and cancel token so delete/quit stop it promptly.
+    pub(crate) busy_replies:
+        Mutex<HashMap<String, Arc<crate::orchestration::reply::ActiveBusyReply>>>,
+    /// In-flight review checks currently driving, keyed by task id with the
+    /// owning root id and a unique generation id so stop/delete cancel only
+    /// the matching review and a winding-down review never drops a newer one.
+    pub(crate) review_runs: Mutex<HashMap<String, crate::orchestration::review::ActiveReview>>,
+    /// Monotonic generation counter for [`Self::review_runs`].
+    pub(crate) next_review_id: std::sync::atomic::AtomicU64,
     /// The write-conflict ledgers opened so far, one per root chat
     /// (dynamic-orchestration task 22, §3.6 pt 2) — where an overlapping
     /// change is recorded, what a frozen write waits on, and what a
@@ -1192,6 +1205,7 @@ impl AgentRuntime {
         // runs left them; the lifecycle recovery sorts the phases at the
         // next start.
         crate::orchestration::lifecycle::stop_task_runs(self);
+        crate::orchestration::reply::cancel_all_busy_replies(self);
         self.workflows.stop_all();
         for chat in self
             .chat_runtime
@@ -1268,8 +1282,9 @@ impl AgentRuntime {
             task_collections: Mutex::new(HashMap::new()),
             conflict_ledgers: Mutex::new(HashMap::new()),
             task_drivers: Mutex::new(HashMap::new()),
-            busy_replies: Mutex::new(HashSet::new()),
+            busy_replies: Mutex::new(HashMap::new()),
             review_runs: Mutex::new(HashMap::new()),
+            next_review_id: std::sync::atomic::AtomicU64::new(1),
             exec_shell,
         }
     }
@@ -1566,6 +1581,7 @@ impl AgentRuntime {
         // the collection directory removal below cannot be resurrected by
         // a late callback.
         crate::orchestration::lifecycle::fence_root(self, chat_id);
+        crate::orchestration::reply::cancel_root_busy_replies(self, chat_id);
         let runtime = self
             .chat_runtime
             .lock()

@@ -559,6 +559,8 @@ conversation_transcript:
       zh-CN: "进行中"
     report_usage:
       zh-CN: "用量："
+    report_usage_line:
+      zh-CN: "%{label}%{tokens} tokens（%{records} 条记录）"
     report_effect:
       zh-CN: "效果："
     report_verification:

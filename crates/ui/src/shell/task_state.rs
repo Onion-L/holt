@@ -30,7 +30,10 @@
 //! retires the surface as unsupported instead of retrying forever — the
 //! chat itself keeps working.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+const TIMELINE_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 use gpui::{Context, Task};
 use holt_doc::{SessionMessageEntry, TranscriptFrame};
@@ -280,6 +283,12 @@ pub(crate) struct TaskWatchState {
     /// and is replaced by id, so reconnect/late/out-of-order frames merge
     /// without duplicating rows.
     timeline_bodies: HashMap<(String, String), TimelineView>,
+    /// Active `GetTaskReport` fetches keyed by `(root chat id, record id)`.
+    /// Stores `(expected index entry, list generation, task)` so duplicate
+    /// frames share one in-flight request, newer index entries supersede and
+    /// cancel stale ones, completed/failed fetches clear themselves for retry,
+    /// and watch teardown drops every pending request.
+    timeline_fetches: HashMap<(String, String), (TimelineIndexEntry, u64, Task<()>)>,
 }
 
 impl TaskWatchState {
@@ -355,7 +364,7 @@ impl TaskWatchState {
             .insert((chat_id.to_string(), record_id), view);
     }
 
-    /// Records whose body is absent or whose index status moved past the
+    /// Records whose body is absent or whose index metadata moved past the
     /// cached copy need a fresh `GetTaskReport` read.
     pub(crate) fn timeline_fetch_targets(
         &self,
@@ -366,7 +375,7 @@ impl TaskWatchState {
             .iter()
             .filter(|entry| match self.timeline_body(chat_id, &entry.id) {
                 None => true,
-                Some(view) => view.record.status != entry.status,
+                Some(view) => &TimelineIndexEntry::from(&view.record) != *entry,
             })
             .cloned()
             .collect()
@@ -425,6 +434,7 @@ impl TaskWatchState {
     pub(crate) fn drop_list_watch(&mut self) {
         self.list_generation = self.list_generation.wrapping_add(1);
         self.list_task = None;
+        self.timeline_fetches.clear();
     }
 
     /// Clear everything: the engine runtime is being replaced, so no
@@ -436,10 +446,96 @@ impl TaskWatchState {
         self.views.clear();
         self.view_tasks.clear();
         self.timeline_bodies.clear();
+        self.timeline_fetches.clear();
     }
 }
 
 impl AppState {
+    fn spawn_timeline_fetches(
+        &mut self,
+        handle: &EngineHandle,
+        chat_id: &str,
+        generation: u64,
+        targets: Vec<TimelineIndexEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        for entry in targets {
+            let key = (chat_id.to_string(), entry.id.clone());
+            if self
+                .tasks
+                .timeline_fetches
+                .get(&key)
+                .is_some_and(|(in_flight, fetch_gen, _)| {
+                    *fetch_gen == generation && in_flight == &entry
+                })
+            {
+                continue;
+            }
+            let handle = handle.clone();
+            let chat_id = chat_id.to_string();
+            let expected = entry.clone();
+            let key_for_task = key.clone();
+            let task = cx.spawn(async move |this, cx| {
+                let response = crate::attachments::call_rpc_with_timeout(
+                    &handle,
+                    cx.background_executor(),
+                    methods::GET_TASK_REPORT,
+                    serde_json::json!({
+                        "chatId": chat_id,
+                        "recordId": expected.id,
+                    }),
+                    TIMELINE_FETCH_TIMEOUT,
+                )
+                .await;
+                let parsed = match response {
+                    Ok(value) => parse_timeline_view(value),
+                    Err(err) => {
+                        tracing::debug!(
+                            %chat_id,
+                            record_id = %expected.id,
+                            error = %err,
+                            "timeline body fetch failed; eligible for retry on later frame"
+                        );
+                        None
+                    }
+                };
+                let _ = this.update(cx, |state, cx| {
+                    let still_current =
+                        state.tasks.timeline_fetches.get(&key_for_task).is_some_and(
+                            |(in_flight, fetch_gen, _)| {
+                                *fetch_gen == generation && in_flight == &expected
+                            },
+                        );
+                    if !still_current {
+                        return;
+                    }
+                    state.tasks.timeline_fetches.remove(&key_for_task);
+                    if state.tasks.list_generation != generation {
+                        return;
+                    }
+                    if !state
+                        .tasks
+                        .timeline_index(&chat_id)
+                        .iter()
+                        .any(|current| current == &expected)
+                    {
+                        return;
+                    }
+                    if let Some(view) = parsed
+                        && view.record.id == expected.id
+                    {
+                        let record_id = view.record.id.clone();
+                        state.tasks.insert_timeline_view(&chat_id, record_id, view);
+                        cx.notify();
+                    }
+                });
+            });
+            self.tasks
+                .timeline_fetches
+                .insert(key, (entry, generation, task));
+        }
+    }
+
     /// Swap the task-list subscription to the selected chat: the previous
     /// watch is dropped (cancelling its engine-side stream), the generation
     /// bumps so any stale pump's in-flight frame is discarded, and a watch
@@ -690,12 +786,17 @@ pub(crate) fn timeline_entries(
                         ));
                     }
                     if report.usage.records > 0 {
-                        lines.push(format!(
-                            "{} {} tokens ({} records)",
-                            crate::i18n::t!("conversation_transcript.timeline.report_usage"),
-                            report.usage.gross_tokens,
-                            report.usage.records
-                        ));
+                        lines.push(
+                            crate::i18n::t!(
+                                "conversation_transcript.timeline.report_usage_line",
+                                label = crate::i18n::t!(
+                                    "conversation_transcript.timeline.report_usage"
+                                ),
+                                tokens = report.usage.gross_tokens,
+                                records = report.usage.records
+                            )
+                            .into_owned(),
+                        );
                     }
                     if let Some(task_id) = &report.task_id {
                         lines.push(format!(
@@ -744,6 +845,19 @@ pub(crate) fn timeline_entries(
         }
     }
     entries
+}
+
+fn parse_timeline_view(value: serde_json::Value) -> Option<TimelineView> {
+    let record: TimelineRecord = value
+        .get("record")
+        .cloned()
+        .and_then(|record| serde_json::from_value(record).ok())?;
+    let report: Option<TaskReportFields> = value
+        .get("reportId")
+        .is_some()
+        .then(|| serde_json::from_value(value).ok())
+        .flatten();
+    Some(TimelineView { record, report })
 }
 
 fn spawn_task_list_watch(
@@ -854,7 +968,6 @@ fn spawn_task_list_watch(
                 }
                 last_seq = Some(frame.seq);
                 let mut stale = false;
-                let mut fetch_targets = Vec::new();
                 let alive = this.update(cx, |state, cx| {
                     // Guard against a stale pump racing a newer selection.
                     // A chat id match is insufficient after A -> B -> A.
@@ -867,12 +980,31 @@ fn spawn_task_list_watch(
                     if frame.chat_id != chat_id {
                         return;
                     }
-                    fetch_targets = state
+                    let fetch_targets = state
                         .tasks
                         .timeline_fetch_targets(&chat_id, &frame.timeline);
+                    {
+                        let live_ids: HashSet<&str> = frame
+                            .timeline
+                            .iter()
+                            .map(|entry| entry.id.as_str())
+                            .collect();
+                        state
+                            .tasks
+                            .timeline_fetches
+                            .retain(|(fetch_chat, record_id), (_, fetch_gen, _)| {
+                                fetch_chat != &chat_id
+                                    || (*fetch_gen == generation
+                                        && live_ids.contains(record_id.as_str()))
+                            });
+                    }
                     let list = state.tasks.list_mut(&chat_id);
                     list.frame = Some(frame);
                     list.status = TaskListStatus::Ready;
+                    // Bodies are read concurrently off the watch loop with a
+                    // timeout so one stalled GetTaskReport never blocks later
+                    // WatchChatTasks frames.
+                    state.spawn_timeline_fetches(&handle, &chat_id, generation, fetch_targets, cx);
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -880,47 +1012,6 @@ fn spawn_task_list_watch(
                 }
                 if stale {
                     return;
-                }
-                // Bodies are read on demand by record id (task 32): the list
-                // frame itself never carries text, patches, or full evidence.
-                for entry in fetch_targets {
-                    let response = handle
-                        .client()
-                        .call(
-                            methods::GET_TASK_REPORT,
-                            serde_json::json!({
-                                "chatId": chat_id,
-                                "recordId": entry.id,
-                            }),
-                        )
-                        .await;
-                    let Ok(value) = response else {
-                        continue;
-                    };
-                    let record: Option<TimelineRecord> = value
-                        .get("record")
-                        .cloned()
-                        .and_then(|record| serde_json::from_value(record).ok());
-                    let Some(record) = record else {
-                        continue;
-                    };
-                    let report: Option<TaskReportFields> = value
-                        .get("reportId")
-                        .is_some()
-                        .then(|| serde_json::from_value(value.clone()).ok())
-                        .flatten();
-                    let record_id = record.id.clone();
-                    let _ = this.update(cx, |state, cx| {
-                        if state.tasks.list_generation != generation {
-                            return;
-                        }
-                        state.tasks.insert_timeline_view(
-                            &chat_id,
-                            record_id,
-                            TimelineView { record, report },
-                        );
-                        cx.notify();
-                    });
                 }
             }
             // Stream ended: engine restart or RPC drop. The last frame and
@@ -2890,5 +2981,269 @@ mod orchestration_timeline_ui_tests {
             });
             pump(harness, cx);
         });
+    }
+
+    #[test]
+    fn timeline_fetch_targets_refetches_when_any_index_metadata_changes() {
+        let mut state = TaskWatchState::default();
+        let base = TimelineRecord {
+            id: "rep-1".into(),
+            seq: 1,
+            kind: TimelineRecordKind::TaskReport,
+            status: TimelineRecordStatus::Completed,
+            request_id: Some("req-1".into()),
+            task_id: Some(TASK.into()),
+            report_id: Some("r1".into()),
+            prompt: None,
+            answer: Some("initial".into()),
+            error: None,
+            actions: Vec::new(),
+            unmet: Vec::new(),
+            limits: Vec::new(),
+            error_kind: None,
+            request: None,
+            supersedes: None,
+            retry_of: None,
+            at: 10,
+            visible: true,
+        };
+        let base_entry = TimelineIndexEntry::from(&base);
+        state.insert_timeline_view(
+            CHAT,
+            base.id.clone(),
+            TimelineView {
+                record: base.clone(),
+                report: None,
+            },
+        );
+        assert!(
+            state
+                .timeline_fetch_targets(CHAT, std::slice::from_ref(&base_entry))
+                .is_empty()
+        );
+        let mut variants = Vec::new();
+        for mutate in [
+            Box::new(|e: &mut TimelineIndexEntry| e.seq = 2)
+                as Box<dyn FnOnce(&mut TimelineIndexEntry)>,
+            Box::new(|e: &mut TimelineIndexEntry| e.kind = TimelineRecordKind::OverallCheck),
+            Box::new(|e: &mut TimelineIndexEntry| e.status = TimelineRecordStatus::Failed),
+            Box::new(|e: &mut TimelineIndexEntry| e.request_id = Some("req-2".into())),
+            Box::new(|e: &mut TimelineIndexEntry| e.task_id = Some("task-2".into())),
+            Box::new(|e: &mut TimelineIndexEntry| e.report_id = Some("r2".into())),
+            Box::new(|e: &mut TimelineIndexEntry| e.supersedes = Some("rep-0".into())),
+            Box::new(|e: &mut TimelineIndexEntry| e.retry_of = Some("rep-0".into())),
+            Box::new(|e: &mut TimelineIndexEntry| e.at = 20),
+        ] {
+            let mut moved = base_entry.clone();
+            mutate(&mut moved);
+            variants.push(moved);
+        }
+        for variant in variants {
+            assert_eq!(
+                state.timeline_fetch_targets(CHAT, std::slice::from_ref(&variant)),
+                vec![variant],
+                "changed index metadata must trigger a re-fetch"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn orchestration_timeline_fetches_do_not_stall_watch_dedup_and_retry_after_timeout(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::settings::UiSettings;
+        use crate::state::EngineBootConfig;
+        use crate::theme::Theme;
+        use futures::StreamExt as _;
+        use gpui::AppContext as _;
+        use holt_rpc::{RpcError, RpcReply, RpcService, memory_client};
+
+        #[derive(Default)]
+        struct ConcurrentEngine {
+            lists: Mutex<
+                Vec<(
+                    String,
+                    tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+                )>,
+            >,
+            report_calls: Mutex<Vec<String>>,
+            stall_first: Mutex<bool>,
+            gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+            replies: Mutex<HashMap<String, serde_json::Value>>,
+        }
+
+        #[async_trait::async_trait]
+        impl RpcService for ConcurrentEngine {
+            async fn handle(
+                &self,
+                method: &str,
+                params: serde_json::Value,
+            ) -> Result<RpcReply, RpcError> {
+                match method {
+                    methods::WATCH_CHAT_TASKS => {
+                        let chat = params["chatId"].as_str().unwrap_or("").to_string();
+                        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                        self.lists.lock().unwrap().push((chat, tx));
+                        Ok(RpcReply::Stream(
+                            futures::stream::unfold(rx, |mut rx| async move {
+                                rx.recv().await.map(|value| (value, rx))
+                            })
+                            .boxed(),
+                        ))
+                    }
+                    methods::GET_TASK_REPORT => {
+                        let id = params["recordId"].as_str().unwrap_or("").to_string();
+                        self.report_calls.lock().unwrap().push(id.clone());
+                        if id == "slow-1" && *self.stall_first.lock().unwrap() {
+                            let notify = self.gate.lock().unwrap().clone();
+                            if let Some(notify) = notify {
+                                notify.notified().await;
+                            }
+                        }
+                        match self.replies.lock().unwrap().get(&id).cloned() {
+                            Some(value) => RpcReply::value(&value),
+                            None => Err(RpcError::Failed(format!("missing {id}"))),
+                        }
+                    }
+                    _ => Ok(RpcReply::Stream(futures::stream::pending().boxed())),
+                }
+            }
+        }
+
+        let _locale = crate::i18n::tests::locale_lock();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Arc::new(ConcurrentEngine::default());
+        *engine.stall_first.lock().unwrap() = true;
+        *engine.gate.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
+        let slow = busy_record(
+            "slow-1",
+            1,
+            "req-slow",
+            "slow prompt",
+            TimelineRecordStatus::Completed,
+            Some("slow answer"),
+            None,
+        );
+        let fast = busy_record(
+            "fast-2",
+            2,
+            "req-fast",
+            "fast prompt",
+            TimelineRecordStatus::Completed,
+            Some("fast answer"),
+            None,
+        );
+        engine
+            .replies
+            .lock()
+            .unwrap()
+            .insert("slow-1".into(), json!({ "record": slow }));
+        engine
+            .replies
+            .lock()
+            .unwrap()
+            .insert("fast-2".into(), json!({ "record": fast }));
+
+        let client = {
+            let _enter = runtime.enter();
+            memory_client(engine.clone())
+        };
+        let data_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            crate::settings::init(UiSettings::default(), data_dir.path(), cx);
+        });
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.chats.push(
+                serde_json::from_value(json!({
+                    "id": CHAT, "deviceId": "test-device", "archived": false,
+                    "cwd": "/tmp", "createdAt": "2026-12-01T00:00:00Z"
+                }))
+                .unwrap(),
+            );
+            state.selected_chat = Some(CHAT.into());
+            state
+        });
+        let (_shell, cx) = cx.add_window_view(|_, cx| {
+            crate::shell::Shell::new(
+                state.clone(),
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            )
+        });
+        state.update(cx, |state, cx| state.attach_test_engine(client, cx));
+        let drive = |cx: &mut VisualTestContext| {
+            for _ in 0..20 {
+                runtime.block_on(async { tokio::task::yield_now().await });
+                cx.run_until_parked();
+            }
+        };
+        let push = |seq: u64, timeline: Vec<TimelineIndexEntry>| {
+            let mut frame = list_frame(CHAT, seq, vec![], vec![]);
+            frame.timeline = timeline;
+            let value = serde_json::to_value(frame).unwrap();
+            engine
+                .lists
+                .lock()
+                .unwrap()
+                .retain(|(chat, tx)| chat != CHAT || tx.send(value.clone()).is_ok());
+        };
+        drive(cx);
+
+        // Frame 0 carries slow-1 (stalled) and fast-2 (immediate): fast-2
+        // lands without waiting on slow-1.
+        push(0, vec![index(&slow), index(&fast)]);
+        drive(cx);
+        assert!(cx.read(|cx| state.read(cx).tasks.timeline_body(CHAT, "fast-2").is_some()));
+        assert!(cx.read(|cx| state.read(cx).tasks.timeline_body(CHAT, "slow-1").is_none()));
+        assert_eq!(
+            engine
+                .report_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|id| id.as_str() == "slow-1")
+                .count(),
+            1
+        );
+
+        // A duplicate frame while slow-1 is in flight does not spam RPCs.
+        push(1, vec![index(&slow), index(&fast)]);
+        drive(cx);
+        assert_eq!(
+            engine
+                .report_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|id| id.as_str() == "slow-1")
+                .count(),
+            1
+        );
+
+        // Advancing past TIMELINE_FETCH_TIMEOUT retires the stalled fetch;
+        // a later frame retries slow-1 and succeeds.
+        *engine.stall_first.lock().unwrap() = false;
+        cx.background_executor.advance_clock(TIMELINE_FETCH_TIMEOUT);
+        drive(cx);
+        push(2, vec![index(&slow), index(&fast)]);
+        drive(cx);
+        assert!(cx.read(|cx| state.read(cx).tasks.timeline_body(CHAT, "slow-1").is_some()));
+        assert_eq!(
+            engine
+                .report_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|id| id.as_str() == "slow-1")
+                .count(),
+            2
+        );
     }
 }

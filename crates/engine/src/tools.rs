@@ -1480,7 +1480,7 @@ fn command_outcome(
     command: &str,
     result: &Result<holt_core::agent::types::AgentToolResult, String>,
 ) -> crate::orchestration::evidence::CommandOutcome {
-    let (exit_code, output) = match result {
+    let (exit_code, output, tool_truncated) = match result {
         Ok(result) => (
             Some(0),
             result
@@ -1492,10 +1492,15 @@ fn command_outcome(
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
+            result
+                .details
+                .pointer("/truncation/truncated")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
         ),
-        Err(message) => (exit_code_of(message), message.clone()),
+        Err(message) => (exit_code_of(message), message.clone(), false),
     };
-    let truncated = output.len() > EVIDENCE_OUTPUT_LIMIT;
+    let truncated = tool_truncated || output.len() > EVIDENCE_OUTPUT_LIMIT;
     crate::orchestration::evidence::CommandOutcome {
         command: format!("{tool} {command}"),
         exit_code,
@@ -2387,5 +2392,39 @@ mod tests {
             "command parameter still claims bash: {:?}",
             bash.parameters["properties"]["command"]["description"]
         );
+    }
+
+    #[test]
+    fn command_outcome_marks_tool_reported_truncation() {
+        let truncated = Ok(holt_core::agent::types::AgentToolResult {
+            content: vec![holt_core::ai::types::BlockContent::Text(
+                holt_core::ai::types::TextContent {
+                    text: "short tail\n\n[Showing lines 2001-4000 of 4000.]".into(),
+                    ..Default::default()
+                },
+            )],
+            details: serde_json::json!({
+                "truncation": { "truncated": true },
+                "fullOutputPath": "/tmp/out.log",
+            }),
+            ..Default::default()
+        });
+        let outcome = command_outcome("bash", "cargo test", &truncated);
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(outcome.truncated);
+
+        let clean = Ok(holt_core::agent::types::AgentToolResult {
+            content: vec![holt_core::ai::types::BlockContent::Text(
+                holt_core::ai::types::TextContent {
+                    text: "ok\n".into(),
+                    ..Default::default()
+                },
+            )],
+            details: serde_json::Value::Null,
+            ..Default::default()
+        });
+        let clean_outcome = command_outcome("bash", "cargo test", &clean);
+        assert_eq!(clean_outcome.exit_code, Some(0));
+        assert!(!clean_outcome.truncated);
     }
 }

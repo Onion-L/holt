@@ -365,7 +365,7 @@ pub(crate) fn fence_root(runtime: &AgentRuntime, root_chat_id: &str) {
     if let Some(collection) = runtime.cached_task_collection(root_chat_id) {
         collection.fence();
     }
-    super::review::cancel_all_reviews(runtime);
+    super::review::cancel_root_reviews(runtime, root_chat_id);
     if let Some(table) = runtime.cached_task_driver(root_chat_id) {
         table.fence_for_delete();
     }

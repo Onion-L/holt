@@ -241,13 +241,37 @@ continue the main conversation without repeating any executed action."
             workflow_requested: false,
         };
         let message_id = format!("timeline-followup-{}", uuid::Uuid::new_v4());
-        if let Err(error) = self.enqueue_run(chat, request, message_id) {
-            tracing::warn!(
-                target: "holt::orchestration",
-                chat_id,
-                %error,
-                "a main-chat timeline follow-up could not be queued"
-            );
+        // Re-check queue and driver state inside the queue lock after
+        // `resolve_task_cwd().await`: never lift a user pause or queue beside
+        // work that arrived during preparation.
+        let enqueued = {
+            let mut queue = chat.queue.lock().unwrap_or_else(|error| error.into_inner());
+            // Omit `driver_running` here: the worker itself calls this after
+            // clearing its active item while still holding `driver_running`,
+            // and `attended = false` ensures a paused queue is never lifted.
+            if chat.is_removed() || queue.paused() || !queue.idle() || queue.has_queued_work() {
+                return;
+            }
+            if let Err(error) = queue.enqueue(
+                request,
+                message_id,
+                PendingKind::Ordinary,
+                None,
+                None,
+                false,
+            ) {
+                tracing::warn!(
+                    target: "holt::orchestration",
+                    chat_id,
+                    %error,
+                    "a main-chat timeline follow-up could not be queued"
+                );
+                return;
+            }
+            true
+        };
+        if enqueued {
+            self.kick_queue(chat);
         }
     }
 
@@ -2003,7 +2027,8 @@ continue the main conversation without repeating any executed action."
             .runtime
             .loaded_chat(chat_id)
             .filter(|chat| !chat.is_removed())
-            .is_some_and(|chat| chat.retry_now(retry_id));
+            .is_some_and(|chat| chat.retry_now(retry_id))
+            || crate::orchestration::reply::retry_busy_reply_now(&self.runtime, chat_id, retry_id);
         RpcReply::value(&serde_json::json!({ "accepted": accepted }))
     }
 

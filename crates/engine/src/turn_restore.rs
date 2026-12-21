@@ -169,7 +169,7 @@ pub(crate) fn restore(
     }
 
     let settled_at = record.settled_at.timestamp_millis();
-    let files = changes
+    let prepared: Vec<(&TurnFileChange, PreparedRestore<'_>)> = changes
         .into_iter()
         .map(|change| {
             let is_overlapped = overlapped.contains(change.path.as_str())
@@ -177,19 +177,49 @@ pub(crate) fn restore(
                     .old_path
                     .as_deref()
                     .is_some_and(|path| overlapped.contains(path));
-            let outcome = match record.content_for(&change.path) {
-                Some(content) => restore_file(
-                    &root,
-                    change,
-                    content,
-                    is_overlapped,
-                    dry_run,
-                    undo,
-                    settled_at,
-                ),
-                None => refused(TurnRestoreRefusal::Io {
+            let entry = match record.content_for(&change.path) {
+                Some(content) => {
+                    validate_file(&root, change, content, is_overlapped, undo, settled_at)
+                }
+                None => PreparedRestore::Done(refused(TurnRestoreRefusal::Io {
                     message: "no stored content for this file".into(),
-                }),
+                })),
+            };
+            (change, entry)
+        })
+        .collect();
+    // A mixed-write refusal blocks the whole restore before anything is
+    // written or deleted, on both dry run and confirm so neither reports
+    // files as restored when the cut cannot land cleanly.
+    let mixed_path = prepared.iter().find_map(|(change, entry)| {
+        matches!(
+            entry,
+            PreparedRestore::Done(TurnRestoreOutcome::Refused {
+                reason: TurnRestoreRefusal::MixedWrites { .. }
+            })
+        )
+        .then_some(change.path.as_str())
+    });
+    let files = prepared
+        .into_iter()
+        .map(|(change, entry)| {
+            let outcome = match entry {
+                PreparedRestore::Done(outcome) => outcome,
+                PreparedRestore::Ready {
+                    dest,
+                    source,
+                    old_text,
+                } => {
+                    if let Some(mixed) = mixed_path {
+                        refused(TurnRestoreRefusal::Io {
+                            message: format!("not restored: {mixed} has mixed writes"),
+                        })
+                    } else if dry_run {
+                        TurnRestoreOutcome::Restored
+                    } else {
+                        apply_file(&dest, source.as_deref(), old_text)
+                    }
+                }
             };
             // A file the content check refused names who moved it, when a
             // record does — the path, or the old path of a rename.
@@ -225,21 +255,28 @@ fn refused(reason: TurnRestoreRefusal) -> TurnRestoreOutcome {
     TurnRestoreOutcome::Refused { reason }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn restore_file(
+enum PreparedRestore<'a> {
+    Ready {
+        dest: PathBuf,
+        source: Option<PathBuf>,
+        old_text: Option<&'a str>,
+    },
+    Done(TurnRestoreOutcome),
+}
+
+fn validate_file<'a>(
     root: &Path,
     change: &TurnFileChange,
-    content: &TurnFileContent,
+    content: &'a TurnFileContent,
     overlapped: bool,
-    dry_run: bool,
     undo: &Undo,
     settled_at: i64,
-) -> TurnRestoreOutcome {
+) -> PreparedRestore<'a> {
     if content.truncated {
-        return refused(TurnRestoreRefusal::Truncated);
+        return PreparedRestore::Done(refused(TurnRestoreRefusal::Truncated));
     }
     if content.binary || change.binary {
-        return refused(TurnRestoreRefusal::Binary);
+        return PreparedRestore::Done(refused(TurnRestoreRefusal::Binary));
     }
     // The stored text is lossy for non-UTF-8 sources; writing it back
     // would corrupt the file, so it must hash to the original bytes.
@@ -249,16 +286,16 @@ fn restore_file(
         _ => false,
     };
     if !text_matches_hash {
-        return refused(TurnRestoreRefusal::LossyText);
+        return PreparedRestore::Done(refused(TurnRestoreRefusal::LossyText));
     }
 
     let Some(dest) = safe_target(root, &content.path) else {
-        return refused(TurnRestoreRefusal::UnsafePath);
+        return PreparedRestore::Done(refused(TurnRestoreRefusal::UnsafePath));
     };
     let source = match (change.status, change.old_path.as_deref()) {
         (TurnFileChangeStatus::Renamed, Some(old_path)) => match safe_target(root, old_path) {
             Some(path) => Some(path),
-            None => return refused(TurnRestoreRefusal::UnsafePath),
+            None => return PreparedRestore::Done(refused(TurnRestoreRefusal::UnsafePath)),
         },
         _ => None,
     };
@@ -274,7 +311,7 @@ fn restore_file(
     };
     let dest_hash = match current(&dest) {
         Ok(hash) => hash,
-        Err(outcome) => return outcome,
+        Err(outcome) => return PreparedRestore::Done(outcome),
     };
     let old_hash = &content.old_content_hash;
     let new_hash = &content.new_content_hash;
@@ -285,7 +322,7 @@ fn restore_file(
         Some(source) => {
             let source_hash = match current(source) {
                 Ok(hash) => hash,
-                Err(outcome) => return outcome,
+                Err(outcome) => return PreparedRestore::Done(outcome),
             };
             (
                 dest_hash.is_none() && &source_hash == old_hash,
@@ -295,30 +332,43 @@ fn restore_file(
         None => (&dest_hash == old_hash, &dest_hash == new_hash),
     };
     if already {
-        return TurnRestoreOutcome::AlreadyRestored;
+        return PreparedRestore::Done(TurnRestoreOutcome::AlreadyRestored);
     }
     if !writable {
-        return refused(if overlapped {
+        return PreparedRestore::Done(refused(if overlapped {
             TurnRestoreRefusal::LaterTurn
         } else {
             TurnRestoreRefusal::Conflict
-        });
+        }));
     }
     // The disk still holds what the record shows — and something else
     // wrote it in between: putting the before side back would erase that.
-    if let Some(by) = undo.mixed(landing_of(root, &content.path).as_deref(), settled_at) {
-        return refused(TurnRestoreRefusal::MixedWrites { by });
+    // Check a rename's old path too because restoring writes there.
+    let mixed_by = undo
+        .mixed(landing_of(root, &content.path).as_deref(), settled_at)
+        .or_else(|| {
+            source.as_ref().and_then(|_| {
+                let old_path = change.old_path.as_deref()?;
+                undo.mixed(landing_of(root, old_path).as_deref(), settled_at)
+            })
+        });
+    if let Some(by) = mixed_by {
+        return PreparedRestore::Done(refused(TurnRestoreRefusal::MixedWrites { by }));
     }
-    if dry_run {
-        return TurnRestoreOutcome::Restored;
+    PreparedRestore::Ready {
+        dest,
+        source,
+        old_text: content.old_text.as_deref(),
     }
+}
 
-    let result = match (&source, &content.old_text) {
+fn apply_file(dest: &Path, source: Option<&Path>, old_text: Option<&str>) -> TurnRestoreOutcome {
+    let result = match (source, old_text) {
         (Some(source), Some(text)) => {
-            write_atomic(source, text.as_bytes()).and_then(|()| std::fs::remove_file(&dest))
+            write_atomic(source, text.as_bytes()).and_then(|()| std::fs::remove_file(dest))
         }
-        (None, Some(text)) => write_atomic(&dest, text.as_bytes()),
-        (_, None) => match std::fs::remove_file(&dest) {
+        (None, Some(text)) => write_atomic(dest, text.as_bytes()),
+        (_, None) => match std::fs::remove_file(dest) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         },
@@ -927,5 +977,115 @@ mod tests {
         );
         assert_eq!(expired_attempts, 1);
         assert_eq!(expired.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[tokio::test]
+    async fn a_mixed_file_blocks_all_other_files_in_the_restore() {
+        let dir = tempdir();
+        let coordinator = Arc::new(WriteCoordinator::default());
+        let clean_file = dir.join("clean.txt");
+        let mixed_file = dir.join("mixed.txt");
+        std::fs::write(&clean_file, "new\n").unwrap();
+        task_writes(&coordinator, &mixed_file, "theirs\n").await;
+        let rec = record(
+            "m-1",
+            vec![
+                (
+                    change("clean.txt", TurnFileChangeStatus::Modified, None),
+                    content("clean.txt", Some("old\n"), Some("new\n")),
+                ),
+                (
+                    change("mixed.txt", TurnFileChangeStatus::Modified, None),
+                    content("mixed.txt", Some("old\n"), Some("theirs\n")),
+                ),
+            ],
+        );
+        let root = dir.canonicalize().expect("the canonical root");
+        let paths = std::collections::HashSet::from([
+            landing_of(&root, "clean.txt").expect("clean landing"),
+            landing_of(&root, "mixed.txt").expect("mixed landing"),
+        ]);
+        let undo = Undo {
+            undoer: Some(Undoer::Chat {
+                chat_id: "chat-1".into(),
+            }),
+            index: CrossIndex::over(Arc::clone(&coordinator), &dir.join("data"), &paths),
+            names: Names::default(),
+            started_at: Some(chrono::Utc::now().timestamp_millis() - 60_000),
+        };
+
+        let expected_mixed = TurnRestoreOutcome::Refused {
+            reason: TurnRestoreRefusal::MixedWrites {
+                by: UndoWriter::Task {
+                    task_id: "task-1".into(),
+                    title: None,
+                },
+            },
+        };
+        let dry = restore(&dir, &rec, &[], &[], true, &undo).unwrap();
+        assert_eq!(outcome(&dry, "mixed.txt"), expected_mixed);
+        assert!(matches!(
+            outcome(&dry, "clean.txt"),
+            TurnRestoreOutcome::Refused {
+                reason: TurnRestoreRefusal::Io { .. }
+            }
+        ));
+
+        let reply = restore(&dir, &rec, &[], &[], false, &undo).unwrap();
+        assert_eq!(outcome(&reply, "mixed.txt"), expected_mixed);
+        assert!(matches!(
+            outcome(&reply, "clean.txt"),
+            TurnRestoreOutcome::Refused {
+                reason: TurnRestoreRefusal::Io { .. }
+            }
+        ));
+        assert_eq!(std::fs::read_to_string(&clean_file).unwrap(), "new\n");
+        assert_eq!(std::fs::read_to_string(&mixed_file).unwrap(), "theirs\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_renamed_files_old_path_mixed_write_refuses_both_confirm_and_dry_run() {
+        let dir = tempdir();
+        let coordinator = Arc::new(WriteCoordinator::default());
+        let old_file = dir.join("old.txt");
+        let new_file = dir.join("new.txt");
+        std::fs::write(&new_file, "body\n").unwrap();
+        task_writes(&coordinator, &old_file, "body\n").await;
+        let rec = record(
+            "m-1",
+            vec![(
+                change("new.txt", TurnFileChangeStatus::Renamed, Some("old.txt")),
+                content("new.txt", Some("body\n"), Some("body\n")),
+            )],
+        );
+        let root = dir.canonicalize().expect("the canonical root");
+        let paths = std::collections::HashSet::from([
+            landing_of(&root, "old.txt").expect("old landing"),
+            landing_of(&root, "new.txt").expect("new landing"),
+        ]);
+        let undo = Undo {
+            undoer: Some(Undoer::Chat {
+                chat_id: "chat-1".into(),
+            }),
+            index: CrossIndex::over(Arc::clone(&coordinator), &dir.join("data"), &paths),
+            names: Names::default(),
+            started_at: Some(chrono::Utc::now().timestamp_millis() - 60_000),
+        };
+        let expected = TurnRestoreOutcome::Refused {
+            reason: TurnRestoreRefusal::MixedWrites {
+                by: UndoWriter::Task {
+                    task_id: "task-1".into(),
+                    title: None,
+                },
+            },
+        };
+        let dry = restore(&dir, &rec, &[], &[], true, &undo).unwrap();
+        assert_eq!(outcome(&dry, "new.txt"), expected);
+        let reply = restore(&dir, &rec, &[], &[], false, &undo).unwrap();
+        assert_eq!(outcome(&reply, "new.txt"), expected);
+        assert!(new_file.exists());
+        assert_eq!(std::fs::read_to_string(&old_file).unwrap(), "body\n");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

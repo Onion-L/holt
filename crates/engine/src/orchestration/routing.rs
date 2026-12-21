@@ -120,10 +120,8 @@ impl EngineService {
             .runtime
             .live_chat(chat_id)
             .ok_or_else(|| RpcError::Failed(format!("chat {chat_id} is not registered")))?;
-        if let Some(spec) = &request.worktree {
-            self.absorb_worktree_intent(&chat, spec)?;
-        }
         let fingerprint = request_fingerprint(&request);
+        let needs_worktree = request.worktree.clone();
         let (receipt, enqueued) = {
             let mut queue = chat.queue.lock().unwrap_or_else(|error| error.into_inner());
             if chat.is_removed() {
@@ -135,10 +133,55 @@ impl EngineService {
                         StoreError::RequestConflict(request_id.to_string()).to_string(),
                     ));
                 }
+                if record.destination == SendDestination::Queue
+                    && !queue_accepted(&chat, &queue, request_id)
+                    && let Some(spec) = &needs_worktree
+                {
+                    drop(queue);
+                    self.absorb_worktree_intent(&chat, spec)?;
+                    queue = chat.queue.lock().unwrap_or_else(|error| error.into_inner());
+                    if chat.is_removed() {
+                        return Err(RpcError::Failed("chat was deleted".into()));
+                    }
+                }
                 self.continue_recorded_send(&chat, &mut queue, request_id, request, &record)?
             } else {
                 let preparing = chat.driver_running.load(Ordering::Acquire);
-                let destination = choose_destination(&queue, preparing);
+                let mut destination = choose_destination(&queue, preparing);
+                if destination == SendDestination::Queue
+                    && let Some(spec) = &needs_worktree
+                {
+                    // Persist worktree intent outside `queue` only for the
+                    // queue path, never for a busy reply or rejected retry,
+                    // then re-check destination under the lock.
+                    drop(queue);
+                    self.absorb_worktree_intent(&chat, spec)?;
+                    queue = chat.queue.lock().unwrap_or_else(|error| error.into_inner());
+                    if chat.is_removed() {
+                        return Err(RpcError::Failed("chat was deleted".into()));
+                    }
+                    if let Some(record) = collection.send_record(request_id) {
+                        if record.fingerprint != fingerprint {
+                            return Err(RpcError::Failed(
+                                StoreError::RequestConflict(request_id.to_string()).to_string(),
+                            ));
+                        }
+                        return match self
+                            .continue_recorded_send(&chat, &mut queue, request_id, request, &record)
+                        {
+                            Ok((receipt, enqueued)) => {
+                                drop(queue);
+                                if enqueued {
+                                    self.kick_queue(chat);
+                                }
+                                Ok(receipt)
+                            }
+                            Err(error) => Err(error),
+                        };
+                    }
+                    let preparing = chat.driver_running.load(Ordering::Acquire);
+                    destination = choose_destination(&queue, preparing);
+                }
                 collection
                     .record_send(request_id, &fingerprint, destination)
                     .map_err(|error| RpcError::Failed(error.to_string()))?;

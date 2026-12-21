@@ -357,10 +357,17 @@ impl EngineService {
             .map_err(|error| RpcError::Failed(format!("restore task failed: {error}")))?
         }
         .await;
-        // A dry run wrote nothing: there is nothing to record.
-        if dry_run {
-            drop(locks);
-        } else {
+        // A dry run or a restore that wrote nothing leaves no record.
+        let wrote = !dry_run
+            && matches!(
+                &result,
+                Ok(reply)
+                    if reply
+                        .files
+                        .iter()
+                        .any(|file| file.outcome == holt_proto::TurnRestoreOutcome::Restored)
+            );
+        if wrote {
             super::undo::record_undo(
                 &coordinator,
                 &undoer_for_record,
@@ -369,6 +376,8 @@ impl EngineService {
                 &before,
                 Some(&locks),
             );
+        } else {
+            drop(locks);
         }
         let reply = result?;
         RpcReply::value(&reply)

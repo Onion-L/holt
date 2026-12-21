@@ -1465,7 +1465,7 @@ pub(crate) fn book_task_usage(
         // The calls already on disk — by request id — are the ones a
         // re-booking must not bill twice. An unreadable ledger skips the
         // guard rather than the booking: bookkeeping never blocks.
-        let booked: BTreeSet<String> = match load_records(&root.data_dir, &root.chat_id) {
+        let mut booked: BTreeSet<String> = match load_records(&root.data_dir, &root.chat_id) {
             Ok(records) => records
                 .iter()
                 .filter_map(|record| record.request_id.clone())
@@ -1482,7 +1482,7 @@ pub(crate) fn book_task_usage(
         let fresh: Vec<UsageRecord> = records
             .into_iter()
             .filter(|record| match &record.request_id {
-                Some(request_id) => !booked.contains(request_id),
+                Some(request_id) => booked.insert(request_id.clone()),
                 None => true,
             })
             .collect();
@@ -1544,17 +1544,24 @@ pub(crate) fn book_auxiliary_usage(
         {
             return;
         }
-        let booked: BTreeSet<String> = match load_records(&root.data_dir, &root.chat_id) {
+        let mut booked: BTreeSet<String> = match load_records(&root.data_dir, &root.chat_id) {
             Ok(records) => records
                 .iter()
                 .filter_map(|record| record.request_id.clone())
                 .collect(),
-            Err(_) => BTreeSet::new(),
+            Err(reason) => {
+                tracing::warn!(
+                    target: "holt::usage",
+                    %reason,
+                    "could not read the root ledger before an auxiliary booking; booking without dedup"
+                );
+                BTreeSet::new()
+            }
         };
         let fresh: Vec<UsageRecord> = records
             .into_iter()
             .filter(|record| match &record.request_id {
-                Some(request_id) => !booked.contains(request_id),
+                Some(request_id) => booked.insert(request_id.clone()),
                 None => true,
             })
             .collect();
@@ -3227,5 +3234,29 @@ mod tests {
         );
         // The registry-aware resolver agrees with the cache's emptiness.
         assert!(engine.service.runtime.live_chat(ROOT).is_none());
+    }
+
+    #[tokio::test]
+    async fn orchestration_usage_dedupes_duplicate_request_ids_within_one_batch() {
+        let fixture = Fixture::new();
+        let provider = ScriptedProvider::new(vec![]);
+        let engine = fixture.engine(&provider);
+        crate::test_rpc::setup_chat(&engine, ROOT).await;
+
+        let mut first = record(UsageKind::Turn, 100, 10);
+        first.request_id = Some("dup-req-1".into());
+        let mut duplicate = record(UsageKind::Turn, 200, 20);
+        duplicate.request_id = Some("dup-req-1".into());
+        crate::usage::book_task_usage(
+            &engine.service.runtime,
+            ROOT,
+            "task-1",
+            Some("run-1"),
+            vec![first, duplicate],
+        );
+        let stored = load_records(fixture.data_dir.path(), ROOT).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].input, 100);
+        assert_eq!(stored[0].output, 10);
     }
 }

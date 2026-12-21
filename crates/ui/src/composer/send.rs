@@ -1016,9 +1016,15 @@ impl Composer {
                                 serde_json::from_value(params.clone()).map_err(|error| {
                                     submission_error(methods::QUEUE_COMMAND, error.to_string())
                                 })?;
+                            let request_id = params
+                                .get("requestId")
+                                .or_else(|| params.get("request_id"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| message_id.clone());
                             let command = SessionCommandPayload::Run {
                                 request,
-                                message_id: message_id.clone(),
+                                message_id: request_id,
                             };
                             let command = serde_json::to_value(&command).map_err(|error| {
                                 submission_error(methods::QUEUE_COMMAND, error.to_string())
@@ -2342,6 +2348,16 @@ mod tests {
                 assert_eq!(retried[1].1["requestId"], id);
                 assert_eq!(retried[1].1["prompt"], "retry me");
                 assert_eq!(retried[1].1["modelOptions"], first[0].1["modelOptions"]);
+                // If a retry hits an older backend returning UnknownMethod, the
+                // fallback QueueCommand preserves the original requestId.
+                *fail_engine.mode.lock().unwrap() = "old";
+                composer.update(cx, |composer, cx| composer.retry_submission(cx));
+                drive(runtime, cx);
+                let after_fallback = fail_engine.calls.lock().unwrap().clone();
+                assert_eq!(after_fallback.len(), 4, "{after_fallback:?}");
+                assert_eq!(after_fallback[2].0, methods::SEND_CHAT_MESSAGE);
+                assert_eq!(after_fallback[3].0, methods::QUEUE_COMMAND);
+                assert_eq!(after_fallback[3].1["command"]["messageId"], id);
             },
         );
 

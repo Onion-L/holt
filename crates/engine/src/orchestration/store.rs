@@ -1073,6 +1073,31 @@ impl TaskCollection {
         }
     }
 
+    /// Every timeline record body, ordered by committed seq. Fails instead of
+    /// silently skipping a corrupt, unreadable, or missing body so callers
+    /// advancing `timeline_cursor` never jump over a record.
+    pub(crate) fn try_timeline_records(&self) -> Result<Vec<TimelineRecord>, StoreError> {
+        let ids: Vec<String> = self
+            .timeline_index()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        let mut records = Vec::with_capacity(ids.len());
+        for id in &ids {
+            match self.timeline_record(id)? {
+                Some(record) => records.push(record),
+                None => {
+                    return Err(StoreError::Corrupt {
+                        root: self.root_chat_id.clone(),
+                        reason: format!("timeline record {id} body is missing"),
+                    });
+                }
+            }
+        }
+        records.sort_by_key(|record| record.seq);
+        Ok(records)
+    }
+
     /// Every timeline record body, ordered by committed seq.
     pub fn timeline_records(&self) -> Vec<TimelineRecord> {
         let ids: Vec<String> = self
@@ -1189,10 +1214,22 @@ impl TaskCollection {
     }
 
     /// Update one timeline record's body and its index metadata in one
-    /// commit. Missing records are unknown, never silently created.
+    /// commit. Missing records are unknown, never silently created. If
+    /// `requeue_past_cursor` is true and the record's seq was already passed
+    /// by `timeline_cursor`, it moves to `max_seq + 1` so a retried busy
+    /// reply that settles later is absorbed again.
     pub fn update_timeline_record(
         &self,
         id: &str,
+        update: impl FnOnce(&mut TimelineRecord),
+    ) -> Result<TimelineRecord, StoreError> {
+        self.update_timeline_record_with_requeue(id, false, update)
+    }
+
+    pub(crate) fn update_timeline_record_with_requeue(
+        &self,
+        id: &str,
+        requeue_past_cursor: bool,
         update: impl FnOnce(&mut TimelineRecord),
     ) -> Result<TimelineRecord, StoreError> {
         self.ensure_open()?;
@@ -1219,6 +1256,15 @@ impl TaskCollection {
         };
         let before = record.clone();
         update(&mut record);
+        if requeue_past_cursor && record.seq <= frame.timeline_cursor {
+            record.seq = frame
+                .timeline
+                .iter()
+                .map(|entry| entry.seq)
+                .max()
+                .unwrap_or(0)
+                + 1;
+        }
         if record == before {
             return Ok(record);
         }
@@ -1395,6 +1441,12 @@ impl TaskCollection {
             .unwrap_or(0)
             + 1;
         for entry in missing {
+            if !id_is_path_safe(&entry.timeline_id) {
+                return Err(StoreError::PathUnsafe {
+                    kind: "timeline record id",
+                    id: entry.timeline_id.clone(),
+                });
+            }
             let path = self
                 .dir
                 .join("reports")
@@ -1405,6 +1457,15 @@ impl TaskCollection {
             let Ok(report) = serde_json::from_slice::<TaskReportRecord>(&bytes) else {
                 continue;
             };
+            if report.root_chat_id != self.root_chat_id {
+                return Err(StoreError::Corrupt {
+                    root: self.root_chat_id.clone(),
+                    reason: format!(
+                        "report {} names root {:?}, not this collection's root",
+                        report.report_id, report.root_chat_id
+                    ),
+                });
+            }
             let kind = if report.task_id.is_empty() {
                 TimelineRecordKind::OverallCheck
             } else {
@@ -1515,16 +1576,23 @@ impl TaskCollection {
             at: timeline.at,
             visible: timeline.visible,
         };
+        let report_path = self
+            .dir
+            .join("reports")
+            .join(format!("{}.json", report.report_id));
+        let timeline_path = self
+            .dir
+            .join("timeline")
+            .join(format!("{}.json", timeline.id));
+        let previous_report = snapshot_file(&report_path);
+        let previous_timeline = snapshot_file(&timeline_path);
         self.write_report_body(report)?;
         let timeline_bytes = serde_json::to_vec_pretty(&record)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
-        write_atomic(
-            &self
-                .dir
-                .join("timeline")
-                .join(format!("{}.json", timeline.id)),
-            &timeline_bytes,
-        )?;
+        if let Err(error) = write_atomic(&timeline_path, &timeline_bytes) {
+            restore_file(&report_path, previous_report);
+            return Err(error.into());
+        }
         let report_index_entry = ReportIndexEntry {
             report_id: report.report_id.clone(),
             task_id: (!report.task_id.is_empty()).then(|| report.task_id.clone()),
@@ -1555,23 +1623,26 @@ impl TaskCollection {
         frame.version += 1;
         if let Err(error) = self.commit(&frame) {
             *frame = previous;
+            restore_file(&report_path, previous_report);
+            restore_file(&timeline_path, previous_timeline);
             return Err(error.into());
         }
         Ok(record)
     }
 
-    /// Publish a report against a state-machine transition in ONE frame
-    /// commit: apply the action, land the timeline record (body first),
-    /// index the report, and commit everything together. A failure rolls
-    /// the frame back and leaves the report/timeline body files orphaned
-    /// (safe to ignore until overwritten). This is the atomic
-    /// verdict+report pair task 37 requires.
-    pub(crate) fn apply_task_action_with_report(
+    /// Atomically commit an optional rework defect note (payload, receipt,
+    /// inbox entry), the review state transition (guarded by `expected_run_id`
+    /// when supplied), the report body, and the timeline record under one
+    /// frame lock. Any failure rolls back the in-memory frame and restores or
+    /// removes every file touched.
+    pub(crate) fn apply_task_action_with_report_and_rework(
         &self,
         task_id: &str,
         action: TaskAction,
         report: &TaskReportRecord,
         timeline: NewTimelineRecord,
+        expected_run_id: Option<&str>,
+        rework: Option<PendingRework<'_>>,
     ) -> Result<(ChatTask, TimelineRecord, TimelineRecord), StoreError> {
         self.ensure_open()?;
         if report.root_chat_id != self.root_chat_id {
@@ -1589,16 +1660,95 @@ impl TaskCollection {
                 id: report.report_id.clone(),
             });
         }
+        if let Some(ref rework) = rework
+            && !id_is_path_safe(rework.input_id)
+        {
+            return Err(StoreError::PathUnsafe {
+                kind: "input id",
+                id: rework.input_id.to_string(),
+            });
+        }
         let mut frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
-        let previous = frame.clone();
-        let applied = {
+        if let Some(expected_run_id) = expected_run_id {
             let task = frame
                 .tasks
-                .iter_mut()
+                .iter()
                 .find(|task| task.task_id == task_id)
                 .ok_or_else(|| StoreError::UnknownTask(task_id.to_string()))?;
+            if task.run_id.as_deref() != Some(expected_run_id) {
+                return Err(TransitionError::UnknownRun {
+                    run_id: expected_run_id.to_string(),
+                }
+                .into());
+            }
+        }
+        let previous = frame.clone();
+        let mut input_backup: Option<(PathBuf, Option<Vec<u8>>)> = None;
+        if let Some(rework) = rework {
+            let input_fingerprint = fingerprint(rework.payload.as_bytes());
+            let already_receipted = match frame
+                .receipts
+                .iter()
+                .find(|record| record.request_id == rework.request_id)
+            {
+                Some(existing) if existing.fingerprint == input_fingerprint => true,
+                Some(_) => {
+                    return Err(StoreError::RequestConflict(rework.request_id.to_string()));
+                }
+                None => false,
+            };
+            if !already_receipted {
+                let task = frame
+                    .tasks
+                    .iter_mut()
+                    .find(|task| task.task_id == task_id)
+                    .ok_or_else(|| StoreError::UnknownTask(task_id.to_string()))?;
+                task.apply(TaskAction::DeliverInput {
+                    input_id: rework.input_id.to_string(),
+                })
+                .map_err(|error| {
+                    *frame = previous.clone();
+                    StoreError::from(error)
+                })?;
+                frame.receipts.push(ReceiptRecord {
+                    request_id: rework.request_id.to_string(),
+                    fingerprint: input_fingerprint,
+                    task_id: task_id.to_string(),
+                    input_id: rework.input_id.to_string(),
+                });
+                let input_path = self
+                    .dir
+                    .join("tasks")
+                    .join(task_id)
+                    .join("inputs")
+                    .join(format!("{}.txt", rework.input_id));
+                let prior = snapshot_file(&input_path);
+                if let Err(error) = write_atomic(&input_path, rework.payload.as_bytes()) {
+                    *frame = previous;
+                    return Err(error.into());
+                }
+                input_backup = Some((input_path, prior));
+            }
+        }
+        let applied = {
+            let task = match frame.tasks.iter_mut().find(|task| task.task_id == task_id) {
+                Some(task) => task,
+                None => {
+                    *frame = previous;
+                    if let Some((path, prior)) = input_backup {
+                        restore_file(&path, prior);
+                    }
+                    return Err(StoreError::UnknownTask(task_id.to_string()));
+                }
+            };
             let before = event_fingerprint(task);
-            task.apply(action)?;
+            if let Err(error) = task.apply(action) {
+                *frame = previous;
+                if let Some((path, prior)) = input_backup {
+                    restore_file(&path, prior);
+                }
+                return Err(error.into());
+            }
             record_event(task, before);
             task.clone()
         };
@@ -1609,6 +1759,16 @@ impl TaskCollection {
             .iter()
             .find(|entry| entry.id == timeline.id)
             .map(|entry| entry.seq);
+        let report_path = self
+            .dir
+            .join("reports")
+            .join(format!("{}.json", report.report_id));
+        let timeline_path = self
+            .dir
+            .join("timeline")
+            .join(format!("{}.json", timeline.id));
+        let previous_report = snapshot_file(&report_path);
+        let previous_timeline = snapshot_file(&timeline_path);
         let (timeline_record, timeline_record_for_task) = {
             let seq = existing_seq.unwrap_or_else(|| {
                 frame
@@ -1620,13 +1780,9 @@ impl TaskCollection {
                     + 1
             });
             let existing = existing_seq.and_then(|_| {
-                std::fs::read(
-                    self.dir
-                        .join("timeline")
-                        .join(format!("{}.json", timeline.id)),
-                )
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<TimelineRecord>(&bytes).ok())
+                std::fs::read(&timeline_path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<TimelineRecord>(&bytes).ok())
             });
             let record = match existing {
                 Some(mut record) => {
@@ -1665,16 +1821,32 @@ impl TaskCollection {
             };
             // Bodies first: report and timeline JSON land before the Frame
             // commit references them.
-            self.write_report_body(report)?;
-            let timeline_bytes = serde_json::to_vec_pretty(&record)
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-            write_atomic(
-                &self
-                    .dir
-                    .join("timeline")
-                    .join(format!("{}.json", timeline.id)),
-                &timeline_bytes,
-            )?;
+            if let Err(error) = self.write_report_body(report) {
+                *frame = previous;
+                if let Some((path, prior)) = input_backup {
+                    restore_file(&path, prior);
+                }
+                return Err(error);
+            }
+            let timeline_bytes = match serde_json::to_vec_pretty(&record) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    *frame = previous;
+                    restore_file(&report_path, previous_report);
+                    if let Some((path, prior)) = input_backup {
+                        restore_file(&path, prior);
+                    }
+                    return Err(StoreError::Io(std::io::Error::other(error.to_string())));
+                }
+            };
+            if let Err(error) = write_atomic(&timeline_path, &timeline_bytes) {
+                *frame = previous;
+                restore_file(&report_path, previous_report);
+                if let Some((path, prior)) = input_backup {
+                    restore_file(&path, prior);
+                }
+                return Err(error.into());
+            }
             (record.clone(), record)
         };
         let report_index_entry = ReportIndexEntry {
@@ -1709,6 +1881,11 @@ impl TaskCollection {
         frame.version += 1;
         if let Err(error) = self.commit(&frame) {
             *frame = previous;
+            restore_file(&report_path, previous_report);
+            restore_file(&timeline_path, previous_timeline);
+            if let Some((path, prior)) = input_backup {
+                restore_file(&path, prior);
+            }
             return Err(error.into());
         }
         Ok((applied, timeline_record, timeline_record_for_task))
@@ -2098,6 +2275,7 @@ fn validate_frame(frame: &CollectionFrame, root: &str) -> Result<(), StoreError>
         )));
     }
     let mut report_ids = HashSet::new();
+    let mut timeline_ids = HashSet::new();
     for report in &frame.report_index {
         if report.report_id.is_empty() || !id_is_path_safe(&report.report_id) {
             return Err(corrupt(format!(
@@ -2105,10 +2283,22 @@ fn validate_frame(frame: &CollectionFrame, root: &str) -> Result<(), StoreError>
                 report.report_id
             )));
         }
+        if report.timeline_id.is_empty() || !id_is_path_safe(&report.timeline_id) {
+            return Err(corrupt(format!(
+                "report {} timeline id {:?} is not path-safe",
+                report.report_id, report.timeline_id
+            )));
+        }
         if !report_ids.insert(report.report_id.as_str()) {
             return Err(corrupt(format!(
                 "report {} appears more than once in the frame",
                 report.report_id
+            )));
+        }
+        if !timeline_ids.insert(report.timeline_id.as_str()) {
+            return Err(corrupt(format!(
+                "report timeline {} appears more than once in the frame",
+                report.timeline_id
             )));
         }
         if let Some(task_id) = &report.task_id
@@ -2121,6 +2311,35 @@ fn validate_frame(frame: &CollectionFrame, root: &str) -> Result<(), StoreError>
         }
     }
     Ok(())
+}
+
+/// A rework defect note committed atomically with its review verdict and report.
+pub(crate) struct PendingRework<'a> {
+    pub request_id: &'a str,
+    pub input_id: &'a str,
+    pub payload: &'a str,
+}
+
+fn snapshot_file(path: &Path) -> Option<Vec<u8>> {
+    std::fs::read(path).ok()
+}
+
+fn restore_file(path: &Path, previous: Option<Vec<u8>>) {
+    match previous {
+        Some(bytes) => {
+            if let Err(error) = write_atomic(path, &bytes) {
+                tracing::warn!(
+                    target: "holt::orchestration",
+                    path = %path.display(),
+                    %error,
+                    "failed to restore previous file body after commit failure"
+                );
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// The content fingerprint a send's dedup record carries — the same
@@ -3002,5 +3221,145 @@ mod tests {
             reopened_collection(dir.path(), ROOT).send_record("send-2"),
             Some(second)
         );
+    }
+
+    #[test]
+    fn validate_frame_rejects_path_unsafe_and_duplicate_report_timeline_ids() {
+        let mut frame = CollectionFrame {
+            version: 1,
+            ..Default::default()
+        };
+        frame.report_index.push(ReportIndexEntry {
+            report_id: "report-1".into(),
+            task_id: None,
+            revision: 0,
+            run_id: String::new(),
+            verdict: ReportVerdict::NeedsUser,
+            timeline_id: "../escape".into(),
+            at: 1,
+        });
+        assert!(validate_frame(&frame, "chat-1").is_err());
+
+        frame.report_index[0].timeline_id = "tl-1".into();
+        frame.report_index.push(ReportIndexEntry {
+            report_id: "report-2".into(),
+            task_id: None,
+            revision: 0,
+            run_id: String::new(),
+            verdict: ReportVerdict::NeedsUser,
+            timeline_id: "tl-1".into(),
+            at: 2,
+        });
+        assert!(validate_frame(&frame, "chat-1").is_err());
+    }
+
+    #[test]
+    fn atomic_rework_verdict_commit_rolls_back_on_stale_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let collection = TaskCollection::open(dir.path(), "chat-1").unwrap();
+        let task = collection
+            .create_task(
+                holt_proto::TaskSeed {
+                    title: "T".into(),
+                    source: holt_proto::TaskSource::Root,
+                    source_revision: 0,
+                    created_by: holt_proto::TaskCreator::MainAgent,
+                    access: holt_proto::TaskAccess::Development,
+                    managed: true,
+                    objective: "obj".into(),
+                    criteria: vec!["ok".into()],
+                    depends_on: Vec::new(),
+                },
+                b"",
+            )
+            .unwrap();
+        collection
+            .apply_task_action(&task.task_id, TaskAction::Queue)
+            .unwrap();
+        collection
+            .apply_task_action(
+                &task.task_id,
+                TaskAction::BeginRun {
+                    run_id: "run-new".into(),
+                },
+            )
+            .unwrap();
+        collection
+            .apply_task_action(
+                &task.task_id,
+                TaskAction::SettleRun {
+                    outcome: holt_proto::TaskOutcome::Completed {
+                        run_id: "run-new".into(),
+                    },
+                },
+            )
+            .unwrap();
+        collection
+            .apply_task_action(&task.task_id, TaskAction::BeginReview)
+            .unwrap();
+        let report = TaskReportRecord {
+            report_id: "report-task-1-r1-a0".into(),
+            root_chat_id: "chat-1".into(),
+            task_id: task.task_id.clone(),
+            task_title: task.title.clone(),
+            revision: 1,
+            run_id: "run-old".into(),
+            verdict: ReportVerdict::Rework,
+            effect: "retry".into(),
+            verification: Vec::new(),
+            unmet: vec!["fix".into()],
+            limits: Vec::new(),
+            evidence_refs: Vec::new(),
+            usage: Default::default(),
+            file_versions: Vec::new(),
+            overall_items: Vec::new(),
+            at: 10,
+        };
+        let timeline = NewTimelineRecord {
+            id: "report-task-1-r1-a0-timeline".into(),
+            kind: TimelineRecordKind::TaskReport,
+            request_id: Some("review-1".into()),
+            task_id: Some(task.task_id.clone()),
+            report_id: Some(report.report_id.clone()),
+            prompt: None,
+            supersedes: None,
+            retry_of: None,
+            at: 10,
+            visible: true,
+            request: None,
+        };
+        let err = collection.apply_task_action_with_report_and_rework(
+            &task.task_id,
+            TaskAction::SubmitReview {
+                revision: 1,
+                verdict: holt_proto::ReviewVerdict::Rework {
+                    input_id: "rework-task-1-r1-a1".into(),
+                },
+            },
+            &report,
+            timeline,
+            Some("run-old"),
+            Some(PendingRework {
+                request_id: "review-rework-task-1-r1-a1",
+                input_id: "rework-task-1-r1-a1",
+                payload: "fix it",
+            }),
+        );
+        assert!(err.is_err());
+        let saved = collection.snapshot().tasks.into_iter().next().unwrap();
+        assert!(saved.inbox.is_empty(), "rework note leaked into inbox");
+        assert!(
+            collection.report(&report.report_id).unwrap().is_none(),
+            "report leaked"
+        );
+        let input_path = dir
+            .path()
+            .join("orchestration")
+            .join("chat-1")
+            .join("tasks")
+            .join(&task.task_id)
+            .join("inputs")
+            .join("rework-task-1-r1-a1.txt");
+        assert!(!input_path.exists(), "rework payload leaked to disk");
     }
 }

@@ -98,14 +98,17 @@ impl EngineService {
                     ));
                 }
                 Some(open) => {
-                    if let Some(opener) = &open.opener {
-                        let mismatch = named_task.is_some_and(|task| task != opener.task_id)
-                            || named_run.is_some_and(|run| run != opener.run_id);
-                        if mismatch {
-                            return Err(RpcError::Failed(
-                                "that approval belongs to another task run".into(),
-                            ));
+                    let mismatch = match &open.opener {
+                        Some(opener) => {
+                            named_task.is_some_and(|task| task != opener.task_id)
+                                || named_run.is_some_and(|run| run != opener.run_id)
                         }
+                        None => named_task.is_some() || named_run.is_some(),
+                    };
+                    if mismatch {
+                        return Err(RpcError::Failed(
+                            "that approval belongs to another task run".into(),
+                        ));
                     }
                 }
             }

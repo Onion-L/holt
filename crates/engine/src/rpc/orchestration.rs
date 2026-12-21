@@ -443,7 +443,7 @@ impl EngineService {
         // the user set.
         self.sync_parallel_limit(&request.chat_id, &collection)?;
         let archiving = matches!(request.action, ChatTaskAction::Archive { .. });
-        let request_id = request.request_id.clone();
+        let request_id = request.request_id.trim().to_string();
         let chat_id = request.chat_id.clone();
         match request.action {
             ChatTaskAction::Send {
@@ -673,6 +673,7 @@ impl EngineService {
                 let run_params = self
                     .resolve_task_params(&config.provider.0, &config.model, config.reasoning)
                     .await?;
+                crate::orchestration::review::cancel_review(&runtime, &task_id);
                 let updated = collection
                     .apply_task_action(&task_id, crate::orchestration::model::TaskAction::Recheck)
                     .map_err(|error| RpcError::Failed(error.to_string()))?;
@@ -795,10 +796,10 @@ impl EngineService {
             ));
         }
         let record = self.task_record(chat_id, task_id)?;
-        Self::require_current_revision(&record, target_revision)?;
         let fingerprint = crate::orchestration::store::payload_fingerprint(payload);
-        // The request-level replay: a share retried under its requestId
-        // reports the message the first attempt queued.
+        // Check the share receipt before `require_current_revision` so
+        // retrying an already-succeeded share after the task's revision moves
+        // still replays its original receipt.
         if let Some(receipt) = collection.share_receipt(request_id) {
             if receipt.fingerprint != fingerprint || receipt.task_id != task_id {
                 return Err(RpcError::Failed(
@@ -812,6 +813,7 @@ impl EngineService {
                 message_id: receipt.message_id,
             });
         }
+        Self::require_current_revision(&record, target_revision)?;
         let chat = self
             .runtime
             .live_chat(chat_id)

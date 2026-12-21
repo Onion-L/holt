@@ -42,6 +42,28 @@ pub(crate) fn marker(record_id: &str) -> String {
     format!("<!-- holt-timeline:{record_id} -->")
 }
 
+fn record_marker(record: &TimelineRecord) -> String {
+    if record.status == TimelineRecordStatus::Failed {
+        format!("<!-- holt-timeline:{}:failed -->", record.id)
+    } else {
+        marker(&record.id)
+    }
+}
+
+fn merge_actions(existing: &mut Vec<TimelineAction>, incoming: Vec<TimelineAction>) {
+    for action in incoming {
+        let duplicate = existing.iter().any(|prior| {
+            prior.tool == action.tool
+                && prior.task_id == action.task_id
+                && ((action.request_id.is_some() && prior.request_id == action.request_id)
+                    || (action.request_id.is_none() && prior.summary == action.summary))
+        });
+        if !duplicate {
+            existing.push(action);
+        }
+    }
+}
+
 /// Begin (or return) the busy-time exchange record for a request. A retry
 /// returns the same stable row; a retry of a failed record is reset later
 /// by the caller when it actually starts again.
@@ -70,7 +92,7 @@ pub(crate) fn mark_busy_pending(
     collection: &TaskCollection,
     record_id: &str,
 ) -> Result<TimelineRecord, StoreError> {
-    collection.update_timeline_record(record_id, |record| {
+    collection.update_timeline_record_with_requeue(record_id, true, |record| {
         record.status = TimelineRecordStatus::Pending;
         record.error = None;
         record.error_kind = None;
@@ -83,7 +105,7 @@ pub(crate) fn complete_busy_record(
     answer: &str,
     actions: Vec<TimelineAction>,
 ) -> Result<TimelineRecord, StoreError> {
-    collection.update_timeline_record(record_id, |record| {
+    collection.update_timeline_record_with_requeue(record_id, true, |record| {
         // A stopped/superseded row is final: a late reply never overwrites
         // a newer record or revives one cancelled by the user.
         if record.status == TimelineRecordStatus::Superseded {
@@ -91,7 +113,7 @@ pub(crate) fn complete_busy_record(
         }
         record.status = TimelineRecordStatus::Completed;
         record.answer = Some(answer.to_string());
-        record.actions = actions;
+        merge_actions(&mut record.actions, actions);
         record.error = None;
         record.error_kind = None;
     })
@@ -102,12 +124,14 @@ pub(crate) fn fail_busy_record(
     record_id: &str,
     error: &str,
     kind: &str,
+    actions: Vec<TimelineAction>,
 ) -> Result<TimelineRecord, StoreError> {
     collection.update_timeline_record(record_id, |record| {
         if record.status == TimelineRecordStatus::Superseded {
             return;
         }
         record.status = TimelineRecordStatus::Failed;
+        merge_actions(&mut record.actions, actions);
         record.error = Some(error.chars().take(1000).collect());
         record.error_kind = Some(kind.to_string());
     })
@@ -137,14 +161,25 @@ pub(crate) fn absorbable_records(
     let cursor = collection.timeline_cursor();
     let mut records = Vec::new();
     let mut advance_to = cursor;
-    for record in collection.timeline_records() {
+    let all = match collection.try_timeline_records() {
+        Ok(all) => all,
+        Err(error) => {
+            tracing::warn!(
+                target: "holt::orchestration",
+                %error,
+                "timeline bodies could not be read; holding main timeline cursor"
+            );
+            return (records, cursor);
+        }
+    };
+    for record in all {
         if record.seq <= cursor {
             continue;
         }
         if record.status == TimelineRecordStatus::Pending {
             break;
         }
-        let marker = marker(&record.id);
+        let marker = record_marker(&record);
         let already_in_history = history
             .iter()
             .any(|message| message_text(message).is_some_and(|text| text.contains(&marker)));
@@ -184,7 +219,7 @@ pub(crate) fn messages_for_record(record: &TimelineRecord) -> Vec<AgentMessage> 
     if record.status == TimelineRecordStatus::Superseded {
         return Vec::new();
     }
-    let marker = marker(&record.id);
+    let marker = record_marker(record);
     let timestamp = record.at;
     match record.kind {
         TimelineRecordKind::BusyReply => {
@@ -287,7 +322,18 @@ pub(crate) fn messages_for_record(record: &TimelineRecord) -> Vec<AgentMessage> 
 pub(crate) fn pending_messages(collection: &TaskCollection) -> Vec<AgentMessage> {
     let cursor = collection.timeline_cursor();
     let mut messages = Vec::new();
-    for record in collection.timeline_records() {
+    let all = match collection.try_timeline_records() {
+        Ok(all) => all,
+        Err(error) => {
+            tracing::warn!(
+                target: "holt::orchestration",
+                %error,
+                "timeline bodies could not be read for pending messages"
+            );
+            return messages;
+        }
+    };
+    for record in all {
         if record.seq <= cursor {
             continue;
         }
@@ -319,22 +365,48 @@ pub(crate) fn absorb_into_main(runtime: &AgentRuntime, chat: &ChatRuntime) -> Ve
         .clone();
     let (records, advance_to) = absorbable_records(&collection, &history_snapshot);
     let mut added = Vec::new();
+    let mut committed_cursor = collection.timeline_cursor();
+    let mut append_failed = false;
     for record in records {
         let messages = messages_for_record(&record);
         if messages.is_empty() {
+            committed_cursor = committed_cursor.max(record.seq);
             continue;
         }
-        for message in &messages {
-            chat.append_history(message.clone());
+        let mut persisted = Vec::with_capacity(messages.len());
+        for message in messages {
+            if let Err(error) = chat.try_append_history(message.clone()) {
+                tracing::warn!(
+                    target: "holt::orchestration",
+                    chat_id = %chat.chat_id,
+                    record_id = %record.id,
+                    %error,
+                    "holding main timeline cursor because history append failed"
+                );
+                append_failed = true;
+                break;
+            }
+            persisted.push(message);
         }
-        chat.history
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .extend(messages.iter().cloned());
-        added.extend(messages);
+        if !persisted.is_empty() {
+            chat.history
+                .write()
+                .unwrap_or_else(|error| error.into_inner())
+                .extend(persisted.iter().cloned());
+            added.extend(persisted);
+        }
+        if append_failed {
+            break;
+        }
+        committed_cursor = committed_cursor.max(record.seq);
     }
-    if advance_to > collection.timeline_cursor()
-        && let Err(error) = collection.advance_timeline_cursor(advance_to)
+    let next_cursor = if append_failed {
+        committed_cursor
+    } else {
+        advance_to
+    };
+    if next_cursor > collection.timeline_cursor()
+        && let Err(error) = collection.advance_timeline_cursor(next_cursor)
     {
         tracing::warn!(
             target: "holt::orchestration",
@@ -355,5 +427,91 @@ mod tests {
         assert_eq!(busy_record_id("req-1"), "reply-req-1");
         assert!(crate::store::id_is_path_safe(&busy_record_id("a/b")));
         assert_eq!(busy_record_id("req-1"), busy_record_id("req-1"));
+    }
+
+    #[test]
+    fn timeline_failed_busy_reply_keeps_actions_and_requeues_past_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let collection = TaskCollection::open(dir.path(), "chat-1").unwrap();
+        let request = holt_proto::RunRequest {
+            prompt: "status?".into(),
+            provider: "openai".into(),
+            model: "openai/gpt-5.4".into(),
+            reasoning: None,
+            model_options: serde_json::Map::new(),
+            cwd: dir.path().display().to_string(),
+            permission_mode: Default::default(),
+            auto_approve: false,
+            attachments: Vec::new(),
+            worktree: None,
+            workflow_requested: false,
+        };
+        let record = begin_busy_record(&collection, "req-1", &request, 10).unwrap();
+        let action = TimelineAction {
+            tool: "create_task".into(),
+            summary: "created task-1".into(),
+            task_id: Some("task-1".into()),
+            request_id: Some("call-1".into()),
+        };
+        let failed = fail_busy_record(
+            &collection,
+            &record.id,
+            "network down",
+            "model",
+            vec![action.clone()],
+        )
+        .unwrap();
+        assert_eq!(failed.actions.len(), 1);
+        assert_eq!(failed.actions[0].request_id.as_deref(), Some("call-1"));
+
+        let failed_msgs = messages_for_record(&failed);
+        collection.advance_timeline_cursor(failed.seq).unwrap();
+
+        let retried = mark_busy_pending(&collection, &record.id).unwrap();
+        assert!(
+            retried.seq > collection.timeline_cursor(),
+            "retried busy record stayed behind timeline_cursor"
+        );
+        let recovered =
+            complete_busy_record(&collection, &record.id, "all good now", vec![action]).unwrap();
+        assert_eq!(recovered.actions.len(), 1, "action should be deduplicated");
+        let (pending, advance_to) = absorbable_records(&collection, &failed_msgs);
+        assert_eq!(pending.len(), 1, "recovered answer must not be skipped");
+        assert_eq!(pending[0].id, record.id);
+        assert_eq!(advance_to, recovered.seq);
+    }
+
+    #[test]
+    fn timeline_corrupt_body_holds_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let collection = TaskCollection::open(dir.path(), "chat-1").unwrap();
+        let request = holt_proto::RunRequest {
+            prompt: "hello".into(),
+            provider: "openai".into(),
+            model: "openai/gpt-5.4".into(),
+            reasoning: None,
+            model_options: serde_json::Map::new(),
+            cwd: dir.path().display().to_string(),
+            permission_mode: Default::default(),
+            auto_approve: false,
+            attachments: Vec::new(),
+            worktree: None,
+            workflow_requested: false,
+        };
+        let first = begin_busy_record(&collection, "req-1", &request, 10).unwrap();
+        let second = begin_busy_record(&collection, "req-2", &request, 20).unwrap();
+        complete_busy_record(&collection, &second.id, "later", Vec::new()).unwrap();
+        let first_path = dir
+            .path()
+            .join("orchestration")
+            .join("chat-1")
+            .join("timeline")
+            .join(format!("{}.json", first.id));
+        std::fs::write(&first_path, b"{not json").unwrap();
+
+        let (records, advance_to) = absorbable_records(&collection, &[]);
+        assert!(records.is_empty());
+        assert_eq!(advance_to, 0);
+        assert!(pending_messages(&collection).is_empty());
     }
 }

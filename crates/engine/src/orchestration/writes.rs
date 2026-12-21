@@ -357,9 +357,27 @@ impl WriteCoordinator {
     /// temp files, dotfiles outside every folder).
     fn chain_of_dir(&self, root: &Path, dir: &Path) -> Vec<Arc<Workspace>> {
         let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        // A checkout owns its whole tree: one workspace at its root.
+        // A checkout owns its whole tree: one workspace at its root, plus
+        // any registered ancestor workspace covering it so a command window
+        // in a parent folder cannot run concurrently with a write in a
+        // nested checkout.
         if let Some(checkout) = crate::git::checkout_root(&dir) {
-            return vec![self.register(checkout)];
+            self.register(checkout.clone());
+            let mut chain = {
+                let workspaces = self
+                    .workspaces
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let mut chain = workspaces
+                    .values()
+                    .filter(|workspace| checkout.starts_with(&workspace.key))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                chain.sort_by_key(|workspace| workspace.key.clone());
+                chain
+            };
+            chain.dedup_by_key(|workspace| workspace.key.clone());
+            return chain;
         }
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         if dir.starts_with(&root) {
@@ -400,10 +418,8 @@ impl WriteCoordinator {
     /// whole tree under it is the window).
     pub(crate) fn window_chain(&self, cwd: &Path) -> Vec<Arc<Workspace>> {
         let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-        if let Some(checkout) = crate::git::checkout_root(&cwd) {
-            return vec![self.register(checkout)];
-        }
-        self.register(cwd.clone());
+        let target = crate::git::checkout_root(&cwd).unwrap_or(cwd);
+        self.register(target.clone());
         let mut chain = {
             let workspaces = self
                 .workspaces
@@ -411,7 +427,9 @@ impl WriteCoordinator {
                 .unwrap_or_else(|error| error.into_inner());
             let mut chain = workspaces
                 .values()
-                .filter(|workspace| workspace.key.starts_with(&cwd))
+                .filter(|workspace| {
+                    workspace.key.starts_with(&target) || target.starts_with(&workspace.key)
+                })
                 .cloned()
                 .collect::<Vec<_>>();
             chain.sort_by_key(|workspace| workspace.key.clone());
@@ -457,7 +475,9 @@ impl WriteCoordinator {
             .unwrap_or_else(|error| error.into_inner())
             .iter()
             .rev()
-            .find(|record| record.path == path && record.writer != *writer)
+            .find(|record| {
+                record.path == path && record.writer != *writer && record.before != record.after
+            })
             .cloned()
     }
 
@@ -627,26 +647,33 @@ impl WriteCoordinator {
         };
         let reads = self.reads.lock().unwrap_or_else(|error| error.into_inner());
         let log = self.log.lock().unwrap_or_else(|error| error.into_inner());
-        let mut paths = reads
+        let mut seen = HashSet::new();
+        for path in reads
             .order
             .iter()
             .rev()
-            .filter_map(|(_, path)| under(path).then_some(path.clone()))
+            .filter_map(|(_, path)| under(path).then_some(path))
             .chain(
                 log.iter()
                     .rev()
                     .filter(|record| record.kind != "command-window")
-                    .filter_map(|record| under(&record.path).then_some(record.path.clone())),
+                    .filter_map(|record| under(&record.path).then_some(&record.path)),
             )
-            .collect::<Vec<_>>();
-        paths.sort();
-        paths.dedup();
+        {
+            if !seen.contains(path) {
+                seen.insert(path.clone());
+                if seen.len() == WINDOW_KNOWN_CAP {
+                    break;
+                }
+            }
+        }
         drop(reads);
         drop(log);
-        paths
-            .into_iter()
-            .take(WINDOW_KNOWN_CAP)
-            .map(|path| (path.clone(), (disk_version(&path), captured(&path))))
+        seen.into_iter()
+            .map(|path| {
+                let state = (disk_version(&path), captured(&path));
+                (path, state)
+            })
             .collect()
     }
 
@@ -678,7 +705,7 @@ impl WriteCoordinator {
         run_id: &str,
         call: &str,
         chain: &[Arc<Workspace>],
-        known: &HashMap<PathBuf, (ContentVersion, Option<Vec<u8>>)>,
+        moved: Vec<(PathBuf, ContentVersion, ContentVersion)>,
     ) {
         let root = chain
             .first()
@@ -696,14 +723,6 @@ impl WriteCoordinator {
             after: ContentVersion::Unseen,
             at: now,
         });
-        let mut moved = Vec::new();
-        for (path, (before, _)) in known {
-            let after = disk_version(path);
-            if after != *before {
-                moved.push((path.clone(), before.clone(), after));
-            }
-        }
-        moved.sort_by(|(left, _, _), (right, _, _)| left.cmp(right));
         for (path, before, after) in &moved {
             log.push_back(WriteRecord {
                 writer: writer.clone(),
@@ -1169,20 +1188,20 @@ impl WriteGuard {
     /// dropped (a cancelled, still-queued command), which holds nothing.
     pub(crate) async fn open_command_window(&self, cwd: &Path) -> CommandWindow {
         let chain = self.coordinator.window_chain(cwd);
-        let (held, waited) = match try_hold_exclusive(&chain) {
-            Some(held) => (held, false),
+        let held = match try_hold_exclusive(&chain) {
+            Some(held) => held,
             None => {
                 let root = chain
                     .first()
                     .map(|workspace| workspace.key.display().to_string());
                 self.report_wait(root.as_deref());
+                // Clear the wait status even if the waiting future is cancelled.
+                let clear = WaitClear(self);
                 let held = hold_exclusive(&chain).await;
-                (held, true)
+                drop(clear);
+                held
             }
         };
-        if waited {
-            self.report_wait(None);
-        }
         self.coordinator.note_actor(&self.writer, &chain);
         let note = self.coordinator.note_window(&chain, &self.writer);
         let known = self.coordinator.known_versions(&chain);
@@ -1202,6 +1221,14 @@ impl WriteGuard {
         if let Some(hook) = &self.wait_hook {
             hook(waiting);
         }
+    }
+}
+
+struct WaitClear<'a>(&'a WriteGuard);
+
+impl Drop for WaitClear<'_> {
+    fn drop(&mut self) {
+        self.0.report_wait(None);
     }
 }
 
@@ -1264,12 +1291,65 @@ impl CommandWindow {
             known,
             evidence,
         } = self;
-        drop(_exclusive);
-        drop(_note);
-        coordinator.settle_window(&writer, &run_id, call, &chain, &known);
+        let mut paths = known.iter().collect::<Vec<_>>();
+        paths.sort_by_key(|(left, _)| *left);
+        let has_evidence = evidence.is_some();
+        // Capture closing versions, bytes, and mixed-write status before
+        // releasing the exclusive permits so no writer can interleave
+        // between command completion and the recorded after-state.
+        let snapshots = paths
+            .into_iter()
+            .map(|(path, (before, before_bytes))| {
+                let after = disk_version(path);
+                let moved = after != *before;
+                let after_bytes = if moved && has_evidence {
+                    captured(path)
+                } else {
+                    None
+                };
+                (path, before, before_bytes, after, moved, after_bytes)
+            })
+            .collect::<Vec<_>>();
+        let moved = snapshots
+            .iter()
+            .filter(|(_, _, _, _, moved, _)| *moved)
+            .map(|(path, before, _, after, _, _)| {
+                ((*path).clone(), (*before).clone(), after.clone())
+            })
+            .collect::<Vec<_>>();
+        coordinator.settle_window(&writer, &run_id, call, &chain, moved);
         let Some(store) = evidence else {
+            drop(_exclusive);
+            drop(_note);
             return;
         };
+        let file_versions = snapshots
+            .iter()
+            .map(|(path, _, _, after, _, _)| FileDigest {
+                path: (*path).clone(),
+                version: after.clone(),
+            })
+            .collect::<Vec<_>>();
+        let changed = snapshots
+            .into_iter()
+            .filter(|(_, _, _, _, moved, _)| *moved)
+            .map(|(path, before, before_bytes, after, _, after_bytes)| {
+                let is_mixed = coordinator
+                    .records_of(path)
+                    .iter()
+                    .any(|entry| entry.writer != writer);
+                (
+                    path.clone(),
+                    before.clone(),
+                    before_bytes.clone(),
+                    after,
+                    after_bytes,
+                    is_mixed,
+                )
+            })
+            .collect::<Vec<_>>();
+        drop(_exclusive);
+        drop(_note);
         let mut gaps = Vec::new();
         let mut mixed = Vec::new();
         let mut record = OpEvidence::new(
@@ -1277,29 +1357,19 @@ impl CommandWindow {
             call,
             "command",
         );
-        let mut paths = known.iter().collect::<Vec<_>>();
-        paths.sort_by_key(|(left, _)| *left);
-        for (path, (before, before_bytes)) in paths {
-            let after = disk_version(path);
-            if after == *before {
-                continue;
-            }
+        for (path, before, before_bytes, after, after_bytes, is_mixed) in changed {
             // The path carries another conversation's changes too: the
             // file is co-owned, and its whole diff cannot be credited to
             // (or reverted for) one side.
-            if coordinator
-                .records_of(path)
-                .iter()
-                .any(|entry| entry.writer != writer)
-            {
+            if is_mixed {
                 mixed.push(path.clone());
             }
             keep_file(
                 &store,
                 &mut record,
-                path,
-                (before.clone(), before_bytes.clone()),
-                (after, captured(path)),
+                &path,
+                (before, before_bytes),
+                (after, after_bytes),
             );
         }
         if !mixed.is_empty() {
@@ -1323,13 +1393,7 @@ impl CommandWindow {
             command: outcome.command.clone(),
             exit_code: outcome.exit_code,
             output,
-            file_versions: known
-                .iter()
-                .map(|(path, (version, _))| FileDigest {
-                    path: path.clone(),
-                    version: version.clone(),
-                })
-                .collect(),
+            file_versions,
         });
         if let Err(error) = store.record(&record) {
             tracing::warn!(
@@ -2637,5 +2701,199 @@ mod tests {
             &[Some(scratch.root.display().to_string()), None,],
             "the wait clears when the window opens"
         );
+    }
+
+    #[tokio::test]
+    async fn orchestration_command_guard_record_stores_closing_file_versions() {
+        let scratch = Scratch::new();
+        let data = tempfile::tempdir().unwrap();
+        let data_dir = data.path().canonicalize().unwrap();
+        let store = Arc::new(EvidenceStore::open(&data_dir, "chat-a").unwrap());
+        let file = scratch.path("generated.rs");
+        std::fs::write(&file, "before\n").unwrap();
+        let task = WriteGuard::with_evidence(
+            Arc::clone(&scratch.coordinator),
+            Writer::Task {
+                root_chat_id: "chat-a".into(),
+                task_id: "task-b".into(),
+            },
+            "run-1",
+            &scratch.root,
+            Arc::clone(&store),
+        );
+        read(&task, &file).await.unwrap();
+
+        let window = task.open_command_window(&scratch.root).await;
+        std::fs::write(&file, "after\n").unwrap();
+        window.record(
+            "call-1",
+            &CommandOutcome {
+                command: "bash test".into(),
+                exit_code: Some(0),
+                output: "ok\n".into(),
+                truncated: false,
+            },
+        );
+        let ops = store.ops("task-task-b");
+        assert_eq!(ops.len(), 1);
+        assert_eq!(
+            ops[0].command.as_ref().unwrap().file_versions,
+            vec![FileDigest {
+                path: file.clone(),
+                version: disk_version(&file),
+            }]
+        );
+        assert_eq!(
+            ops[0].verdict_now(),
+            crate::orchestration::evidence::Verdict::Passed
+        );
+    }
+
+    #[tokio::test]
+    async fn orchestration_command_guard_nested_checkout_shares_parent_window() {
+        let scratch = Scratch::new();
+        let repo = scratch.path("nested-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::git::init_test_repo(&repo);
+        let file = repo.join("lib.rs");
+        std::fs::write(&file, ORIGINAL).unwrap();
+        let parent_chat = scratch.chat("chat-parent");
+        let repo_task = WriteGuard::with(
+            Arc::clone(&scratch.coordinator),
+            Writer::Task {
+                root_chat_id: "chat-parent".into(),
+                task_id: "task-nested".into(),
+            },
+            "run-1",
+            &repo,
+            None,
+        );
+
+        read(&repo_task, &file).await.unwrap();
+        let window = open_window(&scratch, &parent_chat);
+        let chain = scratch.coordinator.chain_of_path(&repo, &file);
+        assert_eq!(
+            chain
+                .iter()
+                .map(|workspace| workspace.key.clone())
+                .collect::<Vec<_>>(),
+            vec![scratch.root.clone(), repo.clone()]
+        );
+        let waiting = tokio::spawn({
+            let guard = Arc::clone(&repo_task);
+            let path = file.clone();
+            async move { write_text(&guard, &path, "updated\n").await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(
+            !waiting.is_finished(),
+            "nested checkout write must wait on parent command window"
+        );
+        drop(window);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("write resumes after parent window drops")
+            .unwrap()
+            .unwrap();
+        assert_eq!(disk(&file), "updated\n");
+    }
+
+    #[tokio::test]
+    async fn orchestration_command_guard_known_versions_keeps_most_recent_paths() {
+        let scratch = Scratch::new();
+        let chat = scratch.chat("chat-a");
+        let oldest = scratch.path("a-000.txt");
+        let newest = scratch.path("z-latest.txt");
+        for index in 0..WINDOW_KNOWN_CAP {
+            let path = scratch.path(&format!("a-{index:03}.txt"));
+            std::fs::write(&path, "x\n").unwrap();
+            read(&chat, &path).await.unwrap();
+        }
+        std::fs::write(&newest, "latest\n").unwrap();
+        read(&chat, &newest).await.unwrap();
+
+        let chain = scratch.coordinator.window_chain(&scratch.root);
+        let known = scratch.coordinator.known_versions(&chain);
+        assert_eq!(known.len(), WINDOW_KNOWN_CAP);
+        assert!(known.contains_key(&newest));
+        assert!(!known.contains_key(&oldest));
+    }
+
+    #[tokio::test]
+    async fn orchestration_command_guard_cancelled_wait_clears_file_wait_reason() {
+        let scratch = Scratch::new();
+        let reports: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let task = {
+            let reports = Arc::clone(&reports);
+            WriteGuard::with(
+                Arc::clone(&scratch.coordinator),
+                Writer::Task {
+                    root_chat_id: "chat-a".into(),
+                    task_id: "task-b".into(),
+                },
+                "run-1",
+                &scratch.root,
+                Some(Arc::new(move |waiting: Option<&str>| {
+                    reports.lock().unwrap().push(waiting.map(str::to_owned));
+                })),
+            )
+        };
+        let chat = scratch.chat("chat-a");
+        let held = open_window(&scratch, &chat);
+        let waiting = tokio::spawn({
+            let guard = Arc::clone(&task);
+            let root = scratch.root.clone();
+            async move { guard.open_command_window(&root).await }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reports.lock().unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the wait was never reported"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        waiting.abort();
+        let _ = waiting.await;
+        assert_eq!(
+            reports.lock().unwrap().as_slice(),
+            &[Some(scratch.root.display().to_string()), None]
+        );
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn orchestration_path_guard_last_other_writer_skips_no_op_writes() {
+        let scratch = Scratch::new();
+        let file = scratch.path("same.txt");
+        std::fs::write(&file, "same\n").unwrap();
+        let chat = scratch.chat("chat-a");
+        let task = scratch.task("task-b");
+        read(&chat, &file).await.unwrap();
+        read(&task, &file).await.unwrap();
+
+        put(&chat, &file, "changed\n", "write", "call-1")
+            .await
+            .unwrap();
+        read(&task, &file).await.unwrap();
+        put(&task, &file, "changed\n", "write", "call-2")
+            .await
+            .unwrap();
+
+        let observer = Writer::Task {
+            root_chat_id: "chat-a".into(),
+            task_id: "task-c".into(),
+        };
+        let last = scratch
+            .coordinator
+            .last_other_writer(&file, &observer)
+            .expect("real write is returned");
+        assert_eq!(
+            last.writer,
+            Writer::Main {
+                chat_id: "chat-a".into(),
+            }
+        );
+        assert_eq!(last.call, "call-1");
     }
 }

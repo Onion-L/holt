@@ -39,7 +39,7 @@
 //! user is asked. Until that slice lands, the executor's own compatible
 //! redo is the only plan that settles a conflict without the user.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -917,6 +917,26 @@ struct Parked {
     receiver: Option<tokio::sync::oneshot::Receiver<bool>>,
 }
 
+/// Keeps a conflict marked in flight across async ruling checks/writes.
+struct ApplyingGuard<'a> {
+    applying: &'a Mutex<HashSet<String>>,
+    id: String,
+}
+
+impl Drop for ApplyingGuard<'_> {
+    fn drop(&mut self) {
+        self.applying
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.id);
+    }
+}
+
+enum RulingClaim<'a> {
+    Open(Conflict, ApplyingGuard<'a>),
+    Replayed(Conflict, bool),
+}
+
 /// What a fresh write meets in the ledger.
 pub(crate) enum Block {
     /// An undecided conflict on these lines: the write is frozen on it
@@ -945,6 +965,10 @@ pub(crate) struct RootConflicts {
     memory: Mutex<HashMap<String, String>>,
     /// The writes parked per conflict.
     frozen: Mutex<HashMap<String, Vec<Parked>>>,
+    /// Conflict ids whose ruling is currently in flight so concurrent
+    /// rulings cannot double-apply while `apply()` runs before
+    /// `State::Ruled` is committed.
+    applying: Mutex<HashSet<String>>,
     /// Bumped by every change — what a parked write wakes on.
     version: watch::Sender<u64>,
 }
@@ -1026,6 +1050,7 @@ impl RootConflicts {
             objects,
             memory: Mutex::new(HashMap::new()),
             frozen: Mutex::new(HashMap::new()),
+            applying: Mutex::new(HashSet::new()),
             version: watch::channel(0).0,
         }
     }
@@ -1142,11 +1167,8 @@ impl RootConflicts {
         String::from_utf8(bytes).ok()
     }
 
-    /// Make `records` the ledger's state, on disk where there is one.
-    /// The in-memory state is what protects; a file that cannot be
-    /// written is on record in the log, never a refused change.
-    fn commit(&self, records: Vec<Conflict>) {
-        let mut records = records;
+    /// Trim oldest decided records past [`DECIDED_KEEP`] in place.
+    fn trim_decided(records: &mut Vec<Conflict>) {
         let excess = records
             .iter()
             .filter(|conflict| conflict.state.is_decided())
@@ -1159,13 +1181,20 @@ impl RootConflicts {
                 dropped > excess
             }
         });
-        *self.locked_records() = records.clone();
-        self.version.send_modify(|version| *version += 1);
-        let Some(path) = &self.path else {
-            return;
-        };
-        let bytes =
-            serde_json::to_vec_pretty(&Document { conflicts: records }).unwrap_or_else(|error| {
+    }
+
+    /// Commit `records` in place while the caller still holds
+    /// `self.records`, so concurrent mutators serialize both memory and
+    /// disk writes in one order and an older snapshot never overwrites a
+    /// newer one. The in-memory state is what protects; a file that
+    /// cannot be written is logged, never a refused change.
+    fn commit_locked(&self, records: &mut Vec<Conflict>) {
+        Self::trim_decided(records);
+        if let Some(path) = &self.path {
+            let bytes = serde_json::to_vec_pretty(&Document {
+                conflicts: records.clone(),
+            })
+            .unwrap_or_else(|error| {
                 tracing::error!(
                     target: "holt::orchestration",
                     %error,
@@ -1173,14 +1202,16 @@ impl RootConflicts {
                 );
                 Vec::new()
             });
-        if let Err(error) = write_atomic(path, &bytes) {
-            tracing::warn!(
-                target: "holt::orchestration",
-                %error,
-                path = %path.display(),
-                "a conflict record could not be written; it holds for this session only"
-            );
+            if let Err(error) = write_atomic(path, &bytes) {
+                tracing::warn!(
+                    target: "holt::orchestration",
+                    %error,
+                    path = %path.display(),
+                    "a conflict record could not be written; it holds for this session only"
+                );
+            }
         }
+        self.version.send_modify(|version| *version += 1);
     }
 
     /// The disputed lines of `conflict` in the version `disk` holds
@@ -1271,9 +1302,7 @@ impl RootConflicts {
                 fresh
             }
         };
-        let snapshot = records.clone();
-        drop(records);
-        self.commit(snapshot);
+        self.commit_locked(&mut records);
         conflict
     }
 
@@ -1287,41 +1316,38 @@ impl RootConflicts {
         disk: &ContentVersion,
     ) -> Option<Block> {
         let effect = attempt.intent.effect(&normalize_to_lf(&attempt.disk))?;
-        let records = self.locked_records();
-        let open = records
-            .iter()
-            .find(|conflict| {
-                matches!(conflict.state, State::Open)
-                    && conflict.mine.writer == attempt.writer
-                    && conflict.path == attempt.path
-                    && self.touches(conflict, &effect, disk, &attempt.disk)
-            })
-            .cloned();
-        if let Some(conflict) = open {
-            drop(records);
+        let mut records = self.locked_records();
+        if let Some(index) = records.iter().position(|conflict| {
+            matches!(conflict.state, State::Open)
+                && conflict.mine.writer == attempt.writer
+                && conflict.path == attempt.path
+                && self.touches(conflict, &effect, disk, &attempt.disk)
+        }) {
             // The record takes this write's change — it is what a ruling
             // applies — and the read the write was checked against, the
-            // content a ruling is verified on.
-            let parked = self.freeze(&conflict.id);
+            // content a ruling is verified on. Register the parked write
+            // and update the record while holding `self.records` so a
+            // concurrent ruling cannot decide the conflict in between and
+            // leave this write frozen on a ruled conflict.
             // A call whose text is not all on disk cannot be applied as it
             // stands (the tool fails it): the record keeps what it had.
             let stood = intended(&attempt.disk, &attempt.intent);
-            let mut records = self.locked_records();
-            if let (Some(kept), Some(text)) = (
-                records
-                    .iter_mut()
-                    .find(|kept| kept.id == conflict.id && matches!(kept.state, State::Open)),
-                stood,
-            ) {
-                kept.base = self.put(&attempt.disk);
-                kept.intent_content = self.put(&text);
+            let parked = self.freeze(&records[index].id);
+            let conflict = if let Some(text) = stood {
+                let base = self.put(&attempt.disk);
+                let intent_content = self.put(&text);
+                let kept = &mut records[index];
+                kept.base = base;
+                kept.intent_content = intent_content;
                 kept.disk = disk.clone();
                 kept.intent = attempt.intent.clone();
                 kept.mine.run_id = attempt.side().run_id;
-                let snapshot = records.clone();
-                drop(records);
-                self.commit(snapshot);
-            }
+                let updated = kept.clone();
+                self.commit_locked(&mut records);
+                updated
+            } else {
+                records[index].clone()
+            };
             return Some(Block::Frozen {
                 conflict: Box::new(conflict),
                 frozen: parked,
@@ -1338,9 +1364,8 @@ impl RootConflicts {
                     }
                 ) && conflict.mine.writer == attempt.writer
                     && conflict.path == attempt.path
-                    && (conflict.intent == attempt.intent
-                        || (conflict.mine.run_id.as_deref() == Some(attempt.run_id.as_str())
-                            && self.touches(conflict, &effect, disk, &attempt.disk)))
+                    && conflict.mine.run_id.as_deref() == Some(attempt.run_id.as_str())
+                    && self.touches(conflict, &effect, disk, &attempt.disk)
             })
             .map(|conflict| kept_refusal(conflict, kept_note(conflict)));
         drop(records);
@@ -1425,6 +1450,64 @@ impl RootConflicts {
             .unwrap_or_default()
     }
 
+    fn claim_for_ruling(
+        &self,
+        task_id: &str,
+        id: &str,
+        ruling: Ruling,
+        request_id: &str,
+    ) -> Result<RulingClaim<'_>, String> {
+        let records = self.locked_records();
+        let conflict = records
+            .iter()
+            .find(|conflict| conflict.id == id)
+            .ok_or_else(|| format!("conflict {id} is not recorded under this chat"))?;
+        if !is_task(&conflict.mine.writer, task_id) {
+            return Err(format!(
+                "conflict {id} belongs to another task; the ruling reached no write"
+            ));
+        }
+        match &conflict.state {
+            State::Retired { .. } => Err(format!(
+                "conflict {id} was retired when its task stopped, so the ruling was not \
+                 applied; continue the task to have the change made on a fresh read"
+            )),
+            State::Ruled {
+                ruling: prior,
+                request_id: prior_request,
+                applied,
+                ..
+            } => {
+                if prior_request == request_id && *prior == ruling {
+                    Ok(RulingClaim::Replayed(conflict.clone(), *applied))
+                } else {
+                    Err(format!(
+                        "conflict {id} was already ruled to {}; a ruling applies once",
+                        prior.describe()
+                    ))
+                }
+            }
+            State::Open => {
+                let mut applying = self
+                    .applying
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if !applying.insert(id.to_owned()) {
+                    return Err(format!(
+                        "conflict {id} is already being ruled; try again in a moment"
+                    ));
+                }
+                Ok(RulingClaim::Open(
+                    conflict.clone(),
+                    ApplyingGuard {
+                        applying: &self.applying,
+                        id: id.to_owned(),
+                    },
+                ))
+            }
+        }
+    }
+
     /// Rule on a conflict (task 22). Root ownership and the task revision
     /// are the caller's check; this verifies the record is this task's
     /// undecided conflict, checks "take mine" against the content on
@@ -1440,38 +1523,10 @@ impl RootConflicts {
         note: Option<String>,
         request_id: &str,
     ) -> Result<(Conflict, bool), String> {
-        let conflict = self
-            .get(id)
-            .ok_or_else(|| format!("conflict {id} is not recorded under this chat"))?;
-        if !is_task(&conflict.mine.writer, task_id) {
-            return Err(format!(
-                "conflict {id} belongs to another task; the ruling reached no write"
-            ));
-        }
-        match &conflict.state {
-            State::Retired { .. } => {
-                return Err(format!(
-                    "conflict {id} was retired when its task stopped, so the ruling was not \
-                     applied; continue the task to have the change made on a fresh read"
-                ));
-            }
-            State::Ruled {
-                ruling: prior,
-                request_id: prior_request,
-                applied,
-                ..
-            } => {
-                return if prior_request == request_id && *prior == ruling {
-                    Ok((conflict.clone(), *applied))
-                } else {
-                    Err(format!(
-                        "conflict {id} was already ruled to {}; a ruling applies once",
-                        prior.describe()
-                    ))
-                };
-            }
-            State::Open => {}
-        }
+        let (conflict, _applying) = match self.claim_for_ruling(task_id, id, ruling, request_id)? {
+            RulingClaim::Replayed(conflict, applied) => return Ok((conflict, applied)),
+            RulingClaim::Open(conflict, guard) => (conflict, guard),
+        };
         let path = conflict.path.clone();
         // "Take mine" writes: the same locks every writer takes, from the
         // check of the disk to the end of the write.
@@ -1487,17 +1542,25 @@ impl RootConflicts {
                         holders.join(", ")
                     )
                 })?;
+            let latest = self
+                .get(id)
+                .ok_or_else(|| format!("conflict {id} left the ledger while it was ruled"))?;
+            if !matches!(latest.state, State::Open) {
+                return Err(format!(
+                    "conflict {id} was decided while its ruling was checked"
+                ));
+            }
             let current = disk_version(&path);
-            if current != conflict.disk {
+            if current != latest.disk {
                 // Decided on outdated content: nothing is written, and the
                 // record shows what is on disk now.
                 drop(held);
                 let by = coordinator
-                    .last_other_writer(&path, &conflict.mine.writer)
+                    .last_other_writer(&path, &latest.mine.writer)
                     .filter(|record| record.after == current)
                     .map(|record| record.writer.label())
                     .unwrap_or_else(|| "outside this app".to_owned());
-                self.refresh(coordinator, &conflict, current)?;
+                self.refresh(coordinator, &latest, current)?;
                 return Err(format!(
                     "conflict {id} was not applied: {} changed again (by {by}) after the conflict \
                      was recorded, so the ruling was made on outdated content. The conflict now \
@@ -1507,10 +1570,10 @@ impl RootConflicts {
             }
             locks = Some(held);
         }
-        // The decision and the parked writes are taken together: a write
-        // that meets the record after this finds it decided and is judged
-        // like any other write.
-        let (marked, waiters) = {
+        // Check the record and take parked writes together under
+        // `self.records`: a write that meets the record after this finds it
+        // decided (or is blocked by `locks` while `TakeMine` applies).
+        let (marked, waiters, apply_now) = {
             let mut records = self.locked_records();
             let Some(kept) = records
                 .iter_mut()
@@ -1520,59 +1583,73 @@ impl RootConflicts {
                     "conflict {id} was decided while its ruling was checked"
                 ));
             };
-            kept.state = State::Ruled {
-                ruling,
-                at: now(),
-                request_id: request_id.to_owned(),
-                note: note.clone(),
-                applied: false,
-            };
-            let marked = kept.clone();
-            let snapshot = records.clone();
-            drop(records);
-            self.commit(snapshot);
-            (marked, self.waiters(id))
+            let waiters = self.waiters(id);
+            if ruling == Ruling::TakeMine && waiters.is_empty() {
+                (kept.clone(), waiters, true)
+            } else {
+                kept.state = State::Ruled {
+                    ruling,
+                    at: now(),
+                    request_id: request_id.to_owned(),
+                    note: note.clone(),
+                    applied: false,
+                };
+                let marked = kept.clone();
+                self.commit_locked(&mut records);
+                (marked, waiters, false)
+            }
         };
-        let applied = match ruling {
-            Ruling::KeepTheirs => false,
+        if apply_now {
             // Nothing is parked to land it — the run that was refused is
-            // over. The recorded intent goes onto the current content
-            // here, under the locks held since the check.
-            Ruling::TakeMine if waiters.is_empty() => {
-                let (_, _, chain) = locks
-                    .as_ref()
-                    .expect("take mine holds the write locks since the check");
-                self.apply(coordinator, &marked, chain).await?;
-                true
-            }
-            // The parked writes land their own change once they wake.
-            Ruling::TakeMine => {
-                drop(locks);
-                let mut landed = true;
-                for waiter in waiters {
-                    landed &= matches!(
-                        tokio::time::timeout(LANDING_WAIT, waiter).await,
-                        Ok(Ok(true))
-                    );
-                }
-                landed
-            }
-        };
+            // over. Apply under the held write locks first and leave the
+            // conflict `Open` if applying fails so the user can retry.
+            let (_, _, chain) = locks
+                .as_ref()
+                .expect("take mine holds the write locks since the check");
+            self.apply(coordinator, &marked, chain).await?;
+            let mut records = self.locked_records();
+            let settled = records
+                .iter_mut()
+                .find(|kept| kept.id == id)
+                .map(|kept| {
+                    kept.state = State::Ruled {
+                        ruling,
+                        at: now(),
+                        request_id: request_id.to_owned(),
+                        note: note.clone(),
+                        applied: true,
+                    };
+                    kept.clone()
+                })
+                .ok_or_else(|| format!("conflict {id} left the ledger while it was ruled"))?;
+            self.commit_locked(&mut records);
+            return Ok((settled, true));
+        }
+        if ruling == Ruling::KeepTheirs {
+            return Ok((marked, false));
+        }
+        // The parked writes land their own change once they wake.
+        drop(locks);
+        let mut landed = true;
+        for waiter in waiters {
+            landed &= matches!(
+                tokio::time::timeout(LANDING_WAIT, waiter).await,
+                Ok(Ok(true))
+            );
+        }
         let mut records = self.locked_records();
         let settled = records
             .iter_mut()
             .find(|kept| kept.id == id)
             .map(|kept| {
                 if let State::Ruled { applied: state, .. } = &mut kept.state {
-                    *state = applied;
+                    *state = landed;
                 }
                 kept.clone()
             })
             .ok_or_else(|| format!("conflict {id} left the ledger while it was ruled"))?;
-        let snapshot = records.clone();
-        drop(records);
-        self.commit(snapshot);
-        Ok((settled, applied))
+        self.commit_locked(&mut records);
+        Ok((settled, landed))
     }
 
     /// Bring the record up to the content on disk now — after a ruling
@@ -1606,6 +1683,7 @@ impl RootConflicts {
                 run_id: Some(record.run_id.clone()),
                 change: their_change(&before, &text, region),
             });
+        let stored_disk = self.put(&text);
         let mut records = self.locked_records();
         let Some(kept) = records
             .iter_mut()
@@ -1617,12 +1695,10 @@ impl RootConflicts {
             ));
         };
         kept.region = region;
-        kept.disk = self.put(&text);
+        kept.disk = stored_disk;
         kept.theirs = theirs;
         kept.at = now();
-        let snapshot = records.clone();
-        drop(records);
-        self.commit(snapshot);
+        self.commit_locked(&mut records);
         Ok(())
     }
 
@@ -1740,9 +1816,7 @@ impl RootConflicts {
             }
         }
         if retired {
-            let snapshot = records.clone();
-            drop(records);
-            self.commit(snapshot);
+            self.commit_locked(&mut records);
         }
     }
 }
@@ -2738,5 +2812,198 @@ mod tests {
             Intent::of_call("bash", &serde_json::json!({ "content": "x" })),
             None
         );
+    }
+
+    #[test]
+    fn orchestration_conflicts_concurrent_mutations_do_not_lose_updates() {
+        let space = Space::plain();
+        let count = 16usize;
+        std::thread::scope(|scope| {
+            for index in 0..count {
+                let conflicts = Arc::clone(&space.conflicts);
+                let path = space.file(&format!("file-{index}.toml"));
+                let root = space.root.clone();
+                scope.spawn(move || {
+                    let attempt = Attempt {
+                        writer: task(&format!("task-{index}")),
+                        run_id: format!("run-{index}"),
+                        path,
+                        root,
+                        intent: Intent::Whole {
+                            content: format!("line = {index}\n"),
+                        },
+                        disk: "line = 999\n".into(),
+                    };
+                    conflicts.record_overlap(&attempt, span(0, 1), "line = 0\n", None);
+                });
+            }
+        });
+        assert_eq!(space.conflicts.undecided().len(), count);
+        let reopened = RootConflicts::open(&space.data, ROOT).unwrap();
+        assert_eq!(reopened.undecided().len(), count);
+    }
+
+    #[tokio::test]
+    async fn orchestration_conflicts_keep_theirs_does_not_block_a_new_run_with_the_same_intent() {
+        let space = Space::plain();
+        let settings = space.file("settings.toml");
+        std::fs::write(&settings, SETTINGS).unwrap();
+        let (remover, keeper) = (space.guard("remover"), space.guard("keeper"));
+        for guard in [&remover, &keeper] {
+            assert_eq!(read(guard, &settings).await, SETTINGS);
+        }
+        edit(&remover, &settings, "call-1", &[("debug = true\n", "")])
+            .await
+            .unwrap();
+        let desired = "port = 8080\ndebug = false\nlog = \"info\"\n";
+        rewrite(&keeper, &settings, "call-2", desired)
+            .await
+            .unwrap_err();
+        let conflict = the_conflict(&space);
+        assert_eq!(read(&keeper, &settings).await, WITHOUT);
+
+        space
+            .conflicts
+            .rule(
+                &space.coordinator,
+                "keeper",
+                &conflict.id,
+                Ruling::KeepTheirs,
+                None,
+                "request-1",
+            )
+            .await
+            .unwrap();
+
+        // The refused run is still blocked for the exact same intent.
+        let same_run = rewrite(&keeper, &settings, "call-3", desired)
+            .await
+            .unwrap_err();
+        assert!(same_run.contains("The user ruled to keep"), "{same_run}");
+
+        // A later run is not blocked even when it submits the exact same intent.
+        let next = space.guard_on("keeper", "run-keeper-2");
+        assert_eq!(read(&next, &settings).await, WITHOUT);
+        rewrite(&next, &settings, "call-4", desired).await.unwrap();
+        assert_eq!(disk(&settings), desired);
+    }
+
+    #[tokio::test]
+    async fn orchestration_conflicts_failed_take_mine_apply_leaves_conflict_open() {
+        let space = Space::plain();
+        let settings = space.file("settings.toml");
+        std::fs::write(&settings, SETTINGS).unwrap();
+        let (remover, keeper) = (space.guard("remover"), space.guard("keeper"));
+        for guard in [&remover, &keeper] {
+            assert_eq!(read(guard, &settings).await, SETTINGS);
+        }
+        edit(&remover, &settings, "call-1", &[("debug = true\n", "")])
+            .await
+            .unwrap();
+        edit(
+            &keeper,
+            &settings,
+            "call-2",
+            &[("debug = true", "debug = false")],
+        )
+        .await
+        .unwrap_err();
+        let conflict = the_conflict(&space);
+        let ContentVersion::Present {
+            hash: base_hash, ..
+        } = &conflict.base
+        else {
+            panic!("expected present base version");
+        };
+        std::fs::remove_file(
+            space
+                .data
+                .join("orchestration")
+                .join(ROOT)
+                .join("evidence")
+                .join("objects")
+                .join(base_hash),
+        )
+        .unwrap();
+        let reopened = Arc::new(RootConflicts::open(&space.data, ROOT).unwrap());
+        let error = reopened
+            .rule(
+                &space.coordinator,
+                "keeper",
+                &conflict.id,
+                Ruling::TakeMine,
+                None,
+                "request-1",
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("kept no readable copy"), "{error}");
+        let still_open = reopened.get(&conflict.id).unwrap();
+        assert!(matches!(still_open.state, State::Open));
+        assert_eq!(disk(&settings), WITHOUT);
+
+        let (ruled, applied) = reopened
+            .rule(
+                &space.coordinator,
+                "keeper",
+                &conflict.id,
+                Ruling::KeepTheirs,
+                None,
+                "request-2",
+            )
+            .await
+            .unwrap();
+        assert!(!applied);
+        assert!(matches!(
+            ruled.state,
+            State::Ruled {
+                ruling: Ruling::KeepTheirs,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn orchestration_conflicts_block_does_not_freeze_an_already_ruled_conflict() {
+        let space = Space::plain();
+        let settings = space.file("settings.toml");
+        std::fs::write(&settings, SETTINGS).unwrap();
+        let (remover, keeper) = (space.guard("remover"), space.guard("keeper"));
+        for guard in [&remover, &keeper] {
+            assert_eq!(read(guard, &settings).await, SETTINGS);
+        }
+        edit(&remover, &settings, "call-1", &[("debug = true\n", "")])
+            .await
+            .unwrap();
+        let desired = "port = 8080\ndebug = false\nlog = \"info\"\n";
+        rewrite(&keeper, &settings, "call-2", desired)
+            .await
+            .unwrap_err();
+        let conflict = the_conflict(&space);
+        space
+            .conflicts
+            .rule(
+                &space.coordinator,
+                "keeper",
+                &conflict.id,
+                Ruling::TakeMine,
+                None,
+                "request-1",
+            )
+            .await
+            .unwrap();
+
+        let attempt = Attempt {
+            writer: task("keeper"),
+            run_id: "run-keeper".into(),
+            path: settings,
+            root: space.root.clone(),
+            intent: Intent::Whole {
+                content: desired.into(),
+            },
+            disk: WITHOUT.into(),
+        };
+        assert!(space.conflicts.block(&attempt, &version(WITHOUT)).is_none());
+        assert!(!space.conflicts.is_waiting(&conflict.id));
     }
 }

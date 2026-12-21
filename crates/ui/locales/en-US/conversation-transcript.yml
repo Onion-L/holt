@@ -559,6 +559,8 @@ conversation_transcript:
       en-US: "Running"
     report_usage:
       en-US: "Usage:"
+    report_usage_line:
+      en-US: "%{label} %{tokens} tokens (%{records} records)"
     report_effect:
       en-US: "Effect:"
     report_verification:
