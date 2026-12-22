@@ -76,6 +76,7 @@ Plain JSON/JSONL under the data dir. The records below are engine-owned and writ
 - `provider-credentials.json`, `provider-store.json`, `provider-settings.json`, `provider-logos/` — provider-transport
 - `provider-mode/<chatId>.json` — modes
 - `turn-changes/<chatId>/<messageId>.json` — workspace-git
+- `editor-writes/<path hash>` — [write-coordination](docs/subsystems/write-coordination.md)
 - `subagents/<parentChatId>/` — subagents; its `workflows/<runId>/` — workflows
 - `orchestration/<rootChatId>/` — task collections under a main chat: `state.json` (versioned task records, send and share receipts, the root's parallel limit, main-timeline index/cursor, report index), `timeline/` and `reports/` bodies, per-task documents (History, transcript, supplement payloads), background, run-indexed evidence, per-operation evidence objects and documents, and `conflicts.json` — persistence, [write-coordination](docs/subsystems/write-coordination.md)
 - `images/` — workspace-files

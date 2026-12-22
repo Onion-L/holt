@@ -1750,7 +1750,8 @@ impl RootConflicts {
                     Ok::<(), String>(())
                 },
             )
-            .await?;
+            .await
+            .0?;
         let after = std::fs::read(path).ok();
         self.record_evidence(conflict, path, before, after);
         Ok(())

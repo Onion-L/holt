@@ -584,14 +584,21 @@ impl WriteCoordinator {
         call: &str,
         before: ContentVersion,
         chain: &[Arc<Workspace>],
-    ) {
-        let after = disk_version(path);
-        let content = match &after {
-            ContentVersion::Present { len, .. } if *len as usize <= READ_CONTENT_LIMIT => {
-                std::fs::read(path).ok()
-            }
-            _ => None,
-        };
+    ) -> (WriteRecord, Option<Vec<u8>>) {
+        // A single read supplies the registration and the evidence. The
+        // caller still holds the path lock and the workspace permit.
+        let bytes = std::fs::read(path).ok();
+        let after =
+            bytes
+                .as_ref()
+                .map_or(ContentVersion::Absent, |bytes| ContentVersion::Present {
+                    hash: hash(bytes),
+                    len: bytes.len() as u64,
+                });
+        let content = bytes
+            .as_ref()
+            .filter(|b| b.len() <= READ_CONTENT_LIMIT)
+            .cloned();
         self.reads
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -603,7 +610,7 @@ impl WriteCoordinator {
                 },
             );
         let mut log = self.log.lock().unwrap_or_else(|error| error.into_inner());
-        log.push_back(WriteRecord {
+        let record = WriteRecord {
             writer: writer.clone(),
             run_id: run_id.to_string(),
             path: path.to_path_buf(),
@@ -612,12 +619,14 @@ impl WriteCoordinator {
             before,
             after,
             at: chrono::Utc::now().timestamp_millis(),
-        });
+        };
+        log.push_back(record.clone());
         while log.len() > LOG_CAPACITY {
             log.pop_front();
         }
         drop(log);
         self.note_actor(writer, chain);
+        (record, bytes.filter(|b| b.len() <= EVIDENCE_CONTENT_LIMIT))
     }
 
     fn note_actor(&self, writer: &Writer, chain: &[Arc<Workspace>]) {
@@ -802,24 +811,7 @@ impl WriteCoordinator {
     /// — both sides of a rename or a move.
     pub(crate) async fn editor_write<T>(
         &self,
-        root: &Path,
-        paths: &[PathBuf],
-        kind: &'static str,
-        operation: impl std::future::Future<Output = T>,
-    ) -> T {
-        self.recorded_write(&Writer::Editor, "editor", root, paths, kind, operation)
-            .await
-    }
-
-    /// A write with no tool behind it — the editor's, a Turn restore's, a
-    /// rewind's: the shared permits of every path's workspace, the path
-    /// locks, the operation, then a record per path. A restore or a
-    /// rewind records under the conversation whose work it puts back, so
-    /// a stale refusal elsewhere can name who moved the file.
-    pub(crate) async fn recorded_write<T>(
-        &self,
-        writer: &Writer,
-        run_id: &str,
+        data_dir: &Path,
         root: &Path,
         paths: &[PathBuf],
         kind: &'static str,
@@ -834,8 +826,18 @@ impl WriteCoordinator {
         sorted.sort();
         sorted.dedup();
         let _locks = hold_paths(&self.paths, &sorted).await;
-        self.write_locked(writer, run_id, &sorted, kind, &chain, operation)
-            .await
+        let (result, records) = self
+            .write_locked(&Writer::Editor, "editor", &sorted, kind, &chain, operation)
+            .await;
+        for record in records {
+            if record.before != record.after
+                && let Err(error) =
+                    super::cross_writes::record_editor_change(data_dir, &record.path, record.at)
+            {
+                tracing::warn!(%error, path = %record.path.display(), "could not persist editor write for undo");
+            }
+        }
+        result
     }
 
     /// The write of an operation whose locks the caller already holds — a
@@ -850,16 +852,21 @@ impl WriteCoordinator {
         kind: &'static str,
         chain: &[Arc<Workspace>],
         operation: impl std::future::Future<Output = T>,
-    ) -> T {
+    ) -> (T, Vec<WriteRecord>) {
         let before = paths
             .iter()
             .map(|path| disk_version(path))
             .collect::<Vec<_>>();
         let result = operation.await;
-        for (path, before) in paths.iter().zip(before) {
-            self.settle(writer, run_id, path, kind, kind, before, chain);
-        }
-        result
+        let records = paths
+            .iter()
+            .zip(before)
+            .map(|(path, before)| {
+                self.settle(writer, run_id, path, kind, kind, before, chain)
+                    .0
+            })
+            .collect();
+        (result, records)
     }
 
     /// The workspaces protecting `paths`, shallowest first — the chain of
@@ -1049,13 +1056,7 @@ pub(crate) struct WriteGuard {
 
 /// What one pass of [`WriteGuard::write_intent`] ended in.
 enum Step<T> {
-    /// The operation ran under the lock, with the versions around it.
-    Landed {
-        before: ContentVersion,
-        before_content: Option<Vec<u8>>,
-        result: Result<T, String>,
-        after: Option<(ContentVersion, Option<Vec<u8>>)>,
-    },
+    Landed(Result<T, String>),
     /// A conflict holds the write: it parks until the user rules.
     Frozen((Box<Conflict>, FrozenWrite)),
 }
@@ -1531,51 +1532,30 @@ impl WriteGuard {
                             .take()
                             .expect("the operation runs once, on the pass that lands")
                             .await;
-                        let after = result.is_ok().then(|| {
-                            let after_content = captured(&landing);
-                            let after = match &after_content {
-                                Some(bytes) => ContentVersion::Present {
-                                    hash: hash(bytes),
-                                    len: bytes.len() as u64,
-                                },
-                                None => disk_version(&landing),
-                            };
-                            (after, after_content)
-                        });
-                        Step::Landed {
-                            before,
-                            before_content,
-                            result,
-                            after,
+                        if result.is_ok() {
+                            let (record, content) = self.coordinator.settle(
+                                &self.writer,
+                                &self.run_id,
+                                &landing,
+                                kind,
+                                call,
+                                before,
+                                &chain,
+                            );
+                            self.record_evidence(
+                                call,
+                                kind,
+                                &landing,
+                                (record.before, before_content),
+                                (record.after, content),
+                            );
                         }
+                        Step::Landed(result)
                     }
                 }
             };
             match step {
-                Step::Landed {
-                    before,
-                    before_content,
-                    result,
-                    after,
-                } => {
-                    if let Some((after_version, after_content)) = after {
-                        self.coordinator.settle(
-                            &self.writer,
-                            &self.run_id,
-                            &landing,
-                            kind,
-                            call,
-                            before.clone(),
-                            &chain,
-                        );
-                        self.record_evidence(
-                            call,
-                            kind,
-                            &landing,
-                            (before, before_content),
-                            (after_version, after_content),
-                        );
-                    }
+                Step::Landed(result) => {
                     if let Some(frozen) = frozen.take() {
                         frozen.finish(result.is_ok());
                     }
@@ -2278,7 +2258,7 @@ mod tests {
             async move {
                 let paths = [path.clone()];
                 coordinator
-                    .editor_write(&root, &paths, "save", async {
+                    .editor_write(&root, &root, &paths, "save", async {
                         std::fs::write(&path, "from the editor\n").unwrap();
                     })
                     .await;

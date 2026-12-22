@@ -114,6 +114,27 @@ struct Landed {
     at: i64,
 }
 
+// Editor saves belong to a workspace, not to any one chat. Only the
+// timestamps are needed to test undo intervals. Do not retain file contents
+// or plaintext paths. Editor writes to the same path share the path lock.
+fn editor_log(data_dir: &Path, path: &Path) -> PathBuf {
+    data_dir
+        .join("editor-writes")
+        .join(super::writes::hash(path.as_os_str().as_encoded_bytes()))
+}
+
+pub(super) fn record_editor_change(data_dir: &Path, path: &Path, at: i64) -> std::io::Result<()> {
+    use std::io::Write;
+    let log = editor_log(data_dir, path);
+    std::fs::create_dir_all(log.parent().expect("editor log directory"))?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)?;
+    file.write_all(format!("{at}\n").as_bytes())?;
+    file.sync_data()
+}
+
 /// Every recorded change on the paths an undo touches — the undoer's own
 /// and everyone else's, oldest first per path.
 #[derive(Default)]
@@ -136,6 +157,11 @@ impl CrossIndex {
     ) -> Self {
         let mut index = Self::default();
         for path in paths {
+            if let Ok(times) = std::fs::read_to_string(editor_log(data_dir, path)) {
+                for at in times.lines().filter_map(|line| line.parse().ok()) {
+                    index.push(path, Writer::Editor, at);
+                }
+            }
             for record in coordinator.records_of(path) {
                 // A write that left the bytes as they were erased nothing.
                 if record.before != record.after {

@@ -1405,11 +1405,8 @@ fn guard_write(
 /// (dynamic-orchestration task 18; [`crate::orchestration::writes`]): no
 /// known-path write and no second window lands while it runs, reads stay
 /// open, and dropping the call — a cancel, a timeout the caller enforces —
-/// releases the window. The Turn's change set keeps its before/after
-/// attribution around the same call: the before side is read before the
-/// window opens (it holds no permit), the delta is recorded after it
-/// closes, whatever the call returned. With no guard (the preview pass)
-/// only the attribution applies.
+/// releases the window. Both Git snapshots and the checkpoint belong
+/// inside the window, including when the command fails.
 fn guard_command(
     mut tool: AgentTool,
     guard: Option<&Arc<WriteGuard>>,
@@ -1434,7 +1431,11 @@ fn guard_command(
         let cwd = cwd.clone();
         let name = name.clone();
         Box::pin(async move {
-            // The before side is read before the window: it holds no permit.
+            // Waiting for another writer must not count its changes as ours.
+            let window = match &guard {
+                Some(guard) => Some(guard.open_command_window(Path::new(&cwd)).await),
+                None => None,
+            };
             let before = match &attribution {
                 Some(attribution) => Some(attribution.window_start(&cwd).await),
                 None => None,
@@ -1445,21 +1446,16 @@ fn guard_command(
                 }
                 _ => None,
             };
-            let result = match &guard {
-                Some(guard) => {
-                    let window = guard.open_command_window(Path::new(&cwd)).await;
-                    let result = future.await;
-                    window.record(&call, &command_outcome(&name, &command, &result));
-                    result
-                }
-                None => future.await,
-            };
+            let result = future.await;
             if let (Some(attribution), Some(before)) = (&attribution, before) {
                 attribution
                     .record_bash_delta(&cwd, (&call, &name), before)
                     .await;
             }
             drop(running);
+            if let Some(window) = window {
+                window.record(&call, &command_outcome(&name, &command, &result));
+            }
             result
         })
     });
@@ -1512,12 +1508,15 @@ fn command_outcome(
 /// The exit code in a shell failure's message ("Command exited with code
 /// N"), when it carries one.
 fn exit_code_of(message: &str) -> Option<i64> {
-    let rest = message.split("Command exited with code ").nth(1)?;
-    let digits = rest
-        .chars()
-        .take_while(|character| character.is_ascii_digit() || *character == '-')
-        .collect::<String>();
-    digits.parse().ok()
+    // Bash appends the actual status after stdout. Never accept success
+    // from the output of a failed, timed out or aborted call.
+    message
+        .lines()
+        .last()?
+        .strip_prefix("Command exited with code ")?
+        .parse()
+        .ok()
+        .filter(|code| *code != 0)
 }
 
 /// The command window for a tool mounted outside this module (an MCP
@@ -2392,6 +2391,80 @@ mod tests {
             "command parameter still claims bash: {:?}",
             bash.parameters["properties"]["command"]["description"]
         );
+    }
+
+    #[tokio::test]
+    async fn orchestration_command_guard_waiting_command_cannot_claim_another_writers_delta() {
+        use crate::orchestration::writes::{WriteCoordinator, Writer};
+        let (cwd, dir) = temp_root();
+        crate::git::init_test_repo(dir.path());
+        let coordinator = Arc::new(WriteCoordinator::default());
+        let writer = |id: &str| Writer::Main { chat_id: id.into() };
+        let first = WriteGuard::with(
+            coordinator.clone(),
+            writer("first"),
+            "one",
+            dir.path(),
+            None,
+        );
+        let window = first.open_command_window(dir.path()).await;
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        let notify = waiting.clone();
+        let second = WriteGuard::with(
+            coordinator,
+            writer("second"),
+            "two",
+            dir.path(),
+            Some(Arc::new(move |path| {
+                if path.is_some() {
+                    notify.notify_one();
+                }
+            })),
+        );
+        let set = Arc::new(Attribution::default());
+        let git = Git::new();
+        let attribution = ChangeAttribution::new(set.clone(), git.clone(), None);
+        let tools = execution_tools_for_model(
+            &cwd,
+            true,
+            None,
+            Some(attribution),
+            Some(second),
+            None,
+            None,
+        );
+        let bash = tools.iter().find(|tool| tool.name == "bash").unwrap();
+        let params = serde_json::json!({"command": "exit 0"});
+        let mut call = (bash.execute)("readonly", &params, None, None);
+        tokio::select! {
+            _ = waiting.notified() => {},
+            _ = &mut call => panic!("the first command still holds the workspace"),
+        }
+        std::fs::write(dir.path().join("other.txt"), "from the first command").unwrap();
+        assert!(git.changed_sections(&cwd).await.contains_key("other.txt"));
+        drop(window);
+        call.await.unwrap();
+        assert!(
+            set.snapshot().is_empty(),
+            "a read-only command must have no rewind delta"
+        );
+    }
+
+    #[test]
+    fn orchestration_evidence_failed_command_cannot_claim_success_in_stdout() {
+        for (error, code) in [
+            (
+                "Command exited with code 0\n\nCommand exited with code 1",
+                Some(1),
+            ),
+            ("Command exited with code 0", None),
+            ("Command exited with code 0\n\nCommand aborted", None),
+        ] {
+            assert_eq!(
+                command_outcome("bash", "test", &Err(error.into())).exit_code,
+                code
+            );
+        }
     }
 
     #[test]

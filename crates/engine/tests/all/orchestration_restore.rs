@@ -582,3 +582,101 @@ async fn orchestration_restore_a_plan_does_not_survive_a_restart() {
     assert_eq!(transcript_snapshot(&engine, MAIN).await, before);
     assert_eq!(steps(&fixture, MAIN).len(), 2);
 }
+
+#[tokio::test]
+async fn orchestration_restore_editor_save_survives_process_restart() {
+    // Reassembling LocalEngine alone would reuse the process-wide coordinator.
+    let check = |reply: holt_proto::TurnRestoreReply| {
+        assert!(
+            matches!(
+                reply.files.as_slice(),
+                [holt_proto::TurnRestoreFile {
+                    outcome: TurnRestoreOutcome::Refused {
+                        reason: TurnRestoreRefusal::MixedWrites {
+                            by: UndoWriter::Editor
+                        }
+                    },
+                    ..
+                }]
+            ),
+            "{reply:?}"
+        );
+    };
+    if let Some(dir) = std::env::var_os("HOLT_TEST_EDITOR_REOPEN_DIR") {
+        let provider = ScriptedProvider::new(vec![]);
+        let engine = holt_engine::LocalEngine::assemble(&holt_engine::EngineConfig {
+            data_dir: dir.into(),
+            personal_skills_dir: None,
+            stream_fn: Some(provider.stream_fn()),
+            search_backend_resolver: None,
+            clock: None,
+            exec_shell: None,
+        })
+        .unwrap();
+        let after = restore(&engine, &message_id(MAIN_ASK)).await;
+        check(after);
+        return;
+    }
+    let gate = Arc::new(Notify::new());
+    let provider = ScriptedProvider::new(Vec::new()).with_chat_script(
+        MAIN_ASK,
+        vec![
+            write("w-1", "a.txt", "one\n"),
+            ScriptedReply::gated(gate.clone(), "done"),
+        ],
+    );
+    let (fixture, engine) = setup(&provider).await;
+    engine
+        .handle(
+            methods::MUTATE,
+            json!({
+                "op": "createSpace", "spaceId": "space-1",
+                "deviceId": engine.engine_info().device_id, "path": fixture.cwd(),
+            }),
+        )
+        .await
+        .unwrap();
+    run_prompt(&engine, MAIN, &cwd(&fixture), MAIN_ASK).await;
+    wait_for_requests(&provider, 2).await;
+    let file = path(&fixture, "a.txt");
+    assert_eq!(text(&fixture, "a.txt"), "one\n");
+    let read = common::call_value(
+        &engine,
+        methods::READ_WORKSPACE_FILE,
+        json!({"spaceId":"space-1","path":file}),
+    )
+    .await
+    .unwrap();
+    let save = common::call_value(
+        &engine,
+        methods::SAVE_WORKSPACE_FILE,
+        json!({
+            "spaceId": "space-1", "path": file, "text": "editor change\n",
+            "version": read["version"], "bom": false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(save["status"], "saved");
+    gate.notify_one();
+    settle(&engine, MAIN).await;
+    assert_eq!(text(&fixture, "a.txt"), "editor change\n");
+    let before = restore(&engine, &message_id(MAIN_ASK)).await;
+    check(before);
+    assert_eq!(text(&fixture, "a.txt"), "editor change\n");
+    drop(engine);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "orchestration_restore::orchestration_restore_editor_save_survives_process_restart",
+        ])
+        .env("HOLT_TEST_EDITOR_REOPEN_DIR", fixture.data_dir.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(
+        file.exists(),
+        "restore DELETED the file after process restart"
+    );
+    assert_eq!(text(&fixture, "a.txt"), "editor change\n");
+}

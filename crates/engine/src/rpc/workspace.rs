@@ -218,7 +218,13 @@ impl EngineService {
         let save = match entries {
             Some(paths) => {
                 crate::orchestration::writes::coordinator()
-                    .editor_write(std::path::Path::new(&root), &paths, "save", save)
+                    .editor_write(
+                        &self.data_dir,
+                        std::path::Path::new(&root),
+                        &paths,
+                        "save",
+                        save,
+                    )
                     .await
             }
             None => save.await,
@@ -258,7 +264,13 @@ impl EngineService {
         let saved = match entries {
             Some(paths) => {
                 crate::orchestration::writes::coordinator()
-                    .editor_write(std::path::Path::new(&root), &paths, "save-as", saved)
+                    .editor_write(
+                        &self.data_dir,
+                        std::path::Path::new(&root),
+                        &paths,
+                        "save-as",
+                        saved,
+                    )
                     .await
             }
             None => saved.await,
@@ -345,7 +357,13 @@ impl EngineService {
         match entries {
             Some(paths) => {
                 crate::orchestration::writes::coordinator()
-                    .editor_write(std::path::Path::new(&root), &paths, "create", created)
+                    .editor_write(
+                        &self.data_dir,
+                        std::path::Path::new(&root),
+                        &paths,
+                        "create",
+                        created,
+                    )
                     .await
             }
             None => created.await,
@@ -388,7 +406,13 @@ impl EngineService {
         let destination = match entries {
             Some(paths) => {
                 crate::orchestration::writes::coordinator()
-                    .editor_write(std::path::Path::new(&root), &paths, "rename", renamed)
+                    .editor_write(
+                        &self.data_dir,
+                        std::path::Path::new(&root),
+                        &paths,
+                        "rename",
+                        renamed,
+                    )
                     .await
             }
             None => renamed.await,
@@ -435,7 +459,13 @@ impl EngineService {
         let destination = match entries {
             Some(paths) => {
                 crate::orchestration::writes::coordinator()
-                    .editor_write(std::path::Path::new(&root), &paths, "move", moved)
+                    .editor_write(
+                        &self.data_dir,
+                        std::path::Path::new(&root),
+                        &paths,
+                        "move",
+                        moved,
+                    )
                     .await
             }
             None => moved.await,
@@ -475,7 +505,13 @@ impl EngineService {
         match entries {
             Some(paths) => {
                 crate::orchestration::writes::coordinator()
-                    .editor_write(std::path::Path::new(&root), &paths, "trash", trashed)
+                    .editor_write(
+                        &self.data_dir,
+                        std::path::Path::new(&root),
+                        &paths,
+                        "trash",
+                        trashed,
+                    )
                     .await
             }
             None => trashed.await,
