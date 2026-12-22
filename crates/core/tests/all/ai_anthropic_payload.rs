@@ -1657,3 +1657,19 @@ async fn round_trips_claude_code_tool_call_names_onto_the_context_tools() {
     assert_eq!(tool_calls.len(), 1);
     assert!(matches!(tool_calls[0], AssistantContent::ToolCall(call) if call.name == "todowrite"));
 }
+
+#[tokio::test]
+async fn claude_5_6_zen_route_sends_adaptive_effort() {
+    let model = builtin("opencode", "claude-sonnet-5-6");
+    let payload = capture_simple_payload(
+        &model,
+        &hello_context(),
+        reasoning_option(ThinkingLevel::Xhigh),
+    )
+    .await;
+    assert_eq!(
+        payload["thinking"],
+        json!({ "type": "adaptive", "display": "summarized" })
+    );
+    assert_eq!(payload["output_config"], json!({ "effort": "xhigh" }));
+}

@@ -1646,3 +1646,63 @@ fn opencode_go_catalog_omits_confirmed_retired_or_zen_only_ids() {
         assert!(models.iter().any(|model| model.id == id), "{id}");
     }
 }
+
+#[test]
+fn claude_5_6_routes_use_always_on_adaptive_reasoning() {
+    use ModelThinkingLevel::{High, Low, Max, Medium, Xhigh};
+    for variant in ["opus", "sonnet"] {
+        for (provider, id, base_url) in [
+            (
+                "anthropic",
+                format!("claude-{variant}-5-6"),
+                "https://api.anthropic.com",
+            ),
+            (
+                "opencode",
+                format!("claude-{variant}-5-6"),
+                "https://opencode.ai/inference/anthropic",
+            ),
+            (
+                "openrouter",
+                format!("anthropic/claude-{variant}-5.6"),
+                "https://openrouter.ai/api",
+            ),
+            (
+                "vercel-ai-gateway",
+                format!("anthropic/claude-{variant}-5.6"),
+                "https://ai-gateway.vercel.sh",
+            ),
+        ] {
+            let model = get_model(provider, &id);
+            assert_eq!(model.api, "anthropic-messages", "{provider}/{id}");
+            assert_eq!(model.base_url, base_url, "{provider}/{id}");
+            assert_eq!(model.context_window, 1_000_000, "{provider}/{id}");
+            assert_eq!(model.max_tokens, 128_000, "{provider}/{id}");
+            assert_eq!(
+                get_supported_thinking_levels(&model),
+                vec![Low, Medium, High, Xhigh, Max]
+            );
+            assert!(
+                model
+                    .compat
+                    .as_ref()
+                    .is_some_and(|c| c.force_adaptive_thinking == Some(true))
+            );
+        }
+    }
+}
+
+#[test]
+fn new_openrouter_routes_pin_their_exact_endpoint_limits() {
+    for (id, context, output) in [
+        ("moonshotai/kimi-k3.1-pro:tee", 1_048_576, 943_718),
+        ("thinkingmachines/inkling-2-small:tee", 524_288, 471_859),
+        ("z-ai/glm-5.3:tee", 1_048_576, 943_718),
+        ("subquadratic/subq-savant-1.5", 4_194_304, 32_768),
+    ] {
+        let model = get_model("openrouter", id);
+        assert_eq!(model.api, "openai-completions", "{id}");
+        assert_eq!(model.context_window, context, "{id}");
+        assert_eq!(model.max_tokens, output, "{id}");
+    }
+}
