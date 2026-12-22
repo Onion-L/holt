@@ -728,7 +728,7 @@ impl AppState {
     }
 
     /// After the transcript's opening reset (chat open, restart, reconnect),
-    /// fetch each Turn's persisted change set by its user-message id — the
+    /// fetch each Turn's persisted change set by its opening entry id — the
     /// restore path the engine's `GetTurnChangeSet` serves. "No turn
     /// recorded" is the common answer (pre-feature Turns, a non-Git history)
     /// and simply leaves that Turn without a card.
@@ -742,7 +742,7 @@ impl AppState {
         let turn_ids: Vec<String> = self
             .transcript
             .iter()
-            .filter(|entry| entry.role == holt_doc::MessageRole::User)
+            .filter(|entry| entry.starts_turn())
             .map(|entry| entry.id.clone())
             .collect();
         if turn_ids.is_empty() {

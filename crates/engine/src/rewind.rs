@@ -32,7 +32,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::checkpoints::Step;
 use crate::git::CheckpointSide;
-use crate::orchestration::timeline::is_turn_entry;
 
 fn tool_calls(message: &AgentMessage) -> Vec<String> {
     use holt_core::ai::types::AssistantContent;
@@ -98,7 +97,7 @@ pub(crate) fn transcript_cut(
     let kept = transcript[..index].to_vec();
     let cut_turns = transcript[index..]
         .iter()
-        .filter(|entry| is_turn_entry(entry))
+        .filter(|entry| entry.starts_turn())
         .map(|entry| entry.id.clone())
         .collect();
     Ok((kept, cut_turns))
@@ -363,12 +362,12 @@ fn legacy_transcript_cut(
     let cut_turns = transcript[..index]
         .iter()
         .rev()
-        .find(|entry| is_turn_entry(entry))
+        .find(|entry| entry.starts_turn())
         .into_iter()
         .chain(
             transcript[index + 1..]
                 .iter()
-                .filter(|entry| is_turn_entry(entry)),
+                .filter(|entry| entry.starts_turn()),
         )
         .map(|entry| entry.id.clone())
         .collect();

@@ -21,27 +21,17 @@ use sha2::{Digest, Sha256};
 use crate::agent::{AgentRuntime, ChatRuntime};
 use crate::orchestration::store::{NewTimelineRecord, StoreError, TaskCollection};
 
-pub(crate) const FOLLOWUP_PROMPT: &str = "New main-chat timeline records (busy-time exchanges and task reports) are \
+const FOLLOWUP_PROMPT: &str = "New main-chat timeline records (busy-time exchanges and task reports) are \
 pending. Absorb them in intake order: acknowledge what was already discussed or executed, and \
 continue the main conversation without repeating any executed action.";
 
-pub(crate) const FOLLOWUP_PREFIX: &str = "timeline-followup-";
-
-/// Preserve the existing queue shape across restarts. An edited item
-/// becomes an ordinary user message, even if it keeps the original ID.
-pub(crate) fn is_followup(item: &holt_proto::PendingMessage) -> bool {
-    item.message_id.starts_with(FOLLOWUP_PREFIX)
-        && item.request.prompt == FOLLOWUP_PROMPT
-        && item.request.attachments.is_empty()
-}
-
-/// Keep a timestamped anchor for change sets and rewind without echoing
-/// the internal instruction as user input.
-pub(crate) fn is_turn_entry(entry: &holt_doc::SessionMessageEntry) -> bool {
-    entry.role == holt_doc::MessageRole::User
-        || (entry.role == holt_doc::MessageRole::System
-            && entry.id.starts_with(FOLLOWUP_PREFIX)
-            && entry.parts.is_empty())
+/// Expand the internal prompt only for model History, including recovery.
+pub(crate) fn model_prompt(item: &holt_proto::PendingMessage) -> &str {
+    if item.is_timeline_followup() {
+        FOLLOWUP_PROMPT
+    } else {
+        &item.request.prompt
+    }
 }
 
 /// The stable timeline id for one ordinary send's requestId. Path-safe ids

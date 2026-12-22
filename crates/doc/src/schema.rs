@@ -54,6 +54,17 @@ pub struct SessionMessageEntry {
     pub continuation_of: Option<String>,
 }
 
+impl SessionMessageEntry {
+    /// A timeline follow-up has a silent anchor for its own change set
+    /// and rewind boundary. Housekeeping system entries do not start Turns.
+    pub fn starts_turn(&self) -> bool {
+        self.role == MessageRole::User
+            || (self.role == MessageRole::System
+                && self.id.starts_with(holt_proto::TIMELINE_FOLLOWUP_PREFIX)
+                && self.parts.is_empty())
+    }
+}
+
 /// The doc-resident flat part map (`DocMessagePart` in TS). Distinct from the app-layer
 /// [`MessagePart`]: input parts key on their request id, error parts store `message`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

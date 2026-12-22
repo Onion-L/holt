@@ -66,7 +66,7 @@ pub(crate) fn turn_entry(
     timestamp: i64,
     device_id: &str,
 ) -> holt_doc::SessionMessageEntry {
-    let followup = crate::orchestration::timeline::is_followup(item);
+    let followup = item.is_timeline_followup();
     holt_doc::SessionMessageEntry {
         id: item.message_id.clone(),
         role: if followup {
@@ -974,6 +974,11 @@ impl Queue {
         else {
             return Err(self.mutation_refusal(message_id));
         };
+        if item.is_timeline_followup() {
+            return Err(RpcError::Failed(
+                "Automatic follow-ups cannot be edited".into(),
+            ));
+        }
         if self.is_first_goal_run(message_id) {
             return Err(RpcError::Failed(
                 "stop the goal and submit a new /goal to change its first message".into(),
@@ -1993,9 +1998,7 @@ impl EngineService {
                                     transcript
                                         .iter()
                                         .rev()
-                                        .take_while(|entry| {
-                                            !crate::orchestration::timeline::is_turn_entry(entry)
-                                        })
+                                        .take_while(|entry| !entry.starts_turn())
                                         .flat_map(|entry| entry.parts.iter().rev())
                                         .find_map(|part| match part {
                                             MessagePart::Error { details, .. } => details.clone(),
@@ -2237,6 +2240,28 @@ mod tests {
         enqueue_ordinary(&mut queue, "B", "openai/gpt-5.4", "m-b");
         enqueue_ordinary(&mut queue, "C", "openai/gpt-5.4-mini", "m-c");
         (queue, dir)
+    }
+
+    #[test]
+    fn timeline_followup_stays_internal_in_a_reopened_paused_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::load(dir.path(), "chat");
+        let id = format!("{}1", holt_proto::TIMELINE_FOLLOWUP_PREFIX);
+        enqueue_ordinary(&mut queue, "", "openai/gpt-5.4", &id);
+        drop(queue);
+
+        let mut queue = Queue::load(dir.path(), "chat");
+        let snapshot = queue.snapshot();
+        assert!(snapshot.paused);
+        let item = &snapshot.pending[0];
+        assert!(item.is_timeline_followup());
+        assert!(item.request.prompt.is_empty());
+        assert!(!crate::orchestration::timeline::model_prompt(item).is_empty());
+        assert!(queue.edit(&id, "replacement".into()).is_err());
+        let entry = turn_entry(item, vec![], 42, "device");
+        assert!(entry.starts_turn());
+        assert_eq!(entry.role, holt_doc::MessageRole::System);
+        assert!(entry.parts.is_empty());
     }
 
     #[test]

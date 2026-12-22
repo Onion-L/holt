@@ -214,7 +214,7 @@ impl EngineService {
             Err(_) => return,
         };
         let request = RunRequest {
-            prompt: timeline::FOLLOWUP_PROMPT.to_owned(),
+            prompt: String::new(),
             provider: config.provider.clone(),
             model: config.model.clone(),
             reasoning: config.reasoning,
@@ -226,7 +226,11 @@ impl EngineService {
             worktree: None,
             workflow_requested: false,
         };
-        let message_id = format!("{}{}", timeline::FOLLOWUP_PREFIX, uuid::Uuid::new_v4());
+        let message_id = format!(
+            "{}{}",
+            holt_proto::TIMELINE_FOLLOWUP_PREFIX,
+            uuid::Uuid::new_v4()
+        );
         // Re-check queue and driver state inside the queue lock after
         // `resolve_task_cwd().await`: never lift a user pause or queue beside
         // work that arrived during preparation.
@@ -776,7 +780,7 @@ impl EngineService {
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .rev()
-                .find(|entry| timeline::is_turn_entry(entry))
+                .find(|entry| entry.starts_turn())
                 .map_or(0, |entry| entry.created_at.saturating_add(1)),
         );
         if cancel.is_cancelled() || chat.is_removed() {
@@ -812,7 +816,7 @@ impl EngineService {
                 PendingKind::Ordinary | PendingKind::Skill => {
                     // Pending Skill items no longer exist (load-time
                     // migration, ADR-skill-invocation-is-an-inline-mention); the arm stays for the enum.
-                    let current = admitted.message.request.prompt;
+                    let current = timeline::model_prompt(&admitted.message).to_owned();
                     if current != prompt {
                         prompt = current.clone();
                         preview = current.clone();
@@ -838,7 +842,7 @@ impl EngineService {
             }
         }
 
-        let followup = timeline::is_followup(&admitted_item);
+        let followup = admitted_item.is_timeline_followup();
         if followup {
             title_prompt = None;
         }

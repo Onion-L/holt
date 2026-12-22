@@ -655,7 +655,8 @@ impl ChatRuntime {
                     // is caught by the timestamp guard either way.
                     if !is_skill && !prompts.contains(&started.timestamp) {
                         let prompt = user_agent_message(
-                            started.message.request.prompt.clone(),
+                            crate::orchestration::timeline::model_prompt(&started.message)
+                                .to_owned(),
                             started.timestamp,
                         );
                         if let Err(error) =

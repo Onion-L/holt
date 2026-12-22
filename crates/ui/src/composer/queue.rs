@@ -761,7 +761,14 @@ impl Composer {
                                 // same projection the transcript applies to
                                 // sent bubbles.
                                 let (title, references) = split_pending_prompt(item)
-                                    .unwrap_or_else(|| ("/compact".to_string(), Vec::new()));
+                                    .unwrap_or_else(|| {
+                                        let title = if item.is_timeline_followup() {
+                                            t!("composer_input.queue.timeline_followup").to_string()
+                                        } else {
+                                            "/compact".to_owned()
+                                        };
+                                        (title, Vec::new())
+                                    });
                                 let first_goal_run = first_goal_run(item);
                                 let title = if first_goal_run {
                                     crate::badges::split(&title).0
@@ -1043,9 +1050,10 @@ impl Composer {
                                         }
                                     },
                                 );
-                                // A pending Compaction executes strictly in
-                                // order: delete is its only action.
-                                if item.kind == holt_proto::PendingKind::Compact {
+                                // Internal work has no editable user prompt.
+                                if item.kind == holt_proto::PendingKind::Compact
+                                    || item.is_timeline_followup()
+                                {
                                     return row.child(
                                         div()
                                             .flex_none()
@@ -1264,11 +1272,13 @@ fn queue_row_action(
 
 /// The editable prompt pieces of a pending item: the lifted body and
 /// references for ordinary/skill items (ADR-skill-invocation-is-an-inline-mention); `None` for a pending
-/// Compaction, which has no editable field — its row shows the fixed
-/// directive title instead.
+/// Compaction or automatic follow-up, which have fixed titles.
 fn split_pending_prompt(
     item: &holt_proto::PendingMessage,
 ) -> Option<(String, Vec<crate::path_refs::SentReference>)> {
+    if item.is_timeline_followup() {
+        return None;
+    }
     match item.kind {
         // Pending Skill items no longer exist (load-time migration,
         // ADR-skill-invocation-is-an-inline-mention); the arm stays for the enum.
@@ -1289,6 +1299,19 @@ fn first_goal_run(item: &holt_proto::PendingMessage) -> bool {
 mod tests {
     use super::*;
     use crate::state::AppState;
+
+    #[test]
+    fn timeline_followup_has_no_editable_prompt() {
+        let mut item: holt_proto::PendingMessage = serde_json::from_value(serde_json::json!({
+            "messageId": format!("{}1", holt_proto::TIMELINE_FOLLOWUP_PREFIX),
+            "submittedAt": 0,
+            "request": {"prompt": "", "provider": "openai", "model": "model", "cwd": "/tmp"}
+        }))
+        .unwrap();
+        assert!(split_pending_prompt(&item).is_none());
+        item.request.prompt = "ordinary message".into();
+        assert_eq!(split_pending_prompt(&item).unwrap().0, "ordinary message");
+    }
 
     #[gpui::test]
     fn deleting_the_last_pending_item_hides_a_paused_queue(cx: &mut gpui::TestAppContext) {

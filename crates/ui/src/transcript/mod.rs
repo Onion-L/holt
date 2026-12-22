@@ -1734,36 +1734,29 @@ impl Transcript {
         }
 
         let mut new_rows: Vec<Row> = Vec::new();
-        // The change-set card (ADR-turn-change-sets-and-review ticket 03) closes its Turn: it lands
-        // after the last CONVERSATION row of the entries a User message
-        // opened — the next conversation entry being a User (or the
-        // transcript's end) ends the Turn. Housekeeping System entries (a
-        // manual compaction's divider, a notice) sit past the boundary:
-        // they are not the Turn's work, so the card renders above them
-        // (user report: a /compact divider landed above the settled card).
-        // `turn_id` tracks the most recent User entry; the state map
-        // guarantees any stored set is non-empty.
-        let mut next_conversation_ends_turn = vec![true; entries.len()];
-        {
-            let mut next: Option<holt_doc::MessageRole> = None;
-            for (ix, entry) in entries.iter().enumerate().rev() {
-                next_conversation_ends_turn[ix] =
-                    next.is_none_or(|role| role == holt_doc::MessageRole::User);
-                if entry.role != holt_doc::MessageRole::System {
-                    next = Some(entry.role);
-                }
+        // A change card closes the Turn above trailing housekeeping rows
+        // (e.g. a manual compaction divider). Silent timeline follow-ups
+        // start their own Turn even though they have no user bubble.
+        // Busy exchanges and reports are spliced into the view. They
+        // neither open a Turn nor own its last row.
+        let mut ends_turn = vec![false; entries.len()];
+        let mut boundary = true;
+        for (ix, entry) in entries.iter().enumerate().rev() {
+            if entry.id.starts_with("timeline:") {
+                continue;
+            }
+            if entry.starts_turn() || entry.role != holt_doc::MessageRole::System {
+                ends_turn[ix] = boundary;
+                boundary = entry.starts_turn();
             }
         }
         let mut turn_id: Option<&str> = None;
         for (ix, entry) in entries.iter().enumerate() {
-            if entry.role == holt_doc::MessageRole::User {
+            if entry.starts_turn() && !entry.id.starts_with("timeline:") {
                 turn_id = Some(entry.id.as_str());
             }
             new_rows.extend(self.rows_for(entry, false));
-            let turn_ends =
-                ix + 1 == entries.len() || entries[ix + 1].role == holt_doc::MessageRole::User;
-            if entry.role != holt_doc::MessageRole::System
-                && next_conversation_ends_turn[ix]
+            if ends_turn[ix]
                 && let Some(id) = turn_id
                 && let Some(change_set) = turn_change_sets.get(id)
                 // Only the SETTLE surfaces a card: live frames keep the
@@ -1783,7 +1776,7 @@ impl Transcript {
             // state (never the doc) and only draws while the entry is still
             // streaming and the notice matches this chat — a settled entry
             // or a stale notice for another chat draws nothing.
-            if turn_ends
+            if ends_turn[ix]
                 && entry.status == Some(holt_doc::MessageStatus::Streaming)
                 && let Some(notice) = turn_retry.as_ref()
                 && Some(&notice.chat_id) == self.chat_id.as_ref()
@@ -2520,6 +2513,36 @@ mod tests {
                     .count(),
                 1
             );
+        });
+
+        // A follow-up after the divider owns a separate card, including
+        // when a busy exchange is spliced into the replay.
+        let id = format!("{}1", holt_proto::TIMELINE_FOLLOWUP_PREFIX);
+        state.update(cx, |s, cx| {
+            s.transcript
+                .push(entry(&id, holt_doc::MessageRole::System, vec![]));
+            s.transcript
+                .push(text("timeline:r:user", holt_doc::MessageRole::User));
+            s.transcript
+                .push(text("a-2", holt_doc::MessageRole::Assistant));
+            s.transcript
+                .push(text("timeline:r:reply", holt_doc::MessageRole::Assistant));
+            let mut changes = s.turn_change_sets["m-1"].clone();
+            changes.message_id = id.clone();
+            s.apply_turn_change_set(changes);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        transcript.update(cx, |this, _| {
+            for (message, answer) in [("m-1", "a-1"), (id.as_str(), "a-2")] {
+                let card = format!("{message}#tcs");
+                let row = this
+                    .rows
+                    .iter()
+                    .find(|row| row.id.as_ref() == card)
+                    .unwrap();
+                assert_eq!(row.entry_id.as_ref(), answer);
+            }
         });
     }
 

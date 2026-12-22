@@ -109,8 +109,9 @@ task's writes go through (see write-coordination).
    can be consumed. The exchange is written to the root timeline. If the
    main work settles with unconsumed records a follow-up main request
    absorbs them at its next complete boundary. The internal prompt goes
-   to the model only. A system entry with no parts preserves the Turn’s
-   timestamp for rewind, including on recovery, without changing the
+   to the model only. A paused queue shows a localized, non-editable
+   follow-up label. A system entry with no parts preserves the Turn’s
+   change card and rewind timestamp, including on recovery, without changing the
    user’s message preview, title or model options. Task reports (and overall
    checks) are published to the same timeline and read by id, while the
    UI splices them into the main transcript without disturbing the live

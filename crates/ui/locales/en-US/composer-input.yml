@@ -106,6 +106,8 @@ composer_input:
     target_queue:
       en-US: Queued for the main chat
   queue:
+    timeline_followup:
+      en-US: Continue after conversation updates
     paused:
       en-US: Queue paused
     resume_aria:

@@ -106,6 +106,8 @@ composer_input:
     target_queue:
       zh-CN: 已排入主聊天队列
   queue:
+    timeline_followup:
+      zh-CN: 根据最新会话进展继续
     paused:
       zh-CN: 队列已暂停
     resume_aria:

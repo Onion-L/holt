@@ -395,6 +395,19 @@ pub struct PendingMessage {
     pub error: Option<String>,
 }
 
+/// Internal timeline follow-ups keep the queue wire shape. Ordinary user
+/// sends require a nonempty prompt, so even a matching client ID is safe.
+pub const TIMELINE_FOLLOWUP_PREFIX: &str = "timeline-followup-";
+
+impl PendingMessage {
+    pub fn is_timeline_followup(&self) -> bool {
+        self.kind == PendingKind::Ordinary
+            && self.message_id.starts_with(TIMELINE_FOLLOWUP_PREFIX)
+            && self.request.prompt.is_empty()
+            && self.request.attachments.is_empty()
+    }
+}
+
 /// Which workflow a queued report belongs to, and how its run ended.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
