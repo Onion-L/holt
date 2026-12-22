@@ -562,7 +562,12 @@ async fn run_stream(
         },
     )
     .await
-    .map_err(|error| error.message)?;
+    .map_err(|error| {
+        if let Some(diagnostics) = error.diagnostics.as_ref() {
+            crate::ai::utils::diagnostics::append_http_transport_diagnostic(output, diagnostics);
+        }
+        error.message
+    })?;
 
     if !(200..300).contains(&response.status) {
         let status = response.status;
@@ -599,12 +604,25 @@ async fn run_stream(
         response.body,
         options.and_then(|options| options.base.base.signal.clone()),
     );
-    let events = futures::StreamExt::filter_map(sse, |sse_event| async move {
-        if sse_event.event.as_deref() == Some("__error__") {
-            return Some(Err(sse_event.data));
-        }
-        serde_json::from_str::<Value>(&sse_event.data).ok().map(Ok)
-    });
+    let last_transport_error = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let events = futures::stream::unfold(
+        (sse, std::sync::Arc::clone(&last_transport_error)),
+        |(mut sse, slot)| async move {
+            loop {
+                let sse_event = futures::StreamExt::next(&mut sse).await?;
+                if sse_event.event.as_deref() == Some("__error__") {
+                    if let Some(diagnostics) = sse.take_last_error_diagnostics() {
+                        *slot.lock().expect("transport diagnostic lock poisoned") =
+                            Some(diagnostics);
+                    }
+                    return Some((Err(sse_event.data), (sse, slot)));
+                }
+                if let Ok(value) = serde_json::from_str::<Value>(&sse_event.data) {
+                    return Some((Ok(value), (sse, slot)));
+                }
+            }
+        },
+    );
 
     let model_owned = model.clone();
     let stream_options = ResponsesStreamOptions {
@@ -617,14 +635,22 @@ async fn run_stream(
             },
         )),
     };
-    process_responses_stream(
+    let processed = process_responses_stream(
         Box::pin(events),
         output,
         producer,
         model,
         Some(&stream_options),
     )
-    .await?;
+    .await;
+    if let Some(diagnostics) = last_transport_error
+        .lock()
+        .expect("transport diagnostic lock poisoned")
+        .take()
+    {
+        crate::ai::utils::diagnostics::append_http_transport_diagnostic(output, &diagnostics);
+    }
+    processed?;
 
     let signal = options.and_then(|options| options.base.base.signal.clone());
     if signal.as_ref().is_some_and(|token| token.is_cancelled()) {

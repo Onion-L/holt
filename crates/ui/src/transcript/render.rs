@@ -484,12 +484,21 @@ impl Transcript {
                     skill_chip(name.clone(), file.clone(), *pending, open, &theme)
                 }
             },
-            RowKind::ErrorChip { message } => {
+            RowKind::ErrorChip { message, details } => {
                 let details_open = self
                     .folds
                     .get(&row.id)
                     .is_some_and(|fold| fold.open.unwrap_or(false));
-                error_chip(&row.id, message.clone(), details_open, &theme, cx)
+                let copied = self.copied_error.as_ref() == Some(&row.id);
+                error_chip(
+                    &row.id,
+                    message.clone(),
+                    details.as_deref(),
+                    details_open,
+                    copied,
+                    &theme,
+                    cx,
+                )
             }
             RowKind::RetryChip {
                 retry_id,
@@ -1428,15 +1437,18 @@ fn render_user_directive(
 }
 
 /// A quiet transcript error toast: neutral chrome, a compact summary, and
-/// explicit access to the untouched diagnostic.
+/// explicit access to the untouched diagnostic plus any persisted transport
+/// details and a Copy button.
 fn error_chip(
     row_id: &SharedString,
     message: SharedString,
+    details: Option<&serde_json::Value>,
     details_open: bool,
+    copied: bool,
     theme: &Theme,
     cx: &mut Context<Transcript>,
 ) -> AnyElement {
-    let (summary, detail) = error_copy(message.as_ref());
+    let (summary, detail) = error_copy(message.as_ref(), details);
     let toggle_id = row_id.clone();
     let details_action = div()
         .id(SharedString::from(format!("error-details-{row_id}")))
@@ -1514,11 +1526,8 @@ fn error_chip(
         )
         .child(details_action);
     let raw_details = details_open.then(|| {
-        payload_block(
-            "error-details",
-            SharedString::from(provider_error_payload(message.as_ref())),
-            theme,
-        )
+        let payload = format_error_details(message.as_ref(), details);
+        error_details_block(row_id, SharedString::from(payload), copied, theme, cx)
     });
 
     div()
@@ -1550,7 +1559,80 @@ fn error_chip(
         .into_any_element()
 }
 
-fn error_copy(message: &str) -> (String, String) {
+fn error_details_block(
+    row_id: &SharedString,
+    payload: SharedString,
+    copied: bool,
+    theme: &Theme,
+    cx: &mut Context<Transcript>,
+) -> gpui::Div {
+    let copy_id = row_id.clone();
+    let copy_payload = payload.clone();
+    let copy_button = div()
+        .id(SharedString::from(format!("error-copy-{row_id}")))
+        .debug_selector(|| "error-copy-button".into())
+        .flex_none()
+        .h(px(22.0))
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .hover(|el| el.bg(theme.ink(0.06)))
+        .text_size(crate::typography::ui_rems(11.0))
+        .font_family(theme.font_sans.clone())
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(if copied {
+            theme.accent
+        } else {
+            theme.text_muted
+        })
+        .whitespace_nowrap()
+        .child(if copied {
+            t!("conversation_transcript.common.copied")
+        } else {
+            t!("conversation_transcript.common.copy")
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.to_string()));
+            this.copied_error = Some(copy_id.clone());
+            this.copied_error_clear = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1200))
+                    .await;
+                this.update(cx, |this, cx| {
+                    this.copied_error = None;
+                    this.copied_error_clear = None;
+                    cx.notify();
+                })
+                .ok();
+            }));
+            cx.notify();
+        }));
+    div()
+        .debug_selector(|| "error-details".into())
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(8.0))
+        .rounded(px(Theme::CONTROL_RADIUS))
+        .bg(theme.band)
+        .px(px(12.0))
+        .py(px(10.0))
+        .font_family(theme.font_mono.clone())
+        .text_size(crate::typography::ui_rems(11.0))
+        .line_height(px(18.0))
+        .text_color(theme.text_muted)
+        .child(div().flex_1().min_w_0().child(payload))
+        .child(copy_button)
+}
+
+fn error_copy(message: &str, details: Option<&serde_json::Value>) -> (String, String) {
     if let Some(ms) = provider_idle_timeout_ms(message) {
         let detail = if ms % 60_000 == 0 {
             let count = ms / 60_000;
@@ -1594,10 +1676,176 @@ fn error_copy(message: &str) -> (String, String) {
             detail.into_owned(),
         );
     }
+    let mut detail = holt_proto::view::single_line(&provider_error_summary(message));
+    if let Some(cause) = primary_diagnostic_cause(details)
+        && !detail.contains(&cause)
+    {
+        detail = format!("{detail} · {cause}");
+    }
     (
         t!("conversation_transcript.common.error").into_owned(),
-        holt_proto::view::single_line(&provider_error_summary(message)),
+        detail,
     )
+}
+
+fn primary_diagnostic_cause(details: Option<&serde_json::Value>) -> Option<String> {
+    let diagnostics = details?.get("diagnostics")?.as_array()?;
+    for item in diagnostics {
+        if let Some(cause) = item
+            .pointer("/details/causeChain/0")
+            .and_then(serde_json::Value::as_str)
+            .map(holt_proto::view::single_line)
+            .filter(|cause| !cause.is_empty())
+        {
+            return Some(cause);
+        }
+    }
+    None
+}
+
+fn format_error_details(message: &str, details: Option<&serde_json::Value>) -> String {
+    let base = provider_error_payload(message);
+    let Some(details) = details else {
+        return base;
+    };
+    let mut lines = vec![base];
+    if let Some(diagnostics) = details
+        .get("diagnostics")
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in diagnostics {
+            let kind = item
+                .get("kind")
+                .or_else(|| item.get("type"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("diagnostic");
+            if kind == "http_transport_error"
+                && let Some(info) = item.get("details")
+            {
+                if let Some(chain) = info.get("causeChain").and_then(serde_json::Value::as_array) {
+                    let causes: Vec<&str> = chain
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .filter(|entry| !entry.is_empty())
+                        .collect();
+                    if !causes.is_empty() {
+                        lines.push(format!("cause: {}", causes.join(" -> ")));
+                    }
+                }
+                if let Some(flags) = info.get("flags").and_then(serde_json::Value::as_array) {
+                    let labels: Vec<&str> = flags
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .filter(|entry| !entry.is_empty())
+                        .collect();
+                    if !labels.is_empty() {
+                        lines.push(format!("flags: {}", labels.join(", ")));
+                    }
+                }
+                let request_parts = [
+                    info.get("phase")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|phase| format!("phase={phase}")),
+                    info.get("method")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|method| format!("method={method}")),
+                    info.get("endpoint")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|endpoint| format!("endpoint={endpoint}")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+                if !request_parts.is_empty() {
+                    lines.push(format!("request: {}", request_parts.join(" ")));
+                }
+                let response_parts = [
+                    info.get("status")
+                        .and_then(serde_json::Value::as_u64)
+                        .map(|status| format!("status={status}")),
+                    info.get("contentType")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|value| format!("content-type={value}")),
+                    info.get("contentEncoding")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|value| format!("content-encoding={value}")),
+                    info.get("transferEncoding")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|value| format!("transfer-encoding={value}")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+                if !response_parts.is_empty() {
+                    lines.push(format!("response: {}", response_parts.join(" ")));
+                }
+                if let Some(request_id) = info.get("requestId").and_then(serde_json::Value::as_str)
+                {
+                    lines.push(format!("request_id: {request_id}"));
+                }
+                let progress_parts = [
+                    info.get("bytesReceived")
+                        .and_then(serde_json::Value::as_u64)
+                        .map(|value| format!("bytes={value}")),
+                    info.get("sseEventsReceived")
+                        .and_then(serde_json::Value::as_u64)
+                        .map(|value| format!("sse_events={value}")),
+                    info.get("elapsedMs")
+                        .and_then(serde_json::Value::as_u64)
+                        .map(|value| format!("elapsed_ms={value}")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+                if !progress_parts.is_empty() {
+                    lines.push(format!("progress: {}", progress_parts.join(" ")));
+                }
+            } else if let Ok(pretty) = serde_json::to_string_pretty(item) {
+                lines.push(format!("{kind}:\n{pretty}"));
+            }
+        }
+    }
+    let context_parts = [
+        details
+            .get("provider")
+            .and_then(serde_json::Value::as_str)
+            .map(|value| format!("provider={value}")),
+        details
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .map(|value| format!("model={value}")),
+        details
+            .get("api")
+            .and_then(serde_json::Value::as_str)
+            .map(|value| format!("api={value}")),
+        details
+            .get("stopReason")
+            .and_then(serde_json::Value::as_str)
+            .map(|value| format!("stop_reason={value}")),
+        details
+            .get("rawStopReason")
+            .and_then(serde_json::Value::as_str)
+            .map(|value| format!("raw_stop_reason={value}")),
+        details
+            .get("responseId")
+            .and_then(serde_json::Value::as_str)
+            .map(|value| format!("response_id={value}")),
+        details
+            .get("responseModel")
+            .and_then(serde_json::Value::as_str)
+            .map(|value| format!("response_model={value}")),
+        details
+            .get("timestamp")
+            .and_then(serde_json::Value::as_i64)
+            .map(|value| format!("timestamp={value}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    if !context_parts.is_empty() {
+        lines.push(format!("context: {}", context_parts.join(" ")));
+    }
+    lines.join("\n")
 }
 
 fn provider_idle_timeout_ms(message: &str) -> Option<u64> {
@@ -3209,13 +3457,26 @@ mod tests {
         let message = "The provider stopped responding: no event arrived for 300000 ms, so the request was closed";
         assert_eq!(provider_idle_timeout_ms(message), Some(300_000));
         assert_eq!(
-            error_copy(message),
+            error_copy(message, None),
             (
                 "Provider timed out".into(),
                 "No response for 5 minutes. The request was closed.".into()
             )
         );
         assert_eq!(provider_idle_timeout_ms("connection reset by peer"), None);
+        let details = serde_json::json!({
+            "diagnostics": [{
+                "type": "http_transport_error",
+                "details": { "causeChain": ["unexpected EOF"] }
+            }]
+        });
+        assert_eq!(
+            error_copy("error decoding response body", Some(&details)),
+            (
+                "Error".into(),
+                "error decoding response body · unexpected EOF".into()
+            )
+        );
     }
 
     #[test]

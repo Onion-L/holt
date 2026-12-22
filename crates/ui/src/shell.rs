@@ -2215,29 +2215,16 @@ impl Shell {
         // selected the canvas has no body of its own — the composer column
         // itself is the page (centred, see the dock below). The Home space
         // guarantees a working directory from the first boot, so there is no
-        // blocking onboarding step anymore — a first-project hint rides under
-        // the composer instead (ADR-home-space-for-project-less-chats).
+        // blocking onboarding step anymore (ADR-home-space-for-project-less-chats).
         let outlet: AnyElement = if has_selection {
             self.transcript.clone().into_any_element()
         } else {
             Empty.into_any_element()
         };
-        // First-project hint: only while the Home space is the whole world —
-        // the canvas works without a project, the hint just keeps the folder
-        // onboarding one click away.
-        let show_hint = !has_selection
-            && !self.settings.home_hint_dismissed
-            && self.state.read(cx).spaces.len() == 1
-            && self
-                .state
-                .read(cx)
-                .selected_space_row()
-                .is_some_and(|space| space.id == holt_proto::HOME_SPACE_ID);
-
         let status = has_selection.then(|| self.render_status_strip(cx));
         // The composer dock: reserved status strip (h-6, the WorkingIndicator
-        // — the composer below never shifts), the composer, and on the empty
-        // canvas the first-project hint. A paint-time canvas measures the dock
+        // — the composer below never shifts) and the composer. A paint-time
+        // canvas measures the dock
         // for next frame's transcript clearance and jump-pill anchor.
         let dock = {
             let measured = self.bottom_stack.clone();
@@ -2256,48 +2243,6 @@ impl Shell {
                 )
                 .children(status)
                 .child(self.composer.clone())
-                .when(show_hint, |el| {
-                    el.child(
-                        div()
-                            .mx(px(Theme::SPACE_LG))
-                            .mb(px(Theme::SPACE_LG))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                popover::btn_primary(
-                                    &theme_owned,
-                                    &t!("shell_chrome.canvas.add_project"),
-                                )
-                                .id("home-add-space")
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.open_add_space(cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                div()
-                                    .id("home-add-space-dismiss")
-                                    .ml(px(10.0))
-                                    .text_size(crate::typography::ui_rems(12.0))
-                                    .text_color(theme.text_faint)
-                                    .hover(|style| style.text_color(theme.text_muted))
-                                    .child(t!("shell_chrome.canvas.dismiss"))
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        crate::settings::update(
-                                            crate::settings::SavePolicy::Immediate,
-                                            cx,
-                                            |current| {
-                                                current.home_hint_dismissed = true;
-                                            },
-                                        );
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                })
         };
         // File dropzone over the ENTIRE conversation column (transcript +
         // composer, not just the pill): dragging OS files anywhere across the

@@ -203,11 +203,6 @@ shell_chrome:
       zh-CN: "“%{title}”将移至“设置 → 已归档会话”，随时可在那里恢复。"
     confirm:
       zh-CN: 归档
-  canvas:
-    add_project:
-      zh-CN: 添加项目
-    dismiss:
-      zh-CN: 忽略
   dropzone:
     drop_images:
       zh-CN: 拖放图片以添加附件

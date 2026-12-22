@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::ai::utils::http::{HttpFetch, HttpRequest, HttpResponse};
+use crate::ai::utils::http::{HttpFetch, HttpRequest, HttpResponse, HttpTransportDiagnostics};
 
 /// Port of the SDK-shaped provider error: status, response headers, and
 /// message. Provider request layers construct this for HTTP failures.
@@ -18,6 +18,8 @@ pub struct ProviderHttpError {
     pub headers: Vec<(String, String)>,
     /// The response body of an HTTP failure; `None` for transport failures.
     pub body: Option<String>,
+    /// Structured transport failure details, when the request failed below HTTP.
+    pub diagnostics: Option<Box<HttpTransportDiagnostics>>,
 }
 
 impl ProviderHttpError {
@@ -31,6 +33,7 @@ impl ProviderHttpError {
             status,
             headers,
             body: None,
+            diagnostics: None,
         }
     }
 
@@ -233,10 +236,16 @@ pub async fn retry_http_request(
             let fetch = Arc::clone(fetch);
             let request = request.clone();
             async move {
-                let response = fetch
-                    .fetch(request)
-                    .await
-                    .map_err(|error| ProviderHttpError::new(error.to_string(), None, Vec::new()))?;
+                let response = fetch.fetch(request).await.map_err(|error| {
+                    let diagnostics = error.diagnostics().cloned().map(Box::new);
+                    ProviderHttpError {
+                        message: error.to_string(),
+                        status: None,
+                        headers: Vec::new(),
+                        body: None,
+                        diagnostics,
+                    }
+                })?;
                 if (200..300).contains(&response.status) {
                     return Ok(response);
                 }
@@ -257,6 +266,7 @@ pub async fn retry_http_request(
                     status: Some(status),
                     headers,
                     body: Some(body),
+                    diagnostics: None,
                 })
             }
         },

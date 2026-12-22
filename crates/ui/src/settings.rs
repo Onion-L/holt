@@ -291,9 +291,6 @@ pub struct UiSettings {
     /// also the new-tab default when the sidebar filter is "All".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_space_id: Option<String>,
-    /// The Home canvas's first-project hint (ADR-home-space-for-project-less-chats) was dismissed.
-    #[serde(default)]
-    pub home_hint_dismissed: bool,
     /// Whether the Chat Controls panel is open; by default only its Titlebar
     /// icon is visible. The existing `goal_card_expanded` key is deliberately
     /// reused so migrating from the old goal card never discards the user's
@@ -398,7 +395,6 @@ impl Default for UiSettings {
             sidebar_expanded_projects: Vec::new(),
             sidebar_show_pull_request: true,
             last_space_id: None,
-            home_hint_dismissed: false,
             state_card_expanded: false,
             open_tabs: None,
             space_filter: None,
@@ -1149,7 +1145,6 @@ mod tests {
             disabled_skills: vec!["grill".into()],
             file_navigation: std::collections::HashMap::new(),
             legacy_accent_color: None,
-            home_hint_dismissed: true,
             state_card_expanded: true,
         };
         settings.save(dir.path()).unwrap();

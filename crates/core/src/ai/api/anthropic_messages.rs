@@ -1284,7 +1284,12 @@ async fn run_stream(
         },
     )
     .await
-    .map_err(|error| error.message)?;
+    .map_err(|error| {
+        if let Some(diagnostics) = error.diagnostics.as_ref() {
+            crate::ai::utils::diagnostics::append_http_transport_diagnostic(output, diagnostics);
+        }
+        error.message
+    })?;
 
     if !(200..300).contains(&response.status) {
         let status = response.status;
@@ -1338,6 +1343,12 @@ async fn run_stream(
         };
         // Transport errors arrive as synthetic error events.
         if sse.event.as_deref() == Some("__error__") {
+            if let Some(diagnostics) = sse_stream.take_last_error_diagnostics() {
+                crate::ai::utils::diagnostics::append_http_transport_diagnostic(
+                    output,
+                    &diagnostics,
+                );
+            }
             return Err(sse.data);
         }
         if sse.event.as_deref() == Some("error") {

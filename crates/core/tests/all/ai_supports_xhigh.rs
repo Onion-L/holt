@@ -142,11 +142,10 @@ fn includes_low_high_max_plus_off_for_deepseek_flash_on_the_deepseek_provider() 
 }
 
 #[test]
-fn includes_low_high_max_plus_off_for_deepseek_v4_flash_on_opencode_go() {
+fn includes_low_high_max_for_deepseek_v4_1_flash_on_opencode_go() {
     assert_eq!(
-        levels("opencode-go", "deepseek-v4-flash"),
+        levels("opencode-go", "deepseek-v4.1-flash"),
         vec![
-            ModelThinkingLevel::Off,
             ModelThinkingLevel::Low,
             ModelThinkingLevel::High,
             ModelThinkingLevel::Max,

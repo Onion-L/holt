@@ -3666,6 +3666,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
                     existing.parts.push(MessagePart::Error {
                         id: format!("e{}", existing.parts.len()),
                         message: error,
+                        details: None,
                     });
                 }
                 existing.status = Some(MessageStatus::Aborted);
@@ -3678,6 +3679,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
                     parts.push(MessagePart::Error {
                         id: format!("e{}", parts.len()),
                         message: error,
+                        details: None,
                     });
                 }
                 transcript.push(SessionMessageEntry {

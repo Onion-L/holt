@@ -413,14 +413,13 @@ pub enum RowKind {
     },
     ErrorChip {
         message: SharedString,
+        details: Option<Arc<serde_json::Value>>,
     },
     /// A quiet full-width housekeeping row (ADR-history-is-a-separate-persisted-record): the legacy-chat and
     /// damaged-History notices — later the overflow and failed-compaction
     /// messages ride the same shape. Not an error: nothing went wrong with
     /// the Turn it sits in; it states where the model's memory begins.
-    Notice {
-        message: SharedString,
-    },
+    Notice { message: SharedString },
     /// The goal loop's terminal row (ADR-goal-mode-verified-loop-at-turn-settle): the goal card's settled
     /// form landed in the transcript — the same target glyph on a
     /// passive band, so it reads as the arc's conclusion, not housekeeping
@@ -458,9 +457,7 @@ pub enum RowKind {
     /// The Compaction divider (ADR-compaction-is-not-a-turn): where the model's verbatim memory
     /// begins. Collapsed by default; expands to the exact summary the model
     /// carries, rendered as Markdown.
-    CompactionDivider {
-        summary: Arc<BlockTree>,
-    },
+    CompactionDivider { summary: Arc<BlockTree> },
     /// The Plan Mode approval card (ADR-plan-mode-is-an-independent-approval-checkpoint): one per plan submission,
     /// carrying the document pointer and its resolution state. Pending
     /// cards show the three verdict affordances (approve / reject with
@@ -1269,15 +1266,25 @@ pub fn rows_for_entry(
                     MessagePart::Error {
                         id: part_id,
                         message,
+                        details,
                     } => {
+                        let details_bytes = details
+                            .as_ref()
+                            .and_then(|value| serde_json::to_vec(value).ok());
+                        let mut version = fnv1a(message.as_bytes());
+                        if let Some(bytes) = details_bytes.as_deref() {
+                            version = version.rotate_left(7) ^ fnv1a(bytes);
+                        }
                         rows.push(Row {
                             id: format!("{}#{}", entry.id, part_id).into(),
-                            version: message.len() as u64,
+                            version,
                             turn_start: false,
                             kind: RowKind::ErrorChip {
                                 // The collapsed toast derives its own summary;
-                                // Details needs the untouched provider/startup text.
+                                // Details needs the untouched provider/startup text
+                                // plus any persisted structured diagnostics.
                                 message: message.clone().into(),
+                                details: details.clone().map(Arc::new),
                             },
                             entry_id: entry_id.clone(),
                             timestamp: None,

@@ -1961,6 +1961,34 @@ impl EngineService {
                         let (outcome, reason) = match end {
                             TurnEnd::Succeeded => (holt_rpc::turns::TurnOutcome::Succeeded, None),
                             TurnEnd::Failed { reason } => {
+                                let details = {
+                                    let transcript = worker_chat
+                                        .transcript
+                                        .read()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    transcript
+                                        .iter()
+                                        .rev()
+                                        .take_while(|entry| {
+                                            entry.role != holt_doc::MessageRole::User
+                                        })
+                                        .flat_map(|entry| entry.parts.iter().rev())
+                                        .find_map(|part| match part {
+                                            MessagePart::Error { details, .. } => details.clone(),
+                                            _ => None,
+                                        })
+                                };
+                                let details_json = details
+                                    .as_ref()
+                                    .and_then(|value| serde_json::to_string(value).ok());
+                                tracing::warn!(
+                                    target: "holt::agent",
+                                    chat_id = %worker_chat.chat_id,
+                                    message_id = %picked_id,
+                                    %reason,
+                                    details = details_json.as_deref().unwrap_or(""),
+                                    "turn failed"
+                                );
                                 (holt_rpc::turns::TurnOutcome::Failed, Some(reason))
                             }
                             TurnEnd::Interrupted => {
@@ -2079,6 +2107,7 @@ impl EngineService {
                                 MessagePart::Error {
                                     id: "e0".into(),
                                     message: format!("internal error: {detail}"),
+                                    details: None,
                                 },
                             );
                             service.runtime.publish_chats();

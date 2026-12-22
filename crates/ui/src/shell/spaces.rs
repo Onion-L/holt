@@ -391,6 +391,17 @@ const SIDEBAR_VIEW_ROWS: [SidebarViewRow; 6] = [
 /// Index into [`SIDEBAR_VIEW_ROWS`] where the Sort section starts.
 const SIDEBAR_VIEW_SORT_START: usize = 3;
 
+/// The sidebar's view-options trigger, edge to edge.
+const SIDEBAR_VIEW_TRIGGER_SIZE: f32 = 29.0;
+
+/// Whether the view-options trigger fits on the titlebar row: its left edge
+/// — the sidebar's width less its own size and the sidebar's right gutter —
+/// must stay at or right of `content_start`, where the window-control
+/// cluster parks whatever follows it.
+fn sidebar_view_trigger_clears_cluster(sidebar_width: f32, content_start: f32) -> bool {
+    sidebar_width - SIDEBAR_VIEW_TRIGGER_SIZE - Theme::SPACE_SM >= content_start
+}
+
 /// The sidebar view-options dropdown (project/timeline/attention grouping and
 /// session sort order), `Some` while open.
 pub(super) struct SidebarViewMenu {
@@ -960,22 +971,20 @@ impl Shell {
     }
 
     /// The view-options trigger's titlebar-row home: floats over the
-    /// sidebar's top-right corner, matching the reference's top nav row.
-    /// Hidden when the settings nav owns the column or the sidebar is
-    /// collapsed.
+    /// sidebar's top-right corner, matching the reference's top nav row —
+    /// only while that keeps it clear of the window-control cluster
+    /// ([`Shell::sidebar_view_trigger_on_titlebar`]); otherwise the trigger
+    /// sits beside the project filter. The settings nav owns this column.
     pub(super) fn render_sidebar_view_overlay(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if cfg!(target_os = "windows") || matches!(self.route, Route::Settings(_)) {
+        if !self.sidebar_view_trigger_on_titlebar() {
             return div().into_any_element();
         }
         let width = self.eval_tween(self.sidebar_tween, self.sidebar_target());
-        if width < 160.0 {
-            return div().into_any_element();
-        }
         let theme = Theme::of(cx).clone();
         div()
             .absolute()
             .top(px(Theme::TITLEBAR_TOP_PAD))
-            .left(px(width - 29.0 - Theme::SPACE_SM))
+            .left(px(width - SIDEBAR_VIEW_TRIGGER_SIZE - Theme::SPACE_SM))
             .h(px(Theme::TITLEBAR_HEIGHT - Theme::TITLEBAR_TOP_PAD))
             .flex()
             .items_center()
@@ -983,11 +992,46 @@ impl Shell {
             .into_any_element()
     }
 
+    /// Whether the view-options trigger rides the titlebar row this frame.
+    /// It follows the sidebar's (tweened) right edge while the cluster stays
+    /// pinned at the window's top-left, so below some width a narrower
+    /// sidebar slides it onto the new-session `+` (issue #127): it stays on
+    /// the row only while its left edge clears the cluster's parking line —
+    /// the one the session title parks on once the sidebar collapses.
+    /// Windows draws its chrome as a flow strip: no such row there.
+    fn sidebar_view_trigger_on_titlebar(&self) -> bool {
+        !cfg!(target_os = "windows")
+            && !matches!(self.route, Route::Settings(_))
+            && sidebar_view_trigger_clears_cluster(
+                self.eval_tween(self.sidebar_tween, self.sidebar_target()),
+                self.collapsed_content_start(),
+            )
+    }
+
+    /// Its other home, beside the project filter: always on Windows, and
+    /// wherever the sidebar's resting width leaves the titlebar row no
+    /// room. Judged on the resting width, not the tweened one, so an
+    /// opening sidebar does not flash it through the filter row on its way
+    /// up to the titlebar. A collapsed sidebar mounts it nowhere: clipped
+    /// to nothing, it would still be the sidebar's keyboard tab stop.
+    fn sidebar_view_trigger_in_filter_row(&self) -> bool {
+        if self.settings.sidebar_collapsed {
+            return false;
+        }
+        cfg!(target_os = "windows")
+            || !sidebar_view_trigger_clears_cluster(
+                self.sidebar_target(),
+                self.collapsed_content_start(),
+            )
+    }
+
     /// Sidebar view-options entry: which sessions sort where, and which
-    /// metadata each row carries. Sits on the titlebar row over the
-    /// sidebar's right edge (reference layout). The card is right-aligned
-    /// to the trigger's right edge — a trailing sidebar control opens
-    /// leftward rather than out over the conversation.
+    /// metadata each row carries. Its home is the titlebar row over the
+    /// sidebar's right edge (reference layout); see
+    /// [`Shell::sidebar_view_trigger_on_titlebar`] for when it drops beside
+    /// the project filter instead. The card is right-aligned to the
+    /// trigger's right edge — a trailing sidebar control opens leftward
+    /// rather than out over the conversation.
     pub(super) fn render_sidebar_view_trigger(
         &mut self,
         theme: &Theme,
@@ -997,10 +1041,11 @@ impl Shell {
         let view_open = self.sidebar_view_menu.is_open();
         let view_trigger = div()
             .id("sidebar-view-options")
+            .debug_selector(|| "sidebar-view-options".into())
             .role(gpui::Role::Button)
             .aria_label(t!("sidebar_spaces.spaces.view.aria_label"))
             .track_focus(&view_focus)
-            .size(px(29.0))
+            .size(px(SIDEBAR_VIEW_TRIGGER_SIZE))
             .flex_none()
             .flex()
             .items_center()
@@ -1073,8 +1118,9 @@ impl Shell {
     /// space's name) + chevron, the dropdown floating beneath while open.
     /// Sits OUTSIDE the sidebar's scroll region so the float never clips.
     /// The view options trigger lives on the titlebar row above the
-    /// sidebar's right edge; both cards float from their own trigger, and a
-    /// press that found its card open closes it.
+    /// sidebar's right edge, or beside the filter where that row has no
+    /// room; both cards float from their own trigger, and a press that found
+    /// its card open closes it.
     pub(super) fn render_spaces_filter(
         &mut self,
         theme: &Theme,
@@ -1167,8 +1213,8 @@ impl Shell {
         // The sidebar's top block (reference layout): the New chat row, then
         // the project filter as a full-width row with its chevron on the
         // right. The view-options trigger rides the titlebar row above the
-        // sidebar's right edge; Windows draws its chrome as a flow strip, so
-        // there it stays beside the filter.
+        // sidebar's right edge while that keeps it clear of the window
+        // controls; otherwise it stays beside the filter.
         let new_chat: SharedString = t!("sidebar_spaces.sidebar.new_chat").into();
         div()
             .flex_none()
@@ -1212,7 +1258,7 @@ impl Shell {
                     .items_center()
                     .gap(px(4.0))
                     .child(trigger)
-                    .when(cfg!(target_os = "windows"), |row| {
+                    .when(self.sidebar_view_trigger_in_filter_row(), |row| {
                         row.child(self.render_sidebar_view_trigger(theme, cx))
                     }),
             )
@@ -3949,6 +3995,133 @@ mod tests {
             )
         });
         (state, shell, dir)
+    }
+
+    /// macOS with its traffic lights: the cluster runs 88..202 and parks
+    /// whatever follows it at 210. The trigger — 29px and the sidebar's 8px
+    /// gutter — needs the edge at 247: past the 208 minimum, under the 256
+    /// default (issue #127).
+    #[test]
+    fn view_options_trigger_fits_the_titlebar_row_only_past_the_cluster() {
+        // 88 + the cluster's 114 + one group gap.
+        let park = 210.0;
+        assert!(!sidebar_view_trigger_clears_cluster(SIDEBAR_MIN, park));
+        assert!(!sidebar_view_trigger_clears_cluster(246.9, park));
+        assert!(sidebar_view_trigger_clears_cluster(247.0, park));
+        assert!(sidebar_view_trigger_clears_cluster(SIDEBAR_DEFAULT, park));
+        // Linux without left captions runs the cluster from 10: the minimum
+        // width already clears it.
+        assert!(sidebar_view_trigger_clears_cluster(SIDEBAR_MIN, 132.0));
+    }
+
+    /// The whole shell with its sidebar out at `sidebar_width`. Reduced motion
+    /// lands width changes at once, so bounds read the resting layout.
+    fn view_trigger_shell(
+        cx: &mut gpui::TestAppContext,
+        sidebar_width: f32,
+    ) -> (Entity<Shell>, &mut gpui::VisualTestContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| crate::settings::init(UiSettings::default(), dir.path(), cx));
+        cx.update(|cx| crate::motion::set_reduced_motion(cx, true));
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.workspace_scope = Some(holt_proto::WorkspaceScope::Local);
+            state.local_device_id = Some("test-device".into());
+            state.spaces.push(home_space());
+            state
+        });
+        let (shell, visual) = cx.add_window_view(|_, cx| {
+            let mut shell = Shell::new(
+                state,
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            );
+            shell.debug_gate = Some(crate::state::GatePhase::Ready);
+            shell.settings.sidebar_collapsed = false;
+            shell.settings.sidebar_width = sidebar_width;
+            shell
+        });
+        visual.simulate_resize(gpui::size(px(1_280.0), px(800.0)));
+        visual.run_until_parked();
+        (shell, visual)
+    }
+
+    /// The view-options trigger's left edge past the new-session `+`'s right
+    /// one while the two share a row; `None` when they sit on different rows.
+    fn gap_on_a_shared_row(visual: &mut gpui::VisualTestContext) -> Option<gpui::Pixels> {
+        let plus = visual
+            .debug_bounds("titlebar-new-session")
+            .expect("the cluster's new-session +");
+        let trigger = visual
+            .debug_bounds("sidebar-view-options")
+            .expect("the view-options trigger");
+        (trigger.top() < plus.bottom() && plus.top() < trigger.bottom())
+            .then(|| trigger.left() - plus.right())
+    }
+
+    fn opens_the_card(shell: &Entity<Shell>, visual: &mut gpui::VisualTestContext, note: &str) {
+        let trigger = visual
+            .debug_bounds("sidebar-view-options")
+            .expect("the view-options trigger shows")
+            .center();
+        visual.simulate_click(trigger, Default::default());
+        visual.run_until_parked();
+        shell.read_with(visual, |shell, _| {
+            assert!(shell.sidebar_view_menu.is_open(), "{note}")
+        });
+    }
+
+    /// Issue #127: the trigger follows the dragged sidebar edge while the
+    /// window-control cluster stays pinned at the window's top-left, so at
+    /// the minimum width it landed on the new-session `+`. There the two stay
+    /// apart — on macOS the row has no room (the cluster ends at 202), so the
+    /// trigger drops beside the project filter — a press still opens the
+    /// card, and a collapsed sidebar mounts no trigger at all: clipped to
+    /// nothing, it would still be the sidebar's keyboard tab stop.
+    #[gpui::test]
+    fn view_options_trigger_at_the_minimum_width_stays_clear_of_the_cluster(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (shell, visual) = view_trigger_shell(cx, SIDEBAR_MIN);
+
+        let gap = gap_on_a_shared_row(visual);
+        assert!(
+            gap.is_none_or(|gap| gap >= px(TITLEBAR_GROUP_GAP)),
+            "a group gap off the + when they share a row: {gap:?}"
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(gap, None, "the trigger leaves the titlebar row");
+        }
+        opens_the_card(&shell, visual, "the card opens at the minimum width");
+
+        shell.update(visual, |shell, cx| shell.toggle_sidebar(cx));
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("sidebar-view-options").is_none(),
+            "a collapsed sidebar mounts no view-options trigger"
+        );
+    }
+
+    /// At the default width the titlebar row has room: the trigger rides it
+    /// a group gap past the `+` on macOS/Linux, and opens its card there.
+    #[gpui::test]
+    fn view_options_trigger_at_the_default_width_rides_the_titlebar_row(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (shell, visual) = view_trigger_shell(cx, SIDEBAR_DEFAULT);
+
+        let gap = gap_on_a_shared_row(visual);
+        assert!(
+            gap.is_none_or(|gap| gap >= px(TITLEBAR_GROUP_GAP)),
+            "a group gap off the + when they share a row: {gap:?}"
+        );
+        if !cfg!(target_os = "windows") {
+            assert!(gap.is_some(), "the trigger rides the titlebar row");
+        }
+        opens_the_card(&shell, visual, "the card opens at the default width");
     }
 
     /// The row's "..." affordance opens the same context menu as right-click

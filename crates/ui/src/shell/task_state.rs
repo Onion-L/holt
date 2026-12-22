@@ -685,6 +685,7 @@ pub(crate) fn timeline_entries(
                         goal: None,
                     },
                     TimelineRecordStatus::Failed => holt_doc::MessagePart::Error {
+                        details: None,
                         id: "e0".into(),
                         message: format!(
                             "{} {}",

@@ -311,7 +311,8 @@ async fn request_stream(
     options: Option<&GoogleOptions>,
     params: Value,
     transport: Option<std::sync::Arc<dyn crate::ai::utils::http::HttpFetch>>,
-) -> Result<crate::ai::utils::http::HttpResponse, String> {
+) -> Result<crate::ai::utils::http::HttpResponse, crate::ai::utils::provider_retry::ProviderHttpError>
+{
     // The SDK merges the default User-Agent with model/request headers into a
     // single record (`providerHeadersToRecord`); later sources override and
     // null-valued request headers suppress a default entirely.
@@ -371,7 +372,6 @@ async fn request_stream(
         },
     )
     .await
-    .map_err(|error| error.message)
 }
 
 /// Port of the `stream` stream function.
@@ -498,7 +498,13 @@ async fn run_stream(
         params,
         transport,
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        if let Some(diagnostics) = error.diagnostics.as_ref() {
+            crate::ai::utils::diagnostics::append_http_transport_diagnostic(output, diagnostics);
+        }
+        error.message
+    })?;
 
     if !(200..300).contains(&response.status) {
         let status = response.status;
@@ -524,6 +530,12 @@ async fn run_stream(
     );
     while let Some(sse_event) = futures::StreamExt::next(&mut sse).await {
         if sse_event.event.as_deref() == Some("__error__") {
+            if let Some(diagnostics) = sse.take_last_error_diagnostics() {
+                crate::ai::utils::diagnostics::append_http_transport_diagnostic(
+                    output,
+                    &diagnostics,
+                );
+            }
             return Err(sse_event.data);
         }
         let chunk: Value = match serde_json::from_str(&sse_event.data) {

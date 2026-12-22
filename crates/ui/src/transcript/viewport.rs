@@ -789,6 +789,7 @@ mod tests {
             turn_start: true,
             kind: RowKind::ErrorChip {
                 message: SharedString::default(),
+                details: None,
             },
             entry_id: entry_id.into(),
             timestamp: None,

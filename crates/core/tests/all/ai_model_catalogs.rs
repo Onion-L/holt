@@ -83,6 +83,82 @@ fn vercel_gateway_catalog_matches_published_pricing_and_output_limit() {
 }
 
 #[test]
+fn mistral_5_preview_routes_use_their_gateways_own_reasoning_controls() {
+    for variant in ["flash", "nano"] {
+        for (provider, prefix, api, levels) in [
+            (
+                "openrouter",
+                "mistralai",
+                "openai-completions",
+                vec![
+                    ModelThinkingLevel::Low,
+                    ModelThinkingLevel::High,
+                    ModelThinkingLevel::Max,
+                ],
+            ),
+            (
+                "vercel-ai-gateway",
+                "mistral",
+                "openai-responses",
+                vec![ModelThinkingLevel::Low, ModelThinkingLevel::High],
+            ),
+        ] {
+            let model = get_model(provider, &format!("{prefix}/mistral-5-{variant}"));
+            assert_eq!(model.api, api);
+            assert_eq!(model.context_window, 1_048_576);
+            assert_eq!(model.max_tokens, 262_144);
+            assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+            assert_eq!(get_supported_thinking_levels(&model), levels);
+        }
+    }
+}
+
+#[test]
+fn vercel_inkling_2_small_and_gemma_4_31b_use_gateway_token_limits() {
+    assert_eq!(
+        get_model("vercel-ai-gateway", "thinkingmachines/inkling-2-small").max_tokens,
+        131_072
+    );
+    assert_eq!(
+        get_model("vercel-ai-gateway", "google/gemma-4-31b-it").context_window,
+        256_000
+    );
+}
+
+#[test]
+fn muse_ember_1_1_uses_each_gateways_own_output_limit_and_transport() {
+    let id = "meta/muse-ember-1.1";
+    for (provider, api, output) in [
+        ("openrouter", "openai-completions", 524_288),
+        ("vercel-ai-gateway", "anthropic-messages", 1_048_576),
+    ] {
+        let model = get_model(provider, id);
+        assert_eq!(model.api, api);
+        assert_eq!(model.context_window, 1_048_576);
+        assert_eq!(model.max_tokens, output);
+        assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+        assert!(model.reasoning);
+    }
+
+    let go = get_model("opencode-go", "muse-ember-1.1");
+    assert_eq!(go.api, "openai-responses");
+    assert_eq!(go.base_url, "https://opencode.ai/inference/go/openai/v1");
+    assert_eq!(go.context_window, 1_048_576);
+    assert_eq!(go.max_tokens, 270_000);
+    assert_eq!(go.cost, cost(0.07, 0.35, 0.002, 0.0));
+}
+
+#[test]
+fn openrouter_qwen_flash_next_matches_the_featherless_route() {
+    let model = get_model("openrouter", "qwen/qwen3.8-flash-next");
+    assert_eq!(model.api, "openai-completions");
+    assert_eq!(model.context_window, 262_144);
+    assert_eq!(model.max_tokens, 32_768);
+    assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+    assert!(model.reasoning);
+}
+
+#[test]
 fn openrouter_qwen_tee_records_use_the_encrypted_routes_limits_and_prices() {
     for (id, sibling, max_tokens, expected_cost) in [
         (
@@ -131,7 +207,7 @@ fn openrouter_inkling_matches_the_documented_output_cap() {
 #[test]
 fn deepseek_flash_1214_is_available_without_replacing_the_1017_routes() {
     let id = "deepseek/deepseek-v4.1-flash-1214";
-    for (provider, output) in [("openrouter", 393_216), ("vercel-ai-gateway", 384_000)] {
+    for (provider, output) in [("openrouter", 393_216), ("vercel-ai-gateway", 262_144)] {
         let model = get_model(provider, id);
         assert_eq!(model.context_window, 1_048_576);
         assert_eq!(model.max_tokens, output);
@@ -142,10 +218,66 @@ fn deepseek_flash_1214_is_available_without_replacing_the_1017_routes() {
     }
     for (provider, id) in [
         ("deepseek", "deepseek-flash"),
+        ("opencode", "deepseek-v4.1-flash"),
         ("opencode-go", "deepseek-v4.1-flash"),
     ] {
         assert_eq!(get_model(provider, id).name, "DeepSeek V4.1 Flash 1214");
     }
+}
+
+#[test]
+fn deepseek_flash_1214_uses_each_new_routes_own_limits_and_transport() {
+    for (provider, id, sibling, context, output) in [
+        (
+            "baseten",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            1_048_576,
+            262_144,
+        ),
+        (
+            "cloudflare-workers-ai",
+            "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+            "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+            1_048_576,
+            384_000,
+        ),
+        (
+            "opencode",
+            "deepseek-v4.1-flash-fast",
+            "deepseek-v4.1-flash",
+            1_000_000,
+            384_000,
+        ),
+        (
+            "opencode-go",
+            "deepseek-v4.1-flash-fast",
+            "deepseek-v4.1-flash",
+            1_000_000,
+            384_000,
+        ),
+    ] {
+        let model = get_model(provider, id);
+        let sibling = get_model(provider, sibling);
+        assert_eq!(model.api, sibling.api);
+        assert_eq!(model.base_url, sibling.base_url);
+        assert_eq!(model.context_window, context);
+        assert_eq!(model.max_tokens, output);
+        assert!(model.input.contains(&ModelInput::Image));
+        let efforts = get_supported_thinking_levels(&model);
+        assert!(efforts.contains(&ModelThinkingLevel::Low));
+        assert!(efforts.contains(&ModelThinkingLevel::High));
+        assert!(efforts.contains(&ModelThinkingLevel::Max));
+        assert!(!efforts.contains(&ModelThinkingLevel::Xhigh));
+    }
+}
+
+#[test]
+fn retired_ling_vision_route_leaves_openrouter_but_not_vercel() {
+    let id = "inclusionai/ling-3.0-flash-vl";
+    assert!(get_models("openrouter").iter().all(|model| model.id != id));
+    get_model("vercel-ai-gateway", id);
+    get_model("openrouter", "inclusionai/ling-3.2-flash");
 }
 
 #[test]
@@ -1237,24 +1369,156 @@ fn embedded_catalog_matches_exact_generated_allowlists() {
 }
 
 #[test]
+fn refreshed_routes_keep_their_verified_protocols_and_caps() {
+    for (provider, id, api, max_tokens) in [
+        (
+            "google",
+            "gemini-3.1-flash-lite",
+            "google-generative-ai",
+            65_536,
+        ),
+        (
+            "openrouter",
+            "google/gemini-helium",
+            "openai-completions",
+            65_536,
+        ),
+        (
+            "openrouter",
+            "deepseek/deepseek-v4.1-flash-1214:tee",
+            "openai-completions",
+            393_216,
+        ),
+        ("opencode", "muse-ember-1.1", "openai-responses", 270_000),
+        (
+            "baseten",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214-Fast",
+            "openai-completions",
+            262_144,
+        ),
+        (
+            "vercel-ai-gateway",
+            "deepseek/deepseek-v4.1-flash-1214-fast",
+            "anthropic-messages",
+            262_144,
+        ),
+    ] {
+        let model = get_model(provider, id);
+        assert_eq!(model.api, api, "{provider}/{id}");
+        assert_eq!(model.context_window, 1_048_576, "{provider}/{id}");
+        assert_eq!(model.max_tokens, max_tokens, "{provider}/{id}");
+        assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+    }
+
+    let helium = get_model("openrouter", "google/gemini-helium");
+    assert_eq!(
+        get_supported_thinking_levels(&helium),
+        vec![
+            ModelThinkingLevel::Minimal,
+            ModelThinkingLevel::Low,
+            ModelThinkingLevel::Medium,
+            ModelThinkingLevel::High,
+            ModelThinkingLevel::Xhigh,
+        ]
+    );
+    assert_eq!(
+        get_model("opencode", "muse-ember-1.1").base_url,
+        "https://opencode.ai/inference/openai/v1"
+    );
+}
+
+#[test]
+fn openrouter_catalog_bounds_new_tool_routes_to_their_live_limits() {
+    use ModelThinkingLevel::{High, Low, Max, Medium, Off, Xhigh};
+
+    for (id, context, output, levels) in [
+        (
+            "prime-intellect/intellect-4",
+            1_048_576,
+            131_072,
+            vec![Low, High, Max],
+        ),
+        (
+            "prime-intellect/intellect-4:free",
+            1_048_576,
+            131_072,
+            vec![Low, High, Max],
+        ),
+        (
+            "meta/muse-glimmer-1.5",
+            1_048_576,
+            943_718,
+            vec![Low, Medium, High, Xhigh],
+        ),
+        (
+            "mistralai/mistral-medium-3-5",
+            262_144,
+            209_715,
+            vec![Off, High],
+        ),
+        (
+            "moonshotai/kimi-k3:tee",
+            1_048_576,
+            65_535,
+            vec![Off, Low, High, Max],
+        ),
+    ] {
+        let model = get_model("openrouter", id);
+        assert_eq!(model.api, "openai-completions", "{id}");
+        assert_eq!(model.context_window, context, "{id}");
+        assert_eq!(model.max_tokens, output, "{id}");
+        assert_eq!(get_supported_thinking_levels(&model), levels, "{id}");
+    }
+
+    assert_eq!(
+        get_model("openrouter", "prime-intellect/intellect-4:free").cost,
+        cost(0.0, 0.0, 0.0, 0.0)
+    );
+}
+
+#[test]
+fn baseten_1214_reference_uses_the_standard_model_api_tariff() {
+    assert_eq!(
+        get_model("baseten", "deepseek-ai/DeepSeek-V4.1-Flash-1214").cost,
+        cost(0.25, 1.0, 0.005, 0.0)
+    );
+}
+
+#[test]
 fn embedded_copilot_catalog_drops_confirmed_retirements() {
     let models = get_models("github-copilot");
     for id in [
+        "claude-fable-5",
         "claude-opus-4.7",
         "gemini-3.5-flash",
         "gemini-3.6-flash",
         "gemini-3.7-flash",
+        "gemini-3.8-flash",
+        "gemini-4-argon",
         "gpt-5-mini",
         "gpt-5.4",
         "gpt-5.4-mini",
         "gpt-5.5",
         "gpt-5.6-terra",
+        "grok-4.6",
         "kimi-k2.7-code",
+        "kimi-k3",
+        "mai-code-1.1-flash",
     ] {
         assert!(models.iter().all(|model| model.id != id), "{id}");
     }
-    // Annual subscriptions and existing runtime fallback still use these IDs.
-    for id in ["claude-opus-4.8", "claude-sonnet-4.6", "claude-opus-5"] {
+    // The published Fable ZDR exception covers 5.1 and 5.2, not Fable 5.
+    // Preserve the annual plans, the runtime fallback, and separate MAI IDs.
+    for id in [
+        "claude-fable-5.1",
+        "claude-fable-5.2",
+        "claude-haiku-4.5",
+        "claude-opus-4.8",
+        "claude-sonnet-4.6",
+        "claude-opus-5",
+        "mai-code-1-flash-picker",
+        "mai-code-2-flash",
+    ] {
         assert!(models.iter().any(|model| model.id == id), "{id}");
     }
 }
@@ -1322,4 +1586,123 @@ fn codex_catalog_replaces_chatgpt_sign_in_retirements() {
         assert_eq!(model.api, "openai-codex-responses");
     }
     assert!(get_model("openai", "gpt-5.5").reasoning);
+}
+
+#[test]
+fn zen_minimax_and_vercel_glimmer_use_gateway_specific_caps_and_effort() {
+    use ModelThinkingLevel::{High, Low, Max, Medium, Xhigh};
+
+    for (provider, id, api, url, context, output, levels) in [
+        (
+            "opencode",
+            "minimax-m3.1-flash",
+            "openai-completions",
+            "https://opencode.ai/inference/openai/v1",
+            1_000_000,
+            524_288,
+            vec![Low, Medium, High, Xhigh, Max],
+        ),
+        (
+            "vercel-ai-gateway",
+            "meta/muse-glimmer-1.5",
+            "openai-responses",
+            "https://ai-gateway.vercel.sh/v1",
+            1_048_576,
+            1_048_576,
+            vec![Low, Medium, High, Xhigh],
+        ),
+    ] {
+        let model = get_model(provider, id);
+        assert_eq!(model.api, api, "{provider}/{id}");
+        assert_eq!(model.base_url, url, "{provider}/{id}");
+        assert_eq!(model.context_window, context, "{provider}/{id}");
+        assert_eq!(model.max_tokens, output, "{provider}/{id}");
+        assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+        assert_eq!(
+            get_supported_thinking_levels(&model),
+            levels,
+            "{provider}/{id}"
+        );
+    }
+}
+
+#[test]
+fn opencode_go_catalog_omits_confirmed_retired_or_zen_only_ids() {
+    let models = get_models("opencode-go");
+    for id in [
+        "deepseek-v4-flash",
+        "glm-5.1",
+        "kimi-k2.7-code",
+        "muse-ember-1.1-free",
+    ] {
+        assert!(models.iter().all(|model| model.id != id), "{id}");
+    }
+    for id in [
+        "deepseek-v4.1-flash",
+        "glm-5.3",
+        "kimi-k3",
+        "muse-ember-1.1",
+    ] {
+        assert!(models.iter().any(|model| model.id == id), "{id}");
+    }
+}
+
+#[test]
+fn claude_5_6_routes_use_always_on_adaptive_reasoning() {
+    use ModelThinkingLevel::{High, Low, Max, Medium, Xhigh};
+    for variant in ["opus", "sonnet"] {
+        for (provider, id, base_url) in [
+            (
+                "anthropic",
+                format!("claude-{variant}-5-6"),
+                "https://api.anthropic.com",
+            ),
+            (
+                "opencode",
+                format!("claude-{variant}-5-6"),
+                "https://opencode.ai/inference/anthropic",
+            ),
+            (
+                "openrouter",
+                format!("anthropic/claude-{variant}-5.6"),
+                "https://openrouter.ai/api",
+            ),
+            (
+                "vercel-ai-gateway",
+                format!("anthropic/claude-{variant}-5.6"),
+                "https://ai-gateway.vercel.sh",
+            ),
+        ] {
+            let model = get_model(provider, &id);
+            assert_eq!(model.api, "anthropic-messages", "{provider}/{id}");
+            assert_eq!(model.base_url, base_url, "{provider}/{id}");
+            assert_eq!(model.context_window, 1_000_000, "{provider}/{id}");
+            assert_eq!(model.max_tokens, 128_000, "{provider}/{id}");
+            assert_eq!(
+                get_supported_thinking_levels(&model),
+                vec![Low, Medium, High, Xhigh, Max]
+            );
+            assert!(
+                model
+                    .compat
+                    .as_ref()
+                    .is_some_and(|c| c.force_adaptive_thinking == Some(true))
+            );
+        }
+    }
+}
+
+#[test]
+fn new_openrouter_routes_pin_their_exact_endpoint_limits() {
+    for (id, context, output) in [
+        ("moonshotai/kimi-k3.1-pro:tee", 1_048_576, 943_718),
+        ("thinkingmachines/inkling-2-small:tee", 524_288, 471_859),
+        ("z-ai/glm-5.3:tee", 1_048_576, 943_718),
+        ("subquadratic/subq-savant-1.5", 4_194_304, 32_768),
+    ] {
+        let model = get_model("openrouter", id);
+        assert_eq!(model.api, "openai-completions", "{id}");
+        assert_eq!(model.context_window, context, "{id}");
+        assert_eq!(model.max_tokens, output, "{id}");
+    }
 }

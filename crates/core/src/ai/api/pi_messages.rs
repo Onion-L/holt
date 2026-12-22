@@ -614,11 +614,26 @@ pub fn stream(
                 ..Default::default()
             };
             if !aborted && let Some(details) = error.diagnostic_details {
+                let kind = if error.code.is_none()
+                    && details.get("phase").is_some()
+                    && details.get("causeChain").is_some()
+                {
+                    "http_transport_error"
+                } else {
+                    "pi_messages_response_failure"
+                };
                 let diagnostic = crate::ai::types::AssistantMessageDiagnostic {
-                    kind: "pi_messages_response_failure".to_string(),
+                    kind: kind.to_string(),
                     timestamp: crate::ai::auth::resolve::now_millis(),
                     error: Some(crate::ai::types::DiagnosticErrorInfo {
-                        name: Some("PiMessagesResponseError".to_string()),
+                        name: Some(
+                            if kind == "http_transport_error" {
+                                "HttpTransportError"
+                            } else {
+                                "PiMessagesResponseError"
+                            }
+                            .to_string(),
+                        ),
                         message: assistant_message.error_message.clone().unwrap_or_default(),
                         stack: None,
                         code: error.code.map(crate::ai::types::DiagnosticErrorCode::Text),
@@ -735,10 +750,13 @@ async fn run_stream(
         body: HttpBody::Json(payload),
     };
 
-    let response = fetch
-        .fetch(request)
-        .await
-        .map_err(|error| fail(error.to_string()))?;
+    let response = fetch.fetch(request).await.map_err(|error| StreamFailure {
+        message: error.to_string(),
+        code: None,
+        diagnostic_details: error
+            .diagnostics()
+            .and_then(|diagnostics| serde_json::to_value(diagnostics).ok()),
+    })?;
     let status = response.status;
 
     if let Some(on_response) = options.and_then(|options| options.base.base.on_response.as_ref()) {
@@ -781,7 +799,13 @@ async fn run_stream(
     );
     let mut frames = crate::ai::utils::http::text_frames(body, PI_EVENT_BOUNDARIES);
     while let Some(frame) = futures::StreamExt::next(&mut frames).await {
-        let frame = frame.map_err(|error| fail(error.to_string()))?;
+        let frame = frame.map_err(|error| StreamFailure {
+            message: error.to_string(),
+            code: None,
+            diagnostic_details: error
+                .diagnostics()
+                .and_then(|diagnostics| serde_json::to_value(diagnostics).ok()),
+        })?;
         let Some(pi_event) = parse_pi_messages_event(&frame.replace("\r\n", "\n")) else {
             continue;
         };

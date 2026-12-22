@@ -704,7 +704,13 @@ async fn request_mistral_stream(
     payload: MistralPayload,
     api_key: &str,
     options: Option<&MistralOptions>,
-) -> Result<crate::ai::utils::http::HttpResponse, String> {
+) -> Result<
+    crate::ai::utils::http::HttpResponse,
+    (
+        String,
+        Option<Box<crate::ai::utils::http::HttpTransportDiagnostics>>,
+    ),
+> {
     let base_url = model.base_url.trim_end_matches('/');
     let headers = {
         let session_id = should_use_prompt_caching(options);
@@ -734,7 +740,7 @@ async fn request_mistral_stream(
         },
     )
     .await
-    .map_err(|error| error.message)?;
+    .map_err(|error| (error.message, error.diagnostics))?;
 
     if let Some(on_response) = options.and_then(|options| options.base.base.on_response.as_ref()) {
         let response_headers: BTreeMap<String, String> = response
@@ -755,10 +761,13 @@ async fn request_mistral_stream(
     if !(200..300).contains(&response.status) {
         let status = response.status;
         let body = crate::ai::utils::http::collect_text(response).await;
-        return Err(format_mistral_error(
-            Some(status),
-            Some(&body),
-            &format!("Request failed with status {status}"),
+        return Err((
+            format_mistral_error(
+                Some(status),
+                Some(&body),
+                &format!("Request failed with status {status}"),
+            ),
+            None,
         ));
     }
     Ok(response)
@@ -769,14 +778,17 @@ fn read_mistral_events(
     response: crate::ai::utils::http::HttpResponse,
     timeout_ms: Option<u64>,
     signal: Option<tokio_util::sync::CancellationToken>,
+    last_transport_error: std::sync::Arc<
+        std::sync::Mutex<Option<crate::ai::utils::http::HttpTransportDiagnostics>>,
+    >,
 ) -> futures::stream::BoxStream<'static, Result<Value, String>> {
     let frames = crate::ai::utils::http::text_frames(response.body, MISTRAL_EVENT_BOUNDARIES);
     let deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(timeout_ms.unwrap_or(60_000));
     Box::pin(futures::stream::unfold(
-        Some((frames, signal, deadline)),
+        Some((frames, signal, deadline, last_transport_error)),
         |state| async {
-            let (mut frames, signal, deadline) = state?;
+            let (mut frames, signal, deadline, last_transport_error) = state?;
             loop {
                 let frame = tokio::select! {
                     frame = futures::StreamExt::next(&mut frames) => frame,
@@ -789,12 +801,22 @@ fn read_mistral_events(
                     } => return Some((Err("This operation was aborted".into()), None)),
                 }?;
                 match frame
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| {
+                        if let Some(diagnostics) = error.diagnostics().cloned() {
+                            *last_transport_error
+                                .lock()
+                                .expect("transport diagnostic lock poisoned") = Some(diagnostics);
+                        }
+                        error.to_string()
+                    })
                     .and_then(|raw| parse_mistral_event(&raw))
                 {
                     Ok(ParsedMistralEvent::Done) => return None,
                     Ok(ParsedMistralEvent::Event(event)) => {
-                        return Some((Ok(event), Some((frames, signal, deadline))));
+                        return Some((
+                            Ok(event),
+                            Some((frames, signal, deadline, last_transport_error)),
+                        ));
                     }
                     Ok(ParsedMistralEvent::Empty) => {}
                     Err(error) => return Some((Err(error), None)),
@@ -909,17 +931,37 @@ async fn run_stream(
     {
         payload = next_payload;
     }
-    let response = request_mistral_stream(model, payload, &api_key, options).await?;
+    let response = request_mistral_stream(model, payload, &api_key, options)
+        .await
+        .map_err(|(message, diagnostics)| {
+            if let Some(diagnostics) = diagnostics.as_ref() {
+                crate::ai::utils::diagnostics::append_http_transport_diagnostic(
+                    output,
+                    diagnostics,
+                );
+            }
+            message
+        })?;
     producer.push(AssistantMessageEvent::Start {
         partial: output.clone(),
     });
+    let last_transport_error = std::sync::Arc::new(std::sync::Mutex::new(None));
     let events = read_mistral_events(
         response,
         options.and_then(|options| options.base.base.timeout_ms),
         options.and_then(|options| options.base.base.signal.clone()),
+        std::sync::Arc::clone(&last_transport_error),
     );
     let mut scratch_args: BTreeMap<usize, String> = BTreeMap::new();
-    consume_chat_stream(model, output, producer, events, &mut scratch_args).await?;
+    let consumed = consume_chat_stream(model, output, producer, events, &mut scratch_args).await;
+    if let Some(diagnostics) = last_transport_error
+        .lock()
+        .expect("transport diagnostic lock poisoned")
+        .take()
+    {
+        crate::ai::utils::diagnostics::append_http_transport_diagnostic(output, &diagnostics);
+    }
+    consumed?;
 
     let signal = options.and_then(|options| options.base.base.signal.clone());
     if signal.as_ref().is_some_and(|token| token.is_cancelled()) {
