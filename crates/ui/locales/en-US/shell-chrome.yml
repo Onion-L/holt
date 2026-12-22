@@ -201,11 +201,6 @@ shell_chrome:
       en-US: "“%{title}” will move to Settings → Archived. You can unarchive it there anytime."
     confirm:
       en-US: Archive
-  canvas:
-    add_project:
-      en-US: Add a project
-    dismiss:
-      en-US: Dismiss
   dropzone:
     drop_images:
       en-US: Drop images to attach
