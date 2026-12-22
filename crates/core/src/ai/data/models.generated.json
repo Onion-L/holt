@@ -4145,6 +4145,39 @@
 				"contextWindow": 1000000,
 				"maxTokens": 128000
 			},
+			"claude-opus-5-6": {
+				"id": "claude-opus-5-6",
+				"name": "Claude Opus 5.6",
+				"api": "anthropic-messages",
+				"provider": "anthropic",
+				"baseUrl": "https://api.anthropic.com",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 4,
+					"output": 20,
+					"cacheRead": 0.2,
+					"cacheWrite": 5
+				},
+				"compat": {
+					"forceAdaptiveThinking": true,
+					"supportsStrictTools": true
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 128000
+			},
 			"claude-opus-5-5": {
 				"id": "claude-opus-5-5",
 				"name": "Claude Opus 5.5",
@@ -4196,6 +4229,39 @@
 							}
 						}
 					]
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 128000
+			},
+			"claude-sonnet-5-6": {
+				"id": "claude-sonnet-5-6",
+				"name": "Claude Sonnet 5.6",
+				"api": "anthropic-messages",
+				"provider": "anthropic",
+				"baseUrl": "https://api.anthropic.com",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 2,
+					"output": 10,
+					"cacheRead": 0.1,
+					"cacheWrite": 2.5
+				},
+				"compat": {
+					"forceAdaptiveThinking": true,
+					"supportsStrictTools": true
 				},
 				"contextWindow": 1000000,
 				"maxTokens": 128000
@@ -16677,6 +16743,38 @@
 				"contextWindow": 500000,
 				"maxTokens": 500000
 			},
+			"claude-opus-5-6": {
+				"id": "claude-opus-5-6",
+				"name": "Claude Opus 5.6",
+				"api": "anthropic-messages",
+				"provider": "opencode",
+				"baseUrl": "https://opencode.ai/inference/anthropic",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 4,
+					"output": 20,
+					"cacheRead": 0.2,
+					"cacheWrite": 5
+				},
+				"compat": {
+					"forceAdaptiveThinking": true
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 128000
+			},
 			"claude-opus-5-5": {
 				"id": "claude-opus-5-5",
 				"name": "Claude Opus 5.5",
@@ -16929,6 +17027,38 @@
 					"supportsOpenAIGrammarTools": true
 				},
 				"contextWindow": 1050000,
+				"maxTokens": 128000
+			},
+			"claude-sonnet-5-6": {
+				"id": "claude-sonnet-5-6",
+				"name": "Claude Sonnet 5.6",
+				"api": "anthropic-messages",
+				"provider": "opencode",
+				"baseUrl": "https://opencode.ai/inference/anthropic",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 2,
+					"output": 10,
+					"cacheRead": 0.1,
+					"cacheWrite": 2.5
+				},
+				"compat": {
+					"forceAdaptiveThinking": true
+				},
+				"contextWindow": 1000000,
 				"maxTokens": 128000
 			},
 			"claude-sonnet-5-5": {
@@ -27732,6 +27862,38 @@
 					"thinkingFormat": "openrouter"
 				}
 			},
+			"z-ai/glm-5.3:tee": {
+				"id": "z-ai/glm-5.3:tee",
+				"name": "GLM 5.3 (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 1.8,
+					"output": 5.75,
+					"cacheRead": 0.45,
+					"cacheWrite": 0.0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 943718
+			},
 			"z-ai/glm-5.3": {
 				"id": "z-ai/glm-5.3",
 				"name": "GLM-5.3",
@@ -30065,6 +30227,39 @@
 				"contextWindow": 127072,
 				"maxTokens": 114364
 			},
+			"moonshotai/kimi-k3.1-pro:tee": {
+				"id": "moonshotai/kimi-k3.1-pro:tee",
+				"name": "Kimi K3.1 Pro (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 4.0,
+					"output": 20.0,
+					"cacheRead": 0.4,
+					"cacheWrite": 0.0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 943718
+			},
 			"moonshotai/kimi-k3.1-pro": {
 				"id": "moonshotai/kimi-k3.1-pro",
 				"name": "Kimi K3.1 Pro",
@@ -30984,6 +31179,72 @@
 				"contextWindow": 1048576,
 				"maxTokens": 65536
 			},
+			"thinkingmachines/inkling-2-small:tee": {
+				"id": "thinkingmachines/inkling-2-small:tee",
+				"name": "Inkling 2 Small (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": "minimal",
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.3,
+					"output": 1.0,
+					"cacheRead": 0.03,
+					"cacheWrite": 0.0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 524288,
+				"maxTokens": 471859
+			},
+			"subquadratic/subq-savant-1.5": {
+				"id": "subquadratic/subq-savant-1.5",
+				"name": "SubQ Savant 1.5",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": "minimal",
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.05,
+					"output": 0.25,
+					"cacheRead": 0.005,
+					"cacheWrite": 0.0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 4194304,
+				"maxTokens": 32768
+			},
 			"thinkingmachines/inkling-2-small": {
 				"id": "thinkingmachines/inkling-2-small",
 				"name": "Inkling 2 Small",
@@ -31187,6 +31448,38 @@
 				"contextWindow": 1000000,
 				"maxTokens": 128000
 			},
+			"anthropic/claude-opus-5.6": {
+				"id": "anthropic/claude-opus-5.6",
+				"name": "Claude Opus 5.6",
+				"api": "anthropic-messages",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 4,
+					"output": 20,
+					"cacheRead": 0.2,
+					"cacheWrite": 5
+				},
+				"compat": {
+					"forceAdaptiveThinking": true
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 128000
+			},
 			"anthropic/claude-opus-5.5": {
 				"id": "anthropic/claude-opus-5.5",
 				"name": "Claude Opus 5.5",
@@ -31212,6 +31505,38 @@
 					"output": 20,
 					"cacheRead": 0.2,
 					"cacheWrite": 5
+				},
+				"compat": {
+					"forceAdaptiveThinking": true
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 128000
+			},
+			"anthropic/claude-sonnet-5.6": {
+				"id": "anthropic/claude-sonnet-5.6",
+				"name": "Claude Sonnet 5.6",
+				"api": "anthropic-messages",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 2,
+					"output": 10,
+					"cacheRead": 0.1,
+					"cacheWrite": 2.5
 				},
 				"compat": {
 					"forceAdaptiveThinking": true
@@ -43217,6 +43542,38 @@
 				"contextWindow": 1000000,
 				"maxTokens": 128000
 			},
+			"anthropic/claude-opus-5.6": {
+				"id": "anthropic/claude-opus-5.6",
+				"name": "Claude Opus 5.6",
+				"api": "anthropic-messages",
+				"provider": "vercel-ai-gateway",
+				"baseUrl": "https://ai-gateway.vercel.sh",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 4,
+					"output": 20,
+					"cacheRead": 0.2,
+					"cacheWrite": 5
+				},
+				"compat": {
+					"forceAdaptiveThinking": true
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 128000
+			},
 			"anthropic/claude-opus-5.5": {
 				"id": "anthropic/claude-opus-5.5",
 				"name": "Claude Opus 5.5",
@@ -43242,6 +43599,38 @@
 					"output": 20,
 					"cacheRead": 0.2,
 					"cacheWrite": 5
+				},
+				"compat": {
+					"forceAdaptiveThinking": true
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 128000
+			},
+			"anthropic/claude-sonnet-5.6": {
+				"id": "anthropic/claude-sonnet-5.6",
+				"name": "Claude Sonnet 5.6",
+				"api": "anthropic-messages",
+				"provider": "vercel-ai-gateway",
+				"baseUrl": "https://ai-gateway.vercel.sh",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 2,
+					"output": 10,
+					"cacheRead": 0.1,
+					"cacheWrite": 2.5
 				},
 				"compat": {
 					"forceAdaptiveThinking": true
