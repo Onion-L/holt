@@ -1034,6 +1034,7 @@ fn window_control_button_with(
     let fade_key = format!("window-control-{id}");
     div()
         .id(id)
+        .debug_selector(move || id.into())
         .size(px(24.0))
         .flex_none()
         .flex()
