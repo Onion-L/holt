@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use super::required_string;
 use crate::EngineService;
 use crate::agent::{AgentRun, ChatRuntime};
+use crate::orchestration::timeline;
 use crate::store::persist_spaces;
 use holt_core::agent::types::AgentMessage;
 
@@ -185,7 +186,7 @@ impl EngineService {
         let Some(collection) = self.runtime.existing_task_collection(chat_id) else {
             return;
         };
-        if crate::orchestration::timeline::pending_messages(&collection).is_empty() {
+        if crate::orchestration::timeline::pending_messages(&collection, &[]).is_empty() {
             return;
         }
         {
@@ -193,18 +194,6 @@ impl EngineService {
             if queue.paused() || !queue.idle() || queue.has_queued_work() {
                 return;
             }
-        }
-        if chat
-            .driver_running
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            // The worker calls this after finish_driver has cleared its
-            // active item but driver_running is still true for this task;
-            // a preparing admission also holds `has_queued_work`. Only an
-            // idle-between-iterations worker reaches here with no queued
-            // work; an outside caller with a live worker (between its
-            // head pop and begin_driver) is rare, and the worker's own
-            // post-settle call covers it.
         }
         let config = {
             let chats = self
@@ -225,14 +214,11 @@ impl EngineService {
             Err(_) => return,
         };
         let request = RunRequest {
-            prompt: "New main-chat timeline records (busy-time exchanges and task reports) are \
-pending. Absorb them in intake order: acknowledge what was already discussed or executed, and \
-continue the main conversation without repeating any executed action."
-                .to_string(),
+            prompt: timeline::FOLLOWUP_PROMPT.to_owned(),
             provider: config.provider.clone(),
             model: config.model.clone(),
             reasoning: config.reasoning,
-            model_options: serde_json::Map::new(),
+            model_options: config.model_options,
             cwd,
             permission_mode: config.permission_mode,
             auto_approve: false,
@@ -240,7 +226,7 @@ continue the main conversation without repeating any executed action."
             worktree: None,
             workflow_requested: false,
         };
-        let message_id = format!("timeline-followup-{}", uuid::Uuid::new_v4());
+        let message_id = format!("{}{}", timeline::FOLLOWUP_PREFIX, uuid::Uuid::new_v4());
         // Re-check queue and driver state inside the queue lock after
         // `resolve_task_cwd().await`: never lift a user pause or queue beside
         // work that arrived during preparation.
@@ -587,20 +573,11 @@ continue the main conversation without repeating any executed action."
     fn persist_preparation_failure(
         &self,
         chat: Arc<ChatRuntime>,
-        message_id: &str,
-        parts: Vec<MessagePart>,
-        timestamp: i64,
+        entry: SessionMessageEntry,
         reason: &str,
     ) {
-        let user = SessionMessageEntry {
-            id: message_id.to_string(),
-            role: MessageRole::User,
-            parts,
-            created_at: timestamp,
-            device_id: self.engine_info.device_id.clone(),
-            status: None,
-            continuation_of: None,
-        };
+        let message_id = entry.id.clone();
+        let timestamp = entry.created_at;
         let error_entry = SessionMessageEntry {
             id: format!("{message_id}-prep-error"),
             role: MessageRole::System,
@@ -617,12 +594,12 @@ continue the main conversation without repeating any executed action."
         {
             let mut transcript = chat.transcript.write().unwrap_or_else(|e| e.into_inner());
             match transcript.iter_mut().find(|entry| entry.id == message_id) {
-                Some(slot) => *slot = user,
-                None => transcript.push(user),
+                Some(slot) => *slot = entry,
+                None => transcript.push(entry),
             }
             transcript.push(error_entry);
         }
-        chat.persist_entry(message_id);
+        chat.persist_entry(&message_id);
         chat.persist_entry(&format!("{message_id}-prep-error"));
         self.runtime.publish_chats();
     }
@@ -799,7 +776,7 @@ continue the main conversation without repeating any executed action."
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .rev()
-                .find(|entry| entry.role == MessageRole::User)
+                .find(|entry| timeline::is_turn_entry(entry))
                 .map_or(0, |entry| entry.created_at.saturating_add(1)),
         );
         if cancel.is_cancelled() || chat.is_removed() {
@@ -815,7 +792,7 @@ continue the main conversation without repeating any executed action."
         // The queue-item shape the dispatch surface's mount condition reads
         // (task 28, §3.5) — captured from the admitted row, the same row
         // the queue would run next.
-        let admitted_item: Option<holt_proto::PendingMessage>;
+        let admitted_item: holt_proto::PendingMessage;
         {
             let admitted = {
                 let mut queue = chat.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -830,7 +807,7 @@ continue the main conversation without repeating any executed action."
                 queue.driver_phase(&message_id, Some(holt_proto::GoalActivityPhase::Working));
                 started
             };
-            admitted_item = Some(admitted.message.clone());
+            admitted_item = admitted.message.clone();
             match admitted.message.kind {
                 PendingKind::Ordinary | PendingKind::Skill => {
                     // Pending Skill items no longer exist (load-time
@@ -860,6 +837,17 @@ continue the main conversation without repeating any executed action."
                 PendingKind::Compact => unreachable!("Compaction never enters start_turn"),
             }
         }
+
+        let followup = timeline::is_followup(&admitted_item);
+        if followup {
+            title_prompt = None;
+        }
+        let entry = crate::queue::turn_entry(
+            &admitted_item,
+            parts,
+            timestamp,
+            &self.engine_info.device_id,
+        );
 
         // Session worktrees (ADR-session-worktrees-are-chat-owned-isolation): the chat's persisted isolation intent
         // — not the request's cwd — decides where this run executes. The
@@ -911,7 +899,7 @@ continue the main conversation without repeating any executed action."
         }
         if let Some(error) = preparation_failure {
             let reason = format!("Session worktree could not be prepared: {error}");
-            self.persist_preparation_failure(chat.clone(), &message_id, parts, timestamp, &reason);
+            self.persist_preparation_failure(chat.clone(), entry, &reason);
             return Err(RpcError::Failed(reason));
         }
         let baseline = self.git.turn_baseline(&request.cwd).await.ok();
@@ -990,36 +978,38 @@ continue the main conversation without repeating any executed action."
                     .as_ref()
                     .map(|config| config.permission_mode)
                     .unwrap_or(mode);
-                let scope = row
-                    .config
-                    .as_ref()
-                    .map(|config| config.scope)
-                    .unwrap_or_default();
-                row.config = Some(ChatConfig {
-                    provider: request.provider.clone(),
-                    model: request.model.clone(),
-                    reasoning: request.reasoning,
-                    model_options: request.model_options.clone(),
-                    permission_mode: mode,
-                    scope,
-                });
-                row.last_message_preview = Some(preview.chars().take(120).collect());
-                row.last_message_at = Some(now);
-                if row.title.is_none() {
-                    // The fallback skips the composer's path-list trailer
-                    // — a references-only send must not title the chat
-                    // "Referenced paths:".
-                    row.title = Some(crate::title_task::first_line_title(&preview));
-                    // The first prompt is the only eligibility window:
-                    // stamp the one-shot marker in the same write as the
-                    // fallback title, so a second prompt can never start a
-                    // second task and a restart never retries.
-                    if let Some(spec) = title_spec.take()
-                        && row.title_source == TitleSource::Automatic
-                        && !row.title_task_started
-                    {
-                        row.title_task_started = true;
-                        title_spawn = Some((spec, row.created_at));
+                if !followup {
+                    let scope = row
+                        .config
+                        .as_ref()
+                        .map(|config| config.scope)
+                        .unwrap_or_default();
+                    row.config = Some(ChatConfig {
+                        provider: request.provider.clone(),
+                        model: request.model.clone(),
+                        reasoning: request.reasoning,
+                        model_options: request.model_options.clone(),
+                        permission_mode: mode,
+                        scope,
+                    });
+                    row.last_message_preview = Some(preview.chars().take(120).collect());
+                    row.last_message_at = Some(now);
+                    if row.title.is_none() {
+                        // The fallback skips the composer's path-list trailer
+                        // — a references-only send must not title the chat
+                        // "Referenced paths:".
+                        row.title = Some(crate::title_task::first_line_title(&preview));
+                        // The first prompt is the only eligibility window:
+                        // stamp the one-shot marker in the same write as the
+                        // fallback title, so a second prompt can never start a
+                        // second task and a restart never retries.
+                        if let Some(spec) = title_spec.take()
+                            && row.title_source == TitleSource::Automatic
+                            && !row.title_task_started
+                        {
+                            row.title_task_started = true;
+                            title_spawn = Some((spec, row.created_at));
+                        }
                     }
                 }
             }
@@ -1058,15 +1048,6 @@ continue the main conversation without repeating any executed action."
                 })
         } else {
             None
-        };
-        let entry = SessionMessageEntry {
-            id: message_id.clone(),
-            role: MessageRole::User,
-            parts,
-            created_at: timestamp,
-            device_id: self.engine_info.device_id.clone(),
-            status: None,
-            continuation_of: None,
         };
         // A resumed Turn's user entry is already on record; rewriting it
         // would restamp the message with the relaunch time.
@@ -1135,7 +1116,7 @@ continue the main conversation without repeating any executed action."
         // mode snapshots, and the routine marker — the same predicate the
         // Context preview reads, so the two tool lists cannot drift.
         let dispatch = crate::orchestration::tools::mounts(
-            admitted_item.as_ref(),
+            Some(&admitted_item),
             request.workflow_requested,
             planning,
             provider_mode,
@@ -1902,6 +1883,7 @@ continue the main conversation without repeating any executed action."
         {
             history.extend(crate::orchestration::timeline::pending_messages(
                 &collection,
+                &history,
             ));
         }
         let context = holt_core::ai::types::Context {

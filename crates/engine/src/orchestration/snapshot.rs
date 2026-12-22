@@ -234,6 +234,7 @@ pub(crate) fn root_background(
     if let Some(collection) = runtime.existing_task_collection(root_chat_id) {
         captured.extend(crate::orchestration::timeline::pending_messages(
             &collection,
+            &captured,
         ));
     }
     if captured.is_empty() {

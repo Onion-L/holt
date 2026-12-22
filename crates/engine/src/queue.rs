@@ -58,6 +58,30 @@ pub(crate) struct StartedMessage {
     pub stopped: bool,
 }
 
+/// Admission and crash recovery must echo the same entry. Internal
+/// follow-ups keep a rewind anchor but their instructions stay model-only.
+pub(crate) fn turn_entry(
+    item: &PendingMessage,
+    parts: Vec<MessagePart>,
+    timestamp: i64,
+    device_id: &str,
+) -> holt_doc::SessionMessageEntry {
+    let followup = crate::orchestration::timeline::is_followup(item);
+    holt_doc::SessionMessageEntry {
+        id: item.message_id.clone(),
+        role: if followup {
+            holt_doc::MessageRole::System
+        } else {
+            holt_doc::MessageRole::User
+        },
+        parts: if followup { Vec::new() } else { parts },
+        created_at: timestamp,
+        device_id: device_id.to_owned(),
+        status: None,
+        continuation_of: None,
+    }
+}
+
 /// Whether a pending item may derive Workflow authorization from its marker.
 /// Engine-owned reports and continuations never can, even when a user edits
 /// their text; ordinary user messages can.
@@ -1970,7 +1994,7 @@ impl EngineService {
                                         .iter()
                                         .rev()
                                         .take_while(|entry| {
-                                            entry.role != holt_doc::MessageRole::User
+                                            !crate::orchestration::timeline::is_turn_entry(entry)
                                         })
                                         .flat_map(|entry| entry.parts.iter().rev())
                                         .find_map(|part| match part {

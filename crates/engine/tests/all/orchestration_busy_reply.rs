@@ -446,3 +446,130 @@ async fn orchestration_busy_reply_refuses_forged_script_auth_dedupes_and_surface
 
     gate.notify_one();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn orchestration_busy_reply_open_recovers_orphan_before_first_frame() {
+    let fixture = Fixture::new();
+    let provider = ScriptedProvider::new(Vec::new())
+        .with_chat_script("slow", vec![ScriptedReply::Silent])
+        .with_chat_script("progress", vec![ScriptedReply::Silent]);
+    let engine = boot(&fixture, &provider).await;
+    common::run_prompt(&engine, ROOT, &fixture.cwd(), "slow").await;
+    wait_for_requests(&provider, 1).await;
+    common::wait_for_chat_status(&engine, ROOT, "working").await;
+    let reply = send_rpc(&engine, "req-busy", run_request("progress", &fixture.cwd()))
+        .await
+        .unwrap();
+    assert_eq!(reply["destination"], "busyReply");
+    wait_for_requests(&provider, 2).await;
+    // Copy the durable state while the reply is still pending. A clean
+    // shutdown may otherwise let its cancellation handler settle first.
+    let copy = Fixture::new();
+    let id = reply["recordId"].as_str().unwrap();
+    for name in [
+        "chats.json".to_owned(),
+        format!("orchestration/{ROOT}/state.json"),
+        format!("orchestration/{ROOT}/timeline/{id}.json"),
+    ] {
+        let target = copy.data_dir.path().join(&name);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::copy(fixture.data_dir.path().join(name), target).unwrap();
+    }
+    let new_engine = copy.engine(&ScriptedProvider::new(vec![]));
+    let mut watch = common::watch_tasks(&new_engine, ROOT).await;
+    let frame = common::next_frame(&mut watch).await;
+    assert_eq!(
+        frame["timeline"][0]["status"], "failed",
+        "reopened pending record: {frame}"
+    );
+    let body = common::call_value(
+        &new_engine,
+        methods::GET_TASK_REPORT,
+        json!({
+            "chatId": ROOT, "recordId": id,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(body["record"]["errorKind"], "interrupted");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn orchestration_busy_reply_same_request_id_is_independent_across_roots() {
+    let fixture = Fixture::new();
+    let provider = ScriptedProvider::new(Vec::new())
+        .with_chat_script("slow1", vec![ScriptedReply::Silent])
+        .with_chat_script("slow2", vec![ScriptedReply::Silent])
+        .with_chat_script("progress", vec![ScriptedReply::Silent])
+        .with_chat_script("progress2", vec![ScriptedReply::text("ok")]);
+    let engine = boot(&fixture, &provider).await;
+    let second = "chat-2";
+    engine
+        .handle(
+            methods::MUTATE,
+            json!({
+                "op": "createChat", "chatId": second, "cwd": fixture.cwd(),
+                "config": {"provider":"openai","model":"openai/gpt-5.4","reasoning":null},
+            }),
+        )
+        .await
+        .unwrap();
+    common::run_prompt(&engine, ROOT, &fixture.cwd(), "slow1").await;
+    common::run_prompt(&engine, second, &fixture.cwd(), "slow2").await;
+    wait_for_requests(&provider, 2).await;
+    let first = send_rpc(&engine, "same-id", run_request("progress", &fixture.cwd()))
+        .await
+        .unwrap();
+    assert_eq!(first["destination"], "busyReply");
+    wait_for_requests(&provider, 3).await;
+    let other = common::call_value(
+        &engine, methods::SEND_CHAT_MESSAGE, json!({
+            "chatId": second, "requestId": "same-id", "request": run_request("progress2", &fixture.cwd())
+        }),
+    ).await.unwrap();
+    assert_eq!(other["destination"], "busyReply");
+    let mut watch = common::watch_tasks(&engine, second).await;
+    let frame = common::next_frame(&mut watch).await;
+    assert_eq!(
+        frame["timeline"][0]["id"], other["recordId"],
+        "accepted {other}, missing row in {frame}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn orchestration_busy_reply_followup_preserves_the_users_message_and_options() {
+    let fixture = Fixture::new();
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let provider = ScriptedProvider::new(vec![ScriptedReply::text("acknowledged")])
+        .with_chat_script("slow", vec![ScriptedReply::gated(gate.clone(), "done")])
+        .with_chat_script("progress", vec![ScriptedReply::text("still going")]);
+    let engine = boot(&fixture, &provider).await;
+    let mut request = run_request("slow", &fixture.cwd());
+    request["modelOptions"] = json!({"temperature":"0.2"});
+    let receipt = send_rpc(&engine, "slow-main", request).await.unwrap();
+    assert_eq!(receipt["destination"], "queue");
+    wait_for_requests(&provider, 1).await;
+    let reply = send_rpc(&engine, "req-busy", run_request("progress", &fixture.cwd()))
+        .await
+        .unwrap();
+    wait_timeline(&fixture, reply["recordId"].as_str().unwrap()).await;
+    let read_chat = || {
+        let bytes = std::fs::read(fixture.data_dir.path().join("chats.json")).unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()[0].clone()
+    };
+    let before = read_chat();
+    assert_eq!(before["config"]["modelOptions"]["temperature"], "0.2");
+    gate.notify_one();
+    wait_for_requests(&provider, 3).await;
+    let transcript = common::transcript_snapshot(&engine, ROOT).await;
+    let after = read_chat();
+    assert_eq!(after["config"], before["config"]);
+    assert_eq!(after["lastMessagePreview"], before["lastMessagePreview"]);
+    assert_eq!(after["lastMessageAt"], before["lastMessageAt"]);
+    assert!(
+        !transcript
+            .to_string()
+            .contains("New main-chat timeline records"),
+        "synthetic user instruction: {transcript}"
+    );
+}

@@ -6,9 +6,8 @@
 //! Records are written independently while the main Turn keeps running;
 //! absorption waits at the first still-pending record so intake order is
 //! preserved (a late query answer never lets a later record jump ahead).
-//! Each absorbed message carries a hidden stable marker, so a replay after
-//! a crash or reconnect skips records already in History and never
-//! duplicates a consumption.
+//! Replay matches each record’s marked question and its answer separately,
+//! so even a crash between their History appends leaves a recoverable suffix.
 
 use holt_core::agent::types::AgentMessage;
 use holt_core::ai::types::{
@@ -21,6 +20,29 @@ use sha2::{Digest, Sha256};
 
 use crate::agent::{AgentRuntime, ChatRuntime};
 use crate::orchestration::store::{NewTimelineRecord, StoreError, TaskCollection};
+
+pub(crate) const FOLLOWUP_PROMPT: &str = "New main-chat timeline records (busy-time exchanges and task reports) are \
+pending. Absorb them in intake order: acknowledge what was already discussed or executed, and \
+continue the main conversation without repeating any executed action.";
+
+pub(crate) const FOLLOWUP_PREFIX: &str = "timeline-followup-";
+
+/// Preserve the existing queue shape across restarts. An edited item
+/// becomes an ordinary user message, even if it keeps the original ID.
+pub(crate) fn is_followup(item: &holt_proto::PendingMessage) -> bool {
+    item.message_id.starts_with(FOLLOWUP_PREFIX)
+        && item.request.prompt == FOLLOWUP_PROMPT
+        && item.request.attachments.is_empty()
+}
+
+/// Keep a timestamped anchor for change sets and rewind without echoing
+/// the internal instruction as user input.
+pub(crate) fn is_turn_entry(entry: &holt_doc::SessionMessageEntry) -> bool {
+    entry.role == holt_doc::MessageRole::User
+        || (entry.role == holt_doc::MessageRole::System
+            && entry.id.starts_with(FOLLOWUP_PREFIX)
+            && entry.parts.is_empty())
+}
 
 /// The stable timeline id for one ordinary send's requestId. Path-safe ids
 /// read directly; anything else is hashed so an id never shapes a path.
@@ -137,6 +159,38 @@ pub(crate) fn fail_busy_record(
     })
 }
 
+/// Called only before a root's first publication. No running reply in
+/// this process can own one of these records yet.
+pub(crate) fn recover_busy_replies(collection: &TaskCollection) {
+    for entry in collection.timeline_index() {
+        if entry.kind == TimelineRecordKind::BusyReply
+            && entry.status == TimelineRecordStatus::Pending
+            && let Err(error) = interrupt_busy_record(collection, &entry.id)
+        {
+            tracing::warn!(%error, record_id = %entry.id, "could not recover interrupted busy reply");
+        }
+    }
+}
+
+pub(crate) fn interrupt_busy_record(
+    collection: &TaskCollection,
+    id: &str,
+) -> Result<(), StoreError> {
+    // A crash between writing the body and committing the index can leave
+    // a completed answer behind a pending index. Never replace that answer.
+    collection.update_timeline_record(id, |record| {
+        if record.status == TimelineRecordStatus::Pending {
+            record.status = TimelineRecordStatus::Failed;
+            record.error = Some(
+                "The busy-time reply was interrupted when the app closed; retry to try again."
+                    .into(),
+            );
+            record.error_kind = Some("interrupted".into());
+        }
+    })?;
+    Ok(())
+}
+
 /// Mark an older busy record superseded by a correction (a new record
 /// naming it in `supersedes`). A late completion of the older record is
 /// refused by the status check above.
@@ -151,64 +205,44 @@ pub(crate) fn supersede_record(
     Ok(())
 }
 
-/// The records the next main request may absorb, in intake order, stopping
-/// before the first still-pending record. Records already past the cursor
-/// whose marker is in History are reconciled without re-appending.
-pub(crate) fn absorbable_records(
+/// The question and answer occupy separate History lines. A crash may
+/// leave only the question, so its marker alone cannot prove delivery of
+/// the answer or its executed actions. Match the deterministic messages,
+/// including their roles and timestamps, in order.
+fn missing_messages(record: &TimelineRecord, mut history: &[AgentMessage]) -> Vec<AgentMessage> {
+    let mut messages = messages_for_record(record);
+    let mut written = 0;
+    for message in &messages {
+        let Some(index) = history.iter().position(|entry| entry == message) else {
+            break;
+        };
+        written += 1;
+        history = &history[index + 1..];
+    }
+    messages.drain(..written);
+    messages
+}
+
+/// A settled record with an empty suffix still advances the cursor if
+/// History landed just before a crash. Never cross an unresolved record.
+fn absorbable_records(
     collection: &TaskCollection,
     history: &[AgentMessage],
-) -> (Vec<TimelineRecord>, u64) {
+) -> Vec<(u64, Vec<AgentMessage>)> {
     let cursor = collection.timeline_cursor();
-    let mut records = Vec::new();
-    let mut advance_to = cursor;
     let all = match collection.try_timeline_records() {
         Ok(all) => all,
         Err(error) => {
-            tracing::warn!(
-                target: "holt::orchestration",
-                %error,
-                "timeline bodies could not be read; holding main timeline cursor"
-            );
-            return (records, cursor);
+            tracing::warn!(target: "holt::orchestration", %error,
+                "timeline bodies could not be read; holding main timeline cursor");
+            return Vec::new();
         }
     };
-    for record in all {
-        if record.seq <= cursor {
-            continue;
-        }
-        if record.status == TimelineRecordStatus::Pending {
-            break;
-        }
-        let marker = record_marker(&record);
-        let already_in_history = history
-            .iter()
-            .any(|message| message_text(message).is_some_and(|text| text.contains(&marker)));
-        if already_in_history {
-            advance_to = advance_to.max(record.seq);
-            continue;
-        }
-        advance_to = advance_to.max(record.seq);
-        records.push(record);
-    }
-    (records, advance_to)
-}
-
-fn message_text(message: &AgentMessage) -> Option<String> {
-    match message {
-        AgentMessage::User(user) => Some(user.content.text()),
-        AgentMessage::Assistant(assistant) => Some(
-            assistant
-                .content
-                .iter()
-                .map(|block| match block {
-                    AssistantContent::Text(text) => text.text.clone(),
-                    _ => String::new(),
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
-        _ => None,
-    }
+    all.into_iter()
+        .filter(|record| record.seq > cursor)
+        .take_while(|record| record.status != TimelineRecordStatus::Pending)
+        .map(|record| (record.seq, missing_messages(&record, history)))
+        .collect()
 }
 
 /// Convert one settled timeline record into the model-facing History
@@ -319,30 +353,14 @@ pub(crate) fn messages_for_record(record: &TimelineRecord) -> Vec<AgentMessage> 
 
 /// The messages of settled records not yet consumed, without advancing the
 /// cursor — what the Context preview and a side-chat root capture include.
-pub(crate) fn pending_messages(collection: &TaskCollection) -> Vec<AgentMessage> {
-    let cursor = collection.timeline_cursor();
-    let mut messages = Vec::new();
-    let all = match collection.try_timeline_records() {
-        Ok(all) => all,
-        Err(error) => {
-            tracing::warn!(
-                target: "holt::orchestration",
-                %error,
-                "timeline bodies could not be read for pending messages"
-            );
-            return messages;
-        }
-    };
-    for record in all {
-        if record.seq <= cursor {
-            continue;
-        }
-        if record.status == TimelineRecordStatus::Pending {
-            break;
-        }
-        messages.extend(messages_for_record(&record));
-    }
-    messages
+pub(crate) fn pending_messages(
+    collection: &TaskCollection,
+    history: &[AgentMessage],
+) -> Vec<AgentMessage> {
+    absorbable_records(collection, history)
+        .into_iter()
+        .flat_map(|(_, messages)| messages)
+        .collect()
 }
 
 /// Absorb the settled timeline records into the main chat's History and
@@ -363,23 +381,18 @@ pub(crate) fn absorb_into_main(runtime: &AgentRuntime, chat: &ChatRuntime) -> Ve
         .read()
         .unwrap_or_else(|error| error.into_inner())
         .clone();
-    let (records, advance_to) = absorbable_records(&collection, &history_snapshot);
+    let records = absorbable_records(&collection, &history_snapshot);
     let mut added = Vec::new();
-    let mut committed_cursor = collection.timeline_cursor();
-    let mut append_failed = false;
-    for record in records {
-        let messages = messages_for_record(&record);
-        if messages.is_empty() {
-            committed_cursor = committed_cursor.max(record.seq);
-            continue;
-        }
+    let mut next_cursor = collection.timeline_cursor();
+    for (seq, messages) in records {
+        let mut append_failed = false;
         let mut persisted = Vec::with_capacity(messages.len());
         for message in messages {
             if let Err(error) = chat.try_append_history(message.clone()) {
                 tracing::warn!(
                     target: "holt::orchestration",
                     chat_id = %chat.chat_id,
-                    record_id = %record.id,
+                    seq,
                     %error,
                     "holding main timeline cursor because history append failed"
                 );
@@ -398,13 +411,8 @@ pub(crate) fn absorb_into_main(runtime: &AgentRuntime, chat: &ChatRuntime) -> Ve
         if append_failed {
             break;
         }
-        committed_cursor = committed_cursor.max(record.seq);
+        next_cursor = seq;
     }
-    let next_cursor = if append_failed {
-        committed_cursor
-    } else {
-        advance_to
-    };
     if next_cursor > collection.timeline_cursor()
         && let Err(error) = collection.advance_timeline_cursor(next_cursor)
     {
@@ -475,10 +483,20 @@ mod tests {
         let recovered =
             complete_busy_record(&collection, &record.id, "all good now", vec![action]).unwrap();
         assert_eq!(recovered.actions.len(), 1, "action should be deduplicated");
-        let (pending, advance_to) = absorbable_records(&collection, &failed_msgs);
-        assert_eq!(pending.len(), 1, "recovered answer must not be skipped");
-        assert_eq!(pending[0].id, record.id);
-        assert_eq!(advance_to, recovered.seq);
+        let messages = messages_for_record(&recovered);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(pending_messages(&collection, &failed_msgs), messages);
+        // A failure after just the question must deliver the answer and
+        // its actions exactly once, even if the cursor commit also fails.
+        let replay = || crate::history::load(dir.path(), "chat-1").unwrap();
+        crate::history::append_message(dir.path(), "chat-1", &messages[0]).unwrap();
+        assert_eq!(pending_messages(&collection, &replay()), messages[1..]);
+        crate::history::append_message(dir.path(), "chat-1", &messages[1]).unwrap();
+        assert!(pending_messages(&collection, &replay()).is_empty());
+        assert_eq!(
+            absorbable_records(&collection, &replay())[0].0,
+            recovered.seq
+        );
     }
 
     #[test]
@@ -509,9 +527,8 @@ mod tests {
             .join(format!("{}.json", first.id));
         std::fs::write(&first_path, b"{not json").unwrap();
 
-        let (records, advance_to) = absorbable_records(&collection, &[]);
-        assert!(records.is_empty());
-        assert_eq!(advance_to, 0);
-        assert!(pending_messages(&collection).is_empty());
+        assert!(absorbable_records(&collection, &[]).is_empty());
+        assert_eq!(collection.timeline_cursor(), 0);
+        assert!(pending_messages(&collection, &[]).is_empty());
     }
 }

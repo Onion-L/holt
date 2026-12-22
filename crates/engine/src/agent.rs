@@ -631,15 +631,12 @@ impl ChatRuntime {
                                 reason: started.message.goal_reason.clone(),
                             });
                         }
-                        transcript.push(SessionMessageEntry {
-                            id: started.message.message_id.clone(),
-                            role: MessageRole::User,
+                        transcript.push(crate::queue::turn_entry(
+                            &started.message,
                             parts,
-                            created_at: started.timestamp,
-                            device_id: device_id.into(),
-                            status: None,
-                            continuation_of: None,
-                        });
+                            started.timestamp,
+                            device_id,
+                        ));
                         // The recovery echoes land in the log as they are
                         // built (ADR-transcript-append-only-log-per-chat-lock): each new entry appends its own
                         // line, never a whole-file rewrite.
@@ -1157,12 +1154,11 @@ pub(crate) struct AgentRuntime {
     /// `task_collections`; the entry dies with the chat.
     task_drivers: Mutex<HashMap<String, Arc<crate::orchestration::driver::TaskRunTable>>>,
     /// Busy-time short replies currently driving in this process, keyed by
-    /// their stable timeline record id — a duplicate SendChatMessage never
+    /// root and stable record id — a duplicate SendChatMessage never
     /// starts a second model call, while a pending row after restart has
     /// no entry here and settles visibly instead of re-running. Each entry
     /// holds its root id and cancel token so delete/quit stop it promptly.
-    pub(crate) busy_replies:
-        Mutex<HashMap<String, Arc<crate::orchestration::reply::ActiveBusyReply>>>,
+    pub(crate) busy_replies: Mutex<crate::orchestration::reply::RunningReplies>,
     /// In-flight review checks currently driving, keyed by task id with the
     /// owning root id and a unique generation id so stop/delete cancel only
     /// the matching review and a winding-down review never drops a newer one.
@@ -1404,6 +1400,7 @@ impl AgentRuntime {
         // process left mid-run gets its honest phase back (the lifecycle
         // slice's recovery): it runs before the collection is cached, so
         // no driver, delivery, or watch ever acts on the stale phase.
+        crate::orchestration::timeline::recover_busy_replies(&collection);
         crate::orchestration::lifecycle::recover_on_open(&collection);
         collections.insert(root_chat_id.to_string(), Arc::clone(&collection));
         Ok(collection)

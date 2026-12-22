@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::checkpoints::Step;
 use crate::git::CheckpointSide;
+use crate::orchestration::timeline::is_turn_entry;
 
 fn tool_calls(message: &AgentMessage) -> Vec<String> {
     use holt_core::ai::types::AssistantContent;
@@ -82,7 +83,7 @@ pub(crate) fn rewind_cut(history: &[AgentMessage], created_at: i64) -> RewindCut
 
 /// The transcript a rewind keeps — everything before the target user
 /// entry — and the message ids of the Turns it cuts: the target's own and
-/// every user entry after it.
+/// every user or internal follow-up Turn after it.
 pub(crate) fn transcript_cut(
     transcript: &[SessionMessageEntry],
     message_id: &str,
@@ -97,7 +98,7 @@ pub(crate) fn transcript_cut(
     let kept = transcript[..index].to_vec();
     let cut_turns = transcript[index..]
         .iter()
-        .filter(|entry| entry.role == MessageRole::User)
+        .filter(|entry| is_turn_entry(entry))
         .map(|entry| entry.id.clone())
         .collect();
     Ok((kept, cut_turns))
@@ -362,12 +363,12 @@ fn legacy_transcript_cut(
     let cut_turns = transcript[..index]
         .iter()
         .rev()
-        .find(|entry| entry.role == MessageRole::User)
+        .find(|entry| is_turn_entry(entry))
         .into_iter()
         .chain(
             transcript[index + 1..]
                 .iter()
-                .filter(|entry| entry.role == MessageRole::User),
+                .filter(|entry| is_turn_entry(entry)),
         )
         .map(|entry| entry.id.clone())
         .collect();

@@ -1240,9 +1240,11 @@ impl TaskCollection {
             });
         }
         let mut frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
-        if !frame.timeline.iter().any(|entry| entry.id == id) {
-            return Err(StoreError::UnknownTimeline(id.to_string()));
-        }
+        let index = frame
+            .timeline
+            .iter()
+            .position(|entry| entry.id == id)
+            .ok_or_else(|| StoreError::UnknownTimeline(id.to_owned()))?;
         let path = self.dir.join("timeline").join(format!("{id}.json"));
         let mut record: TimelineRecord = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| StoreError::Corrupt {
@@ -1265,16 +1267,15 @@ impl TaskCollection {
                 .unwrap_or(0)
                 + 1;
         }
-        if record == before {
+        let entry = TimelineIndexEntry::from(&record);
+        if record == before && frame.timeline[index] == entry {
             return Ok(record);
         }
         let body = serde_json::to_vec_pretty(&record)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
         write_atomic(&path, &body)?;
         let previous = frame.clone();
-        if let Some(entry) = frame.timeline.iter_mut().find(|entry| entry.id == id) {
-            *entry = TimelineIndexEntry::from(&record);
-        }
+        frame.timeline[index] = entry;
         frame.version += 1;
         if let Err(error) = self.commit(&frame) {
             *frame = previous;

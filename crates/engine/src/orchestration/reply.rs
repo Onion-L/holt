@@ -122,19 +122,16 @@ pub(crate) fn retry_busy_reply_now(
 
 struct BusyReplyReservation {
     runtime: Arc<AgentRuntime>,
-    record_id: String,
-    active: bool,
+    key: (String, String),
 }
 
 impl Drop for BusyReplyReservation {
     fn drop(&mut self) {
-        if self.active {
-            self.runtime
-                .busy_replies
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&self.record_id);
-        }
+        self.runtime
+            .busy_replies
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.key);
     }
 }
 
@@ -169,21 +166,21 @@ pub(crate) async fn start_busy_reply(
     // Reserve the slot before inspecting or creating the record so two racing
     // calls for one requestId never both see `Failed` or `!existed` and spawn
     // duplicate model runs.
+    let key = (root_chat_id.clone(), record_id.clone());
     let active = Arc::new(ActiveBusyReply::new(root_chat_id.clone()));
     {
         let mut running = runtime
             .busy_replies
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if running.contains_key(&record_id) {
+        if running.contains_key(&key) {
             return Ok(record_id);
         }
-        running.insert(record_id.clone(), active.clone());
+        running.insert(key.clone(), active.clone());
     }
-    let mut reservation = BusyReplyReservation {
+    let reservation = BusyReplyReservation {
         runtime: runtime.clone(),
-        record_id: record_id.clone(),
-        active: true,
+        key,
     };
     let existed = collection
         .timeline_record(&record_id)
@@ -201,14 +198,8 @@ pub(crate) async fn start_busy_reply(
             // a pending row on disk came from a previous process and has no
             // live driver: nothing re-executes on its own (§3.2, §3.4). The
             // failure is visible and a fresh retry can continue under this id.
-            timeline::fail_busy_record(
-                &collection,
-                &record.id,
-                "The busy-time reply was interrupted when the app closed; retry to try again.",
-                "interrupted",
-                Vec::new(),
-            )
-            .map_err(|error| RpcError::Failed(error.to_string()))?;
+            timeline::interrupt_busy_record(&collection, &record.id)
+                .map_err(|error| RpcError::Failed(error.to_string()))?;
             return Ok(record.id);
         }
         TimelineRecordStatus::Pending => {}
@@ -219,7 +210,6 @@ pub(crate) async fn start_busy_reply(
                 .map_err(|error| RpcError::Failed(error.to_string()))?;
         }
     }
-    reservation.active = false;
     let record_id_for_task = record.id.clone();
     let runtime_for_task = runtime.clone();
     let service_for_task = service.clone();
@@ -246,11 +236,7 @@ pub(crate) async fn start_busy_reply(
                 failure.actions,
             );
         }
-        runtime_for_task
-            .busy_replies
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&record_id_for_task);
+        drop(reservation);
         // The main work may have ended while this reply was still running
         // (task 31: 主工作已结束时补充仍能启动后续处理): if settled
         // timeline records wait unconsumed, start the follow-up main request
@@ -330,7 +316,7 @@ async fn run_busy_reply(
         )
         .messages
     };
-    background.extend(timeline::pending_messages(&collection));
+    background.extend(timeline::pending_messages(&collection, &background));
     let work_summary = work_summary(&runtime, &root_chat_id, &collection, &main_chat);
     let mut reply_chat = ChatRuntime::new();
     let history_base = background.len();
@@ -661,9 +647,8 @@ action you did not call a tool for; do not repeat an action already listed as ex
     prompt
 }
 
-/// Ensure the `busy_replies` in-flight map type stays wired to the RPC layer.
-#[allow(dead_code)]
-type RunningReplies = Arc<Mutex<std::collections::HashMap<String, Arc<ActiveBusyReply>>>>;
+/// Request IDs are unique within a root, not across the whole engine.
+pub(crate) type RunningReplies = std::collections::HashMap<(String, String), Arc<ActiveBusyReply>>;
 
 #[allow(dead_code)]
 const _: Option<&str> = Some(methods::SEND_CHAT_MESSAGE);
