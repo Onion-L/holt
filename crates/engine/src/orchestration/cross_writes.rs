@@ -111,6 +111,7 @@ fn writer_of(source: &EvidenceSource) -> Writer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Landed {
     writer: Writer,
+    started_at: i64,
     at: i64,
 }
 
@@ -123,7 +124,12 @@ fn editor_log(data_dir: &Path, path: &Path) -> PathBuf {
         .join(super::writes::hash(path.as_os_str().as_encoded_bytes()))
 }
 
-pub(super) fn record_editor_change(data_dir: &Path, path: &Path, at: i64) -> std::io::Result<()> {
+pub(super) fn record_editor_change(
+    data_dir: &Path,
+    path: &Path,
+    started_at: i64,
+    at: i64,
+) -> std::io::Result<()> {
     use std::io::Write;
     let log = editor_log(data_dir, path);
     std::fs::create_dir_all(log.parent().expect("editor log directory"))?;
@@ -131,7 +137,7 @@ pub(super) fn record_editor_change(data_dir: &Path, path: &Path, at: i64) -> std
         .create(true)
         .append(true)
         .open(log)?;
-    file.write_all(format!("{at}\n").as_bytes())?;
+    file.write_all(format!("{started_at} {at}\n").as_bytes())?;
     file.sync_data()
 }
 
@@ -158,14 +164,18 @@ impl CrossIndex {
         let mut index = Self::default();
         for path in paths {
             if let Ok(times) = std::fs::read_to_string(editor_log(data_dir, path)) {
-                for at in times.lines().filter_map(|line| line.parse().ok()) {
-                    index.push(path, Writer::Editor, at);
+                for line in times.lines() {
+                    if let Some((start, end)) = line.split_once(' ')
+                        && let (Ok(start), Ok(end)) = (start.parse(), end.parse())
+                    {
+                        index.push(path, Writer::Editor, start, end);
+                    }
                 }
             }
             for record in coordinator.records_of(path) {
                 // A write that left the bytes as they were erased nothing.
                 if record.before != record.after {
-                    index.push(path, record.writer.clone(), record.at);
+                    index.push(path, record.writer.clone(), record.started_at, record.at);
                 }
             }
         }
@@ -173,7 +183,7 @@ impl CrossIndex {
             let writer = writer_of(&op.source);
             for file in &op.files {
                 if file.before != file.after && paths.contains(&file.path) {
-                    index.push(&file.path, writer.clone(), op.at);
+                    index.push(&file.path, writer.clone(), op.at, op.at);
                 }
             }
         }
@@ -183,11 +193,15 @@ impl CrossIndex {
         index
     }
 
-    fn push(&mut self, path: &Path, writer: Writer, at: i64) {
+    fn push(&mut self, path: &Path, writer: Writer, started_at: i64, at: i64) {
         self.writes
             .entry(path.to_path_buf())
             .or_default()
-            .push(Landed { writer, at });
+            .push(Landed {
+                writer,
+                started_at,
+                at,
+            });
     }
 
     fn on(&self, path: &Path) -> &[Landed] {
@@ -206,7 +220,7 @@ impl CrossIndex {
     ) -> Option<&Writer> {
         self.on(path)
             .iter()
-            .filter(|landed| landed.at >= lo && landed.at <= hi)
+            .filter(|landed| landed.at >= lo && landed.started_at <= hi)
             .map(|landed| &landed.writer)
             .find(|writer| !undoer.owns(writer))
     }
@@ -333,6 +347,38 @@ mod tests {
             })
             .await
             .expect("the write lands");
+    }
+
+    #[tokio::test]
+    async fn orchestration_cross_writes_snapshot_during_editor_save_is_protected_after_restart() {
+        let scratch = Scratch::new();
+        let path = scratch.path("shared.txt");
+        let coordinator = Arc::new(WriteCoordinator::default());
+        let snapshot = coordinator
+            .editor_write(
+                &scratch.data,
+                &scratch.root,
+                std::slice::from_ref(&path),
+                "save",
+                async {
+                    std::fs::write(&path, "user edit").unwrap();
+                    let snapshot = chrono::Utc::now().timestamp_millis();
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    snapshot
+                },
+            )
+            .await;
+        let undoer = Undoer::Chat {
+            chat_id: "chat".into(),
+        };
+        let paths = HashSet::from([path.clone()]);
+        for source in [coordinator, Arc::new(WriteCoordinator::default())] {
+            let index = CrossIndex::over(source, &scratch.data, &paths);
+            assert_eq!(
+                index.crossed_between(&undoer, &path, snapshot, snapshot),
+                Some(&Writer::Editor)
+            );
+        }
     }
 
     #[tokio::test]

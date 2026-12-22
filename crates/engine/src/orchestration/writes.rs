@@ -251,6 +251,8 @@ pub(crate) struct WriteRecord {
     pub(crate) call: String,
     pub(crate) before: ContentVersion,
     pub(crate) after: ContentVersion,
+    /// An editor save may become visible to a Turn snapshot before it returns.
+    pub(crate) started_at: i64,
     /// The wall clock (UTC epoch milliseconds).
     pub(crate) at: i64,
 }
@@ -583,6 +585,7 @@ impl WriteCoordinator {
         kind: &'static str,
         call: &str,
         before: ContentVersion,
+        started_at: Option<i64>,
         chain: &[Arc<Workspace>],
     ) -> (WriteRecord, Option<Vec<u8>>) {
         // A single read supplies the registration and the evidence. The
@@ -610,6 +613,7 @@ impl WriteCoordinator {
                 },
             );
         let mut log = self.log.lock().unwrap_or_else(|error| error.into_inner());
+        let at = chrono::Utc::now().timestamp_millis();
         let record = WriteRecord {
             writer: writer.clone(),
             run_id: run_id.to_string(),
@@ -618,7 +622,8 @@ impl WriteCoordinator {
             call: call.to_string(),
             before,
             after,
-            at: chrono::Utc::now().timestamp_millis(),
+            started_at: started_at.unwrap_or(at),
+            at,
         };
         log.push_back(record.clone());
         while log.len() > LOG_CAPACITY {
@@ -730,6 +735,7 @@ impl WriteCoordinator {
             call: call.to_string(),
             before: ContentVersion::Unseen,
             after: ContentVersion::Unseen,
+            started_at: now,
             at: now,
         });
         for (path, before, after) in &moved {
@@ -741,6 +747,7 @@ impl WriteCoordinator {
                 call: call.to_string(),
                 before: before.clone(),
                 after: after.clone(),
+                started_at: now,
                 at: now,
             });
         }
@@ -831,8 +838,12 @@ impl WriteCoordinator {
             .await;
         for record in records {
             if record.before != record.after
-                && let Err(error) =
-                    super::cross_writes::record_editor_change(data_dir, &record.path, record.at)
+                && let Err(error) = super::cross_writes::record_editor_change(
+                    data_dir,
+                    &record.path,
+                    record.started_at,
+                    record.at,
+                )
             {
                 tracing::warn!(%error, path = %record.path.display(), "could not persist editor write for undo");
             }
@@ -857,13 +868,23 @@ impl WriteCoordinator {
             .iter()
             .map(|path| disk_version(path))
             .collect::<Vec<_>>();
+        let started_at = chrono::Utc::now().timestamp_millis();
         let result = operation.await;
         let records = paths
             .iter()
             .zip(before)
             .map(|(path, before)| {
-                self.settle(writer, run_id, path, kind, kind, before, chain)
-                    .0
+                self.settle(
+                    writer,
+                    run_id,
+                    path,
+                    kind,
+                    kind,
+                    before,
+                    Some(started_at),
+                    chain,
+                )
+                .0
             })
             .collect();
         (result, records)
@@ -934,7 +955,16 @@ impl WriteCoordinator {
         chain: &[Arc<Workspace>],
     ) {
         for (path, before) in before {
-            self.settle(writer, run_id, path, kind, kind, before.clone(), chain);
+            self.settle(
+                writer,
+                run_id,
+                path,
+                kind,
+                kind,
+                before.clone(),
+                None,
+                chain,
+            );
         }
     }
 
@@ -1540,6 +1570,7 @@ impl WriteGuard {
                                 kind,
                                 call,
                                 before,
+                                None,
                                 &chain,
                             );
                             self.record_evidence(

@@ -57,7 +57,9 @@ layout of the evidence and the conflict ledger (see persistence).
   holder.
 - **Editor writes survive restart.** While holding the path lock,
   each built-in editor operation that changed the bytes appends and syncs
-  its timestamp under `editor-writes/<SHA-256 of canonical path>`. This
+  its start and finish times under `editor-writes/<SHA-256 of canonical path>`.
+  An undo window overlapping the save is protected even if a Turn froze
+  the new bytes before the editor finished registering them. This
   device-local record contains no paths or contents. The editor belongs to
   the workspace, so deleting a chat does not remove its records. A failed
   append is logged and leaves only the live record for that change.
