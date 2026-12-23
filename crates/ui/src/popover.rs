@@ -178,26 +178,43 @@ impl<T> Popup<T> {
             self.inner = None;
         }
     }
+
+    /// Drop the state immediately if still in its exit phase (reduced motion).
+    /// A popup reopened before the spawned reap runs is left alone.
+    pub fn finish_close_now(&mut self) {
+        if matches!(&self.inner, Some((_, Some(_)))) {
+            self.inner = None;
+        }
+    }
 }
 
 /// Schedule the reap for a [`Popup::begin_close`]: after the exit animation's
-/// span, drop the popup state and repaint. `popup` re-borrows the field from
-/// the view (the state can't be captured — the view owns it).
+/// span, drop the popup state and repaint. Under reduced motion the timer is
+/// skipped so the dying menu neither stalls nor holds its occluding overlay.
+/// `popup` re-borrows the field from the view (the state can't be captured —
+/// the view owns it).
 pub fn reap_popup<V: 'static, T: 'static>(
     cx: &mut gpui::Context<V>,
     popup: impl Fn(&mut V) -> &mut Popup<T> + 'static,
 ) {
+    let reduced = motion::reduced_motion(cx);
     cx.spawn(async move |view, cx| {
-        cx.background_executor()
-            .timer(
-                motion::MENU_OUT
-                    .total()
-                    .mul_f32(motion::speed_scale())
-                    .saturating_add(std::time::Duration::from_millis(20)),
-            )
-            .await;
+        if !reduced {
+            cx.background_executor()
+                .timer(
+                    motion::MENU_OUT
+                        .total()
+                        .mul_f32(motion::speed_scale())
+                        .saturating_add(std::time::Duration::from_millis(20)),
+                )
+                .await;
+        }
         view.update(cx, |view, cx| {
-            popup(view).finish_close();
+            if reduced {
+                popup(view).finish_close_now();
+            } else {
+                popup(view).finish_close();
+            }
             cx.notify();
         })
         .ok();
@@ -390,6 +407,9 @@ fn glass_menu(content: AnyElement) -> AnyElement {
 /// underneath.
 fn menu_motion(id: SharedString, exit: Option<f32>, inner: gpui::Div) -> AnyElement {
     if let Some(t) = exit {
+        if t >= 1.0 {
+            return gpui::Empty.into_any_element();
+        }
         let inner = inner.relative().child(div().absolute().inset_0().occlude());
         motion::menu_out(SharedString::from(format!("{id}-out")), t, inner).into_any_element()
     } else {
@@ -1577,5 +1597,55 @@ mod tests {
         // Negative offsets clamp to the top.
         let m = MenuScrollbarMetrics::from_viewport(100.0, 9900.0, -3.0).unwrap();
         assert_eq!(m.thumb_top, 0.0);
+    }
+
+    #[test]
+    fn finish_close_now_clears_only_closing_popups() {
+        let mut popup: Popup<u8> = Popup::default();
+
+        // An open popup is left untouched (a stale reap must never clobber a reopen).
+        popup.open(1);
+        popup.finish_close_now();
+        assert_eq!(popup.as_open(), Some(&1));
+
+        // A closing popup clears immediately without waiting for MENU_OUT.
+        assert!(popup.begin_close());
+        assert!(popup.is_closing());
+        assert!(popup.get().is_some());
+        popup.finish_close_now();
+        assert!(popup.get().is_none());
+        assert!(!popup.is_closing());
+    }
+
+    struct TestPopupHost {
+        popup: Popup<u8>,
+    }
+
+    impl Render for TestPopupHost {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[gpui::test]
+    fn reap_popup_clears_immediately_under_reduced_motion(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| motion::set_reduced_motion(cx, true));
+        let host = cx.new(|_| TestPopupHost {
+            popup: Popup::default(),
+        });
+        host.update(cx, |host, cx| {
+            host.popup.open(7);
+            assert!(host.popup.begin_close());
+            reap_popup(cx, |host: &mut TestPopupHost| &mut host.popup);
+        });
+        cx.run_until_parked();
+        assert!(
+            host.read_with(cx, |host, _| host.popup.get().is_none()),
+            "reduced-motion reap clears immediately without waiting for MENU_OUT"
+        );
     }
 }

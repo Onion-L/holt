@@ -37,7 +37,10 @@ impl SidebarDisclosureMotion {
     }
 
     fn current(self) -> f32 {
-        let total = motion::COLLAPSE.total().as_secs_f32();
+        let total = motion::COLLAPSE
+            .total()
+            .mul_f32(motion::speed_scale())
+            .as_secs_f32();
         let raw = if total > 0.0 {
             self.started.elapsed().as_secs_f32() / total
         } else {
@@ -47,7 +50,9 @@ impl SidebarDisclosureMotion {
     }
 
     fn animating(self) -> bool {
-        self.started.elapsed() < motion::COLLAPSE.total() + spaces::SIDEBAR_DISCLOSURE_TWEEN_GRACE
+        self.started.elapsed()
+            < motion::COLLAPSE.total().mul_f32(motion::speed_scale())
+                + spaces::SIDEBAR_DISCLOSURE_TWEEN_GRACE
     }
 }
 
@@ -4122,6 +4127,81 @@ mod tests {
             assert!(gap.is_some(), "the trigger rides the titlebar row");
         }
         opens_the_card(&shell, visual, "the card opens at the default width");
+    }
+
+    #[gpui::test]
+    fn pane_toggles_reanchor_from_midflight_width(cx: &mut gpui::TestAppContext) {
+        let (shell, visual) = view_trigger_shell(cx, SIDEBAR_DEFAULT);
+        visual.update(|_, cx| crate::motion::set_reduced_motion(cx, false));
+        let elapsed = std::time::Duration::from_millis(60);
+
+        // Sidebar: open → start collapsing → toggle halfway back open.
+        shell.update(visual, |shell, cx| {
+            shell.reduced_motion = false;
+            shell.settings.sidebar_collapsed = true;
+            shell.sidebar_tween = Some(WidthTween::new(SIDEBAR_DEFAULT, 0.0).backdated(elapsed));
+            shell.toggle_sidebar(cx);
+            let from = shell
+                .sidebar_tween
+                .expect("reversal creates a tween")
+                .start_value();
+            assert!(
+                from > 0.0 && from < SIDEBAR_DEFAULT,
+                "sidebar reversal starts mid-flight, got {from}"
+            );
+            assert!(!shell.settings.sidebar_collapsed);
+        });
+
+        // Terminal: start opening → toggle halfway back closed.
+        shell.update_in(visual, |shell, window, cx| {
+            shell.reduced_motion = false;
+            let key = shell.panel_key(cx);
+            let target = shell.settings.terminal_height;
+            shell.panels.toggle_terminal(&key);
+            shell.terminal_tween = Some(WidthTween::new(0.0, target).backdated(elapsed));
+            shell.toggle_terminal(window, cx);
+            let from = shell
+                .terminal_tween
+                .expect("reversal creates a tween")
+                .start_value();
+            assert!(
+                from > 0.0 && from < target,
+                "terminal reversal starts mid-flight, got {from}"
+            );
+        });
+
+        // Right pane & takeover expand: start opening → toggle halfway back closed.
+        shell.update(visual, |shell, cx| {
+            shell.reduced_motion = false;
+            let key = shell.panel_key(cx);
+            shell.panels.toggle_changes(&key);
+            let open_w = shell.right_target(cx);
+            shell.right_tween = Some(WidthTween::new(0.0, open_w).backdated(elapsed));
+            shell.toggle_right_pane(cx);
+            let from = shell
+                .right_tween
+                .expect("right reversal creates a tween")
+                .start_value();
+            assert!(
+                from > 0.0 && from < open_w,
+                "right-pane reversal starts mid-flight, got {from}"
+            );
+
+            // Expand takeover halfway through opening.
+            shell.panels.toggle_changes(&key);
+            shell.right_pane_expanded = false;
+            let normal_w = shell.right_target(cx);
+            shell.right_tween = Some(WidthTween::new(0.0, normal_w).backdated(elapsed));
+            shell.toggle_right_pane_expand(cx);
+            let from = shell
+                .right_tween
+                .expect("expand reversal creates a tween")
+                .start_value();
+            assert!(
+                from > 0.0 && from < normal_w,
+                "right-pane expand starts mid-flight, got {from}"
+            );
+        });
     }
 
     /// The row's "..." affordance opens the same context menu as right-click

@@ -11,8 +11,9 @@ impl Transcript {
     /// engine ahead of any thinking): a flush-left process row in the
     /// tool-chip language — quiet header, thinking-style fold. Expanding
     /// reveals the exact `<skill>` block the model received, with the
-    /// source file one click away. Collapsing tweens the measured height
-    /// to zero like the tool-group folds.
+    /// source file one click away. Opening fades in once per toggle; collapsing
+    /// tweens the measured height to zero over `COLLAPSE_OUT` like the
+    /// tool-group folds.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn render_skill_invocation(
         &mut self,
@@ -27,13 +28,15 @@ impl Transcript {
         let fold = self.folds.get(row_id).copied().unwrap_or_default();
         let open = fold.open.unwrap_or(false);
         // A fresh COLLAPSE keeps the body mounted for one tween: the wrapper
-        // shrinks the measured height to zero over RESIZE (the tool-group
-        // fold pattern), then the settled closed state unmounts it.
-        let closing = !open
-            && fold.epoch > 0
+        // shrinks the measured height to zero over COLLAPSE_OUT (the tool-group
+        // fold pattern), then the settled closed state unmounts it. Opening
+        // fades in once per toggle so virtualized remounts never replay it.
+        let freshly_toggled = fold.epoch > 0
             && fold
                 .toggled_at
-                .is_some_and(|at| at.elapsed() < FOLD_TWEEN_WINDOW);
+                .is_some_and(|at| at.elapsed() < fold_tween_window());
+        let closing = !open && freshly_toggled;
+        let opening = open && freshly_toggled;
         let formatted_title = format_skill_title(name);
         let toggle_row_id = row_id.clone();
         let header =
@@ -161,13 +164,18 @@ impl Transcript {
                                 ))),
                         ),
                 );
-            if open {
+            if open && opening {
+                column = column.child(motion::fade_quick(
+                    SharedString::from(format!("{row_id}-fold{}", fold.epoch)),
+                    body,
+                ));
+            } else if open {
                 column = column.child(body);
             } else {
                 let from = (fold.from - CHIP_HEIGHT).max(0.0);
                 column = column.child(div().overflow_hidden().child(body).with_animation(
                     SharedString::from(format!("{row_id}-fold{}", fold.epoch)),
-                    RESIZE.animation(),
+                    motion::COLLAPSE_OUT.animation(),
                     move |el, t| el.h(px(motion::lerp(from, 0.0, t))),
                 ));
             }
@@ -194,11 +202,12 @@ impl Transcript {
     ) -> AnyElement {
         let fold = self.folds.get(row_id).copied().unwrap_or_default();
         let open = fold.open.unwrap_or(false);
-        let closing = !open
-            && fold.epoch > 0
+        let freshly_toggled = fold.epoch > 0
             && fold
                 .toggled_at
-                .is_some_and(|at| at.elapsed() < FOLD_TWEEN_WINDOW);
+                .is_some_and(|at| at.elapsed() < fold_tween_window());
+        let closing = !open && freshly_toggled;
+        let opening = open && freshly_toggled;
         let toggle_row_id = row_id.clone();
         let toggle =
             div()
@@ -307,13 +316,18 @@ impl Transcript {
                     .text_color(theme.text_muted.opacity(0.9))
                     .child(prompt.clone()),
             );
-            if open {
+            if open && opening {
+                column = column.child(motion::fade_quick(
+                    SharedString::from(format!("{row_id}-fold{}", fold.epoch)),
+                    body,
+                ));
+            } else if open {
                 column = column.child(body);
             } else {
                 let from = (fold.from - CHIP_HEIGHT).max(0.0);
                 column = column.child(div().overflow_hidden().child(body).with_animation(
                     SharedString::from(format!("{row_id}-fold{}", fold.epoch)),
-                    RESIZE.animation(),
+                    motion::COLLAPSE_OUT.animation(),
                     move |el, t| el.h(px(motion::lerp(from, 0.0, t))),
                 ));
             }

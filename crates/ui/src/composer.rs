@@ -1100,7 +1100,7 @@ impl Render for Composer {
                 } else {
                     theme.text_faint
                 };
-                el.child(crate::motion::fade_in(
+                el.child(crate::motion::fade_quick(
                     "composer-queue-notice",
                     div()
                         .id("composer-queue-notice")
@@ -1136,7 +1136,7 @@ impl Render for Composer {
                     } else {
                         t!("composer_input.failure.choose_model")
                     };
-                    el.child(crate::motion::fade_in(
+                    el.child(crate::motion::fade_quick(
                         "composer-setup-notice",
                         div()
                             .id("composer-setup-notice")

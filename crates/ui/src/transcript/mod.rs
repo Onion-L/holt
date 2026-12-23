@@ -120,6 +120,10 @@ pub use render::{ATT_STRIP_H, ATT_THUMB_H, ATT_THUMB_W, MAX_CONTENT_WIDTH};
 /// tween replays on remount, i.e. on every scroll-back-into-view.
 const FOLD_TWEEN_WINDOW: std::time::Duration = std::time::Duration::from_millis(400);
 
+pub(super) fn fold_tween_window() -> std::time::Duration {
+    FOLD_TWEEN_WINDOW.mul_f32(crate::motion::speed_scale())
+}
+
 // `single_line` and the per-kind chip label/detail are shared with the terminal
 // viewport (`holt_proto::view`): a tool must be named identically on every
 // surface, and the one-line collapse is needed for the same reason in both (a

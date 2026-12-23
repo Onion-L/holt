@@ -65,6 +65,17 @@ impl WidthTween {
             started: std::time::Instant::now(),
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn backdated(mut self, elapsed: Duration) -> Self {
+        self.started = std::time::Instant::now() - elapsed;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_value(self) -> f32 {
+        self.from
+    }
 }
 
 impl Shell {
@@ -113,7 +124,7 @@ impl Shell {
     }
 
     pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        let from = self.sidebar_target();
+        let from = self.eval_tween(self.sidebar_tween, self.sidebar_target());
         self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
         self.sidebar_tween = Some(WidthTween::new(from, self.sidebar_target()));
         self.schedule_save(cx);
@@ -122,9 +133,13 @@ impl Shell {
 
     pub(super) fn toggle_right_pane(&mut self, cx: &mut Context<Self>) {
         // No git gate: the pane hosts terminals too (see `right_pane_open`).
-        let from = self.right_target(cx);
+        let right_target = self.right_target(cx);
+        let from = self.eval_tween(self.right_tween, right_target);
         let sidebar_now = self.eval_tween(self.sidebar_tween, self.sidebar_target());
-        let from_main = conversation_width(self.viewport_width, sidebar_now, from);
+        let from_main = self.eval_tween(
+            self.main_takeover_tween,
+            conversation_width(self.viewport_width, sidebar_now, from),
+        );
         let was_expanded = self.right_pane_expanded;
         let key = self.panel_key(cx);
         let open = self.panels.toggle_changes(&key);
@@ -164,7 +179,7 @@ impl Shell {
     /// animates 200 ms; closing detaches (PTYs stay alive), opening restores.
     /// The flag is per chat (holt `sessionPanels`).
     pub(super) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let from = self.terminal_target(cx);
+        let from = self.eval_tween(self.terminal_tween, self.terminal_target(cx));
         let key = self.panel_key(cx);
         let open = self.panels.toggle_terminal(&key);
         self.terminal_tween = Some(WidthTween::new(from, self.terminal_target(cx)));

@@ -965,7 +965,9 @@ impl McpPage {
         let toggle_server = server.clone();
         let toggle_name = name.clone();
         let animating = self.toggle_flip.as_ref().is_some_and(|(flipped, at)| {
-            flipped == &name && at.elapsed() < std::time::Duration::from_millis(400)
+            flipped == &name
+                && at.elapsed()
+                    < std::time::Duration::from_millis(400).mul_f32(crate::motion::speed_scale())
         });
         let switch = if animating {
             // The state in the key restarts gpui's element-id-keyed clock,

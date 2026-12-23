@@ -63,7 +63,7 @@ pub(crate) const FROST_SIGMA: f32 = 12.0;
 const SHARP_SIGMA: f32 = 0.0;
 /// The frost's entrance. A full-column tone change reads slower than the
 /// chrome fades (cf. [`crate::motion::FADE_QUICK]).
-const FROST: MotionSpec = MotionSpec::new(320, crate::motion::EASE_OUT_EXPO);
+const FROST: MotionSpec = MotionSpec::new(260, crate::motion::EASE_OUT_EXPO);
 
 /// A decoded, appearance-treated backdrop plus its measured mean luma.
 pub struct LoadedImage {

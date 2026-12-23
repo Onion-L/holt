@@ -217,6 +217,12 @@ pub const EASE_RESORT: CubicBezier = CubicBezier::new(0.22, 1.0, 0.36, 1.0);
 /// CSS `ease-in-out` — the transcript scroll glide (browser smooth-scroll
 /// shape: gentle start, cruise, gentle landing).
 pub const EASE_IN_OUT: CubicBezier = CubicBezier::new(0.42, 0.0, 0.58, 1.0);
+/// Strong UI ease-out — CSS `cubic-bezier(0.23, 1, 0.32, 1)` for responsive
+/// entrances, exits, pops, folds, and pane toggles.
+pub const EASE_OUT_STRONG: CubicBezier = CubicBezier::new(0.23, 1.0, 0.32, 1.0);
+/// Strong on-screen ease-in-out — CSS `cubic-bezier(0.77, 0, 0.175, 1)` for
+/// elements moving continuously across a track.
+pub const EASE_IN_OUT_STRONG: CubicBezier = CubicBezier::new(0.77, 0.0, 0.175, 1.0);
 
 // ---------------------------------------------------------------------------
 // Motion specs (the catalog)
@@ -281,23 +287,26 @@ impl MotionSpec {
 /// Entrances: 0.5s expo-out fade + 4px rise.
 pub const FADE_IN: MotionSpec = MotionSpec::new(500, EASE_OUT_EXPO);
 /// Quick fade: 0.15s.
-pub const FADE_QUICK: MotionSpec = MotionSpec::new(150, EASE);
+pub const FADE_QUICK: MotionSpec = MotionSpec::new(150, EASE_OUT_STRONG);
 /// Popover-in: 0.14s (scale 0.96 approximated, translateY −2).
-pub const MENU_IN: MotionSpec = MotionSpec::new(140, EASE);
+pub const MENU_IN: MotionSpec = MotionSpec::new(140, EASE_OUT_STRONG);
 /// Popover-out: 0.1s — quicker than the entrance (exits should get out of the
 /// way; matches the Radix convention of a shorter close than open).
-pub const MENU_OUT: MotionSpec = MotionSpec::new(100, EASE);
+pub const MENU_OUT: MotionSpec = MotionSpec::new(100, EASE_OUT_STRONG);
 /// Dialog-in: 0.18s (scale 0.96→1 approximated).
-pub const DIALOG_IN: MotionSpec = MotionSpec::new(180, EASE);
+pub const DIALOG_IN: MotionSpec = MotionSpec::new(180, EASE_OUT_STRONG);
 /// Sidebar / pane width+height transitions: 200ms ease-out.
-pub const RESIZE: MotionSpec = MotionSpec::new(200, EASE_OUT);
+pub const RESIZE: MotionSpec = MotionSpec::new(200, EASE_OUT_STRONG);
 /// Terminal tab drag-reorder sliding transforms: 150ms.
-pub const TAB_SLIDE: MotionSpec = MotionSpec::new(150, EASE_OUT);
+pub const TAB_SLIDE: MotionSpec = MotionSpec::new(150, EASE_OUT_STRONG);
 /// Diff-pane per-file collapse: 180ms height.
-pub const COLLAPSE: MotionSpec = MotionSpec::new(180, EASE_OUT);
+pub const COLLAPSE: MotionSpec = MotionSpec::new(180, EASE_OUT_STRONG);
+/// Fold/disclosure collapse: 140ms — quicker than open so closing gets out of
+/// the way (mirrors MENU_IN/MENU_OUT and PROVIDER_EXPAND/PROVIDER_COLLAPSE).
+pub const COLLAPSE_OUT: MotionSpec = MotionSpec::new(140, EASE_OUT_STRONG);
 /// Diff-pane chevron rotate: 200ms (approximated as a crossfade — gpui
 /// divs have no rotation transform at the pinned rev, same caveat as scale).
-pub const CHEVRON: MotionSpec = MotionSpec::new(200, EASE);
+pub const CHEVRON: MotionSpec = MotionSpec::new(200, EASE_OUT_STRONG);
 /// Rail-tick / scroll-to-row glide: 500ms ease-in-out over the whole distance
 /// (Electron parity — the original rail rode the browser's native smooth
 /// scroll, a fixed-duration gentle ease, never percent-of-remaining).
@@ -312,7 +321,7 @@ pub const HOVER_FADE: MotionSpec = MotionSpec::new(150, EASE_TAILWIND);
 pub const TOGGLE: MotionSpec = MotionSpec::new(180, EASE_OUT_EXPO);
 /// Provider settings disclosure: calm reveal, quicker dismissal.
 pub const PROVIDER_EXPAND: MotionSpec = MotionSpec::new(220, EASE_OUT_EXPO);
-pub const PROVIDER_COLLAPSE: MotionSpec = MotionSpec::new(160, EASE);
+pub const PROVIDER_COLLAPSE: MotionSpec = MotionSpec::new(160, EASE_OUT_STRONG);
 /// Holt loader pulse period: 2.4s.
 pub const HOLT_PULSE: MotionSpec = MotionSpec::new(2400, EASE);
 /// Gradient matrix spinner wave period: 750ms.
@@ -703,7 +712,15 @@ mod tests {
 
     #[test]
     fn bezier_endpoints_and_clamping() {
-        for curve in [EASE_OUT_EXPO, EASE_OUT, EASE, EASE_RESORT, EASE_IN_OUT] {
+        for curve in [
+            EASE_OUT_EXPO,
+            EASE_OUT,
+            EASE,
+            EASE_RESORT,
+            EASE_IN_OUT,
+            EASE_OUT_STRONG,
+            EASE_IN_OUT_STRONG,
+        ] {
             assert_eq!(curve.eval(0.0), 0.0);
             assert_eq!(curve.eval(1.0), 1.0);
             assert_eq!(curve.eval(-0.5), 0.0);
@@ -713,7 +730,15 @@ mod tests {
 
     #[test]
     fn bezier_is_monotonic_for_catalog_curves() {
-        for curve in [EASE_OUT_EXPO, EASE_OUT, EASE, EASE_RESORT, EASE_IN_OUT] {
+        for curve in [
+            EASE_OUT_EXPO,
+            EASE_OUT,
+            EASE,
+            EASE_RESORT,
+            EASE_IN_OUT,
+            EASE_OUT_STRONG,
+            EASE_IN_OUT_STRONG,
+        ] {
             let mut last = 0.0;
             for i in 0..=100 {
                 let y = curve.eval(i as f32 / 100.0);
@@ -754,11 +779,25 @@ mod tests {
         assert_eq!(RESIZE.duration_ms, 200);
         assert_eq!(TAB_SLIDE.duration_ms, 150);
         assert_eq!(COLLAPSE.duration_ms, 180);
+        assert_eq!(COLLAPSE_OUT.duration_ms, 140);
+        assert_eq!(COLLAPSE_OUT.curve, EASE_OUT_STRONG);
         assert_eq!(CHEVRON.duration_ms, 200);
         assert_eq!(HOLT_PULSE.duration_ms, 2400);
         assert_eq!(GRADIENT_SPIN.duration_ms, 750);
         assert_eq!(DOT_PULSE.duration_ms, 1200);
         assert_eq!(EASE_OUT_EXPO, CubicBezier::new(0.16, 1.0, 0.3, 1.0));
+        assert_eq!(EASE_OUT_STRONG, CubicBezier::new(0.23, 1.0, 0.32, 1.0));
+        assert_eq!(EASE_IN_OUT_STRONG, CubicBezier::new(0.77, 0.0, 0.175, 1.0));
+        assert_eq!(MENU_IN.curve, EASE_OUT_STRONG);
+        assert_eq!(MENU_OUT.curve, EASE_OUT_STRONG);
+        assert_eq!(DIALOG_IN.curve, EASE_OUT_STRONG);
+        assert_eq!(RESIZE.curve, EASE_OUT_STRONG);
+        assert_eq!(COLLAPSE.curve, EASE_OUT_STRONG);
+        assert_eq!(FADE_QUICK.curve, EASE_OUT_STRONG);
+        assert_eq!(TAB_SLIDE.curve, EASE_OUT_STRONG);
+        assert_eq!(CHEVRON.curve, EASE_OUT_STRONG);
+        assert_eq!(PROVIDER_COLLAPSE.curve, EASE_OUT_STRONG);
+        assert_eq!(SCROLL_GLIDE.curve, EASE_IN_OUT);
     }
 
     #[test]

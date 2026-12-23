@@ -160,6 +160,10 @@ struct FileFold {
 /// Tween arming window after a fold toggle (COLLAPSE's 180ms plus margin).
 const FOLD_TWEEN_WINDOW: Duration = Duration::from_millis(400);
 
+pub(super) fn fold_tween_window() -> Duration {
+    FOLD_TWEEN_WINDOW.mul_f32(crate::motion::speed_scale())
+}
+
 /// Ceiling on how much body a fold tween's stand-in row materializes. A
 /// tween always starts from a clicked (on-screen) header, so the revealable
 /// slice is at most one viewport tall — everything past this is clipped or
@@ -171,7 +175,7 @@ impl FileFold {
         self.epoch > 0
             && self
                 .toggled_at
-                .is_some_and(|at| at.elapsed() < FOLD_TWEEN_WINDOW)
+                .is_some_and(|at| at.elapsed() < fold_tween_window())
     }
 }
 

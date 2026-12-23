@@ -144,7 +144,7 @@ impl Transcript {
         let animating = fold.epoch > 0
             && fold
                 .toggled_at
-                .is_some_and(|at| at.elapsed() < FOLD_TWEEN_WINDOW);
+                .is_some_and(|at| at.elapsed() < fold_tween_window());
         fold.last_target = target;
         self.folds.insert(key.clone(), fold);
         let toggle_id = key.clone();
@@ -740,7 +740,7 @@ impl Transcript {
                 let animating = dfold.epoch > 0
                     && dfold
                         .toggled_at
-                        .is_some_and(|at| at.elapsed() < FOLD_TWEEN_WINDOW);
+                        .is_some_and(|at| at.elapsed() < fold_tween_window());
                 let toggle_key = key.clone();
                 let group_key = row_id.clone();
                 let mut card = div()
@@ -892,7 +892,7 @@ impl Transcript {
             && fold.epoch > 0
             && fold
                 .toggled_at
-                .is_some_and(|at| at.elapsed() < FOLD_TWEEN_WINDOW);
+                .is_some_and(|at| at.elapsed() < fold_tween_window());
         let body: AnyElement = if !collapses {
             chips.into_any_element()
         } else if animating {

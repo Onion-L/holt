@@ -10,11 +10,11 @@ use holt_proto::UpdatePhase;
 
 use super::*;
 use crate::i18n::t;
-use crate::motion::{EASE_IN_OUT, MotionSpec};
+use crate::motion::{EASE_IN_OUT_STRONG, MotionSpec};
 use crate::theme::ink;
 
 /// One sweep of the indeterminate progress bar.
-const UPDATE_SWEEP: MotionSpec = MotionSpec::new(1400, EASE_IN_OUT);
+const UPDATE_SWEEP: MotionSpec = MotionSpec::new(1400, EASE_IN_OUT_STRONG);
 /// Width of the indeterminate bar's moving segment, as a track fraction.
 const SWEEP_WIDTH: f32 = 0.32;
 

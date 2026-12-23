@@ -23,7 +23,7 @@ use super::model::{
 };
 use super::rows::{DiffRow, body_height_with, body_rows, flatten_rows};
 use super::{
-    Changes, ChangesEvent, DIFF_LINE_HEIGHT, FOLD_TWEEN_WINDOW, ParsedDiff, ScopedDiffError,
+    Changes, ChangesEvent, DIFF_LINE_HEIGHT, ParsedDiff, ScopedDiffError, fold_tween_window,
     persist_split,
 };
 
@@ -665,7 +665,7 @@ impl Changes {
         }
         self.fold_settle = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(FOLD_TWEEN_WINDOW).await;
+                cx.background_executor().timer(fold_tween_window()).await;
                 let more = this
                     .update(cx, |changes, cx| changes.settle_folds(cx))
                     .unwrap_or(false);

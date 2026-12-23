@@ -43,7 +43,7 @@ use super::viewport::{
     SCROLL_BUTTON_THRESHOLD_PX, ViewportFinalizeToken, flavour_seed, flavour_word, format_elapsed,
     sending_bridge,
 };
-use super::{BlobFetch, FOLD_TWEEN_WINDOW, FoldState, Transcript, TranscriptEvent};
+use super::{BlobFetch, FoldState, Transcript, TranscriptEvent, fold_tween_window};
 use crate::i18n::t;
 use crate::markdown::parser::{Block, BlockTree, InlineRun};
 use crate::markdown::render::{self, RenderOptions};

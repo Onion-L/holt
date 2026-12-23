@@ -1489,7 +1489,7 @@ impl Shell {
             ),
         };
         Some(
-            crate::motion::fade_in(
+            crate::motion::fade_quick(
                 "connection-pill",
                 div()
                     .id("connection-pill")
