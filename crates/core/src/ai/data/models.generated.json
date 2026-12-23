@@ -12254,6 +12254,38 @@
 				},
 				"contextWindow": 40960,
 				"maxTokens": 32768
+			},
+			"deepseek-ai/DeepSeek-V4.1-Flash-1214": {
+				"id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+				"name": "DeepSeek V4.1 Flash 1214",
+				"api": "openai-completions",
+				"provider": "huggingface",
+				"baseUrl": "https://router.huggingface.co/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.04,
+					"output": 0.08,
+					"cacheRead": 0.034,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false
+				},
+				"contextWindow": 262144,
+				"maxTokens": 32768
 			}
 		},
 		"kimi-coding": {
@@ -12435,6 +12467,39 @@
 					"input": 3,
 					"output": 15,
 					"cacheRead": 0.3,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"allowEmptySignature": true,
+					"forceAdaptiveThinking": true
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 1048576
+			},
+			"k3.2-flash": {
+				"id": "k3.2-flash",
+				"name": "Kimi K3.2 Flash",
+				"api": "anthropic-messages",
+				"provider": "kimi-coding",
+				"baseUrl": "https://api.kimi.com/coding",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0,
+					"output": 0,
+					"cacheRead": 0,
 					"cacheWrite": 0
 				},
 				"compat": {
@@ -18017,70 +18082,6 @@
 					"max": null
 				}
 			},
-			"muse-spark-1.2-contributor": {
-				"id": "muse-spark-1.2-contributor",
-				"name": "Muse Spark 1.2 Contributor",
-				"api": "openai-responses",
-				"provider": "opencode-go",
-				"baseUrl": "https://opencode.ai/zen/go/v1",
-				"reasoning": true,
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 0.1,
-					"output": 0.2,
-					"cacheRead": 0.002,
-					"cacheWrite": 0
-				},
-				"compat": {
-					"sessionAffinityFormat": "openai-nosession"
-				},
-				"contextWindow": 1048576,
-				"maxTokens": 131072,
-				"thinkingLevelMap": {
-					"off": null,
-					"minimal": "minimal",
-					"low": "low",
-					"medium": "medium",
-					"high": "high",
-					"xhigh": "xhigh",
-					"max": null
-				}
-			},
-			"muse-spark-1.3-contributor": {
-				"id": "muse-spark-1.3-contributor",
-				"name": "Muse Spark 1.3 Contributor",
-				"api": "openai-responses",
-				"provider": "opencode-go",
-				"baseUrl": "https://opencode.ai/zen/go/v1",
-				"reasoning": true,
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 0.1,
-					"output": 0.2,
-					"cacheRead": 0.002,
-					"cacheWrite": 0
-				},
-				"compat": {
-					"sessionAffinityFormat": "openai-nosession"
-				},
-				"contextWindow": 1048576,
-				"maxTokens": 131072,
-				"thinkingLevelMap": {
-					"off": null,
-					"minimal": "minimal",
-					"low": "low",
-					"medium": "medium",
-					"high": "high",
-					"xhigh": "xhigh",
-					"max": null
-				}
-			},
 			"deepseek-v4.1-flash": {
 				"id": "deepseek-v4.1-flash",
 				"name": "DeepSeek V4.1 Flash 1214",
@@ -18568,6 +18569,40 @@
 				},
 				"contextWindow": 1000000,
 				"maxTokens": 384000
+			},
+			"kimi-k3.2-flash": {
+				"id": "kimi-k3.2-flash",
+				"name": "Kimi K3.2 Flash",
+				"api": "openai-completions",
+				"provider": "opencode-go",
+				"baseUrl": "https://opencode.ai/inference/go/openai/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.3,
+					"output": 1.2,
+					"cacheRead": 0.006,
+					"cacheWrite": 0.3
+				},
+				"compat": {
+					"supportsStore": false,
+					"supportsDeveloperRole": false,
+					"maxTokensField": "max_tokens"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 1048576
 			}
 		},
 		"openrouter": {
@@ -33828,6 +33863,62 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 65535
+			},
+			"qwen/qwen3.5-9b": {
+				"id": "qwen/qwen3.5-9b",
+				"name": "Qwen3.5 9B",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.085,
+					"output": 0.125,
+					"cacheRead": 0.0765,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 262144,
+				"maxTokens": 40960
+			},
+			"openai/gpt-5-mini": {
+				"id": "openai/gpt-5-mini",
+				"name": "GPT-5 Mini",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": "minimal",
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": null,
+					"max": null
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.25,
+					"output": 2,
+					"cacheRead": 0.03,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 400000,
+				"maxTokens": 128000
 			}
 		},
 		"qwen-token-plan": {
@@ -36169,6 +36260,120 @@
 				},
 				"contextWindow": 262144,
 				"maxTokens": 262144
+			},
+			"deepseek-ai/DeepSeek-V4.1-Flash-1017-spot": {
+				"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017-spot",
+				"name": "DeepSeek V4.1 Flash 1017 Spot",
+				"api": "openai-completions",
+				"provider": "together",
+				"baseUrl": "https://api.together.ai/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.2,
+					"output": 0.8,
+					"cacheRead": 0.004,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsStore": false,
+					"supportsDeveloperRole": false,
+					"supportsReasoningEffort": false,
+					"maxTokensField": "max_tokens",
+					"thinkingFormat": "together",
+					"supportsStrictMode": false,
+					"supportsLongCacheRetention": false
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 384000
+			},
+			"deepseek-ai/DeepSeek-V4.1-Flash-1214": {
+				"id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+				"name": "DeepSeek V4.1 Flash 1214",
+				"api": "openai-completions",
+				"provider": "together",
+				"baseUrl": "https://api.together.ai/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.24,
+					"output": 0.96,
+					"cacheRead": 0.0048,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsStore": false,
+					"supportsDeveloperRole": false,
+					"supportsReasoningEffort": false,
+					"maxTokensField": "max_tokens",
+					"thinkingFormat": "together",
+					"supportsStrictMode": false,
+					"supportsLongCacheRetention": false
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 384000
+			},
+			"deepseek-ai/DeepSeek-V4.1-Flash-1214-fast": {
+				"id": "deepseek-ai/DeepSeek-V4.1-Flash-1214-fast",
+				"name": "DeepSeek V4.1 Flash 1214 Fast",
+				"api": "openai-completions",
+				"provider": "together",
+				"baseUrl": "https://api.together.ai/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.48,
+					"output": 1.92,
+					"cacheRead": 0.0096,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsStore": false,
+					"supportsDeveloperRole": false,
+					"supportsReasoningEffort": false,
+					"maxTokensField": "max_tokens",
+					"thinkingFormat": "together",
+					"supportsStrictMode": false,
+					"supportsLongCacheRetention": false
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 384000
 			}
 		},
 		"vercel-ai-gateway": {

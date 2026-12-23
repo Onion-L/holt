@@ -1634,6 +1634,8 @@ fn opencode_go_catalog_omits_confirmed_retired_or_zen_only_ids() {
         "glm-5.1",
         "kimi-k2.7-code",
         "muse-ember-1.1-free",
+        "muse-spark-1.2-contributor",
+        "muse-spark-1.3-contributor",
     ] {
         assert!(models.iter().all(|model| model.id != id), "{id}");
     }
@@ -1705,4 +1707,107 @@ fn new_openrouter_routes_pin_their_exact_endpoint_limits() {
         assert_eq!(model.context_window, context, "{id}");
         assert_eq!(model.max_tokens, output, "{id}");
     }
+}
+
+#[test]
+fn kimi_flash_routes_keep_their_provider_specific_api_and_always_on_effort() {
+    use ModelThinkingLevel::{High, Low, Max};
+    for (provider, id, api, url) in [
+        (
+            "kimi-coding",
+            "k3.2-flash",
+            "anthropic-messages",
+            "https://api.kimi.com/coding",
+        ),
+        (
+            "opencode-go",
+            "kimi-k3.2-flash",
+            "openai-completions",
+            "https://opencode.ai/inference/go/openai/v1",
+        ),
+    ] {
+        let model = get_model(provider, id);
+        assert_eq!(model.api, api);
+        assert_eq!(model.base_url, url);
+        assert_eq!(model.context_window, 1_048_576);
+        assert_eq!(model.max_tokens, 1_048_576);
+        assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+        assert_eq!(get_supported_thinking_levels(&model), vec![Low, High, Max]);
+    }
+}
+
+#[test]
+fn together_flash_snapshots_use_the_published_serverless_context_and_dialect() {
+    for id in [
+        "deepseek-ai/DeepSeek-V4.1-Flash-1017-spot",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214-fast",
+    ] {
+        let model = get_model("together", id);
+        assert_eq!(model.api, "openai-completions");
+        assert_eq!(model.base_url, "https://api.together.ai/v1");
+        assert_eq!(model.context_window, 1_000_000);
+        assert_eq!(model.max_tokens, 384_000);
+        let compat = model.compat.expect("Together compatibility");
+        assert_eq!(compat.thinking_format, Some(ThinkingFormat::Together));
+        assert_eq!(compat.supports_reasoning_effort, Some(false));
+    }
+}
+
+#[test]
+fn restored_openrouter_routes_use_conservative_tool_capable_limits() {
+    for (id, context, output) in [
+        ("qwen/qwen3.5-9b", 262_144, 40_960),
+        ("openai/gpt-5-mini", 400_000, 128_000),
+    ] {
+        let model = get_model("openrouter", id);
+        assert_eq!(model.api, "openai-completions");
+        assert_eq!(model.context_window, context);
+        assert_eq!(model.max_tokens, output);
+    }
+}
+
+#[tokio::test]
+async fn kimi_flash_on_go_sends_its_exact_chat_route_effort_and_session_header() {
+    let model = get_model("opencode-go", "kimi-k3.2-flash");
+    let fetch = Arc::new(RecordingFetch::new(chunk_events(&[ok_chunk()])));
+    let options = SimpleStreamOptions {
+        reasoning: Some(ThinkingLevel::High),
+        base: StreamOptions {
+            session_id: Some("kimi-flash-test".to_string()),
+            base: ProviderRequestOptions {
+                api_key: Some("test-key".to_string()),
+                fetch: Some(fetch.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    stream_simple(&model, &test_context(), Some(&options))
+        .result()
+        .await;
+    let request = fetch.request();
+    assert_eq!(
+        request.url,
+        "https://opencode.ai/inference/go/openai/v1/chat/completions"
+    );
+    assert!(request.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("x-opencode-session") && value == "kimi-flash-test"
+    }));
+    let HttpBody::Json(payload) = request.body else {
+        panic!("expected JSON body");
+    };
+    assert_eq!(payload["model"], "kimi-k3.2-flash");
+    assert_eq!(payload["reasoning_effort"], "high");
+}
+
+#[test]
+fn huggingface_1214_uses_safe_bounds_for_unpinned_tool_capable_routes() {
+    let model = get_model("huggingface", "deepseek-ai/DeepSeek-V4.1-Flash-1214");
+    assert_eq!(model.api, "openai-completions");
+    assert_eq!(model.base_url, "https://router.huggingface.co/v1");
+    assert_eq!(model.context_window, 262_144);
+    assert_eq!(model.max_tokens, 32_768);
+    assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
 }

@@ -390,8 +390,8 @@ async fn uses_adaptive_thinking_effort_without_a_token_budget_for_kimi_coding_ki
 }
 
 #[tokio::test]
-async fn uses_adaptive_thinking_effort_without_a_token_budget_for_kimi_coding_k3_1_pro() {
-    for model_id in ["k3.1-pro", "k3.1-pro-highspeed"] {
+async fn uses_adaptive_thinking_effort_without_a_token_budget_for_kimi_coding_k3_1_and_k3_2() {
+    for model_id in ["k3.1-pro", "k3.1-pro-highspeed", "k3.2-flash"] {
         for (reasoning, effort) in [
             (ThinkingLevel::Low, "low"),
             (ThinkingLevel::High, "high"),
