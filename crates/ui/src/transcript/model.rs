@@ -193,8 +193,9 @@ fn is_fanout_container(parts: &[MessagePart], id: &str) -> bool {
         .any(|part| matches!(part, MessagePart::Tool { id, .. } if id.starts_with(&prefix)))
 }
 
-/// Ordinary tool groups fold behind a summary header; agent-only groups use
-/// the renderer's one-line expandable fan-out row.
+/// Ordinary tool groups fold behind a summary header; a lone agent renders
+/// directly as its chip, and groups of two or more agents use the
+/// renderer's one-line expandable fan-out row.
 pub(super) fn tool_group_collapses(tools: &[ToolItem]) -> bool {
     tools.iter().any(|t| !is_agent_tool(t))
 }

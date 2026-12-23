@@ -3211,6 +3211,102 @@ mod tests {
             assert_eq!(this.folds["a-fanout#g0#agents-fanout"].open, Some(false));
         });
     }
+
+    #[gpui::test]
+    fn single_subagent_renders_directly_without_fanout_fold(cx: &mut gpui::TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        use gpui::AppContext as _;
+        cx.update(|cx| {
+            cx.set_global(crate::theme::Theme::default());
+            crate::motion::set_reduced_motion(cx, true);
+        });
+        let spawn_part = |ix: usize| holt_doc::MessagePart::Tool {
+            id: format!("spawn-{ix}"),
+            call: holt_proto::ToolCall::Unknown {
+                name: format!("Agent: research topic {ix}"),
+                input: None,
+            },
+            is_error: false,
+            resolved: true,
+            output: None,
+            diff: None,
+            output_ref: None,
+            output_bytes: None,
+            diff_ref: None,
+            diff_stats: None,
+            subagent_ref: Some(format!("chat--sub--{ix}")),
+            subagent_status: Some(holt_doc::SubagentStatus::Running),
+            subagent_tail: None,
+            subagent_usage: None,
+            gate: None,
+        };
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.selected_chat = Some("chat-1".into());
+            state.transcript = vec![SessionMessageEntry {
+                id: "a-single".into(),
+                role: holt_doc::MessageRole::Assistant,
+                parts: vec![spawn_part(0)],
+                created_at: 0,
+                device_id: "dev".into(),
+                status: Some(holt_doc::MessageStatus::Complete),
+                continuation_of: None,
+            }];
+            state.transcript_replayed = true;
+            state
+        });
+        let (transcript, cx) = cx.add_window_view(|_, cx| Transcript::new(state.clone(), cx));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&transcript, move |_, event: &TranscriptEvent, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("subagent-fanout").is_none(),
+            "a single subagent must not render behind the fan-out fold"
+        );
+        let chip = cx
+            .debug_bounds("subagent-chip-a-single#g0#s0")
+            .expect("single subagent chip renders directly");
+        cx.simulate_click(
+            gpui::point(
+                chip.origin.x + gpui::px(12.0),
+                chip.origin.y + gpui::px(14.0),
+            ),
+            Default::default(),
+        );
+        cx.run_until_parked();
+        assert!(
+            matches!(
+                events.borrow().as_slice(),
+                [TranscriptEvent::OpenSubagent { chat_id, doc_id, .. }]
+                    if chat_id == "chat-1" && doc_id == "chat--sub--0"
+            ),
+            "unexpected events: {:?}",
+            events.borrow()
+        );
+
+        // Once a second consecutive subagent joins the group, it folds into
+        // the fan-out header.
+        state.update(cx, |state, cx| {
+            state.transcript[0].parts.push(spawn_part(1));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("subagent-fanout").is_some(),
+            "two subagents should still use the fan-out fold"
+        );
+        assert!(
+            cx.debug_bounds("subagent-chip-a-single#g0#s0").is_none(),
+            "direct chip should move behind the collapsed fan-out header"
+        );
+    }
     /// A drag across two paragraphs of a reply the list has scrolled past
     /// copies both: the transcript's text selects on GPUI Kit's window
     /// selection, with the list's content — not the viewport — as its frame

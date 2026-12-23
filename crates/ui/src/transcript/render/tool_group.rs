@@ -344,7 +344,7 @@ impl Transcript {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !tools.is_empty() && tools.iter().all(is_agent_tool) {
+        if tools.len() > 1 && tools.iter().all(is_agent_tool) {
             return self.render_subagent_fanout(row_id, tools, theme, cx);
         }
         let mut fold = self.folds.get(row_id).copied().unwrap_or_default();
