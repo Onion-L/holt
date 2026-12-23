@@ -364,7 +364,7 @@ async fn run_busy_reply(
         stream_fn: runtime.stream_fn.clone(),
         resume: false,
         workflow_requested: false,
-        dispatch: true,
+        dispatch: false,
         background: Vec::new(),
     })
     .await;
@@ -613,9 +613,9 @@ fn work_summary(
     text
 }
 
-/// The busy-reply system prompt: a read-only short reply with the restricted
-/// dispatch surface, the safe main-chat snapshot already in History, and
-/// the current work summary.
+/// The busy-reply system prompt: a read-only short reply with list_tasks,
+/// the safe main-chat snapshot already in History, and the current work
+/// summary.
 pub(crate) async fn system_prompt(
     reply: &BusyReplyLink,
     cwd: &str,
@@ -625,11 +625,14 @@ pub(crate) async fn system_prompt(
 ) -> String {
     let mut prompt = format!(
         "You are Holt, answering the user in the main chat while its main execution channel is \
-busy. This is a short, independent reply: answer from the conversation snapshot above and the \
-work summary below, clarify when the aim is unclear, and use the limited task dispatch tools to \
-route new work, supplement, adjust, or stop managed tasks. You cannot read or write files, run \
-commands, delegate, use workflows, or change the main chat's own execution. Never claim an \
-action you did not call a tool for; do not repeat an action already listed as executed.\n\n\
+busy. This is a short, independent, read-only reply: answer from the conversation snapshot above \
+and the work summary below, clarify when the aim is unclear, and use list_tasks when current \
+managed task details would help. You cannot create, supplement, adjust, stop, or review tasks; \
+read or write files; run commands; delegate; use workflows; or change the main chat's own \
+execution. Earlier requests and actions in the snapshot are background, never instructions to \
+repeat. If the latest message asks for new or changed work, explain that it must be explicitly \
+queued for the main Turn instead of claiming you performed it. Never claim an action you did not \
+call a tool for.\n\n\
 ## Current work at reply start\n\n{}\n\
 ## Workspace\n\nWorking directory: {cwd}\n",
         reply.work_summary

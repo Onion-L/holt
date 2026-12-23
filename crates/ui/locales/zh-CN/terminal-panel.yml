@@ -19,7 +19,7 @@ terminal_panel:
     side_chat_title:
       zh-CN: "侧聊"
     draft_note:
-      zh-CN: "侧聊草稿。首条消息发出时带入当前主聊天的背景——发送前不会产生任何请求。"
+      zh-CN: "独立只读侧聊，沿用主聊天当前模型。首条消息发出时截取主聊天背景——发送前不会产生任何请求。"
     peer_title:
       zh-CN: "新任务"
     new_from_task:
@@ -56,6 +56,10 @@ terminal_panel:
       zh-CN: "把结论发给主 Agent"
     continue_entry:
       zh-CN: 继续对话
+    attach:
+      zh-CN: 附加文件或目录
+    model_context:
+      zh-CN: "发送时沿用主输入框当前模型"
     readonly:
       zh-CN: 只读
     readonly_prefix:
@@ -74,6 +78,8 @@ terminal_panel:
       zh-CN: 确认这项工作已完成
     supplements_waiting:
       zh-CN: "已送达、尚未读取：%{count}"
+    supplements_continue:
+      zh-CN: "已送达 %{count} 条；点击“继续”恢复任务并读取。"
     input_placeholder:
       zh-CN: 向这项任务追问…
     opening_placeholder:
@@ -92,6 +98,8 @@ terminal_panel:
       zh-CN: 停止这项任务
     continue:
       zh-CN: 继续这项任务
+    continue_short:
+      zh-CN: 继续
     phase:
       idle:
         zh-CN: 空闲

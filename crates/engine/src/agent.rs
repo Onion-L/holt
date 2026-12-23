@@ -2600,19 +2600,9 @@ pub(crate) async fn assemble_main_context(
                 || (development && development_tool_allowed(&tool.name))
         });
     } else if let Some(reply) = chat.busy_reply.as_ref() {
-        // A busy-time short reply mounts the restricted dispatch surface
-        // only: answer, clarify, and route work to tasks — never file
-        // writes, shell commands, delegation, or workflows (§3.4).
-        tools.retain(|tool| {
-            matches!(
-                tool.name.as_str(),
-                crate::orchestration::tools::LIST_TOOL
-                    | crate::orchestration::tools::CREATE_TOOL
-                    | crate::orchestration::tools::SUPPLEMENT_TOOL
-                    | crate::orchestration::tools::ADJUST_TOOL
-                    | crate::orchestration::tools::STOP_TOOL
-            )
-        });
+        // A busy-time reply is read-only. It may inspect managed work, but
+        // only the serialized main Turn may change it; otherwise a status
+        // question can repeat an in-flight dispatch from its snapshot.
         tools.extend(crate::orchestration::tools::dispatch_tools(
             crate::orchestration::tools::DispatchHandle {
                 runtime: runtime.clone(),
@@ -2626,6 +2616,7 @@ pub(crate) async fn assemble_main_context(
                 },
             },
         ));
+        tools.retain(|tool| tool.name == crate::orchestration::tools::LIST_TOOL);
     } else if chat.review.is_some() {
         // Review checks only read evidence and the workspace: the shared
         // read-only surface, no mutations, commands, delegation, or asks.

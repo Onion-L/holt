@@ -5,11 +5,13 @@
 //!
 //! The two subscriptions deliberately have different lifetimes:
 //!
-//! - the LIST follows the selected chat: one `WatchChatTasks` subscription
-//!   for the selected root, swapped on every selection change the way the
-//!   primary transcript is (dropping the task cancels the engine-side
-//!   stream); its latest frame caches PER ROOT, so switching back finds the
-//!   list without waiting for the fresh opening frame, and a stale pump
+//! - the LIST follows the selected chat once its registry row exists: one
+//!   `WatchChatTasks` subscription for the selected root, swapped on every
+//!   selection change the way the primary transcript is (dropping the task
+//!   cancels the engine-side stream). A just-created chat is selected before
+//!   `createChat`, so its watch waits for the first `WatchChats` row and then
+//!   retargets once; its latest frame caches PER ROOT, so switching back finds
+//!   the list without waiting for the fresh opening frame, and a stale pump
 //!   racing a newer selection is dropped by the generation guard — a late
 //!   frame from chat A never lands in chat B's view;
 //! - a VIEW (one task's messages) lives with the view that opened it:
@@ -539,14 +541,20 @@ impl AppState {
     /// Swap the task-list subscription to the selected chat: the previous
     /// watch is dropped (cancelling its engine-side stream), the generation
     /// bumps so any stale pump's in-flight frame is discarded, and a watch
-    /// opens for the new selection — none without one. The per-root cache
-    /// is kept; the fresh subscription's opening frame replaces it.
+    /// opens for the new selection once its registry row exists. A new chat
+    /// selected before `createChat` therefore opens nothing until the chats
+    /// watch applies its first row. The per-root cache is kept; the fresh
+    /// subscription's opening frame replaces it.
     pub(crate) fn retarget_task_list_watch(&mut self, cx: &mut Context<Self>) {
         self.tasks.drop_list_watch();
         let Some(chat_id) = self.selected_chat.clone() else {
             cx.notify();
             return;
         };
+        if !self.chats.iter().any(|chat| chat.id == chat_id) {
+            cx.notify();
+            return;
+        }
         let Some(handle) = self.engine().cloned() else {
             cx.notify();
             return;
@@ -1202,6 +1210,9 @@ mod tests {
         /// Pruned as senders die, so liveness checks read the surviving
         /// entry; how many times a label subscribed reads `list_opens`.
         lists: Mutex<Vec<(String, mpsc::UnboundedSender<serde_json::Value>)>>,
+        /// Live registry-watch senders, used to reproduce a selected chat's
+        /// row arriving after selection.
+        chats: Mutex<Vec<mpsc::UnboundedSender<serde_json::Value>>>,
         /// One entry per WATCH_TASK_MESSAGES subscription:
         /// `chatId␀taskId`, sender.
         messages: Mutex<Vec<(String, mpsc::UnboundedSender<serde_json::Value>)>>,
@@ -1227,6 +1238,16 @@ mod tests {
             method: &str,
             params: serde_json::Value,
         ) -> Result<RpcReply, RpcError> {
+            if method == methods::WATCH_CHATS {
+                let (tx, rx) = mpsc::unbounded_channel();
+                self.chats.lock().unwrap().push(tx);
+                return Ok(RpcReply::Stream(
+                    futures::stream::unfold(rx, |mut rx| async move {
+                        rx.recv().await.map(|value| (value, rx))
+                    })
+                    .boxed(),
+                ));
+            }
             let (orchestration, label, error, unknown) = match method {
                 methods::WATCH_CHAT_TASKS => (
                     true,
@@ -1283,6 +1304,23 @@ mod tests {
                 .lock()
                 .unwrap()
                 .retain(|(label, tx)| label != chat_id || tx.send(value.clone()).is_ok());
+        }
+
+        fn push_chats(&self, chat_ids: &[&str]) {
+            let chats: Vec<serde_json::Value> = chat_ids
+                .iter()
+                .map(|id| {
+                    serde_json::json!({
+                        "id": id, "deviceId": "test-device", "archived": false,
+                        "cwd": "/tmp", "createdAt": "2026-12-01T00:00:00Z"
+                    })
+                })
+                .collect();
+            let value = serde_json::to_value(chats).unwrap();
+            self.chats
+                .lock()
+                .unwrap()
+                .retain(|tx| tx.send(value.clone()).is_ok());
         }
 
         /// Push a raw frame value to every subscription of one task's
@@ -1527,6 +1565,63 @@ mod tests {
                 .root_list(chat_id)
                 .map(|list| list.status().clone())
         })
+    }
+
+    // ------------------------------------------------------------------
+    // A new chat is selected before createChat publishes its registry row.
+    // ------------------------------------------------------------------
+
+    #[gpui::test]
+    fn orchestration_task_watches_new_chat_waits_for_its_registry_row(cx: &mut TestAppContext) {
+        with_harness(cx, &[], None, |harness, cx| {
+            *harness.engine.list_error.lock().unwrap() = Some("unknown root chat".into());
+            harness.state.update(cx, |state, cx| {
+                state.select_chat(Some("chat-new".into()), cx)
+            });
+            pump(harness, cx);
+
+            assert_eq!(
+                root_status(harness, cx, "chat-new"),
+                None,
+                "an unregistered selection never produces a transient Failed list"
+            );
+            assert_eq!(
+                harness.engine.list_opens("chat-new"),
+                0,
+                "no WatchChatTasks subscription opens before the chat row exists"
+            );
+
+            // createChat has now landed and WatchChats publishes the row.
+            *harness.engine.list_error.lock().unwrap() = None;
+            harness.engine.push_chats(&["chat-new"]);
+            pump(harness, cx);
+            assert_eq!(
+                harness.engine.list_opens("chat-new"),
+                1,
+                "the selected row's arrival retargets the list watch once"
+            );
+            harness
+                .engine
+                .push_list("chat-new", &list_frame("chat-new", 0, Vec::new()));
+            pump(harness, cx);
+            assert_eq!(
+                root_status(harness, cx, "chat-new"),
+                Some(TaskListStatus::Ready)
+            );
+
+            // Unrelated registry changes and repeated full snapshots do not
+            // re-open the selected root's already-live watch.
+            harness.engine.push_chats(&["chat-new", "chat-other"]);
+            pump(harness, cx);
+            harness.engine.push_chats(&["chat-new", "chat-other"]);
+            pump(harness, cx);
+            assert_eq!(
+                harness.engine.list_opens("chat-new"),
+                1,
+                "later chat frames leave the live task watch alone"
+            );
+            assert_eq!(harness.engine.list_opens("chat-other"), 0);
+        });
     }
 
     // ------------------------------------------------------------------

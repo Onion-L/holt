@@ -19,7 +19,7 @@ terminal_panel:
     side_chat_title:
       en-US: "Side chat"
     draft_note:
-      en-US: "A side-chat draft. It picks up this chat's context at the first message — nothing is sent until you do."
+      en-US: "An independent read-only side chat using the main chat's current model. Context is captured at the first message — nothing is sent until you do."
     peer_title:
       en-US: "New task"
     new_from_task:
@@ -56,6 +56,10 @@ terminal_panel:
       en-US: "Send the conclusion to the main agent"
     continue_entry:
       en-US: Continue conversation
+    attach:
+      en-US: Attach files or folders
+    model_context:
+      en-US: "Uses the main composer's current model at send"
     readonly:
       en-US: Read-only
     readonly_prefix:
@@ -74,6 +78,8 @@ terminal_panel:
       en-US: Accept the work as finished
     supplements_waiting:
       en-US: "Delivered, not read yet: %{count}"
+    supplements_continue:
+      en-US: "Delivered: %{count}. Continue will resume the task and read them."
     input_placeholder:
       en-US: Follow up on this task…
     opening_placeholder:
@@ -92,6 +98,8 @@ terminal_panel:
       en-US: Stop this task
     continue:
       en-US: Continue this task
+    continue_short:
+      en-US: Continue
     phase:
       idle:
         en-US: Idle

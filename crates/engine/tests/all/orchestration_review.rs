@@ -347,6 +347,14 @@ async fn orchestration_review_refuses_forged_and_empty_verdicts_and_passes_verif
     const RESEARCH_ASK: &str = "讨论一下文件格式，只查资料。";
     let fixture = Fixture::new();
     let file = fixture.project_dir.path().join("feature.txt");
+    let implemented = format!(
+        "{}\n",
+        "implemented with a complete reviewed line\n".repeat(70)
+    );
+    assert!(
+        implemented.chars().count() > 1600,
+        "this regression needs a diff larger than the prompt excerpt"
+    );
     let provider = ScriptedProvider::new(vec![ScriptedReply::text("unused")])
         .with_chat_script(
             DISPATCH,
@@ -365,7 +373,7 @@ async fn orchestration_review_refuses_forged_and_empty_verdicts_and_passes_verif
                 ScriptedReply::tool_call(
                     "w-1",
                     "write",
-                    json!({ "path": file.display().to_string(), "content": "implemented\n" }),
+                    json!({ "path": file.display().to_string(), "content": implemented }),
                 ),
                 ScriptedReply::tool_call("b-1", "bash", json!({ "command": "true" })),
                 ScriptedReply::text("Implemented and test passes."),

@@ -104,7 +104,7 @@ composer_input:
     target_busy_reply:
       en-US: Sent to the main agent — busy-time reply
     target_queue:
-      en-US: Queued for the main chat
+      en-US: Queued for the main Turn; background tasks run independently
   queue:
     timeline_followup:
       en-US: Continue after conversation updates

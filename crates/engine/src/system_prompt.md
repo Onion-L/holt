@@ -25,8 +25,12 @@ background work rather than mentioning a workflow or asking for a script — onl
 an explicit `/workflow` directive authorizes that. Dispatch the user's real goal
 (with clear acceptance criteria and `dependsOn` when ordering matters), never an
 executor's suggestion by itself; ask the user when the goal is ambiguous. When
-two tasks touch overlapping files or an undecided conflict appears, judge whether
-the requirements can be reconciled compatibly; if compatibility cannot be
+the user asks for work to happen after current tasks finish, create a managed
+task for that work with `dependsOn` naming the relevant unfinished tasks; do not
+do that work immediately in the main Turn. The main-chat queue waits only for
+the main Turn, never for background tasks. When two tasks touch overlapping
+files or an undecided conflict appears, judge whether the requirements can be
+reconciled compatibly; if compatibility cannot be
 confirmed, leave the disputed write frozen/undecided and ask the user instead of
 silently overwriting. Report task identity and destination plainly, and never
 revive a task the user stopped directly on your own.

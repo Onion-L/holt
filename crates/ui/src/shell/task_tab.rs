@@ -406,6 +406,22 @@ impl TaskTab {
         cx.notify();
     }
 
+    /// The paperclip uses the same native mixed picker as the main
+    /// composer; selected paths stay in this tab's own draft.
+    fn open_file_picker(&mut self, cx: &mut Context<Self>) {
+        let rx = crate::file_dialog::prompt_for_files_and_dirs(
+            &t!("composer_input.attach.prompt"),
+            true,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                this.update(cx, |tab, cx| tab.add_paths(paths, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
     /// Drop one staged reference by its path.
     pub(super) fn unstage_ref(&mut self, path: &str, cx: &mut Context<Self>) {
         self.staged_refs
@@ -1127,6 +1143,26 @@ impl Render for TaskTab {
         // The "new task from this one" entry (task 26): on every bound task
         // — running or finished — the one way a peer draft opens.
         let can_open_peer = self.task_id.is_some();
+        let access = row.as_ref().map(|row| row.summary.access);
+        let task_permission = match access {
+            Some(TaskAccess::Investigation) => {
+                Some(t!("terminal_panel.task.readonly").into_owned())
+            }
+            Some(TaskAccess::Development) => self
+                .state
+                .read(cx)
+                .chat_row(&self.chat_id)
+                .and_then(|chat| chat.config.as_ref())
+                .map(|config| crate::pickers::mode_label(config.permission_mode).into_owned()),
+            None if self.is_unbound_draft()
+                && !matches!(&self.origin, TaskTabOrigin::Legacy { .. }) =>
+            {
+                Some(t!("terminal_panel.task.readonly").into_owned())
+            }
+            // A legacy record's ceiling is verified at its first send, and
+            // a bound row can be on its way. Neither is a fact to guess.
+            _ => None,
+        };
         footer = footer.child(
             div()
                 .flex()
@@ -1140,13 +1176,38 @@ impl Render for TaskTab {
                         .min_w_0()
                         .max_h(px(120.0))
                         .overflow_hidden()
-                        .rounded(px(12.0))
+                        .rounded(px(20.0))
                         .border_1()
                         .border_color(theme.border)
                         .bg(crate::theme::flatten(theme.input_glass_bg(), theme.bg))
-                        .px(px(8.0))
-                        .py(px(4.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
                         .child(self.input.clone()),
+                )
+                .child(
+                    div()
+                        .id("task-tab-attach")
+                        .debug_selector(|| "task-tab-attach".into())
+                        .flex_none()
+                        .size(px(28.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_color(theme.text_muted)
+                        .hover(|s| s.bg(crate::theme::ink(0.08)).text_color(theme.text))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| {
+                                crate::popover::TextTooltip(t!("terminal_panel.task.attach").into())
+                            })
+                            .into()
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_file_picker(cx);
+                        }))
+                        .child(crate::icons::icon(crate::icons::PAPERCLIP).size(px(15.0))),
                 )
                 .when(can_open_peer, |row| {
                     row.child(
@@ -1183,12 +1244,15 @@ impl Render for TaskTab {
                             .id("task-tab-share")
                             .debug_selector(|| "task-tab-share".into())
                             .flex_none()
-                            .size(px(28.0))
+                            .h(px(28.0))
                             .flex()
                             .items_center()
                             .justify_center()
+                            .gap(px(4.0))
                             .rounded(px(8.0))
+                            .px(px(8.0))
                             .cursor_pointer()
+                            .text_size(crate::typography::ui_rems(11.0))
                             .text_color(theme.text_muted)
                             .hover(|s| s.bg(crate::theme::ink(0.08)).text_color(theme.text))
                             .tooltip(|_, cx| {
@@ -1203,7 +1267,12 @@ impl Render for TaskTab {
                                 cx.stop_propagation();
                                 this.open_share_sheet(cx);
                             }))
-                            .child(crate::icons::icon(crate::icons::ARROW_UP_RIGHT).size(px(14.0))),
+                            .child(crate::icons::icon(crate::icons::ARROW_UP_RIGHT).size(px(14.0)))
+                            .child(
+                                div()
+                                    .debug_selector(|| "task-tab-share-label".into())
+                                    .child(t!("terminal_panel.task.share_confirm")),
+                            ),
                     )
                 })
                 .when(can_continue, |row| {
@@ -1212,14 +1281,18 @@ impl Render for TaskTab {
                             .id("task-tab-continue")
                             .debug_selector(|| "task-tab-continue".into())
                             .flex_none()
-                            .size(px(28.0))
+                            .h(px(28.0))
                             .flex()
                             .items_center()
                             .justify_center()
+                            .gap(px(4.0))
                             .rounded(px(8.0))
+                            .px(px(8.0))
                             .cursor_pointer()
-                            .text_color(theme.text_muted)
-                            .hover(|s| s.bg(crate::theme::ink(0.08)).text_color(theme.text))
+                            .bg(crate::theme::ink(0.08))
+                            .text_size(crate::typography::ui_rems(11.0))
+                            .text_color(theme.text)
+                            .hover(|s| s.bg(crate::theme::ink(0.12)))
                             .tooltip(|_, cx| {
                                 cx.new(|_| {
                                     crate::popover::TextTooltip(
@@ -1232,7 +1305,12 @@ impl Render for TaskTab {
                                 cx.stop_propagation();
                                 cx.emit(TaskTabEvent::Continue);
                             }))
-                            .child(crate::icons::icon(crate::icons::PLAY).size(px(14.0))),
+                            .child(crate::icons::icon(crate::icons::PLAY).size(px(14.0)))
+                            .child(
+                                div()
+                                    .debug_selector(|| "task-tab-continue-label".into())
+                                    .child(t!("terminal_panel.task.continue_short")),
+                            ),
                     )
                 })
                 .when(at_check && !self.command_sending(), |row| {
@@ -1343,6 +1421,32 @@ impl Render for TaskTab {
                                 }),
                         ),
                 ),
+        );
+        footer = footer.child(
+            div()
+                .debug_selector(|| "task-tab-context".into())
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(4.0))
+                .text_size(crate::typography::ui_rems(10.5))
+                .text_color(theme.text_faint)
+                .child(
+                    div()
+                        .debug_selector(|| "task-tab-context-model".into())
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .child(t!("terminal_panel.task.model_context")),
+                )
+                .when_some(task_permission, |row, permission| {
+                    row.child(
+                        div()
+                            .debug_selector(|| "task-tab-context-permission".into())
+                            .flex_none()
+                            .child(permission),
+                    )
+                }),
         );
         footer.into_any_element()
     }
@@ -1463,9 +1567,11 @@ fn supplement_line(row: &TaskListTask, theme: &Theme) -> Option<gpui::AnyElement
             .gap(px(6.0))
             .text_size(crate::typography::ui_rems(11.0))
             .text_color(theme.text_faint)
-            .child(SharedString::from(
-                t!("terminal_panel.task.supplements_waiting", count = waiting).into_owned(),
-            ))
+            .child(SharedString::from(if continue_offered(row.summary.phase) {
+                t!("terminal_panel.task.supplements_continue", count = waiting).into_owned()
+            } else {
+                t!("terminal_panel.task.supplements_waiting", count = waiting).into_owned()
+            }))
             .into_any_element()
     })
 }
@@ -3547,6 +3653,10 @@ mod tests {
             let continue_bounds = cx
                 .debug_bounds("task-tab-continue")
                 .expect("continue renders on a stopped task");
+            assert!(
+                cx.debug_bounds("task-tab-continue-label").is_some(),
+                "the recovery action is a visible text button, not a play-only icon"
+            );
             cx.simulate_click(continue_bounds.center(), Default::default());
             pump(harness, cx);
             let continues = harness
@@ -3570,6 +3680,42 @@ mod tests {
             .find(|(_, tab)| tab.read(cx).task_id.as_deref() == Some(task_id))
             .map(|(id, _)| *id)
             .expect("the task tab")
+    }
+
+    /// A legacy continuation's access is verified by the engine at its first
+    /// send. Until the row publishes it, the footer must not infer Full
+    /// access from the root chat.
+    #[gpui::test]
+    fn orchestration_continue_ui_legacy_access_is_not_guessed_from_root_permission(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            harness.engine.push_list(
+                CHAT,
+                &list_frame(CHAT, 0, vec![], vec![unbound_continuable(DOC)]),
+            );
+            pump(harness, cx);
+            harness.shell.update(cx, |shell, cx| {
+                shell.add_subagent_surface(
+                    CHAT.into(),
+                    DOC.into(),
+                    "Investigate module".into(),
+                    true,
+                    cx,
+                );
+            });
+            pump(harness, cx);
+            let bounds = cx
+                .debug_bounds("task-continue-button")
+                .expect("the legacy continuation opens a task tab");
+            cx.simulate_click(bounds.center(), Default::default());
+            pump(harness, cx);
+            assert!(cx.debug_bounds("task-tab-context-model").is_some());
+            assert!(
+                cx.debug_bounds("task-tab-context-permission").is_none(),
+                "an unverified legacy ceiling must stay unnamed"
+            );
+        });
     }
 
     /// An ineligible record (the engine's `continuable` omits it — a
@@ -4160,6 +4306,15 @@ mod tests {
             );
             pump(harness, cx);
             assert!(
+                cx.debug_bounds("task-tab-attach").is_some(),
+                "side chats expose the same path-attachment entry as the main composer"
+            );
+            assert!(
+                cx.debug_bounds("task-tab-context-model").is_some()
+                    && cx.debug_bounds("task-tab-context-permission").is_some(),
+                "the draft names its inherited model and read-only ceiling"
+            );
+            assert!(
                 harness
                     .engine
                     .calls_of(methods::CREATE_CHAT_TASK)
@@ -4555,6 +4710,10 @@ mod tests {
             assert!(
                 cx.debug_bounds("task-share-sheet").is_none(),
                 "nothing opens until the entry is used"
+            );
+            assert!(
+                cx.debug_bounds("task-tab-share-label").is_some(),
+                "the share entry is labelled, not an ambiguous icon"
             );
             let input = open_share(harness, cx, id);
             assert_eq!(

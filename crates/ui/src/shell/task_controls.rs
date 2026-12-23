@@ -38,7 +38,7 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 use holt_doc::{CardQuestion, SessionMessageEntry};
-use holt_proto::{ApprovalVerdict, TaskSummary, ToolCall};
+use holt_proto::{ApprovalVerdict, TaskPhase, TaskSummary, TaskWaitReason, ToolCall};
 use holt_rpc::methods;
 use holt_rpc::orchestration::{ConflictRuling, TaskConflict};
 
@@ -602,7 +602,26 @@ impl TaskTab {
                 .tasks
                 .task_view(&self.chat_id, &task_id)
                 .map_or(&[][..], TaskView::entries);
-            pending_items(entries, state.tasks.conflicts(&self.chat_id), &task_id)
+            let summary = state
+                .tasks
+                .task_row(&self.chat_id, &task_id)
+                .map(|row| &row.summary);
+            let mut pending =
+                pending_items(entries, state.tasks.conflicts(&self.chat_id), &task_id);
+            // The transcript may publish a question before the task parks on
+            // its card. Only the row's exact wait makes that card actionable;
+            // approvals and conflicts keep their own independent producers.
+            pending.retain(|item| match item {
+                Pending::Question { id, .. } => summary.is_some_and(|summary| {
+                    summary.phase == TaskPhase::Waiting
+                        && matches!(
+                            summary.waiting_for.as_ref(),
+                            Some(TaskWaitReason::Question { card_id }) if card_id == id
+                        )
+                }),
+                Pending::Approval { .. } | Pending::Conflict(_) => true,
+            });
+            pending
         };
         let controls = &mut self.controls;
         // An answered item that left the state needs no suppression.
@@ -1607,6 +1626,148 @@ mod tests {
             .into_iter()
             .filter(|params| params["kind"] == "resolveConflict")
             .collect()
+    }
+
+    /// Mount one task's full tab with its question already in the transcript.
+    fn mount_question(
+        harness: &Harness,
+        row: TaskListTask,
+        card_id: &str,
+        cx: &mut VisualTestContext,
+    ) {
+        harness.engine.push_list(
+            CHAT,
+            &list_frame(CHAT, 0, vec![row], vec![bound_continuable(DOC, TASK)]),
+        );
+        pump(harness, cx);
+        harness.shell.update(cx, |shell, cx| {
+            shell.add_task_surface(
+                CHAT.into(),
+                DOC.into(),
+                Some(TASK.into()),
+                "Question".into(),
+                cx,
+            );
+        });
+        pump(harness, cx);
+        harness.engine.push_message(
+            CHAT,
+            TASK,
+            reset_frame(vec![question_entry(
+                card_id,
+                vec![question("Prefix or suffix?", &["prefix", "suffix"])],
+            )]),
+        );
+        pump(harness, cx);
+    }
+
+    /// The transcript can publish the card before the task list parks on it:
+    /// the control appears only once both watches name the same question.
+    #[gpui::test]
+    fn orchestration_task_controls_a_question_waits_for_the_row_to_park_on_it(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            mount_question(
+                harness,
+                task_row(CHAT, TASK, TaskPhase::Running, 2, DOC),
+                "q-1",
+                cx,
+            );
+            assert_eq!(shown_id(harness, TASK, cx), None);
+            assert!(
+                cx.debug_bounds("task-controls").is_none(),
+                "a running task cannot accept its question's answer"
+            );
+            assert!(harness.engine.calls_of(methods::SETTLE_QUESTION).is_empty());
+
+            harness.engine.push_list(
+                CHAT,
+                &list_frame(
+                    CHAT,
+                    1,
+                    vec![waiting_row(
+                        CHAT,
+                        TASK,
+                        TaskPhase::Waiting,
+                        2,
+                        TaskWaitReason::Question {
+                            card_id: "q-1".into(),
+                        },
+                        "run-1",
+                    )],
+                    vec![bound_continuable(DOC, TASK)],
+                ),
+            );
+            pump(harness, cx);
+            assert_eq!(shown_id(harness, TASK, cx).as_deref(), Some("q-1"));
+            assert!(cx.debug_bounds("task-controls").is_some());
+            assert!(
+                harness.engine.calls_of(methods::SETTLE_QUESTION).is_empty(),
+                "the row catching up sends no cached answer"
+            );
+
+            click(cx, "task-controls-option-0");
+            pump(harness, cx);
+            assert_eq!(
+                harness.engine.calls_of(methods::SETTLE_QUESTION),
+                vec![json!({
+                    "chatId": CHAT,
+                    "cardId": "q-1",
+                    "taskId": TASK,
+                    "choices": ["prefix"],
+                })]
+            );
+        });
+    }
+
+    /// A pending card is not actionable while the row names another card.
+    #[gpui::test]
+    fn orchestration_task_controls_a_question_with_a_mismatched_row_card_stays_hidden(
+        cx: &mut TestAppContext,
+    ) {
+        with_harness(cx, |harness, cx| {
+            mount_question(
+                harness,
+                waiting_row(
+                    CHAT,
+                    TASK,
+                    TaskPhase::Waiting,
+                    2,
+                    TaskWaitReason::Question {
+                        card_id: "q-2".into(),
+                    },
+                    "run-1",
+                ),
+                "q-1",
+                cx,
+            );
+            assert_eq!(shown_id(harness, TASK, cx), None);
+            assert!(cx.debug_bounds("task-controls").is_none());
+            assert!(harness.engine.calls_of(methods::SETTLE_QUESTION).is_empty());
+
+            harness.engine.push_list(
+                CHAT,
+                &list_frame(
+                    CHAT,
+                    1,
+                    vec![waiting_row(
+                        CHAT,
+                        TASK,
+                        TaskPhase::Waiting,
+                        2,
+                        TaskWaitReason::Question {
+                            card_id: "q-1".into(),
+                        },
+                        "run-1",
+                    )],
+                    vec![bound_continuable(DOC, TASK)],
+                ),
+            );
+            pump(harness, cx);
+            assert_eq!(shown_id(harness, TASK, cx).as_deref(), Some("q-1"));
+            assert!(cx.debug_bounds("task-controls").is_some());
+        });
     }
 
     /// Park `task_id` on a gate over `path` and let the strip show it.

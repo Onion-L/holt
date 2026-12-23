@@ -250,7 +250,12 @@ async fn orchestration_rework_failure_returns_to_the_same_task_and_two_failures_
                     *reply = ScriptedReply::tool_call(
                         "w-fix",
                         "write",
-                        json!({ "path": file.display().to_string(), "content": "fixed\n" }),
+                        json!({
+                            "path": file.display().to_string(),
+                            // The follow-up review must tolerate a normal
+                            // file larger than one prompt excerpt.
+                            "content": format!("fixed\n{}", "complete rework evidence\n".repeat(100))
+                        }),
                     );
                 } else if calls == 1 {
                     *reply = ScriptedReply::tool_call(

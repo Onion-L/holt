@@ -142,6 +142,20 @@ async fn orchestration_busy_reply_answers_before_the_main_tool_and_all_slots_rel
         .map(|_| std::sync::Arc::new(tokio::sync::Notify::new()))
         .collect();
     let criteria = vec!["work is done"];
+    // Even if the model mistakes the in-flight dispatch in its snapshot for
+    // work to repeat, a status reply must not have the capability to do so.
+    let busy_calls = std::iter::once(common::tool_call("q-list", "list_tasks", json!({})))
+        .chain(OBJECTIVES.iter().enumerate().map(|(ix, objective)| {
+            common::tool_call(
+                &format!("busy-create-{ix}"),
+                "create_task",
+                json!({
+                    "objective": objective,
+                    "acceptanceCriteria": criteria,
+                }),
+            )
+        }))
+        .collect();
     let mut provider = ScriptedProvider::new(Vec::new())
         .with_chat_script(
             DISPATCH,
@@ -168,9 +182,12 @@ async fn orchestration_busy_reply_answers_before_the_main_tool_and_all_slots_rel
         .with_chat_script(MAIN_WORK, vec![ScriptedReply::text("unused")])
         .with_chat_script(
             QUESTION,
-            vec![ScriptedReply::text(
-                "Three background tasks are still running; the main task is waiting for approval.",
-            )],
+            vec![
+                ScriptedReply::ToolCalls(busy_calls),
+                ScriptedReply::text(
+                    "Three background tasks are still running; the main task is waiting for approval.",
+                ),
+            ],
         );
     for (ix, objective) in OBJECTIVES.iter().enumerate() {
         provider = provider.with_chat_script(
@@ -262,13 +279,6 @@ async fn orchestration_busy_reply_answers_before_the_main_tool_and_all_slots_rel
             .contains("pending"),
         "the main approval was resolved early"
     );
-    for task in collection.snapshot().tasks {
-        assert_eq!(
-            task.phase,
-            holt_proto::TaskPhase::Running,
-            "a task was disturbed by the busy reply: {task:?}"
-        );
-    }
     let busy_request = provider
         .requests()
         .into_iter()
@@ -296,24 +306,22 @@ async fn orchestration_busy_reply_answers_before_the_main_tool_and_all_slots_rel
         system.to_lowercase().contains("running"),
         "the busy prompt lacks the current task phases: {system}"
     );
-    for forbidden in ["write", "edit", "bash", "Agent", "Workflow"] {
-        assert!(
-            !busy_request.tool_names.iter().any(|name| name == forbidden),
-            "the busy reply mounted {forbidden}: {:?}",
-            busy_request.tool_names
-        );
-    }
-    for expected in [
-        "list_tasks",
-        "create_task",
-        "supplement_task",
-        "adjust_task",
-        "stop_task",
-    ] {
-        assert!(
-            busy_request.tool_names.iter().any(|name| name == expected),
-            "the busy reply lacks restricted dispatch tool {expected}: {:?}",
-            busy_request.tool_names
+    assert_eq!(
+        busy_request.tool_names,
+        vec!["list_tasks".to_string()],
+        "a busy status reply must be read-only"
+    );
+    let tasks = collection.snapshot().tasks;
+    assert_eq!(
+        tasks.len(),
+        OBJECTIVES.len(),
+        "the busy reply repeated the in-flight dispatch: {tasks:?}"
+    );
+    for task in tasks {
+        assert_eq!(
+            task.phase,
+            holt_proto::TaskPhase::Running,
+            "a task was disturbed by the busy reply: {task:?}"
         );
     }
 

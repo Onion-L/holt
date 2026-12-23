@@ -104,7 +104,7 @@ composer_input:
     target_busy_reply:
       zh-CN: 已发送给主 Agent — 忙时应答
     target_queue:
-      zh-CN: 已排入主聊天队列
+      zh-CN: 已排入主回合；后台任务独立运行
   queue:
     timeline_followup:
       zh-CN: 根据最新会话进展继续

@@ -98,33 +98,6 @@ fn dispatch_prompt(objective: &str, criteria: &[&str]) -> String {
     )
 }
 
-fn fill_task_ids(request: &common::RecordedRequest, reply: &mut ScriptedReply) {
-    let text = serde_json::to_string(&request.messages).unwrap_or_default();
-    let mut ids = Vec::new();
-    for token in text.split(|c: char| !(c.is_ascii_hexdigit() || c == '-')) {
-        let bytes = token.as_bytes();
-        if token.len() == 36
-            && bytes[8] == b'-'
-            && bytes[13] == b'-'
-            && bytes[18] == b'-'
-            && bytes[23] == b'-'
-        {
-            let id = token.to_owned();
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-    }
-    if let ScriptedReply::ToolCalls(calls) = reply {
-        for call in calls {
-            if call.arguments.get("taskId") == Some(&json!("")) && !ids.is_empty() {
-                let id = ids[0].clone();
-                call.arguments.insert("taskId".into(), json!(id));
-            }
-        }
-    }
-}
-
 async fn timeline_status(
     fixture: &Fixture,
     record_id: &str,
@@ -147,10 +120,9 @@ async fn timeline_status(
     }
 }
 
-/// AC-07/08: progress (slow, returns last), pinyin supplement, and an
-/// independent refactor are recorded in intake order; the cursor never
-/// skips the pending first record; once all settle the next main request
-/// sees all three in order and the refactor task exists once.
+/// AC-07/08: progress (slow, returns last) and two more read-only replies
+/// are recorded in intake order; the cursor never skips the pending first
+/// record; once all settle the next main request sees all three in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn orchestration_main_history_ordered_followups_and_late_query_reach_the_next_main_request() {
     const DISPATCH: &str = "先安排搜索任务。";
@@ -160,7 +132,6 @@ async fn orchestration_main_history_ordered_followups_and_late_query_reach_the_n
     const QUERY: &str = "现在做到哪了？";
     const PINYIN: &str = "搜索也支持拼音。";
     const REFACTOR: &str = "顺便重构设置页。";
-    const REFACTOR_OBJECTIVE: &str = "Refactor the settings page";
 
     let fixture = Fixture::new();
     let query_gate = Arc::new(Notify::new());
@@ -199,42 +170,16 @@ async fn orchestration_main_history_ordered_followups_and_late_query_reach_the_n
         )
         .with_chat_script(
             PINYIN,
-            vec![
-                ScriptedReply::tool_call(
-                    "s-1",
-                    "supplement_task",
-                    json!({
-                        "taskId": "",
-                        "targetRevision": 1,
-                        "payload": "Also support pinyin input",
-                    }),
-                ),
-                ScriptedReply::text("Added pinyin to the search task."),
-            ],
+            vec![ScriptedReply::text(
+                "Explicitly queue this requirement for the main Turn.",
+            )],
         )
         .with_chat_script(
             REFACTOR,
-            vec![
-                ScriptedReply::tool_call(
-                    "c-2",
-                    "create_task",
-                    json!({
-                        "objective": REFACTOR_OBJECTIVE,
-                        "acceptanceCriteria": ["Settings page is tidier"],
-                    }),
-                ),
-                ScriptedReply::text("Created the settings refactor task."),
-            ],
-        )
-        .with_chat_script(
-            "Also support pinyin input",
-            vec![ScriptedReply::text("pinyin done")],
-        )
-        .with_chat_script(
-            &dispatch_prompt(REFACTOR_OBJECTIVE, &["Settings page is tidier"]),
-            vec![ScriptedReply::text("Refactor ready for check.")],
-        )
-        .with_reply_hook(fill_task_ids);
+            vec![ScriptedReply::text(
+                "Explicitly queue this refactor for the main Turn.",
+            )],
+        );
     let engine = boot(&fixture, &provider).await;
 
     // Create the managed search task through a main Turn.
@@ -290,18 +235,12 @@ async fn orchestration_main_history_ordered_followups_and_late_query_reach_the_n
         holt_rpc::orchestration::TimelineRecordStatus::Completed
     );
     assert!(
-        pinyin_record
-            .actions
-            .iter()
-            .any(|action| action.tool == "supplement_task"),
-        "{pinyin_record:?}"
+        pinyin_record.actions.is_empty(),
+        "a read-only busy reply changed tasks: {pinyin_record:?}"
     );
     assert!(
-        refactor_record
-            .actions
-            .iter()
-            .any(|action| action.tool == "create_task"),
-        "{refactor_record:?}"
+        refactor_record.actions.is_empty(),
+        "a read-only busy reply changed tasks: {refactor_record:?}"
     );
     assert_eq!(
         holt_engine::orchestration::store::TaskCollection::open(fixture.data_dir.path(), ROOT)
@@ -348,26 +287,23 @@ async fn orchestration_main_history_ordered_followups_and_late_query_reach_the_n
     assert!(
         summarized
             .iter()
-            .any(|message| message.contains("Also support pinyin input")
-                && message.contains("supplement_task")),
-        "the executed supplement action is missing: {summarized:?}"
+            .any(|message| message.contains("Explicitly queue this requirement")),
+        "the second reply is missing: {summarized:?}"
     );
     assert!(
         summarized
             .iter()
-            .any(|message| message.contains(REFACTOR_OBJECTIVE) && message.contains("create_task")),
-        "the executed create action is missing: {summarized:?}"
+            .any(|message| message.contains("Explicitly queue this refactor")),
+        "the third reply is missing: {summarized:?}"
     );
     let collection =
         holt_engine::orchestration::store::TaskCollection::open(fixture.data_dir.path(), ROOT)
             .unwrap();
-    let refactors = collection
-        .snapshot()
-        .tasks
-        .iter()
-        .filter(|task| task.objective == REFACTOR_OBJECTIVE)
-        .count();
-    assert_eq!(refactors, 1, "the refactor was created more than once");
+    assert_eq!(
+        collection.snapshot().tasks.len(),
+        1,
+        "busy replies created or changed background work"
+    );
     assert_eq!(
         collection.timeline_cursor(),
         refactor_record.seq,

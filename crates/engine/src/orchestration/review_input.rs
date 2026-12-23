@@ -28,7 +28,7 @@ use crate::orchestration::writes::{ContentVersion, disk_version};
 /// The largest excerpt kept from one diff/output in the review prompt.
 const EXCERPT_LIMIT: usize = 1600;
 /// How many characters of the whole review input may be handed to the model;
-/// past it the material is marked truncated rather than silently cut.
+/// genuinely omitted material is marked truncated rather than silently cut.
 const MATERIAL_LIMIT: usize = 48 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -367,7 +367,6 @@ pub(crate) fn build(
     let mut stale_files: Vec<PathBuf> = Vec::new();
     let mut file_versions: Vec<(PathBuf, ContentVersion)> = Vec::new();
     let mut valid_refs: BTreeSet<String> = BTreeSet::new();
-    let mut truncated = false;
     let mut changes: Vec<ReviewChange> = Vec::new();
     let mut commands: Vec<ReviewCommand> = Vec::new();
     let mut change_by_path: HashMap<PathBuf, usize> = HashMap::new();
@@ -388,8 +387,7 @@ pub(crate) fn build(
             let diff_excerpt = file.diff.as_deref().and_then(|id| {
                 store.get(id).ok().map(|bytes| {
                     let text = String::from_utf8_lossy(&bytes);
-                    let (text, was_truncated) = excerpt(&text, EXCERPT_LIMIT);
-                    truncated |= was_truncated;
+                    let (text, _) = excerpt(&text, EXCERPT_LIMIT);
                     text
                 })
             });
@@ -425,7 +423,6 @@ pub(crate) fn build(
             let base_verdict = op.verdict();
             let (output_excerpt, output_truncated) =
                 output_excerpt(&store, command.output.as_deref());
-            truncated |= output_truncated;
             let mut command_stale = Vec::new();
             for digest in &command.file_versions {
                 if !task_paths.contains(&digest.path) {
@@ -524,9 +521,6 @@ pub(crate) fn build(
     if changes.is_empty() && commands.is_empty() && research.is_empty() {
         gaps.push("no verifiable evidence exists for this work".into());
     }
-    if truncated {
-        gaps.push("the review material exceeded the size limit and was truncated".into());
-    }
     // Dedupe gap strings while keeping order.
     let mut seen_gaps = HashSet::new();
     gaps.retain(|gap| seen_gaps.insert(gap.clone()));
@@ -574,7 +568,7 @@ pub(crate) fn build(
         prior_reviews,
         supplements,
         executor_summary_clue: summary,
-        truncated,
+        truncated: false,
         file_versions,
         valid_refs,
     };
@@ -648,7 +642,10 @@ pub(crate) fn render_prompt(input: &ReviewInput) -> String {
         "Independently verify the following managed work. The executor's summary is only a \
 leading clue, never proof. Judge each acceptance criterion against the actual changes, the \
 recorded commands with their current file versions, and the completed research results. \
-Return strict JSON only.\n\n",
+A diffTruncated/outputTruncated flag marks a bounded prompt excerpt, not omitted evidence; \
+inspect the complete current file with read/grep when an excerpt is insufficient, and use the \
+recorded command exit status and explicit gaps to judge evidence completeness. Return strict \
+JSON only.\n\n",
     );
     if let Ok(json) = serde_json::to_string_pretty(input) {
         text.push_str(&json);
@@ -1149,6 +1146,101 @@ mod tests {
         assert!(empty_input.approval_blocker().is_some());
         let rendered = render_prompt(&input);
         assert!(!rendered.contains("independent discussion secret"));
+    }
+
+    #[tokio::test]
+    async fn orchestration_review_input_long_prompt_excerpts_do_not_block_a_valid_verdict() {
+        let fixture = crate::test_rpc::Fixture::new();
+        let engine = fixture_engine(&fixture);
+        crate::test_rpc::setup_chat(&engine, "chat-1").await;
+        let runtime = &engine.service.runtime;
+        let collection = runtime.task_collection("chat-1").unwrap();
+        let task = collection
+            .create_task(seed(TaskAccess::Development), b"")
+            .unwrap();
+        let run_id = "run-long-excerpts";
+        collection
+            .apply_task_action(
+                &task.task_id,
+                crate::orchestration::model::TaskAction::Queue,
+            )
+            .unwrap();
+        collection
+            .apply_task_action(
+                &task.task_id,
+                crate::orchestration::model::TaskAction::BeginRun {
+                    run_id: run_id.into(),
+                },
+            )
+            .unwrap();
+
+        let store = EvidenceStore::open(fixture.data_dir.path(), "chat-1").unwrap();
+        let path = fixture.project_dir.path().join("long.txt");
+        let before = "before\n";
+        let after = format!("{}\n", "a complete line of reviewed content\n".repeat(70));
+        std::fs::write(&path, &after).unwrap();
+        let after_version = ContentVersion::Present {
+            hash: hash(after.as_bytes()),
+            len: after.len() as u64,
+        };
+        let diff = format!("--- a/long.txt\n+++ b/long.txt\n-{before}\n+{after}");
+        assert!(diff.chars().count() > EXCERPT_LIMIT);
+        let mut change = OpEvidence::new(source(&task.task_id, run_id), "w-long", "write");
+        change.files.push(FileEvidence {
+            path: path.clone(),
+            before: ContentVersion::Present {
+                hash: hash(before.as_bytes()),
+                len: before.len() as u64,
+            },
+            after: after_version.clone(),
+            diff: Some(store.put(diff.as_bytes()).unwrap()),
+        });
+        store.record(&change).unwrap();
+
+        let output = "test suite passed\n".repeat(150);
+        assert!(output.chars().count() > EXCERPT_LIMIT);
+        let mut command = OpEvidence::new(source(&task.task_id, run_id), "b-long", "bash");
+        command.command = Some(CommandEvidence {
+            command: "cargo test".into(),
+            exit_code: Some(0),
+            output: Some(store.put(output.as_bytes()).unwrap()),
+            file_versions: vec![FileDigest {
+                path,
+                version: after_version,
+            }],
+        });
+        store.record(&command).unwrap();
+
+        let input = build(
+            runtime,
+            "chat-1",
+            &collection,
+            &task,
+            run_id,
+            fixture.project_dir.path(),
+        )
+        .unwrap();
+        assert!(input.changes[0].diff_truncated);
+        assert!(input.commands[0].output_truncated);
+        assert!(input.commands[0].passed);
+        assert!(
+            !input.truncated,
+            "prompt excerpts must not be confused with omitted evidence"
+        );
+        assert_eq!(
+            input.approval_blocker(),
+            None,
+            "complete evidence with long excerpts must be reviewable"
+        );
+        let verdict = parse_and_validate(
+            &format!(
+                "{{\"verdict\":\"approve\",\"evidenceRefs\":[\"{}\"]}}",
+                command.id
+            ),
+            &input,
+        )
+        .unwrap();
+        assert!(matches!(verdict, ParsedVerdict::Approve { .. }));
     }
 
     #[test]

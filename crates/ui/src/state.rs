@@ -440,7 +440,13 @@ impl AppState {
 
     // ---- reducers (pure) ----
 
-    pub fn apply_chats(&mut self, mut chats: Vec<Chat>) {
+    /// Apply a registry snapshot, returning true only when the selected chat
+    /// gains its first local row and its deferred watches need retargeting.
+    pub fn apply_chats(&mut self, mut chats: Vec<Chat>) -> bool {
+        let selected_was_registered = self
+            .selected_chat
+            .as_deref()
+            .is_some_and(|id| self.chats.iter().any(|chat| chat.id == id));
         // The selected chat's previous Space, captured before this frame
         // replaces the rows: a session-worktree migration (ADR-session-worktrees-are-chat-owned-isolation) re-parents
         // the chat mid-life and the selection follows that CHANGE — and only
@@ -491,6 +497,7 @@ impl AppState {
                 self.selected_space = Some(space_id);
             }
         }
+        selected_visible && !selected_was_registered
     }
 
     pub fn apply_sessions(&mut self, sessions: Vec<Session>) {
@@ -1562,7 +1569,7 @@ impl AppState {
             self.transcript_task = Some(spawn_transcript_watch(cx, handle, chat_id, generation));
         }
         // The task-list watch follows the selection like the other per-chat
-        // watches (None clears it; the per-root caches stay).
+        // watches. An unregistered new chat defers until its first chats row.
         self.retarget_task_list_watch(cx);
         cx.notify();
     }
@@ -1661,7 +1668,12 @@ fn spawn_chats_watch(cx: &mut Context<AppState>, handle: EngineHandle) -> Task<(
                     }
                 };
                 let alive = this.update(cx, |state, cx| {
-                    state.apply_chats(parsed);
+                    if state.apply_chats(parsed) {
+                        // A first send selects its chat before createChat. Its
+                        // task watch deferred until this first registry row;
+                        // later snapshots must not replace a live subscription.
+                        state.retarget_task_list_watch(cx);
+                    }
                     state.apply_pending_deep_link(cx);
                     state.reconcile_change_request_watches(cx);
                     cx.notify();
