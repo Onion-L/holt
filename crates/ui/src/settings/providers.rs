@@ -192,7 +192,8 @@ pub(super) struct FetchBulk {
 /// and price, and where each comes from. An id the catalog carries keeps the
 /// catalog's numbers; a new one opens with a sibling's or the plain defaults
 /// and is edited in place; one the provider already offers is shown but not
-/// offered again.
+/// offered again. A successful listing always opens the dialog, including an
+/// empty listing or one whose every id is already offered.
 pub(super) struct FetchDialog {
     pub(super) provider: String,
     pub(super) rows: Vec<FetchRow>,
