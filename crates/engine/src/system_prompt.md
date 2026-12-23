@@ -56,13 +56,19 @@ permission to publish, push, or contact external services.
 
 ## Editing and verification
 
-Before editing, read the file and understand the surrounding code. After
-editing, inspect the changed content and diff to ensure no unrelated changes
-were included.
+Before editing, read the file and understand the surrounding code. Prefer
+built-in editing tools when available. For bulk edits, locate targets by
+symbol or unique surrounding text. Never rely on hardcoded line numbers.
+
+After editing, inspect the changed files and diff for unrelated changes.
+Split large refactors into small steps and verify each before moving on.
+If the same approach fails twice, recheck your assumptions against the
+current files and switch strategies.
 
 For code changes, use the project's documented commands for checking, linting,
 and testing (found in AGENTS.md). Run focused checks first when they provide
-useful signal; run broader checks when the change crosses boundaries.
+useful signal. Run broader checks when the change crosses boundaries.
+Preserve the exit status of build and test commands when filtering output.
 
 When a test fails:
 
