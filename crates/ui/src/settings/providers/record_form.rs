@@ -724,11 +724,14 @@ pub(super) fn fetch_models_dialog(
     let can_add = dialog.rows.iter().any(|row| !row.added);
     if !can_add {
         foot.clear();
-        foot.push(if dialog.rows.is_empty() {
-            t!("settings_providers_usage.providers.record_form.fetch_empty").into_owned()
-        } else {
-            t!("settings_providers_usage.providers.record_form.fetch_foot_all_added").into_owned()
-        });
+        // An empty listing already says so in the table; the footer keeps
+        // only Done. A listing of already-added rows still names that.
+        if !dialog.rows.is_empty() {
+            foot.push(
+                t!("settings_providers_usage.providers.record_form.fetch_foot_all_added")
+                    .into_owned(),
+            );
+        }
     } else if foot.is_empty() {
         foot.push(
             t!("settings_providers_usage.providers.record_form.fetch_foot_none").into_owned(),
@@ -737,6 +740,8 @@ pub(super) fn fetch_models_dialog(
     let count = selected.len();
     let hover_theme = theme.clone();
     let mut card = popover::dialog_card(theme)
+        .id("fetch-dialog")
+        .debug_selector(|| "fetch-dialog".into())
         // A mask click dismisses, unless a save is under way.
         .on_mouse_down_out(cx.listener(|page: &mut ProvidersPage, _, _, cx| {
             if !page
@@ -796,20 +801,26 @@ pub(super) fn fetch_models_dialog(
                         ),
                 ),
         )
-        .child({
-            let table = div()
+        .child(if rows.is_empty() {
+            // No rows: skip the table's scroll frame so the dialog's height
+            // follows the empty-state line.
+            div()
+                .id("fetch-table")
+                .debug_selector(|| "fetch-table".into())
+                .child(fetch_empty_state(theme))
+                .into_any_element()
+        } else {
+            div()
                 .id("fetch-table")
                 .debug_selector(|| "fetch-table".into())
                 .max_h(px(420.0))
                 .overflow_y_scroll()
                 .occlude()
                 .flex()
-                .flex_col();
-            if rows.is_empty() {
-                table.child(fetch_empty_state(theme))
-            } else {
-                table.child(fetch_table_header(theme)).children(rows)
-            }
+                .flex_col()
+                .child(fetch_table_header(theme))
+                .children(rows)
+                .into_any_element()
         });
     if dialog.bulk.is_some() && fresh >= 2 {
         card = card.child(fetch_bulk_bar(theme, dialog, cx));
@@ -915,18 +926,25 @@ fn fetch_heading(theme: &Theme, text: Cow<'static, str>) -> gpui::Div {
 }
 
 /// A successful listing that named no models: a neutral line in the table
-/// area, not an error.
+/// area, not an error. Centered across the dialog; the footer does not
+/// repeat it.
 fn fetch_empty_state(theme: &Theme) -> AnyElement {
     div()
         .id("fetch-empty")
         .debug_selector(|| "fetch-empty".into())
-        .px(px(12.0))
-        .py(px(24.0))
-        .text_size(crate::typography::ui_rems(12.5))
-        .text_color(theme.text_muted)
-        .child(t!(
-            "settings_providers_usage.providers.record_form.fetch_empty"
-        ))
+        .w_full()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .id("fetch-empty-text")
+                .debug_selector(|| "fetch-empty-text".into())
+                .text_size(crate::typography::ui_rems(12.5))
+                .text_color(theme.text_muted)
+                .child(t!(
+                    "settings_providers_usage.providers.record_form.fetch_empty"
+                )),
+        )
         .into_any_element()
 }
 
@@ -3328,6 +3346,28 @@ mod tests {
         assert!(harness.visual.debug_bounds("save-fetch").is_none());
         assert!(harness.visual.debug_bounds("cancel-fetch").is_none());
         assert!(harness.visual.debug_bounds("fetch-done").is_some());
+        let dialog = harness.visual.debug_bounds("fetch-dialog").unwrap();
+        let empty = harness.visual.debug_bounds("fetch-empty").unwrap();
+        let empty_text = harness.visual.debug_bounds("fetch-empty-text").unwrap();
+        let done = harness.visual.debug_bounds("fetch-done").unwrap();
+        assert!(
+            (empty_text.center().x - dialog.center().x).abs() <= gpui::px(1.0),
+            "the empty-state sentence is centered in the dialog"
+        );
+        assert!(
+            empty.size.height < gpui::px(48.0),
+            "the empty state is only as tall as its line: {:?}",
+            empty.size.height
+        );
+        assert!(
+            done.top() - empty.bottom() < gpui::px(40.0),
+            "no leftover blank band under the empty state"
+        );
+        assert!(
+            dialog.size.height < gpui::px(180.0),
+            "the empty dialog follows its content: {:?}",
+            dialog.size.height
+        );
         assert_eq!(
             t!(
                 "settings_providers_usage.providers.record_form.fetch_empty",
@@ -3400,6 +3440,12 @@ mod tests {
         assert!(harness.visual.debug_bounds("save-fetch").is_none());
         assert!(harness.visual.debug_bounds("cancel-fetch").is_none());
         assert!(harness.visual.debug_bounds("fetch-done").is_some());
+        let all_added = harness.visual.debug_bounds("fetch-dialog").unwrap();
+        assert!(
+            all_added.size.height > gpui::px(180.0),
+            "the all-added dialog still sizes to its table: {:?}",
+            all_added.size.height
+        );
         assert_eq!(
             t!(
                 "settings_providers_usage.providers.record_form.fetch_foot_all_added",
