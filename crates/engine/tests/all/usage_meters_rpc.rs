@@ -212,14 +212,15 @@ async fn auto_review_passes_and_rejections_are_metered() {
     }
 }
 
-/// A review pass the provider fails still books its round-trip — the pass
-/// happened, the chat paid for it — while the gate keeps failing closed.
+/// Failed review passes still book their round-trips — the passes
+/// happened, the chat paid for them — before the gate asks a human.
 #[tokio::test]
-async fn a_failed_review_still_books_its_round_trip() {
+async fn failed_reviews_still_book_their_round_trips() {
     let fixture = Fixture::new();
     let provider = ScriptedProvider::new(vec![
         ScriptedReply::tool_call("call-1", "bash", json!({ "command": "echo hi" })),
         ScriptedReply::Failed("the reviewer exploded".into()),
+        ScriptedReply::Failed("the reviewer exploded again".into()),
         ScriptedReply::text("carrying on"),
     ])
     .with_usage(pinned_usage());
@@ -229,14 +230,15 @@ async fn a_failed_review_still_books_its_round_trip() {
     let mut events = subscribe_events(&engine).await;
 
     queue_run(&engine, "chat-1", &fixture.cwd(), "m-1", "go").await;
-    common::wait_for_gate(&engine, "chat-1", "call-1", "settled:reviewRejected").await;
+    let approval_id = common::wait_for_gate(&engine, "chat-1", "call-1", "pending").await;
+    common::resolve_approval(&engine, &approval_id, json!({ "kind": "allow" })).await;
     let event = common::next_frame(&mut events).await;
     assert_eq!(event["outcome"], "succeeded");
 
     let records = read_ledger(fixture.data_dir.path(), "chat-1");
     let reviews = kind(&records, "auto-review");
-    assert_eq!(reviews.len(), 1, "{records:?}");
-    assert_eq!(reviews[0]["input"], 700);
+    assert_eq!(reviews.len(), 2, "{records:?}");
+    assert!(reviews.iter().all(|review| review["input"] == 700));
 }
 
 // ---------------------------------------------------------------------------

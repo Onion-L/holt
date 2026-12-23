@@ -4,8 +4,8 @@
 //! UI resolves over the `ResolveApproval` RPC; denials settle as error
 //! tool results the model reads, and interrupt cancels the wait. Reads
 //! and content search are never gated, and full-access never reaches this
-//! module. Auto-review rides the same hook: one model pass per mutating
-//! call, settled straight to its verdict.
+//! module. Auto-review rides the same hook: up to two model passes per
+//! mutating call, then a human Approval when neither pass gives a verdict.
 
 use std::{
     collections::HashMap,
@@ -351,61 +351,58 @@ pub(crate) enum ReviewOutcome {
     Reject {
         reason: String,
     },
+    /// The reviewer failed or did not answer with the verdict protocol.
+    Unclear,
     /// The Turn was cancelled mid-review — no verdict, no stamp.
     Cancelled,
 }
 
-/// The standard reason when the reviewer rejects without stating one, and
-/// when its reply is not a clear verdict at all (fail closed: a permission
-/// gate must never open on a garbled answer).
-pub(crate) const REVIEW_UNCLEAR: &str = "The permission reviewer did not give a clear verdict.";
+/// The standard reason when the reviewer explicitly rejects without
+/// stating one. An unclear reply is retried and then escalated to a human,
+/// never mistaken for an explicit rejection.
+pub(crate) const REVIEW_REJECTED: &str = "The permission reviewer rejected this operation.";
 
 /// Parse the reviewer's reply. `APPROVE` (bare, or with a `: reason`)
 /// passes; `REJECT[: reason]` rejects with the stated reason (a bare
-/// `REJECT` uses the standard one); anything else — a hedged approval,
-/// a garbled answer — rejects as unclear. Pure — unit-tested.
+/// `REJECT` uses the standard one); anything else is unclear and can be
+/// retried without ever opening the gate. Pure — unit-tested.
 pub(crate) fn parse_review_reply(reply: &str) -> ReviewOutcome {
     let first = reply.trim().lines().next().unwrap_or_default().trim();
     // An approval must be clean: the keyword ends its word and only a
     // bare APPROVE or `APPROVE: …` counts. "APPROVED", or an approval
     // with conditions hanging off it ("APPROVE only if …"), is not a
     // clear verdict — it fails closed like any garbled answer. REJECT
-    // keeps accepting a reason with or without the colon: every unclear
-    // shape already rejects, so leniency there only improves the reason.
+    // keeps accepting a reason with or without the colon: leniency there
+    // only improves the reason without ever opening the gate.
     if let Some(rest) = first.strip_prefix("APPROVE") {
         let rest = rest.trim_start();
         if rest.is_empty() || rest.starts_with(':') {
             return ReviewOutcome::Approve;
         }
-        return ReviewOutcome::Reject {
-            reason: REVIEW_UNCLEAR.to_string(),
-        };
+        return ReviewOutcome::Unclear;
     }
     if let Some(reason) = first.strip_prefix("REJECT") {
         if reason.starts_with(|c: char| c.is_alphanumeric()) {
             // "REJECTED …" — not the protocol word.
-            return ReviewOutcome::Reject {
-                reason: REVIEW_UNCLEAR.to_string(),
-            };
+            return ReviewOutcome::Unclear;
         }
         let reason = reason.trim().trim_start_matches(':').trim();
         return ReviewOutcome::Reject {
             reason: if reason.is_empty() {
-                REVIEW_UNCLEAR.to_string()
+                REVIEW_REJECTED.to_string()
             } else {
                 reason.to_string()
             },
         };
     }
-    ReviewOutcome::Reject {
-        reason: REVIEW_UNCLEAR.to_string(),
-    }
+    ReviewOutcome::Unclear
 }
 
 /// One review pass: a single completion through the run's own model and
 /// transport, no tools, cancellation-aware (the same race the compaction
-/// requests use). Provider failures reject — fail closed, visibly. Every
-/// response is billed to the chat's usage ledger (kind `auto-review`),
+/// requests use). Provider failures are unclear: the gate retries once,
+/// then asks a human rather than treating them as an explicit rejection.
+/// Every response is billed to the chat's usage ledger (kind `auto-review`),
 /// whatever its verdict.
 async fn run_review_pass(
     review: &ReviewTransport,
@@ -440,10 +437,8 @@ async fn run_review_pass(
     };
     let stream = match (review.stream_fn)(&review.model, &context, Some(&options)) {
         Ok(stream) => stream,
-        Err(error) => {
-            return ReviewOutcome::Reject {
-                reason: format!("the review pass failed: {error}"),
-            };
+        Err(_) => {
+            return ReviewOutcome::Unclear;
         }
     };
     let consume = async {
@@ -471,14 +466,7 @@ async fn run_review_pass(
             ReviewOutcome::Cancelled
         }
         holt_core::ai::types::StopReason::Aborted | holt_core::ai::types::StopReason::Error => {
-            ReviewOutcome::Reject {
-                reason: format!(
-                    "the review pass failed: {}",
-                    response
-                        .error_message
-                        .unwrap_or_else(|| "unknown error".into())
-                ),
-            }
+            ReviewOutcome::Unclear
         }
         _ => parse_review_reply(&holt_core::ai::utils::text::content_text(
             &response.content,
@@ -570,9 +558,10 @@ pub(crate) fn before_tool_call_hook(wiring: GateWiring) -> BeforeToolCallFn {
                     return None;
                 }
                 if !forced && mode == PermissionMode::AutoReview {
-                    // No human, no Approval: the chat's own model judges,
-                    // and the chip settles straight to its verdict.
-                    return match run_review_pass(
+                    // The chat's own model judges first. An unclear answer
+                    // gets one retry; two unclear answers meet the same
+                    // human Approval as confirm-changes below.
+                    let mut outcome = run_review_pass(
                         &review,
                         &chat,
                         &ctx.tool_call.name,
@@ -580,8 +569,19 @@ pub(crate) fn before_tool_call_hook(wiring: GateWiring) -> BeforeToolCallFn {
                         &cwd,
                         &cancel,
                     )
-                    .await
-                    {
+                    .await;
+                    if matches!(outcome, ReviewOutcome::Unclear) {
+                        outcome = run_review_pass(
+                            &review,
+                            &chat,
+                            &ctx.tool_call.name,
+                            &arguments,
+                            &cwd,
+                            &cancel,
+                        )
+                        .await;
+                    }
+                    match outcome {
                         ReviewOutcome::Approve => {
                             stamp_gate(
                                 &chat,
@@ -595,7 +595,7 @@ pub(crate) fn before_tool_call_hook(wiring: GateWiring) -> BeforeToolCallFn {
                                     },
                                 },
                             );
-                            None
+                            return None;
                         }
                         ReviewOutcome::Reject { reason } => {
                             stamp_gate(
@@ -612,26 +612,26 @@ pub(crate) fn before_tool_call_hook(wiring: GateWiring) -> BeforeToolCallFn {
                                     },
                                 },
                             );
-                            Some(BeforeToolCallResult {
+                            return Some(BeforeToolCallResult {
                                 block: Some(true),
                                 reason: Some(reason),
                                 terminate: None,
-                            })
+                            });
                         }
                         // Interrupted mid-review: no verdict to record —
                         // the loop's cancellation check settles the call.
-                        ReviewOutcome::Cancelled => None,
-                    };
+                        ReviewOutcome::Cancelled => return None,
+                        ReviewOutcome::Unclear => {}
+                    }
                 }
-                if !forced && mode != PermissionMode::ConfirmChanges {
+                if !forced && mode == PermissionMode::FullAccess {
                     // Full access runs everything without asking (issue #88):
                     // a write/edit whose target lands outside the chat's
                     // folder still stamps a visible badge on the chip —
                     // silent out-of-tree writes were too easy to miss. Bash
                     // targets stay unstamped: redirect parsing is not
                     // reliable enough to badge honestly.
-                    if mode == PermissionMode::FullAccess
-                        && matches!(ctx.tool_call.name.as_str(), "write" | "edit")
+                    if matches!(ctx.tool_call.name.as_str(), "write" | "edit")
                         && writes_outside_cwd(&cwd, &arguments)
                     {
                         stamp_gate(
@@ -1095,23 +1095,28 @@ mod tests {
             }
             _ => panic!("expected a rejection"),
         }
+        assert!(matches!(
+            parse_review_reply("REJECT"),
+            ReviewOutcome::Reject { .. }
+        ));
         // A hedged or suffixed approval is NOT an approval: the keyword
         // must end its word and the line must be the verdict itself —
-        // the gate never opens on a qualified answer.
+        // the gate never opens on a qualified answer. Unlike an explicit
+        // rejection, these answers are unclear and can be retried.
         for reply in [
             "APPROVED conditional on review",
             "APPROVE only if the diff matches what was requested",
             "APPROVER here",
             "REJECTED by policy",
-            "REJECT",
             "reject: lowercase",
             "I am not sure about this one",
+            "This operation is safe.",
             "",
         ] {
-            match parse_review_reply(reply) {
-                ReviewOutcome::Reject { reason } => assert_eq!(reason, REVIEW_UNCLEAR),
-                _ => panic!("expected a fail-closed rejection for {reply:?}"),
-            }
+            assert!(
+                matches!(parse_review_reply(reply), ReviewOutcome::Unclear),
+                "expected an unclear outcome for {reply:?}"
+            );
         }
     }
 
