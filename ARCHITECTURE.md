@@ -56,6 +56,7 @@ Method names live in `rpc::methods` (code is the contract). Each family's behavi
 | Workflow runs | `StopWorkflow` | [workflows](docs/subsystems/workflows.md) |
 | Usage | `WatchChatUsage`, `PreviewChatContext`, `UsageStats` | [persistence](docs/subsystems/persistence.md), [run-loop](docs/subsystems/run-loop.md) |
 | MCP settings and connections | `GetMcpSettings`, `SaveMcpServer`, `ConnectMcpPreset`, `UpdateMcpPreset`, `TestMcpServer`, `RemoveMcpServer` | [toolset-mechanics](docs/subsystems/toolset-mechanics.md) |
+| Tool output experiment | `GetOutputFilterSettings`, `SaveOutputFilterSettings` | [toolset-mechanics](docs/subsystems/toolset-mechanics.md) |
 | Web search settings | `GetWebSearchSettings` | [toolset-mechanics](docs/subsystems/toolset-mechanics.md) |
 | Title and goal settings | `GetTitleSettings`, `GetGoalSettings` | [conversation-policy](docs/subsystems/conversation-policy.md), [goals-routines](docs/subsystems/goals-routines.md) |
 
@@ -71,6 +72,7 @@ Plain JSON/JSONL under the data dir. The records below are engine-owned and writ
 
 - `chats.json`, `spaces.json` — shell-registry
 - `transcripts/<chatId>.jsonl` (+ legacy snapshots), `history/<chatId>.jsonl`, `usage/<chatId>.jsonl`, `usage/archive.jsonl` — persistence
+- `output-filter.json`, `tool-output/<chatId>/` — [persistence](docs/subsystems/persistence.md)
 - `queues/<chatId>.json` — conversation-policy, goals-routines
 - `provider-credentials.json`, `provider-store.json`, `provider-settings.json`, `provider-logos/` — provider-transport
 - `provider-mode/<chatId>.json` — modes

@@ -16,6 +16,7 @@ pub(crate) mod current_time;
 mod grep;
 mod ls;
 pub(crate) mod model_setup;
+pub(crate) mod output_filter;
 mod read_chat;
 pub(crate) mod schedule_routine;
 pub(crate) mod submit_plan;
@@ -102,25 +103,29 @@ pub(crate) struct LocalExecutionEnv {
     shell_groups: Option<std::path::PathBuf>,
 }
 
+fn execution_cwd(cwd: String) -> String {
+    // The env anchors every addressed path; canonicalize the anchor
+    // itself so a symlinked cwd (macOS /tmp, a user-mounted alias)
+    // doesn't make every write "traverse a symlink" under
+    // `write_to_file`'s landing check. An unresolvable cwd (empty,
+    // not yet created) keeps its spelling. The anchor then takes
+    // the addressed spelling: Windows's canonicalize returns a
+    // verbatim `\\?\C:\…` string, which unwraps and normalizes to
+    // `C:/…`.
+    Path::new(&cwd)
+        .canonicalize()
+        .ok()
+        .map(strip_verbatim)
+        .and_then(|path| path.to_str().map(str::to_owned))
+        .map(|path| normalize_absolute(&path))
+        .unwrap_or(cwd)
+}
+
 impl LocalExecutionEnv {
     pub(crate) fn new(cwd: impl Into<String>) -> Self {
         let cwd = cwd.into();
         Self {
-            // The env anchors every addressed path; canonicalize the anchor
-            // itself so a symlinked cwd (macOS /tmp, a user-mounted alias)
-            // doesn't make every write "traverse a symlink" under
-            // `write_to_file`'s landing check. An unresolvable cwd (empty,
-            // not yet created) keeps its spelling. The anchor then takes
-            // the addressed spelling: Windows's canonicalize returns a
-            // verbatim `\\?\C:\…` string, which unwraps and normalizes to
-            // `C:/…`.
-            cwd: Path::new(&cwd)
-                .canonicalize()
-                .ok()
-                .map(strip_verbatim)
-                .and_then(|path| path.to_str().map(str::to_owned))
-                .map(|path| normalize_absolute(&path))
-                .unwrap_or(cwd),
+            cwd: execution_cwd(cwd),
             shell: agent_shell(),
             shell_groups: None,
         }

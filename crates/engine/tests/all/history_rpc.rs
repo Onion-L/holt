@@ -625,3 +625,254 @@ async fn an_unknown_history_version_is_quarantined_like_a_damaged_file() {
     );
     assert!(quarantined(&fixture), "no quarantined history file");
 }
+
+/// The same approved command and failure travel through all three modes.
+#[cfg(unix)]
+#[tokio::test]
+async fn output_filter_preserves_transcript_and_recovery() {
+    for mode in ["off", "shadow", "on"] {
+        check_output_filter(mode).await;
+    }
+}
+
+#[cfg(unix)]
+async fn check_output_filter(mode: &str) {
+    use holt_core::{agent::harness::compaction::serialize_conversation, ai::types::BlockContent};
+    use holt_engine::{EngineConfig, LocalEngine};
+    use serde_json::json;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    async fn stats(engine: &LocalEngine) -> serde_json::Value {
+        let holt_rpc::RpcReply::Value(result) = engine
+            .handle(methods::GET_OUTPUT_FILTER_SETTINGS, json!({}))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        result
+    }
+    let fixture = common::Fixture::new();
+    let shell = fixture.project_dir.path().join("test-shell");
+    fs::write(&shell, r#"#!/bin/sh
+[ "$2" = "cargo test --lib" ] || exit 77
+printf '\nrunning 101 tests\n'
+i=0
+while [ "$i" -lt 100 ]; do
+    printf 'test example::long_test_name_%s ... ok\n' "$i"
+    i=$((i + 1))
+done
+printf 'test broken ... FAILED\n\nfailures:\n\n---- broken stdout ----\nassertion failed at src/lib.rs:17\n\nfailures:\n    broken\n\ntest result: FAILED. 100 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
+printf 'error: test failed, to rerun pass --lib\n' >&2
+exit 101
+"#).unwrap();
+    fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedReply::tool_call(
+            "run-tests",
+            "bash",
+            serde_json::json!({"command":"cargo test --lib"}),
+        ),
+        ScriptedReply::text("reported"),
+    ]);
+    let engine = LocalEngine::assemble(&EngineConfig {
+        data_dir: fixture.data_dir.path().to_owned(),
+        personal_skills_dir: Some(fixture.personal_dir.path().to_owned()),
+        stream_fn: Some(provider.stream_fn()),
+        search_backend_resolver: None,
+        clock: None,
+        exec_shell: Some(shell.to_string_lossy().into_owned()),
+    })
+    .unwrap();
+    if mode != "off" {
+        engine
+            .handle(methods::SAVE_OUTPUT_FILTER_SETTINGS, json!({"mode":mode}))
+            .await
+            .unwrap();
+    }
+    assert!(
+        engine
+            .handle(
+                methods::SAVE_OUTPUT_FILTER_SETTINGS,
+                json!({"mode":"invalid"})
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(stats(&engine).await["settings"]["mode"], mode);
+    common::setup_ungated_chat(&engine, "chat-1").await;
+    let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
+    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "check tests").await;
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+    let requests = provider.requests();
+    let messages = &requests[1].messages;
+    let Message::ToolResult(result) = messages.last().unwrap() else {
+        panic!()
+    };
+    assert!(result.is_error);
+    assert_eq!(result.tool_call_id, "run-tests");
+    let BlockContent::Text(block) = &result.content[0] else {
+        panic!()
+    };
+    let report = &block.text;
+    assert!(
+        report.contains("assertion failed at src/lib.rs:17"),
+        "{report}"
+    );
+    assert!(report.ends_with("Command exited with code 101"));
+    let snapshot = common::transcript_snapshot(&engine, "chat-1").await;
+    let part = snapshot["reset"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| entry["parts"].as_array().unwrap())
+        .find(|part| part["id"] == "run-tests")
+        .unwrap();
+    let original = part["output"].as_str().unwrap();
+    assert!(original.contains("long_test_name_99"));
+    let logs = fixture.data_dir.path().join("tool-output/chat-1");
+    let snapshot = stats(&engine).await;
+    if mode == "off" {
+        assert_eq!(snapshot["shadow"], json!({}));
+        assert_eq!(snapshot["on"], json!({}));
+    } else {
+        let row = &snapshot[mode]["cargo"];
+        assert_eq!(row["calls"], 1);
+        assert_eq!(row["matched"], 1);
+        assert!(row["outputTokens"].as_u64().unwrap() < row["originalTokens"].as_u64().unwrap());
+    }
+    if mode != "on" {
+        assert_eq!(report, original);
+        assert!(!logs.exists());
+        assert!(!serialize_conversation(messages).contains("assertion failed at src/lib.rs:17"));
+        return;
+    }
+    assert!(!report.contains("long_test_name"));
+    assert!(serialize_conversation(messages).contains("assertion failed at src/lib.rs:17"));
+    let path = report
+        .split_once("Use read for full output: ")
+        .unwrap()
+        .1
+        .split_once("]\n")
+        .unwrap()
+        .0;
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+
+    drop(sessions);
+    drop(engine);
+    let addressed = format!("@{}", path.replace("/chat-1/", "/chat-1/../chat-1/"));
+    let reader = ScriptedProvider::new(vec![
+        ScriptedReply::tool_call("read-log", "read", json!({"path":addressed})),
+        ScriptedReply::text("checked"),
+        ScriptedReply::tool_call("shadow-read", "read", json!({"path":path})),
+        ScriptedReply::text("checked"),
+    ]);
+    let engine = fixture.engine(&reader);
+    let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
+    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "check names").await;
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+    let requests = reader.requests();
+    assert!(
+        requests[0].messages.iter().any(
+            |m| matches!(m, Message::ToolResult(r) if r.content == result.content && r.is_error)
+        )
+    );
+    let Message::ToolResult(read) = requests[1].messages.last().unwrap() else {
+        panic!()
+    };
+    let BlockContent::Text(body) = &read.content[0] else {
+        panic!()
+    };
+    assert!(
+        !read.is_error && body.text.contains("long_test_name_99"),
+        "{}",
+        body.text
+    );
+    let snapshot = stats(&engine).await;
+    assert_eq!(snapshot["settings"]["mode"], "on");
+    assert_eq!(snapshot["readbacks"], 1);
+    assert_eq!(snapshot["on"], json!({}));
+    engine
+        .handle(
+            methods::SAVE_OUTPUT_FILTER_SETTINGS,
+            json!({"mode":"shadow"}),
+        )
+        .await
+        .unwrap();
+    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "check again").await;
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+    assert!(
+        matches!(reader.requests().last().unwrap().messages.last(), Some(Message::ToolResult(r)) if !r.is_error && r.tool_call_id == "shadow-read")
+    );
+    assert_eq!(stats(&engine).await["readbacks"], 1);
+    engine
+        .handle(
+            methods::MUTATE,
+            serde_json::json!({"op":"deleteChat","chatId":"chat-1"}),
+        )
+        .await
+        .unwrap();
+    assert!(!logs.exists());
+}
+
+#[tokio::test]
+async fn output_filter_groups_native_search_and_listing_without_changing_reads() {
+    use holt_core::ai::types::BlockContent;
+    use serde_json::json;
+
+    let fixture = common::Fixture::new();
+    let name = "long_example_component_00.txt";
+    let raw = (1..=40)
+        .map(|i| format!("needle {i}\n"))
+        .collect::<String>();
+    for i in 0..40 {
+        let path = fixture
+            .project_dir
+            .path()
+            .join(format!("long_example_component_{i:02}.txt"));
+        std::fs::write(path, if i == 0 { &raw } else { "" }).unwrap();
+    }
+    let provider = ScriptedProvider::new(vec![
+        ScriptedReply::tool_call("matches", "grep", json!({"pattern":"needle"})),
+        ScriptedReply::tool_call("listing", "ls", json!({"path":"."})),
+        ScriptedReply::tool_call("source", "read", json!({"path":name})),
+        ScriptedReply::text("done"),
+    ]);
+    let engine = fixture.engine(&provider);
+    engine
+        .handle(methods::SAVE_OUTPUT_FILTER_SETTINGS, json!({"mode":"on"}))
+        .await
+        .unwrap();
+    common::setup_ungated_chat(&engine, "chat-1").await;
+    let (_, mut sessions) = common::subscribe(&engine, "chat-1").await;
+    common::run_prompt(&engine, "chat-1", &fixture.cwd(), "search").await;
+    common::wait_for_session_status(&mut sessions, "chat-1", "idle").await;
+    let requests = provider.requests();
+    let results = requests
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .filter_map(|m| {
+            let Message::ToolResult(result) = m else {
+                return None;
+            };
+            assert!(!result.is_error, "{result:?}");
+            let BlockContent::Text(block) = &result.content[0] else {
+                panic!()
+            };
+            Some(block.text.as_str())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 3);
+    assert!(results[0].starts_with("[Compact output."), "{}", results[0]);
+    assert!(results[1].starts_with("[Compact output."), "{}", results[1]);
+    assert!(results[0].contains(name));
+    assert!(results[1].contains("long_example_component_"));
+    for i in 1..=40 {
+        assert!(results[0].contains(&format!("  {i}:needle {i}")));
+        assert!(results[1].contains(&format!("  {:02}.txt", i - 1)));
+    }
+    assert!(!results[2].contains("[Compact output."));
+    assert!(results[2].contains("needle 40"));
+}

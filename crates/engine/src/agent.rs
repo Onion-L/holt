@@ -1084,6 +1084,7 @@ pub(crate) struct AgentRuntime {
     /// at boot. Runtimes assembled without it (narrow tests) advertise
     /// every catalog skill — the pre-setting behavior.
     skill_settings: std::sync::OnceLock<crate::skill_settings::SkillSettingsStore>,
+    pub(crate) output_filter: std::sync::OnceLock<Arc<crate::tools::output_filter::Store>>,
     /// `EngineConfig::exec_shell`: when set, agent commands run through this
     /// program instead of the user's login shell. The app leaves it unset.
     pub(crate) exec_shell: Option<String>,
@@ -1178,6 +1179,7 @@ impl AgentRuntime {
             retry_events: crate::retry_events::RetryEvents::new(),
             routines: std::sync::OnceLock::new(),
             background: std::sync::OnceLock::new(),
+            output_filter: std::sync::OnceLock::new(),
             skill_settings: std::sync::OnceLock::new(),
             exec_shell,
         }
@@ -1268,6 +1270,7 @@ impl AgentRuntime {
         }
         delete_transcript(&self.data_dir, chat_id);
         crate::history::delete_history(&self.data_dir, chat_id);
+        crate::tools::output_filter::delete_chat(&self.data_dir, chat_id);
         crate::turn_change_store::delete_chat(&self.data_dir, chat_id);
         crate::checkpoints::delete_chat(&self.data_dir, chat_id);
         crate::provider_mode::delete(&self.data_dir, chat_id);
@@ -1534,6 +1537,7 @@ pub(crate) struct AgentRun {
 /// live in [`RunSink::emit`].
 struct RunSink {
     chat: Arc<ChatRuntime>,
+    output_filter: Option<Arc<crate::tools::output_filter::Run>>,
     device_id: String,
     run_entry: String,
     base_parts: Arc<Mutex<Vec<MessagePart>>>,
@@ -1724,7 +1728,11 @@ impl RunSink {
         result: Box<AgentToolResult>,
         is_error: bool,
     ) {
-        let output = tool_output_full(&result);
+        let output = self
+            .output_filter
+            .as_ref()
+            .and_then(|originals| originals.take(&tool_call_id))
+            .or_else(|| tool_output_full(&result));
         let read_chat_title = result.details["title"].as_str().map(str::to_owned);
         for part in self
             .base_parts
@@ -2241,6 +2249,7 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
         Arc::new(Mutex::new(invocation.into_iter().collect()));
     let sink = Arc::new(RunSink {
         chat: chat.clone(),
+        output_filter: crate::tools::output_filter::Run::start(&chat, runtime.output_filter.get()),
         device_id: runtime.device_id.clone(),
         run_entry: entry_id.clone(),
         base_parts: base_parts.clone(),
@@ -2602,7 +2611,12 @@ async fn run_agent_command_inner(run: AgentRun) -> TurnEnd {
         get_follow_up_messages: None,
         tool_execution: None,
         before_tool_call: Some(gate),
-        after_tool_call: Some(crate::subagents::after_tool_call()),
+        after_tool_call: Some(crate::tools::output_filter::Run::hook(
+            sink.output_filter.clone(),
+            &chat,
+            &cwd,
+            crate::subagents::after_tool_call(),
+        )),
     };
     let context = AgentContext {
         system_prompt: system_prompt.clone(),

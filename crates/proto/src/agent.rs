@@ -4,6 +4,43 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// Device setting, snapshotted at main Turn admission.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputFilterMode {
+    #[default]
+    Off,
+    Shadow,
+    On,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OutputFilterSettings {
+    pub mode: OutputFilterMode,
+}
+
+/// Process-local counts only. Token estimates cover individual tool bodies,
+/// including recovery hints, without predicting provider billing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputFilterStats {
+    pub calls: u64,
+    pub matched: u64,
+    pub original_tokens: u64,
+    pub output_tokens: u64,
+    pub elapsed_micros: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputFilterState {
+    pub settings: OutputFilterSettings,
+    pub shadow: BTreeMap<String, OutputFilterStats>,
+    pub on: BTreeMap<String, OutputFilterStats>,
+    pub readbacks: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProviderId(pub String);

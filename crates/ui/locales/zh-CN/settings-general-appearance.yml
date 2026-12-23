@@ -1,5 +1,38 @@
 _version: 2
 settings_general_appearance:
+  filter:
+    title:
+      zh-CN: "工具输出（实验）"
+    description:
+      zh-CN: "减少测试、构建、Git 和搜索结果中的重复内容。更改从下一轮主对话生效。"
+    mode:
+      zh-CN: "过滤模式"
+    disabled:
+      zh-CN: "关闭"
+    shadow:
+      zh-CN: "仅统计"
+    enabled:
+      zh-CN: "开启"
+    off_hint:
+      zh-CN: "模型接收原有结果，不统计过滤效果。"
+    shadow_hint:
+      zh-CN: "估算可减少的 Token。模型仍接收原文，不额外保存日志。"
+    on_hint:
+      zh-CN: "向模型发送精简结果。工具卡保留原文，并在本机保存可回读的日志，随聊天删除。"
+    estimate:
+      zh-CN: "本次启动以来，%{calls} 次中可精简 %{hits} 次，预计可减少约 %{saved} 个 Token。"
+    reduced:
+      zh-CN: "本次启动以来，%{calls} 次中已精简 %{hits} 次，约减少 %{saved} 个 Token。原文回读 %{reads} 次。"
+    tests:
+      zh-CN: "其他测试"
+    search:
+      zh-CN: "搜索与目录"
+    logs:
+      zh-CN: "日志"
+    diagnostics:
+      zh-CN: "诊断"
+    refresh:
+      zh-CN: "刷新"
   language:
     group_title:
       zh-CN: 语言

@@ -1,5 +1,38 @@
 _version: 2
 settings_general_appearance:
+  filter:
+    title:
+      en-US: "Tool output (experimental)"
+    description:
+      en-US: "Reduce repetition in test, build, Git and search results. Changes apply to new main-chat turns."
+    mode:
+      en-US: "Filter mode"
+    disabled:
+      en-US: "Off"
+    shadow:
+      en-US: "Shadow · measure only"
+    enabled:
+      en-US: "On"
+    off_hint:
+      en-US: "Keep the original output without measuring filters."
+    shadow_hint:
+      en-US: "Estimate potential savings. The model sees the original output and no extra logs are stored."
+    on_hint:
+      en-US: "Send shorter results to the model. Keep the original in the tool card and a local log until the chat is deleted."
+    estimate:
+      en-US: "Since launch, %{hits} of %{calls} results could be shortened by about %{saved} tokens in total."
+    reduced:
+      en-US: "Since launch, %{hits} of %{calls} results shortened by about %{saved} tokens in total. Original reads · %{reads}"
+    tests:
+      en-US: "Other tests"
+    search:
+      en-US: "Search and listings"
+    logs:
+      en-US: "Logs"
+    diagnostics:
+      en-US: "Diagnostics"
+    refresh:
+      en-US: "Refresh"
   language:
     group_title:
       en-US: Language

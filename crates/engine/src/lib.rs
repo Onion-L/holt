@@ -330,6 +330,11 @@ impl LocalEngine {
                 .with_clock(config.clock.clone().unwrap_or_default()),
             config.exec_shell.clone(),
         ));
+        let _ = runtime
+            .output_filter
+            .set(Arc::new(tools::output_filter::Store::load(
+                &config.data_dir,
+            )?));
         let background = crate::background::BackgroundProcesses::new();
         let _ = runtime.background.set(background.clone());
         for chat_id in &retired {

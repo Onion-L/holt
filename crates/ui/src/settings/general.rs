@@ -16,6 +16,7 @@ use gpui::{
 use holt_proto::{GoalSettingsState, Model, Provider, TitleSettingsState, UpdateStatus};
 use holt_rpc::methods;
 
+mod output_filter;
 mod web_search;
 
 use crate::{
@@ -179,6 +180,7 @@ pub struct GeneralPage {
     task: Option<Task<()>>,
     /// The Web search group (web-tools ticket 07).
     web_search: Entity<web_search::WebSearchGroup>,
+    output_filter: Entity<output_filter::OutputFilterGroup>,
     /// The interface-language picker (`i18n`): device-local, no engine.
     language_menu: Popup<()>,
     /// A manual update check (`CheckUpdate`) is in flight: the button
@@ -193,6 +195,7 @@ impl EventEmitter<GeneralPageEvent> for GeneralPage {}
 
 impl GeneralPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let output_filter = cx.new(|cx| output_filter::OutputFilterGroup::new(state.clone(), cx));
         let web_search = cx.new(|cx| web_search::WebSearchGroup::new(state.clone(), cx));
         let observe = cx.observe(&state, |_, _, cx| cx.notify());
         let mut page = Self {
@@ -215,6 +218,7 @@ impl GeneralPage {
             verifier_save_error: None,
             task: None,
             web_search,
+            output_filter,
             language_menu: Popup::default(),
             update_checking: false,
             _observe: observe,
@@ -1210,6 +1214,7 @@ impl Render for GeneralPage {
                         &theme,
                         cx,
                     ))
+                    .child(self.output_filter.clone())
                     .child(self.web_search.clone())
                     .child(self.render_updates(&theme, cx)),
             )

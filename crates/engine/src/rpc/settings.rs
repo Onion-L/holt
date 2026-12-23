@@ -46,6 +46,26 @@ fn preset_error(error: PresetError) -> RpcError {
 }
 
 impl EngineService {
+    pub(super) fn output_filter_settings(
+        &self,
+        params: Option<serde_json::Value>,
+    ) -> Result<RpcReply, RpcError> {
+        let filter = self
+            .runtime
+            .output_filter
+            .get()
+            .ok_or_else(|| RpcError::Failed("Output filter unavailable".into()))?;
+        if let Some(params) = params {
+            let next = serde_json::from_value(params)
+                .map_err(|error| RpcError::BadParams(error.to_string()))?;
+            filter
+                .settings
+                .save(next)
+                .map_err(|error| RpcError::Failed(error.to_string()))?;
+        }
+        RpcReply::value(&filter.snapshot())
+    }
+
     pub(super) async fn title_settings_state(&self) -> TitleSettingsState {
         let settings = self.title_settings.get();
         let warning = self.title_settings_warning(&settings).await;

@@ -165,6 +165,9 @@ pub mod methods {
     /// means the default); both reply `holt_proto::GoalSettingsState`.
     pub const GET_GOAL_SETTINGS: &str = "GetGoalSettings";
     pub const SAVE_GOAL_SETTINGS: &str = "SaveGoalSettings";
+    /// Get takes {}, save takes OutputFilterSettings. Both return OutputFilterState.
+    pub const GET_OUTPUT_FILTER_SETTINGS: &str = "GetOutputFilterSettings";
+    pub const SAVE_OUTPUT_FILTER_SETTINGS: &str = "SaveOutputFilterSettings";
     /// Engine-owned web-search settings (ADR-web-tools-full-text-ungated-pluggable-search): the configured search
     /// backends, with at most one active (keyless Exa on a fresh install).
     /// Get takes no params; get, save, set-active, and remove all reply
