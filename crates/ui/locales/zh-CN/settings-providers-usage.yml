@@ -653,8 +653,6 @@ settings_providers_usage:
         zh-CN: 探测未能确定传输方式
       error_preview_mismatch:
         zh-CN: 模型预览与探测到的模型 ID 不一致，未添加任何模型
-      error_nothing_new:
-        zh-CN: 厂商列表中没有该提供商尚未提供的模型
       edit_title:
         zh-CN: "编辑模型记录"
       fetch_col_model:
@@ -685,6 +683,12 @@ settings_providers_usage:
         zh-CN: "已添加：%{count} 个"
       fetch_foot_none:
         zh-CN: "没有选中任何模型"
+      fetch_empty:
+        zh-CN: "厂商没有返回任何模型"
+      fetch_foot_all_added:
+        zh-CN: "厂商列出的模型都已添加"
+      fetch_done:
+        zh-CN: "完成"
       fetch_foot_catalog:
         zh-CN: "沿用 catalog 数值：%{count} 个"
       fetch_foot_new:

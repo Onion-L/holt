@@ -628,9 +628,11 @@ fn record_form_saving(page: &ProvidersPage) -> bool {
 /// price, and where its numbers come from. An id the catalog carries shows
 /// the catalog's own; a new one opens with a sibling's or the plain
 /// defaults and is edited in place, its level chips as switches; one the
-/// provider already offers is shown dimmed and never added again. A row is
-/// corrected afterwards the way any record is: the record form, opened on
-/// the row, replaces it.
+/// provider already offers is shown dimmed and never added again. A
+/// successful listing always opens the dialog: an empty listing shows a
+/// neutral empty state, and when nothing can be added the footer offers
+/// Done rather than Add. A row is corrected afterwards the way any record
+/// is: the record form, opened on the row, replaces it.
 pub(super) fn fetch_models_dialog(
     page: &mut ProvidersPage,
     theme: &Theme,
@@ -719,7 +721,15 @@ pub(super) fn fetch_models_dialog(
             .into_owned(),
         );
     }
-    if foot.is_empty() {
+    let can_add = dialog.rows.iter().any(|row| !row.added);
+    if !can_add {
+        foot.clear();
+        foot.push(if dialog.rows.is_empty() {
+            t!("settings_providers_usage.providers.record_form.fetch_empty").into_owned()
+        } else {
+            t!("settings_providers_usage.providers.record_form.fetch_foot_all_added").into_owned()
+        });
+    } else if foot.is_empty() {
         foot.push(
             t!("settings_providers_usage.providers.record_form.fetch_foot_none").into_owned(),
         );
@@ -786,18 +796,21 @@ pub(super) fn fetch_models_dialog(
                         ),
                 ),
         )
-        .child(
-            div()
+        .child({
+            let table = div()
                 .id("fetch-table")
                 .debug_selector(|| "fetch-table".into())
                 .max_h(px(420.0))
                 .overflow_y_scroll()
                 .occlude()
                 .flex()
-                .flex_col()
-                .child(fetch_table_header(theme))
-                .children(rows),
-        );
+                .flex_col();
+            if rows.is_empty() {
+                table.child(fetch_empty_state(theme))
+            } else {
+                table.child(fetch_table_header(theme)).children(rows)
+            }
+        });
     if dialog.bulk.is_some() && fresh >= 2 {
         card = card.child(fetch_bulk_bar(theme, dialog, cx));
     }
@@ -815,49 +828,77 @@ pub(super) fn fetch_models_dialog(
                 .gap(px(8.0))
                 .child(
                     div()
+                        .id("fetch-foot")
+                        .debug_selector(|| "fetch-foot".into())
                         .flex_1()
                         .min_w_0()
                         .text_size(crate::typography::ui_rems(12.0))
                         .text_color(theme.text_muted)
                         .child(SharedString::from(foot.join(" · "))),
                 )
-                .child(
-                    action_button(theme)
-                        .id("save-fetch")
-                        .debug_selector(|| "save-fetch".into())
-                        .hover(|style| style.bg(crate::theme::ink(0.04)))
-                        .on_click(cx.listener(|page: &mut ProvidersPage, _, _, cx| {
-                            page.save_fetch(cx);
-                        }))
-                        .child(if count == 1 {
-                            t!(
-                                "settings_providers_usage.providers.record_form.add_one",
-                                count = count
-                            )
-                        } else {
-                            t!(
-                                "settings_providers_usage.providers.record_form.add_other",
-                                count = count
-                            )
-                        }),
-                )
-                .child(
-                    widgets::ghost_action(theme)
-                        .id("cancel-fetch")
-                        .hover(move |style| widgets::ghost_hover(theme, style))
-                        .on_click(cx.listener(move |page: &mut ProvidersPage, _, _, cx| {
-                            if page
-                                .fetch_dialog
-                                .as_ref()
-                                .is_some_and(|dialog| dialog.saving)
-                            {
-                                return;
-                            }
-                            page.fetch_dialog = None;
-                            cx.notify();
-                        }))
-                        .child(t!("settings_providers_usage.providers.cancel")),
-                ),
+                .when(can_add, |footer| {
+                    footer
+                        .child(
+                            action_button(theme)
+                                .id("save-fetch")
+                                .debug_selector(|| "save-fetch".into())
+                                .hover(|style| style.bg(crate::theme::ink(0.04)))
+                                .on_click(cx.listener(|page: &mut ProvidersPage, _, _, cx| {
+                                    page.save_fetch(cx);
+                                }))
+                                .child(if count == 1 {
+                                    t!(
+                                        "settings_providers_usage.providers.record_form.add_one",
+                                        count = count
+                                    )
+                                } else {
+                                    t!(
+                                        "settings_providers_usage.providers.record_form.add_other",
+                                        count = count
+                                    )
+                                }),
+                        )
+                        .child(
+                            widgets::ghost_action(theme)
+                                .id("cancel-fetch")
+                                .debug_selector(|| "cancel-fetch".into())
+                                .hover(move |style| widgets::ghost_hover(theme, style))
+                                .on_click(cx.listener(move |page: &mut ProvidersPage, _, _, cx| {
+                                    if page
+                                        .fetch_dialog
+                                        .as_ref()
+                                        .is_some_and(|dialog| dialog.saving)
+                                    {
+                                        return;
+                                    }
+                                    page.fetch_dialog = None;
+                                    cx.notify();
+                                }))
+                                .child(t!("settings_providers_usage.providers.cancel")),
+                        )
+                })
+                .when(!can_add, |footer| {
+                    footer.child(
+                        action_button(theme)
+                            .id("fetch-done")
+                            .debug_selector(|| "fetch-done".into())
+                            .hover(|style| style.bg(crate::theme::ink(0.04)))
+                            .on_click(cx.listener(|page: &mut ProvidersPage, _, _, cx| {
+                                if page
+                                    .fetch_dialog
+                                    .as_ref()
+                                    .is_some_and(|dialog| dialog.saving)
+                                {
+                                    return;
+                                }
+                                page.fetch_dialog = None;
+                                cx.notify();
+                            }))
+                            .child(t!(
+                                "settings_providers_usage.providers.record_form.fetch_done"
+                            )),
+                    )
+                }),
         );
     card.into_any_element()
 }
@@ -871,6 +912,22 @@ fn fetch_heading(theme: &Theme, text: Cow<'static, str>) -> gpui::Div {
         .text_size(crate::typography::ui_rems(10.5))
         .text_color(theme.text_faint)
         .child(SharedString::from(text))
+}
+
+/// A successful listing that named no models: a neutral line in the table
+/// area, not an error.
+fn fetch_empty_state(theme: &Theme) -> AnyElement {
+    div()
+        .id("fetch-empty")
+        .debug_selector(|| "fetch-empty".into())
+        .px(px(12.0))
+        .py(px(24.0))
+        .text_size(crate::typography::ui_rems(12.5))
+        .text_color(theme.text_muted)
+        .child(t!(
+            "settings_providers_usage.providers.record_form.fetch_empty"
+        ))
+        .into_any_element()
 }
 
 /// The column titles, laid out on the rows' own grid so each lines up over
@@ -1684,9 +1741,9 @@ impl ProvidersPage {
     /// is refused rather than filling missing facts with plain defaults. An
     /// id the provider already offers stays in view, dimmed and never
     /// selected — the engine's `offered` says so, where the panel's list
-    /// hides the row — and when that is all the listing holds (including an
-    /// empty listing), the dialog does not open. A problem string means the
-    /// dialog did not open.
+    /// hides the row. An empty listing, or one whose every id is already
+    /// offered, still opens: that is a successful fetch with nothing to
+    /// add, not a failure. A problem string means the dialog did not open.
     fn open_fetch_dialog(
         &mut self,
         provider: String,
@@ -1780,11 +1837,6 @@ impl ProvidersPage {
                 can_turn_off,
                 image,
             });
-        }
-        if rows.iter().all(|row| row.added) {
-            return Some(
-                t!("settings_providers_usage.providers.record_form.error_nothing_new").into_owned(),
-            );
         }
         let mut fresh = rows.iter().filter(|row| row.source.is_none() && !row.added);
         let first = fresh.next();
@@ -1992,7 +2044,7 @@ impl ProvidersPage {
         for row in dialog
             .rows
             .iter()
-            .filter(|row| dialog.checked.contains(&row.id))
+            .filter(|row| !row.added && dialog.checked.contains(&row.id))
         {
             let name = row.name.read(cx).text().trim().to_string();
             let mut model = serde_json::json!({ "id": row.id, "name": name });
@@ -2878,6 +2930,10 @@ mod tests {
         // Nothing to apply one set to, and nothing to select on an added row.
         assert!(harness.visual.debug_bounds("fetch-apply-all").is_none());
         assert!(harness.visual.debug_bounds("fetch-check-1").is_none());
+        assert!(harness.visual.debug_bounds("save-fetch").is_some());
+        assert!(harness.visual.debug_bounds("cancel-fetch").is_some());
+        assert!(harness.visual.debug_bounds("fetch-done").is_none());
+        assert!(harness.visual.debug_bounds("fetch-empty").is_none());
     }
 
     /// A new row sends everything its row shows — name, numbers, levels,
@@ -3136,25 +3192,42 @@ mod tests {
         assert_eq!(saves[0]["models"][0]["id"], "acme-9");
     }
 
-    /// A listing of nothing but such ids opens no dialog, as one of rows the
-    /// panel does list.
+    /// A listing of nothing but such ids still opens the dialog: the row is
+    /// already added, nothing is saved, and no error is raised.
     #[gpui::test]
-    fn a_listing_wholly_offered_in_the_engine_s_eyes_opens_nothing(cx: &mut gpui::TestAppContext) {
+    fn a_listing_wholly_offered_in_the_engine_s_eyes_opens_the_dialog(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _locale = crate::i18n::tests::locale_lock();
         let mut harness = providers_harness(cx);
         let mut hidden = preview_row("acme-hidden");
         hidden["offered"] = serde_json::json!(true);
         harness.engine.preview_rows.lock().unwrap().push(hidden);
         *harness.engine.probe_ids.lock().unwrap() = vec!["acme-hidden".into()];
+        let (errors, _listener) = capture_errors(&mut harness);
         harness.click("configure-provider-0");
         harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
         harness.pump();
 
+        harness.page.update(&mut *harness.visual, |page, _| {
+            let dialog = page.fetch_dialog.as_ref().expect("the fetch dialog opened");
+            assert_eq!(dialog.rows.len(), 1);
+            assert!(dialog.rows[0].added);
+            assert!(dialog.checked.is_empty());
+        });
+        assert!(errors.lock().unwrap().is_empty());
+        assert!(harness.visual.debug_bounds("save-fetch").is_none());
+        assert!(harness.visual.debug_bounds("cancel-fetch").is_none());
+        assert!(harness.visual.debug_bounds("fetch-done").is_some());
+        assert!(harness.visual.debug_bounds("fetch-check-0").is_none());
+        harness.click("fetch-done");
         assert!(
             harness
                 .page
                 .update(&mut *harness.visual, |page, _| page.fetch_dialog.is_none())
         );
+        assert!(harness.engine.fetched_saves.lock().unwrap().is_empty());
     }
 
     /// A preview the engine cannot answer fails the fetch. A row with no
@@ -3232,7 +3305,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn an_empty_probe_keeps_the_nothing_new_result(cx: &mut gpui::TestAppContext) {
+    fn an_empty_probe_opens_the_dialog_with_an_empty_state(cx: &mut gpui::TestAppContext) {
         let _locale = crate::i18n::tests::locale_lock();
         let mut harness = providers_harness(cx);
         *harness.engine.probe_ids.lock().unwrap() = Vec::new();
@@ -3245,24 +3318,66 @@ mod tests {
         harness.click("configure-models-toggle");
         harness.click("fetch-vendor");
 
+        harness.page.update(&mut *harness.visual, |page, _| {
+            let dialog = page.fetch_dialog.as_ref().expect("the fetch dialog opened");
+            assert!(dialog.rows.is_empty());
+            assert!(dialog.checked.is_empty());
+        });
+        assert!(errors.lock().unwrap().is_empty());
+        assert!(harness.visual.debug_bounds("fetch-empty").is_some());
+        assert!(harness.visual.debug_bounds("save-fetch").is_none());
+        assert!(harness.visual.debug_bounds("cancel-fetch").is_none());
+        assert!(harness.visual.debug_bounds("fetch-done").is_some());
+        assert_eq!(
+            t!(
+                "settings_providers_usage.providers.record_form.fetch_empty",
+                locale = "en-US"
+            )
+            .as_ref(),
+            "The vendor returned no models"
+        );
+        assert_eq!(
+            t!(
+                "settings_providers_usage.providers.record_form.fetch_empty",
+                locale = "zh-CN"
+            )
+            .as_ref(),
+            "厂商没有返回任何模型"
+        );
+        assert_eq!(
+            t!(
+                "settings_providers_usage.providers.record_form.fetch_done",
+                locale = "en-US"
+            )
+            .as_ref(),
+            "Done"
+        );
+        assert_eq!(
+            t!(
+                "settings_providers_usage.providers.record_form.fetch_done",
+                locale = "zh-CN"
+            )
+            .as_ref(),
+            "完成"
+        );
+        harness.click("fetch-done");
         assert!(
             harness
                 .page
                 .update(&mut *harness.visual, |page, _| page.fetch_dialog.is_none())
         );
         assert!(harness.engine.fetched_saves.lock().unwrap().is_empty());
-        assert_eq!(
-            *errors.lock().unwrap(),
-            vec!["the vendor's listing has nothing this provider doesn't already offer"]
-        );
     }
 
     /// When the listing holds nothing the provider does not already offer,
-    /// there is nothing to add and the dialog does not open.
+    /// the dialog still opens: the rows stay dimmed and tagged, the footer
+    /// offers Done, and nothing is saved.
     #[gpui::test]
-    fn a_listing_wholly_offered_opens_nothing(cx: &mut gpui::TestAppContext) {
+    fn a_listing_wholly_offered_opens_the_dialog(cx: &mut gpui::TestAppContext) {
+        let _locale = crate::i18n::tests::locale_lock();
         let mut harness = providers_harness(cx);
         *harness.engine.probe_ids.lock().unwrap() = vec!["acme-1".into()];
+        let (errors, _listener) = capture_errors(&mut harness);
         harness
             .visual
             .update(|_window, cx| cx.set_reduce_motion(true));
@@ -3271,11 +3386,43 @@ mod tests {
         harness.click("fetch-vendor");
         harness.pump();
 
+        harness.page.update(&mut *harness.visual, |page, _| {
+            let dialog = page.fetch_dialog.as_ref().expect("the fetch dialog opened");
+            assert_eq!(dialog.rows.len(), 1);
+            assert_eq!(dialog.rows[0].id, "acme-1");
+            assert!(dialog.rows[0].added);
+            assert!(dialog.checked.is_empty());
+        });
+        assert!(errors.lock().unwrap().is_empty());
+        assert!(harness.visual.debug_bounds("fetch-empty").is_none());
+        assert!(harness.visual.debug_bounds("fetch-row-0").is_some());
+        assert!(harness.visual.debug_bounds("fetch-check-0").is_none());
+        assert!(harness.visual.debug_bounds("save-fetch").is_none());
+        assert!(harness.visual.debug_bounds("cancel-fetch").is_none());
+        assert!(harness.visual.debug_bounds("fetch-done").is_some());
+        assert_eq!(
+            t!(
+                "settings_providers_usage.providers.record_form.fetch_foot_all_added",
+                locale = "en-US"
+            )
+            .as_ref(),
+            "Every listed model is already added"
+        );
+        assert_eq!(
+            t!(
+                "settings_providers_usage.providers.record_form.fetch_foot_all_added",
+                locale = "zh-CN"
+            )
+            .as_ref(),
+            "厂商列出的模型都已添加"
+        );
+        harness.click("fetch-done");
         assert!(
             harness
                 .page
                 .update(&mut *harness.visual, |page, _| page.fetch_dialog.is_none())
         );
+        assert!(harness.engine.fetched_saves.lock().unwrap().is_empty());
     }
 
     /// The reported bug: a dialog that opened before the panel's model list
