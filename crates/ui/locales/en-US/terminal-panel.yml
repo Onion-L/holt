@@ -15,6 +15,8 @@ terminal_panel:
       en-US: Review
     show_file_sidebar:
       en-US: Show file sidebar
+    not_git:
+      en-US: This folder is not a Git repository, so Git and Diff are not available here.
   drawer:
     no_terminals:
       en-US: No terminals

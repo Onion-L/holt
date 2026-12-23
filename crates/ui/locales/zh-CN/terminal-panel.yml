@@ -15,6 +15,8 @@ terminal_panel:
       zh-CN: 审查
     show_file_sidebar:
       zh-CN: 显示文件侧栏
+    not_git:
+      zh-CN: 这个文件夹不是 Git 仓库，所以这里没有 Git 和差异。
   drawer:
     no_terminals:
       zh-CN: 暂无终端

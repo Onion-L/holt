@@ -1677,11 +1677,13 @@ impl Shell {
         let theme = Theme::of(cx).clone();
         let text = theme.text;
         let muted = theme.text_muted;
+        let faint = theme.text_faint;
         let border = theme.border;
         let border_strong = theme.border_strong;
         let row = |id: &'static str, icon_path: &'static str, title: Cow<'static, str>| {
             div()
                 .id(id)
+                .debug_selector(move || id.to_string())
                 .w_full()
                 .h(px(44.0))
                 .px(px(14.0))
@@ -1761,6 +1763,22 @@ impl Shell {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.add_git_surface(cx);
                             })),
+                        )
+                    })
+                    // Non-git project folders keep File and Terminal; the
+                    // faint line explains why Git and Diff are absent.
+                    .when(self.picker_shows_non_git_note(cx), |el| {
+                        el.child(
+                            div()
+                                .id("surface-picker-not-git")
+                                .debug_selector(|| "surface-picker-not-git".into())
+                                .w_full()
+                                .px(px(4.0))
+                                .pt(px(4.0))
+                                .text_size(crate::typography::ui_rems(12.0))
+                                .line_height(px(18.0))
+                                .text_color(faint)
+                                .child(t!("terminal_panel.surface.not_git")),
                         )
                     }),
             )
@@ -2544,5 +2562,130 @@ mod tests {
         assert_eq!(panels.get("b").right_active, RightSurface::Picker);
         panels.update("a", |p| p.right_active = RightSurface::Terminal(7));
         assert_eq!(panels.get("a").right_active, RightSurface::Terminal(7));
+    }
+
+    fn picker_shell(
+        cx: &mut gpui::TestAppContext,
+        git_detected: bool,
+    ) -> (gpui::Entity<Shell>, &mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            crate::motion::set_reduced_motion(cx, true);
+        });
+        let now = chrono::Utc::now();
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.spaces.push(holt_proto::Space {
+                id: "space-1".into(),
+                device_id: "d".into(),
+                name: Some("plain".into()),
+                path: "/tmp/plain".into(),
+                git_detected,
+                git_checked_at: None,
+                checkout_id: None,
+                created_at: now,
+            });
+            state.selected_space = Some("space-1".into());
+            state.selected_chat = Some("chat-1".into());
+            state.chats.push(holt_proto::Chat {
+                id: "chat-1".into(),
+                device_id: "d".into(),
+                title: Some("Picker".into()),
+                title_source: Default::default(),
+                title_task_started: false,
+                archived: false,
+                pinned: false,
+                cwd: Some("/tmp/plain".into()),
+                branch: None,
+                checkout_id: None,
+                source_context: None,
+                config: None,
+                last_message_preview: None,
+                last_message_at: Some(now),
+                created_at: now,
+                space_id: Some("space-1".into()),
+                last_seen_at: None,
+                room_gen: None,
+                compact_before_next_turn: false,
+                plan_mode: None,
+                worktree: None,
+                provider_mode: false,
+                routine_run: None,
+                goal: None,
+            });
+            state
+        });
+        let (shell, visual) = cx.add_window_view(|_, cx| {
+            let mut shell = Shell::new(
+                state,
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            );
+            shell.debug_gate = Some(GatePhase::Ready);
+            shell.route = Route::Chat;
+            shell.active_chat = "chat-1".into();
+            shell
+        });
+        visual.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        visual.run_until_parked();
+        shell.update(visual, |shell, cx| {
+            if !shell.right_pane_open(cx) {
+                shell.toggle_right_pane(cx);
+            }
+        });
+        visual.run_until_parked();
+        (shell, visual)
+    }
+
+    #[gpui::test]
+    fn non_git_picker_keeps_file_and_terminal_and_explains_missing_git(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _locale = crate::i18n::tests::locale_lock();
+        let (_shell, visual) = picker_shell(cx, false);
+        assert!(
+            visual.debug_bounds("surface-card-file").is_some(),
+            "File stays on a non-git folder"
+        );
+        assert!(
+            visual.debug_bounds("surface-card-terminal").is_some(),
+            "Terminal stays on a non-git folder"
+        );
+        assert!(
+            visual.debug_bounds("surface-card-git").is_none(),
+            "Git stays off a non-git folder"
+        );
+        assert!(
+            visual.debug_bounds("surface-picker-not-git").is_some(),
+            "the faint non-git note is on the picker"
+        );
+        rust_i18n::set_locale("zh-CN");
+        assert_eq!(
+            t!("terminal_panel.surface.not_git").as_ref(),
+            "这个文件夹不是 Git 仓库，所以这里没有 Git 和差异。"
+        );
+        rust_i18n::set_locale("en-US");
+        assert_eq!(
+            t!("terminal_panel.surface.not_git").as_ref(),
+            "This folder is not a Git repository, so Git and Diff are not available here."
+        );
+    }
+
+    #[gpui::test]
+    fn git_picker_keeps_git_and_omits_the_non_git_note(cx: &mut gpui::TestAppContext) {
+        let _locale = crate::i18n::tests::locale_lock();
+        let (_shell, visual) = picker_shell(cx, true);
+        assert!(visual.debug_bounds("surface-card-file").is_some());
+        assert!(visual.debug_bounds("surface-card-terminal").is_some());
+        assert!(
+            visual.debug_bounds("surface-card-git").is_some(),
+            "Git stays on a git folder"
+        );
+        assert!(
+            visual.debug_bounds("surface-picker-not-git").is_none(),
+            "a git folder's picker stays unchanged"
+        );
     }
 }

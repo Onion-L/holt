@@ -68,7 +68,7 @@ shell_chrome:
     toggle_terminal:
       zh-CN: 切换终端
     toggle_changes:
-      zh-CN: 切换更改面板
+      zh-CN: 切换右侧栏
   nav_menu:
     scheduled:
       zh-CN: 定时任务

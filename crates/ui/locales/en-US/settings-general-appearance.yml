@@ -390,7 +390,7 @@ settings_general_appearance:
       toggle_sidebar:
         en-US: Show or hide sessions and settings navigation.
       toggle_changes:
-        en-US: Show or hide changes for the current session.
+        en-US: Show or hide the right sidebar.
       toggle_terminal:
         en-US: Show or hide the terminal for the current session.
       new_session:

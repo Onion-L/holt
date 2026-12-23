@@ -650,4 +650,19 @@ mod tests {
             display_combo("mod-alt-b")
         );
     }
+
+    #[test]
+    fn toggle_changes_description_names_the_right_sidebar() {
+        let _locale = crate::i18n::tests::locale_lock();
+        rust_i18n::set_locale("en-US");
+        assert_eq!(
+            description(crate::settings::ShortcutId::ToggleChanges).as_ref(),
+            "Show or hide the right sidebar."
+        );
+        rust_i18n::set_locale("zh-CN");
+        assert_eq!(
+            description(crate::settings::ShortcutId::ToggleChanges).as_ref(),
+            "显示或隐藏右侧栏。"
+        );
+    }
 }

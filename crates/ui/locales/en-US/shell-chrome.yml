@@ -68,7 +68,7 @@ shell_chrome:
     toggle_terminal:
       en-US: Toggle Terminal
     toggle_changes:
-      en-US: Toggle Changes
+      en-US: Toggle right sidebar
   nav_menu:
     scheduled:
       en-US: Scheduled
