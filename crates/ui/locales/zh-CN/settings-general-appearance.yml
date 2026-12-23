@@ -390,7 +390,7 @@ settings_general_appearance:
       toggle_sidebar:
         zh-CN: 显示或隐藏会话与设置导航。
       toggle_changes:
-        zh-CN: 显示或隐藏当前会话的变更。
+        zh-CN: 显示或隐藏右侧栏。
       toggle_terminal:
         zh-CN: 显示或隐藏当前会话的终端。
       new_session:

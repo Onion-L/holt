@@ -1208,6 +1208,19 @@ impl Shell {
         self.state.read(cx).selected_space_git()
     }
 
+    /// The empty right-pane picker explains a missing Git / Diff choice only
+    /// once the selected space row is present and stamped not-git. A missing
+    /// row stays silent so a git folder never flashes the note while spaces
+    /// are still loading.
+    fn picker_shows_non_git_note(&self, cx: &App) -> bool {
+        self.file_space_key(cx).is_some()
+            && self
+                .state
+                .read(cx)
+                .selected_space_row()
+                .is_some_and(|space| !space.git_detected)
+    }
+
     /// The current chat's changes-pane flag (per-session, in-memory), gated on
     /// the space having git at all: a stale per-chat open flag must not reopen
     /// the pane after switching into a non-git space.
