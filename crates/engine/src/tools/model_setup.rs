@@ -5,7 +5,7 @@
 //! proposal by id under the same revalidation — the agent never holds an
 //! apply tool, so what the user saw in the transcript is bit-for-bit what
 //! executes. API keys never enter this path: they live in the credential
-//! store and surface only as a probe's Authorization header. Record header
+//! store and surface only in a probe's authentication headers. Record header
 //! values are the same kind of secret: the dump omits them and proposals can
 //! neither read nor write them — a replacement keeps the stored headers.
 
@@ -70,8 +70,8 @@ diff appears in the conversation. Parameters: \
 `changes` (an array; omit it to only inspect a provider), `providerId` (when \
 inspecting: a concrete provider id; OMIT it entirely to list the organizations \
 and their providers — resolve the user's words to one before proposing), `modelId` (when inspecting: dump that one model's complete record JSON — the \
-template to copy when replacing it), `probe` (optional: live GET {baseUrl}/models against \
-the provider using the stored key if one exists), `provider` (when inspecting a provider \
+template to copy when replacing it), `probe` (optional: fetch the provider's live model \
+list using the stored key if one exists), `provider` (when inspecting a provider \
 that is in neither the catalog nor a proposal yet: the draft {id, name, baseUrl, \
 defaultApi} from its docs — the probe targets the draft's baseUrl, and the key rides only \
 after the user saved one for exactly that baseUrl). Each change is an object with an `action` \
@@ -918,23 +918,28 @@ pub(crate) fn apply_changes(
 // The /models probe (read-only, best-effort)
 // ---------------------------------------------------------------------------
 
-/// `GET {baseUrl}/models` — the freshest model list a provider offers. The
-/// key, when present, rides the Authorization header and never the output.
-pub(crate) async fn probe_models(
+fn model_listing_request(
     base_url: &str,
     api_dialect: &str,
     key: Option<&str>,
-    cancellation: Option<CancellationToken>,
-) -> Result<Vec<String>, String> {
-    let url = format!("{}/models", base_url.trim_end_matches('/'));
+) -> Result<reqwest::RequestBuilder, String> {
+    let anthropic = api_dialect.starts_with("anthropic");
+    // Anthropic bases such as Kimi's /coding omit the version used by
+    // both /v1/messages and /v1/models. A gateway may already include it.
+    let base = base_url.trim_end_matches('/');
+    let url = if anthropic && !base.ends_with("/v1") {
+        format!("{base}/v1/models")
+    } else {
+        format!("{base}/models")
+    };
     let client = reqwest::Client::builder()
         .timeout(PROBE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| error.to_string())?;
-    let mut request = client.get(&url);
+    let mut request = client.get(url);
     if let Some(key) = key {
-        if api_dialect.starts_with("anthropic") {
+        if anthropic {
             request = request
                 .header("x-api-key", key)
                 .header("anthropic-version", "2023-06-01");
@@ -942,6 +947,17 @@ pub(crate) async fn probe_models(
             request = request.bearer_auth(key);
         }
     }
+    Ok(request)
+}
+
+/// Fetch the provider's model list. Credentials stay in request headers.
+pub(crate) async fn probe_models(
+    base_url: &str,
+    api_dialect: &str,
+    key: Option<&str>,
+    cancellation: Option<CancellationToken>,
+) -> Result<Vec<String>, String> {
+    let request = model_listing_request(base_url, api_dialect, key)?;
     let mut response = if let Some(cancellation) = cancellation.as_ref() {
         tokio::select! {
             _ = cancellation.cancelled() => return Err("cancelled".into()),
@@ -1293,7 +1309,7 @@ fn proposal_parameters_schema() -> serde_json::Value {
             },
             "probe": {
                 "type": "boolean",
-                "description": "Also GET {baseUrl}/models live against the provider (read-only)"
+                "description": "Also fetch the provider's live model list (read-only)"
             },
             "provider": provider_draft_schema()
         }
@@ -2031,6 +2047,42 @@ pub(crate) fn create_choose_provider_tool(providers: Arc<ProviderAdapter>) -> Ag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kimi_probe_uses_the_catalog_transport_and_anthropic_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, dialect) = adapter(dir.path()).transport_target("kimi-coding").unwrap();
+        let request = model_listing_request(&base, &dialect, Some("test-key"))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert_eq!(
+            request.url().as_str(),
+            "https://api.kimi.com/coding/v1/models"
+        );
+        assert_eq!(request.headers()["x-api-key"], "test-key");
+        assert_eq!(request.headers()["anthropic-version"], "2023-06-01");
+        assert!(!request.headers().contains_key("authorization"));
+    }
+
+    #[test]
+    fn model_listing_preserves_gateway_paths_and_existing_versions() {
+        for (dialect, base, path) in [
+            ("anthropic-messages", "", "/v1/models"),
+            ("anthropic-messages", "/proxy/", "/proxy/v1/models"),
+            ("anthropic-messages", "/proxy/v1/", "/proxy/v1/models"),
+            ("openai-completions", "/proxy/", "/proxy/models"),
+            ("openai-responses", "/v1", "/v1/models"),
+        ] {
+            let url = format!("https://gateway.example{base}");
+            let request = model_listing_request(&url, dialect, None)
+                .unwrap()
+                .build()
+                .unwrap();
+            assert_eq!(request.url().path(), path, "{dialect} at {url}");
+        }
+    }
 
     #[tokio::test]
     async fn probe_aborts_an_oversized_body_at_the_cap() {

@@ -51,7 +51,7 @@ pub mod methods {
     pub const REVEAL_PROVIDER_KEY: &str = "RevealProviderKey";
     /// Forget a provider's stored key: params `{providerId}` → `{}`.
     pub const REMOVE_PROVIDER_KEY: &str = "RemoveProviderKey";
-    /// One `GET {baseUrl}/models` against the provider's own endpoint:
+    /// One GET against the provider's model listing endpoint:
     /// params `{providerId}`; the stored key rides the dialect's auth
     /// header and the latency is measured engine-side. The reply is
     /// `{ok, status, latencyMs, modelIds, dialect, error}` where `status`
