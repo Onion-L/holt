@@ -69,6 +69,10 @@ mod notices;
 mod panes;
 mod right_pane;
 mod settings_dialog;
+#[cfg(test)]
+pub(crate) use settings_dialog::{
+    SETTINGS_DIALOG_HEADER_HEIGHT, settings_dialog_size, settings_nav_width,
+};
 mod spaces;
 mod tabs;
 mod titlebar;
@@ -845,32 +849,17 @@ impl Shell {
         // with the settings dialog open on that section — these pages have
         // no deep link and synthetic input can't reach them on headless
         // compositors. The conversation route stays Chat underneath.
-        let mut boot_settings = None;
-        let route = match std::env::var("HOLT_OPEN_ROUTE").ok().as_deref() {
-            Some("settings") | Some("settings/general") => {
-                boot_settings = Some(SettingsSection::General);
-                Route::Chat
-            }
-            Some("settings/providers") => {
-                boot_settings = Some(SettingsSection::Providers);
-                Route::Chat
-            }
-            Some("settings/appearance") => {
-                boot_settings = Some(SettingsSection::Appearance);
-                Route::Chat
-            }
-            Some("settings/shortcuts") => {
-                boot_settings = Some(SettingsSection::Shortcuts);
-                Route::Chat
-            }
-            Some("settings/skills") => {
-                boot_settings = Some(SettingsSection::Skills);
-                Route::Chat
-            }
-            Some("settings/archived") => {
-                boot_settings = Some(SettingsSection::Archived);
-                Route::Chat
-            }
+        let env_route = std::env::var("HOLT_OPEN_ROUTE").ok();
+        let boot_settings = match env_route.as_deref() {
+            Some("settings") | Some("settings/general") => Some(SettingsSection::General),
+            Some("settings/providers") => Some(SettingsSection::Providers),
+            Some("settings/appearance") => Some(SettingsSection::Appearance),
+            Some("settings/shortcuts") => Some(SettingsSection::Shortcuts),
+            Some("settings/skills") => Some(SettingsSection::Skills),
+            Some("settings/archived") => Some(SettingsSection::Archived),
+            _ => None,
+        };
+        let route = match env_route.as_deref() {
             // `usage` boots straight into the usage page.
             Some("usage") | Some("settings/usage") => Route::Usage,
             // `chats` boots straight into the Chat manager page.
@@ -897,15 +886,12 @@ impl Shell {
             Some("failed") => Some(GatePhase::Failed("Could not reach the holt engine".into())),
             _ => None,
         };
-        let mut nav = NavHistory::new(match route {
+        let nav = NavHistory::new(match route {
             Route::Chat => NavEntry::Chat(String::new()),
             Route::Usage => NavEntry::Usage,
             Route::ChatManager => NavEntry::ChatManager,
             Route::Scheduled => NavEntry::Scheduled,
         });
-        if let Some(section) = boot_settings {
-            nav.push(NavEntry::Settings(section));
-        }
         // A window rebuilt after ⌘W starts with the session still selected.
         // Seeding the active chat keeps that from reading as a chat switch —
         // a switch would reveal the chat and re-expand its persisted-collapsed
@@ -1374,7 +1360,6 @@ impl Shell {
         if opening {
             self.settings_focus_pending = true;
         }
-        self.nav.push(NavEntry::Settings(section));
         self.close_chat_menu(cx);
         self.close_nav_menu(cx);
         self.close_menu_bar(cx);
@@ -1488,12 +1473,6 @@ impl Shell {
             return;
         }
         self.dismiss_settings_overlay(cx);
-        match self.route {
-            Route::Chat => self.nav.push(NavEntry::Chat(self.active_chat.clone())),
-            Route::Usage => self.nav.push(NavEntry::Usage),
-            Route::ChatManager => self.nav.push(NavEntry::ChatManager),
-            Route::Scheduled => self.nav.push(NavEntry::Scheduled),
-        }
         cx.notify();
     }
 
@@ -2162,7 +2141,7 @@ impl Shell {
                     viewport,
                     top_inset,
                     right_inset,
-                    3,
+                    popover::OVERLAY_PRIORITY,
                     div().child(controls),
                 ));
             }
@@ -2188,7 +2167,7 @@ impl Shell {
                     viewport,
                     top_inset,
                     right_inset,
-                    6,
+                    popover::NOTICE_PRIORITY,
                     stack,
                 ));
             }
@@ -2204,7 +2183,8 @@ impl Shell {
 
         // Full-page routes: just the page outlet — the label lives in the
         // unified window titlebar (render_title_bar). Pages never underlap:
-        // pad below the overlaid titlebar. Settings is a dialog over Chat.
+        // pad below the overlaid titlebar. Settings is a dialog over the
+        // current route.
         let page_outlet: Option<AnyElement> = match self.route {
             Route::Usage => Some(self.usage_outlet(cx)),
             Route::ChatManager => Some(self.chat_manager_page(cx).into_any_element()),
@@ -2843,13 +2823,18 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             // Cmd+S saves the ACTIVE file tab wherever focus sits (the
-            // editor, the tree, or the composer) — a no-op otherwise.
+            // editor, the tree, or the composer) — a no-op otherwise or behind Settings.
             .on_action(cx.listener(|this, _: &crate::files::SaveFile, _, cx| {
-                this.save_active_file(cx);
+                if !this.settings_open() {
+                    this.save_active_file(cx);
+                }
             }))
             // Cmd+F opens the active file tab's in-file search.
             .on_action(
                 cx.listener(|this, _: &crate::files::FindInFile, window, cx| {
+                    if this.settings_open() {
+                        return;
+                    }
                     if let RightSurface::File(id) = this.resolved_right_active(cx)
                         && let Some(space) = this.file_space_key(cx)
                         && let Some(tab) =
@@ -2863,8 +2848,11 @@ impl Render for Shell {
                 }),
             )
             // Cmd+Shift+P toggles the active Markdown tab's source/preview
-            // mode (ticket 08) — a no-op for every other file tab.
+            // mode (ticket 08) — a no-op for every other file tab or behind Settings.
             .on_action(cx.listener(|this, _: &crate::files::TogglePreview, _, cx| {
+                if this.settings_open() {
+                    return;
+                }
                 if let RightSurface::File(id) = this.resolved_right_active(cx)
                     && let Some(space) = this.file_space_key(cx)
                     && let Some(tab) = this.file_state.space(&space).and_then(|tabs| tabs.find(id))
@@ -2879,6 +2867,9 @@ impl Render for Shell {
             // the route. While the palette is open the same chord picks its
             // "No project" row (the row advertises it).
             .on_action(cx.listener(|this, _: &NewSession, _, cx| {
+                if this.settings_open() {
+                    return;
+                }
                 if this.pick_new_chat_no_project(cx) {
                     return;
                 }
@@ -2954,12 +2945,14 @@ impl Render for Shell {
                 if this.add_space.is_some() {
                     this.add_space = None;
                     cx.notify();
-                } else {
+                } else if !this.settings_open() {
                     this.open_add_space(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenFileLookup, _, cx| {
-                this.toggle_file_lookup(cx);
+                if this.file_lookup.is_some() || !this.settings_open() {
+                    this.toggle_file_lookup(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenChatManager, _, cx| {
                 this.open_chat_manager(cx);
@@ -4336,6 +4329,11 @@ mod tests {
         shell.read_with(cx, |shell, _| {
             assert!(shell.settings_section.is_none());
             assert!(matches!(shell.route, Route::Chat));
+            assert_eq!(
+                shell.nav.len(),
+                1,
+                "opening and closing the settings dialog must not push history entries"
+            );
         });
         assert!(cx.debug_bounds("settings-dialog").is_none());
         assert!(cx.debug_bounds("sidebar-settings").is_some());
@@ -4348,6 +4346,7 @@ mod tests {
         cx.run_until_parked();
         shell.read_with(cx, |shell, _| {
             assert_eq!(shell.settings_section, Some(SettingsSection::Providers));
+            assert_eq!(shell.nav.len(), 1);
         });
         let close = cx.debug_bounds("settings-dialog-close").unwrap().center();
         cx.simulate_click(close, Default::default());
@@ -4355,6 +4354,116 @@ mod tests {
         shell.read_with(cx, |shell, _| {
             assert!(shell.settings_section.is_none());
             assert!(matches!(shell.route, Route::Chat));
+        });
+    }
+
+    #[gpui::test]
+    fn settings_dialog_stacks_dropdowns_and_nested_modals_above_its_scrim(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        const {
+            assert!(popover::MENU_PRIORITY < popover::OVERLAY_PRIORITY);
+            assert!(popover::OVERLAY_PRIORITY < popover::SETTINGS_DIALOG_PRIORITY);
+            assert!(popover::SETTINGS_DIALOG_PRIORITY < popover::ABOVE_SETTINGS_PRIORITY);
+            assert!(popover::ABOVE_SETTINGS_PRIORITY < popover::MODAL_PRIORITY);
+            assert!(popover::MODAL_PRIORITY < popover::ABOVE_MODAL_PRIORITY);
+            assert!(popover::ABOVE_MODAL_PRIORITY < popover::NOTICE_PRIORITY);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.set_reduce_motion(true);
+            crate::settings::init(crate::settings::UiSettings::default(), data_dir, cx);
+        });
+        let state = cx.new(|_| AppState::new());
+        let (shell, cx) = cx.add_window_view(|_, cx| {
+            let mut shell = Shell::new(
+                state,
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            );
+            shell.debug_gate = Some(GatePhase::Ready);
+            shell.route = Route::Chat;
+            shell
+        });
+        cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        cx.run_until_parked();
+
+        let settings = cx.debug_bounds("sidebar-settings").unwrap().center();
+        cx.simulate_click(settings, Default::default());
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(shell.settings_section, Some(SettingsSection::General));
+        });
+
+        // Palettes and chat-pane shortcuts do not open behind/over Settings.
+        cx.dispatch_action(NewSession);
+        cx.dispatch_action(AddSpacePalette);
+        cx.dispatch_action(OpenFileLookup);
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert!(shell.new_chat_picker.is_none());
+            assert!(shell.add_space.is_none());
+            assert!(shell.file_lookup.is_none());
+        });
+
+        // Dropdown inside Settings must paint and hit-test above the dialog scrim.
+        let language_trigger = cx
+            .debug_bounds("interface-language-dropdown")
+            .expect("language dropdown renders in General")
+            .center();
+        cx.simulate_click(language_trigger, Default::default());
+        cx.run_until_parked();
+        let option = cx
+            .debug_bounds("interface-language-option-1")
+            .expect("language option renders above settings dialog")
+            .center();
+        let before = cx.update(|_, cx| crate::settings::current(cx).interface_language);
+        cx.simulate_click(option, Default::default());
+        cx.run_until_parked();
+        let after = cx.update(|_, cx| crate::settings::current(cx).interface_language);
+        assert_eq!(before, None);
+        assert_eq!(
+            after.as_deref(),
+            Some("en-US"),
+            "clicking the dropdown option must not be swallowed by the settings scrim"
+        );
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(
+                shell.settings_section,
+                Some(SettingsSection::General),
+                "picking a dropdown option keeps Settings open"
+            );
+        });
+
+        // Clicking a modal's scrim outside the Settings card dismisses only the
+        // modal, not Settings underneath it.
+        shell.update(cx, |shell, cx| {
+            shell.about_dialog = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("about-dialog").is_some());
+        cx.simulate_click(gpui::point(px(20.0), px(20.0)), Default::default());
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert!(!shell.about_dialog);
+            assert_eq!(
+                shell.settings_section,
+                Some(SettingsSection::General),
+                "dismissing a higher modal must not close Settings"
+            );
+        });
+
+        // Clicking the Settings scrim directly now dismisses Settings.
+        cx.simulate_click(gpui::point(px(20.0), px(20.0)), Default::default());
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert!(shell.settings_section.is_none());
         });
     }
 

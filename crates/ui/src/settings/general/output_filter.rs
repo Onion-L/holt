@@ -151,10 +151,11 @@ impl OutputFilterGroup {
                     .text_color(theme.text_muted),
             )
             .when_some(self.menu.get().cloned(), |trigger, _| {
-                trigger.child(popover::anchored_menu_below(
+                trigger.child(popover::anchored_menu_below_with_priority(
                     "output-filter-menu",
                     menu,
                     self.menu.closing_since(),
+                    popover::ABOVE_SETTINGS_PRIORITY,
                 ))
             })
             .into_any_element()

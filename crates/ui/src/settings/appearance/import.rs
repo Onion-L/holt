@@ -645,6 +645,7 @@ impl AppearancePage {
                 ) {
                     popover::MenuKey::Escape => {
                         this.import_dialog = None;
+                        cx.stop_propagation();
                         cx.notify();
                     }
                     popover::MenuKey::Enter | popover::MenuKey::ModEnter => {

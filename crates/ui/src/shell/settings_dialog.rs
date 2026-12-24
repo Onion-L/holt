@@ -35,11 +35,10 @@ const SETTINGS_DIALOG_HEIGHT_MARGIN: f32 = 56.0;
 const SETTINGS_NAV_FRACTION: f32 = 0.20;
 /// "Archived sessions" plus its icon needs this much room.
 const SETTINGS_NAV_MIN: f32 = 176.0;
-/// Deferred stacking: above Chat Controls (3), below nested settings
-/// modals (5) and notices (6).
-const SETTINGS_DIALOG_PRIORITY: usize = 4;
+/// Close-button header strip inside the Settings dialog content column.
+pub(crate) const SETTINGS_DIALOG_HEADER_HEIGHT: f32 = 44.0;
 
-pub(super) fn settings_dialog_size(viewport: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
+pub(crate) fn settings_dialog_size(viewport: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
     let width = f32::from(viewport.width);
     let height = f32::from(viewport.height);
     let max_width = (width - 48.0).max(560.0).min(width - 16.0);
@@ -53,7 +52,7 @@ pub(super) fn settings_dialog_size(viewport: gpui::Size<Pixels>) -> gpui::Size<P
     )
 }
 
-pub(super) fn settings_nav_width(dialog_width: f32) -> f32 {
+pub(crate) fn settings_nav_width(dialog_width: f32) -> f32 {
     (dialog_width * SETTINGS_NAV_FRACTION)
         .max(SETTINGS_NAV_MIN)
         .min(dialog_width * 0.28)
@@ -125,9 +124,6 @@ impl Shell {
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.close_settings(cx);
-            }))
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
                     this.close_settings(cx);
@@ -145,7 +141,7 @@ impl Shell {
                     .child(
                         div()
                             .flex_none()
-                            .h(px(44.0))
+                            .h(px(SETTINGS_DIALOG_HEADER_HEIGHT))
                             .px(px(12.0))
                             .flex()
                             .flex_row()
@@ -175,27 +171,21 @@ impl Shell {
                     .child(div().flex_1().min_h_0().child(outlet)),
             )
             .into_any_element();
-        let card = crate::layer::glass_layer(card).into_any_element();
-        Some(
-            gpui::deferred(
-                gpui::anchored()
-                    .position(gpui::point(px(0.0), px(0.0)))
-                    .child(
-                        div()
-                            .id("settings-dialog-scrim")
-                            .occlude()
-                            .w(viewport.width)
-                            .h(viewport.height)
-                            .bg(popover::scrim_alpha(0.6))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(motion::dialog_in("settings-dialog-in", div().child(card))),
-                    ),
-            )
-            .priority(SETTINGS_DIALOG_PRIORITY)
-            .into_any_element(),
-        )
+        // Close on a direct click on this dialog's scrim (bubble phase), not
+        // capture-phase `on_mouse_down_out`: nested modals and overhanging
+        // dropdowns sit at higher deferred priorities with `.occlude()`, so
+        // clicking them (or a nested modal's scrim) never reaches this handler.
+        Some(popover::modal_layer(
+            "settings-dialog-in",
+            viewport,
+            card,
+            0.6,
+            popover::SETTINGS_DIALOG_PRIORITY,
+            Some("settings-dialog-scrim"),
+            Some(Box::new(cx.listener(|this, _, _, cx| {
+                this.close_settings(cx);
+            }))),
+        ))
     }
 
     /// Settings dialog navigation: icon section rows styled like the old

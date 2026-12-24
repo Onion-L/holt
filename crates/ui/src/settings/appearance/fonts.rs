@@ -115,8 +115,12 @@ impl AppearancePage {
                 }
             }
             "escape" => {
+                let was_open = self.font_menu.is_open();
                 self.selected_font = typography::effective(cx);
                 self.close_font_menu(cx);
+                if was_open {
+                    cx.stop_propagation();
+                }
                 cx.notify();
             }
             _ => {}
@@ -175,8 +179,12 @@ impl AppearancePage {
                 }
             }
             "escape" => {
+                let was_open = self.size_menu.is_open();
                 self.selected_size = typography::font_size(cx);
                 self.close_size_menu(cx);
+                if was_open {
+                    cx.stop_propagation();
+                }
                 cx.notify();
             }
             _ => {}
@@ -265,10 +273,11 @@ impl AppearancePage {
                     .text_color(theme.text_muted),
             )
             .when_some(self.font_menu.get(), |trigger, _| {
-                trigger.child(popover::anchored_menu_below(
+                trigger.child(popover::anchored_menu_below_with_priority(
                     "interface-font-menu",
                     font_menu,
                     self.font_menu.closing_since(),
+                    popover::ABOVE_SETTINGS_PRIORITY,
                 ))
             });
 
@@ -331,10 +340,11 @@ impl AppearancePage {
                     .text_color(theme.text_muted),
             )
             .when_some(self.size_menu.get(), |trigger, _| {
-                trigger.child(popover::anchored_menu_below(
+                trigger.child(popover::anchored_menu_below_with_priority(
                     "interface-font-size-menu",
                     size_menu,
                     self.size_menu.closing_since(),
+                    popover::ABOVE_SETTINGS_PRIORITY,
                 ))
             });
         (

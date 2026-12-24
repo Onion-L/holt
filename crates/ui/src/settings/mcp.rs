@@ -1433,6 +1433,7 @@ impl McpPage {
             .on_key_down(cx.listener(|page, ev: &gpui::KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
                     page.editor = None;
+                    cx.stop_propagation();
                     cx.notify();
                 }
             }))

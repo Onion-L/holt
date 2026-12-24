@@ -1,4 +1,4 @@
-//! Shared scaffolding for the settings pages — consistent 160px page margins
+//! Shared scaffolding for the settings pages — consistent page margins
 //! (matching the Skills page at rest), section headings, row layout, badges
 //! and small buttons, so every page reads as the same product surface
 //! (holt settings.agents.tsx / settings.archived.tsx). A few cross-surface

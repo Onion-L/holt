@@ -555,7 +555,12 @@ impl SkillsPage {
             // Right-aligned to the trigger: a trailing control opens its
             // card leftward, over the list it belongs to.
             .when(mounted, move |trigger| {
-                trigger.child(popover::anchored_menu_below_end(menu_id, menu, closing))
+                trigger.child(popover::anchored_menu_below_end_with_priority(
+                    menu_id,
+                    menu,
+                    closing,
+                    popover::ABOVE_SETTINGS_PRIORITY,
+                ))
             })
             .into_any_element()
     }
@@ -1668,7 +1673,11 @@ mod tests {
     ) {
         let (_page, visual, _engine, runtime, _dir) = skills_harness(cx, listing_json());
         pump(visual, &runtime);
-        visual.simulate_resize(gpui::size(px(620.0), px(520.0)));
+        let dialog = crate::shell::settings_dialog_size(gpui::size(px(900.0), px(600.0)));
+        let content_width =
+            f32::from(dialog.width) - crate::shell::settings_nav_width(f32::from(dialog.width));
+        let content_height = f32::from(dialog.height) - crate::shell::SETTINGS_DIALOG_HEADER_HEIGHT;
+        visual.simulate_resize(gpui::size(px(content_width), px(content_height)));
         visual.run_until_parked();
 
         let left = visual.debug_bounds("skills-left").unwrap();

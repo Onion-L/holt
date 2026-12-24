@@ -2267,6 +2267,9 @@ chat deletion trades local disk space for recovery across restarts.
 
 ## settings-opens-as-a-dialog
 
+Partially superseded for dialog width and margin proportions by
+[settings-dialog-proportions-follow-a-narrower-card](#settings-dialog-proportions-follow-a-narrower-card).
+
 Settings opens as a large dialog over the current window. The conversation
 and the session sidebar stay mounted behind the scrim, and the dialog
 carries its own section navigation. Closing returns to the same route and

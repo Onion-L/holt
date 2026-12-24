@@ -363,7 +363,7 @@ impl AppearancePage {
                         ),
                 )
                 .into_any_element();
-            trigger = trigger.child(popover::anchored_menu_below(
+            trigger = trigger.child(popover::anchored_menu_below_with_priority(
                 SharedString::from(format!(
                     "appearance-{}-theme-menu",
                     if appearance_kind.is_light() {
@@ -374,6 +374,7 @@ impl AppearancePage {
                 )),
                 menu,
                 closing,
+                popover::ABOVE_SETTINGS_PRIORITY,
             ));
         }
 
