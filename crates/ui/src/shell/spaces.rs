@@ -60,12 +60,6 @@ struct ActiveChatRow {
     status: ChatIndicator,
     chat: holt_proto::Chat,
     folder: String,
-    /// The glyph beside `folder` — a dashed folder for the Home space.
-    folder_icon: &'static str,
-    /// The space's absolute folder path — the hover card shows it under the
-    /// space name.
-    space_path: Option<String>,
-    branch: Option<String>,
     change_request: Option<holt_proto::ChangeRequestSummary>,
 }
 
@@ -1887,19 +1881,10 @@ impl Shell {
                     .into_iter()
                     .take(rendered_row_count)
                     .map(|(status, chat)| {
-                        let (folder, folder_icon, space_path) = match state.space_for_chat(&chat) {
-                            Some(space) => (
-                                crate::space_labels::space_label(space).to_string(),
-                                crate::space_labels::space_icon(&space.id),
-                                Some(space.path.clone()),
-                            ),
-                            None => ("?".to_string(), icons::FOLDER, None),
+                        let folder = match state.space_for_chat(&chat) {
+                            Some(space) => crate::space_labels::space_label(space).to_string(),
+                            None => "?".to_string(),
                         };
-                        let branch =
-                            crate::change_requests::conversation_branch(&chat, &state.spaces)
-                                .map(str::trim)
-                                .filter(|branch| !branch.is_empty())
-                                .map(str::to_string);
                         let change_request = if self.settings.sidebar_show_pull_request {
                             state.change_request_for_chat(&chat).cloned()
                         } else {
@@ -1909,9 +1894,6 @@ impl Shell {
                             status,
                             chat,
                             folder,
-                            folder_icon,
-                            space_path,
-                            branch,
                             change_request,
                         }
                     })
@@ -1924,9 +1906,6 @@ impl Shell {
                     status,
                     chat,
                     folder,
-                    folder_icon,
-                    space_path,
-                    branch,
                     change_request,
                 } = row;
                 let recency = sidebar_recency(&chat);
@@ -1966,9 +1945,6 @@ impl Shell {
                         .into(),
                         time_label,
                         folder.into(),
-                        folder_icon,
-                        space_path,
-                        branch.map(SharedString::from),
                         change_request,
                         provider,
                         status,
@@ -4793,54 +4769,6 @@ mod tests {
         state.read_with(cx, |state, _| {
             assert!(state.selected_chat.is_none(), "the row must not activate");
         });
-    }
-
-    /// The identity card waits for the row hover, then stays pinned to the
-    /// row's top-right instead of following the pointer.
-    #[gpui::test]
-    fn session_hover_card_stays_at_the_rows_right_edge(cx: &mut gpui::TestAppContext) {
-        let (_, shell, _dir) = view_menu_shell(cx);
-        let (_, cx) = cx.add_window_view(|_window, cx| {
-            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
-            RowsHarness {
-                shell: shell.clone(),
-                _observe,
-            }
-        });
-        cx.run_until_parked();
-
-        let row = cx.debug_bounds("chat-recent").expect("the row is rendered");
-        let first_pointer = gpui::point(row.left() + px(32.0), row.center().y);
-        cx.simulate_mouse_move(first_pointer, None, Default::default());
-        cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(499));
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("session-row-card").is_none());
-
-        cx.executor().advance_clock(Duration::from_millis(1));
-        cx.run_until_parked();
-        let card = cx
-            .debug_bounds("session-row-card")
-            .expect("the delayed card is rendered");
-        assert_eq!(card.left(), row.right());
-        assert_eq!(card.top(), row.top());
-
-        // Moving within the same row does not re-anchor the card.
-        let second_pointer = gpui::point(row.right() - px(72.0), row.center().y);
-        cx.simulate_mouse_move(second_pointer, None, Default::default());
-        cx.run_until_parked();
-        let moved = cx
-            .debug_bounds("session-row-card")
-            .expect("the card stays open");
-        assert_eq!(moved.origin, card.origin);
-
-        cx.simulate_mouse_move(
-            gpui::point(row.right() + px(100.0), row.bottom() + px(100.0)),
-            None,
-            Default::default(),
-        );
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("session-row-card").is_none());
     }
 
     /// Recent folds a Routine's runs into its latest one, marked with the

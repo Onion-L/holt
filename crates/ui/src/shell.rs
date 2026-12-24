@@ -611,7 +611,7 @@ pub struct Shell {
     /// the drag slot math reads it instead of assuming a flat list (rows now
     /// live inside space groups whose chrome offsets the rows).
     sidebar_drag_geometry: Option<chat_list::SidebarDragGeometry>,
-    /// Delayed, row-anchored identity card for the hovered session.
+    /// Session row under the pointer, so that row can show its quick actions.
     session_row_hover: SessionRowHover,
     /// Last observed `window.is_window_active()` — rising edge fires a
     /// ProbeSync so a broadcast-deaf room heals as the user looks at the app.
