@@ -21,8 +21,9 @@ fn settings_nav_label(section: SettingsSection) -> std::borrow::Cow<'static, str
 }
 
 /// Inset from the window edge so the dialog reads as a layer over the app
-/// rather than a second full-page route.
-const SETTINGS_DIALOG_MARGIN: f32 = 28.0;
+/// rather than a second full-page route. Large enough that the session
+/// sidebar and conversation remain recognizable behind the scrim.
+const SETTINGS_DIALOG_MARGIN: f32 = 56.0;
 /// Dialog navigation column. Independent of the app sidebar width: the
 /// conversation sidebar stays at its own dragged size behind the scrim.
 const SETTINGS_NAV_WIDTH: f32 = 220.0;
@@ -34,9 +35,9 @@ pub(super) fn settings_dialog_size(viewport: gpui::Size<Pixels>) -> gpui::Size<P
     let width = f32::from(viewport.width);
     let height = f32::from(viewport.height);
     let margin = SETTINGS_DIALOG_MARGIN
-        .min(width * 0.04)
-        .min(height * 0.04)
-        .max(16.0);
+        .min(width * 0.07)
+        .min(height * 0.07)
+        .max(24.0);
     gpui::size(
         px((width - margin * 2.0).max(560.0).min(width - 16.0)),
         px((height - margin * 2.0).max(400.0).min(height - 16.0)),
@@ -265,17 +266,17 @@ mod tests {
     #[test]
     fn settings_dialog_stays_close_to_the_window() {
         let size = settings_dialog_size(gpui::size(px(1320.0), px(880.0)));
-        assert!(f32::from(size.width) > 1200.0);
-        assert!(f32::from(size.height) > 800.0);
-        assert!(f32::from(size.width) < 1320.0);
-        assert!(f32::from(size.height) < 880.0);
+        assert!(f32::from(size.width) > 1150.0);
+        assert!(f32::from(size.height) > 740.0);
+        assert!(f32::from(size.width) < 1320.0 - 80.0);
+        assert!(f32::from(size.height) < 880.0 - 80.0);
     }
 
     #[test]
     fn settings_dialog_keeps_a_margin_on_the_minimum_window() {
         let size = settings_dialog_size(gpui::size(px(900.0), px(600.0)));
-        assert!(f32::from(size.width) <= 900.0 - 32.0);
-        assert!(f32::from(size.height) <= 600.0 - 32.0);
+        assert!(f32::from(size.width) <= 900.0 - 48.0);
+        assert!(f32::from(size.height) <= 600.0 - 48.0);
         assert!(f32::from(size.width) >= 560.0);
         assert!(f32::from(size.height) >= 400.0);
     }
