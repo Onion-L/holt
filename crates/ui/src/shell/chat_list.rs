@@ -264,173 +264,33 @@ pub(super) const CHAT_ROW_HEIGHT: f32 = CHAT_ROW_CLUSTER_HEIGHT + 16.0;
 /// Detailed rows add a project/status line and use a tighter vertical inset.
 pub(super) const DETAILED_CHAT_ROW_HEIGHT: f32 = CHAT_ROW_CLUSTER_HEIGHT + 14.0 + 10.0;
 
-/// The hover card behind a session row: the title and space name again, then
-/// the folder path and branch.
-struct SessionRowCard {
-    title: SharedString,
-    space_name: SharedString,
-    /// The glyph beside the space name (dashed for the Home space).
-    space_icon: &'static str,
-    path: Option<String>,
-    branch: Option<SharedString>,
-}
-
-impl SessionRowCard {
-    fn render(&self, theme: &Theme) -> gpui::Div {
-        let muted = theme.text_muted;
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .px(px(10.0))
-            .py(px(8.0))
-            .max_w(px(280.0))
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(theme.border_strong)
-            .bg(theme.surface_raised)
-            .shadow_md()
-            .child(
-                div()
-                    .max_w_full()
-                    .truncate()
-                    .text_size(crate::typography::ui_rems(13.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.text)
-                    .child(self.title.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .max_w_full()
-                    .child(
-                        icon(self.space_icon)
-                            .size(px(13.0))
-                            .flex_none()
-                            .text_color(muted),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(crate::typography::ui_rems(12.0))
-                            .text_color(muted)
-                            .child(self.space_name.clone()),
-                    ),
-            )
-            .when_some(self.path.clone(), |el, path| {
-                // Indented to the name's text edge — no second folder glyph.
-                el.child(
-                    div()
-                        .pl(px(19.0))
-                        .max_w_full()
-                        .truncate()
-                        .text_size(crate::typography::ui_rems(11.0))
-                        .text_color(muted.opacity(0.7))
-                        .child(SharedString::from(path)),
-                )
-            })
-            .when_some(self.branch.clone(), |el, branch| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .max_w_full()
-                        .child(
-                            icon(icons::GIT_BRANCH)
-                                .size(px(13.0))
-                                .flex_none()
-                                .text_color(muted.opacity(0.7)),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(crate::typography::ui_rems(11.0))
-                                .text_color(muted.opacity(0.7))
-                                .child(branch),
-                        ),
-                )
-            })
-    }
-}
-
-const SESSION_ROW_CARD_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
-const SESSION_ROW_CARD_GAP: f32 = 8.0;
-
-/// Hover intent and the delayed card's visibility. The generation makes a
-/// timer from an earlier row (or an earlier pass over the same row) a no-op.
+/// Which session row the pointer is over. Hover reveals that row's quick
+/// actions; leaving the row hides them again.
 #[derive(Default)]
 pub(super) struct SessionRowHover {
     chat_id: Option<String>,
-    generation: u64,
-    visible: bool,
 }
 
 impl SessionRowHover {
-    fn enter(&mut self, chat_id: String) -> Option<u64> {
+    fn enter(&mut self, chat_id: String) -> bool {
         if self.chat_id.as_deref() == Some(chat_id.as_str()) {
-            return None;
+            return false;
         }
-        self.generation = self.generation.wrapping_add(1);
         self.chat_id = Some(chat_id);
-        self.visible = false;
-        Some(self.generation)
+        true
     }
 
     fn leave(&mut self, chat_id: &str) -> bool {
         if self.chat_id.as_deref() != Some(chat_id) {
             return false;
         }
-        self.generation = self.generation.wrapping_add(1);
         self.chat_id = None;
-        self.visible = false;
         true
     }
 
-    fn show(&mut self, chat_id: &str, generation: u64) -> bool {
-        if self.generation != generation || self.chat_id.as_deref() != Some(chat_id) || self.visible
-        {
-            return false;
-        }
-        self.visible = true;
-        true
+    fn is_hovered(&self, chat_id: &str) -> bool {
+        self.chat_id.as_deref() == Some(chat_id)
     }
-
-    fn is_visible(&self, chat_id: &str) -> bool {
-        self.visible && self.chat_id.as_deref() == Some(chat_id)
-    }
-}
-
-/// The card's origin is the row's top-right corner, never the pointer. The
-/// zero-size wrapper pins that origin; `deferred` lets the card escape the
-/// sidebar's scroll clip.
-fn session_row_card_layer(card: SessionRowCard, theme: &Theme) -> AnyElement {
-    div()
-        .absolute()
-        .top_0()
-        .right_0()
-        .size_0()
-        .child(
-            gpui::deferred(
-                gpui::anchored()
-                    .anchor(gpui::Anchor::TopLeft)
-                    .snap_to_window_with_margin(px(8.0))
-                    .child(crate::layer::glass_layer(
-                        div()
-                            .debug_selector(|| "session-row-card".to_string())
-                            .pl(px(SESSION_ROW_CARD_GAP))
-                            .child(card.render(theme)),
-                    )),
-            )
-            .priority(1),
-        )
-        .into_any_element()
 }
 
 /// The settings nav row's display name, projected onto this group's catalog
@@ -541,9 +401,10 @@ impl NavMenuRow {
 pub(super) const SIDEBAR_ACTIVE_HARNESS_ICON_SIZE: f32 = 13.0;
 pub(super) const SIDEBAR_ACTIVE_HARNESS_TITLE_GAP: f32 = Theme::SPACE_SM;
 
-/// Session rows indent their content one beat past their space header's
-/// folder glyph (reference layout) — the row's hover wash still spans the
-/// full column; only the content moves.
+/// Flat non-detailed rows (pinned sessions in project view) indent one beat
+/// past the group header's folder glyph while keeping their full-width wash.
+/// Nested project rows inset both their wash and content past the tree guide
+/// (`spaces::SIDEBAR_NESTED_ROW_WASH_INSET`).
 const SIDEBAR_ROW_GROUP_INDENT: f32 = 20.0;
 
 impl Shell {
@@ -675,26 +536,14 @@ impl Shell {
     }
 
     fn on_session_row_hover(&mut self, chat_id: String, hovered: bool, cx: &mut Context<Self>) {
-        if !hovered {
-            if self.session_row_hover.leave(&chat_id) {
-                cx.notify();
-            }
-            return;
-        }
-        let Some(generation) = self.session_row_hover.enter(chat_id.clone()) else {
-            return;
+        let changed = if hovered {
+            self.session_row_hover.enter(chat_id)
+        } else {
+            self.session_row_hover.leave(&chat_id)
         };
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SESSION_ROW_CARD_DELAY).await;
-            this.update(cx, |this, cx| {
-                if this.session_row_hover.show(&chat_id, generation) {
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
+        if changed {
+            cx.notify();
+        }
     }
 
     // ---- the sidebar's "..." nav menu ----
@@ -945,8 +794,7 @@ impl Shell {
     /// pin/archive quick actions, and time. Timeline and Attention rows add a
     /// project or status line above the title. Attention rows use colored status
     /// dots; the other views keep the working spinner. Hover reveals the quick
-    /// actions and, after a delay, the identity card anchored to the row's right
-    /// edge. Click selects; right-click opens the context menu.
+    /// actions. Click selects; right-click opens the context menu.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn render_chat_row(
         &self,
@@ -954,9 +802,6 @@ impl Shell {
         title: SharedString,
         time_ago: SharedString,
         space_name: SharedString,
-        space_icon: &'static str,
-        space_path: Option<String>,
-        branch: Option<SharedString>,
         change_request: Option<holt_proto::ChangeRequestSummary>,
         provider: Option<holt_proto::ProviderId>,
         status: holt_proto::ChatIndicator,
@@ -970,12 +815,14 @@ impl Shell {
         // A Routine's folded run row: its run count (the row is the latest).
         routine_runs: Option<usize>,
         organization: SidebarOrganization,
+        nested: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let timeline = organization == SidebarOrganization::ByTimeline;
         let attention = organization == SidebarOrganization::ByAttention;
         let detailed = timeline || attention;
+        let nested = nested && !detailed;
         // The ghost is the row itself, lifted: the row's full width keeps the
         // grab point under the pointer across the sidebar.
         let ghost_width = (self.settings.sidebar_width - 2.0 * Theme::SPACE_SM).max(120.0);
@@ -1039,7 +886,9 @@ impl Shell {
         // past the row's left padding and read as a title column that shifts
         // row to row (user report). Clipping pins the column, so every title
         // starts on the same x whether the row wears a mark or not.
+        let leading_selector = id.clone();
         let leading: AnyElement = div()
+            .debug_selector(move || format!("chat-leading-{leading_selector}"))
             .size(px(SIDEBAR_ACTIVE_HARNESS_ICON_SIZE))
             .flex_none()
             .overflow_hidden()
@@ -1075,6 +924,9 @@ impl Shell {
         let (hover, text) = (theme.glass_hover(), theme.text);
         let selected_wash = crate::theme::glass_selected_bg();
         let subline = theme.text_muted.opacity(0.5);
+        // Timestamps stay quieter than the title, but 50% muted disappeared
+        // on the selected wash. 78% keeps them secondary and readable.
+        let timestamp = theme.text_muted.opacity(0.78);
         let (detail_label, detail_color) = attention_status
             .as_ref()
             .map(|(label, color)| (label.clone(), *color))
@@ -1112,7 +964,7 @@ impl Shell {
         // At rest the tail is the pinned pin plus the relative time; while
         // hovered the quick actions REPLACE the time in flow, so the title
         // truncates with an ellipsis right before them.
-        let hovered = self.session_row_hover.chat_id.as_deref() == Some(id.as_str());
+        let hovered = self.session_row_hover.is_hovered(&id);
         let right: AnyElement = if let Some(label) = jump_label {
             // Cut to the sidebar PR badge's exact cloth (`pull_request_badge`,
             // Sidebar surface): pinned 16px, px 4, rounded 4, borderless
@@ -1306,7 +1158,7 @@ impl Shell {
                     right_row = right_row.when(pinned, |el| el.child(pin_button)).child(
                         div()
                             .text_size(crate::typography::ui_rems(11.0))
-                            .text_color(subline)
+                            .text_color(timestamp)
                             .whitespace_nowrap()
                             .child(time_ago),
                     );
@@ -1324,7 +1176,7 @@ impl Shell {
                     right_row = right_row.when(pinned, |el| el.child(pin_button)).child(
                         div()
                             .text_size(crate::typography::ui_rems(11.0))
-                            .text_color(subline)
+                            .text_color(timestamp)
                             .whitespace_nowrap()
                             .child(time_ago),
                     );
@@ -1334,14 +1186,8 @@ impl Shell {
         };
         let hover_fade = motion::hover_listener(fade_key.clone());
         let hover_id = id.clone();
-        let show_card = self.session_row_hover.is_visible(&id);
-        let card = SessionRowCard {
-            title: title.clone(),
-            space_name: space_name.clone(),
-            space_icon,
-            path: space_path,
-            branch,
-        };
+        let wash = motion::hover_blend(&fade_key, rest_bg, hover_bg);
+        let wash_selector = id.clone();
         div()
             .id(SharedString::from(format!("chat-{id}")))
             .debug_selector(move || format!("chat-{row_selector}"))
@@ -1350,27 +1196,40 @@ impl Shell {
             .flex_row()
             .items_center()
             .h(px(self.sidebar_row_height()))
-            .rounded(px(8.0))
-            // Project rows indent past their group header's folder glyph;
-            // detailed rows align directly with their group heading.
-            .pl(px(if detailed {
+            .when(!nested, |row| row.rounded(px(8.0)).bg(wash))
+            .when(nested, |row| {
+                row.child(
+                    div()
+                        .debug_selector(move || format!("chat-wash-{wash_selector}"))
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .left(px(super::spaces::SIDEBAR_NESTED_ROW_WASH_INSET))
+                        .rounded(px(8.0))
+                        .bg(wash),
+                )
+            })
+            // Nested project rows sit inside their inset wash so the leading
+            // icon/spinner stays clear of the guide tail and wash edge;
+            // pinned flat rows keep their prior indent; detailed rows align
+            // directly with their group heading.
+            .pl(px(if nested {
+                super::spaces::SIDEBAR_NESTED_ROW_WASH_INSET + Theme::SPACE_SM
+            } else if detailed {
                 Theme::SPACE_SM
             } else {
                 Theme::SPACE_SM + SIDEBAR_ROW_GROUP_INDENT
             }))
             .pr(px(Theme::SPACE_SM))
             .text_color(motion::hover_blend(&fade_key, rest_text, text))
-            .bg(motion::hover_blend(&fade_key, rest_bg, hover_bg))
             // No selection ring (user request) — the wash alone marks the
-            // active row. One hover listener drives both the wash/quick-action
-            // fade and the delayed identity card.
+            // active row. One hover listener drives the wash and the
+            // quick-action fade.
             .on_hover(cx.listener(move |this, hovered, window, cx| {
                 hover_fade(hovered, window, cx);
                 this.on_session_row_hover(hover_id.clone(), *hovered, cx);
             }))
-            .when(show_card, |row| {
-                row.child(session_row_card_layer(card, theme))
-            })
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_chat(select_id.clone(), cx);
@@ -2583,31 +2442,6 @@ mod tests {
     #[test]
     fn sidebar_provider_geometry_reflects_row_hierarchy() {
         assert_eq!(SIDEBAR_ACTIVE_HARNESS_TITLE_GAP, Theme::SPACE_SM);
-    }
-
-    #[test]
-    fn stale_hover_timers_never_open_a_card_for_a_new_intent() {
-        let mut hover = SessionRowHover::default();
-        let first = hover.enter("first".into()).unwrap();
-        let second = hover.enter("second".into()).unwrap();
-
-        assert!(!hover.show("first", first));
-        assert!(!hover.is_visible("first"));
-        assert!(!hover.is_visible("second"));
-        assert!(hover.show("second", second));
-        assert!(hover.is_visible("second"));
-        assert!(!hover.show("second", second));
-    }
-
-    #[test]
-    fn leaving_a_row_cancels_its_pending_card() {
-        let mut hover = SessionRowHover::default();
-        let generation = hover.enter("first".into()).unwrap();
-
-        assert!(hover.leave("first"));
-        assert!(!hover.show("first", generation));
-        assert!(!hover.is_visible("first"));
-        assert!(!hover.leave("first"));
     }
 
     #[test]
