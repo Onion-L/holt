@@ -978,15 +978,14 @@ impl McpPage {
                 .text_color(theme.text_muted),
         );
         if let Some(card) = card {
-            trigger =
-                trigger
-                    .bg(theme.element_hover)
-                    .relative()
-                    .child(popover::anchored_menu_below_end(
-                        card_id,
-                        card,
-                        menu.closing_since(),
-                    ));
+            trigger = trigger.bg(theme.element_hover).relative().child(
+                popover::anchored_menu_below_end_with_priority(
+                    card_id,
+                    card,
+                    menu.closing_since(),
+                    popover::ABOVE_SETTINGS_PRIORITY,
+                ),
+            );
         }
         trigger
     }

@@ -451,12 +451,48 @@ pub fn anchored_menu(
 /// dropdown proper (the sidebar's space filter). The default variant pins to
 /// the trigger's top-left, which reads fine for context-style menus but
 /// covers a button-shaped trigger.
+/// Default deferred priority for floating menus, popovers, and context menus
+/// over the main shell.
+pub const MENU_PRIORITY: usize = 1;
+/// Chat Controls and the image viewer sit below the Settings dialog.
+pub const OVERLAY_PRIORITY: usize = 3;
+/// The large Settings dialog overlay: above ordinary menus and Chat Controls,
+/// below its own dropdown menus and full-window modals.
+pub const SETTINGS_DIALOG_PRIORITY: usize = 4;
+/// Dropdown menus opened inside the Settings dialog (above the dialog and its
+/// scrim).
+pub const ABOVE_SETTINGS_PRIORITY: usize = 5;
+/// Full-window modals ([`modal`] / [`modal_glass`]): nested Settings dialogs,
+/// confirms, palettes, About, and Update. Above the Settings dialog and its
+/// menus.
+pub const MODAL_PRIORITY: usize = 6;
+/// Priority for a menu that lives INSIDE a [`modal`]: deferred paints sort
+/// globally by priority, so the modal would paint its card — scrim and all —
+/// over a lower-priority menu nested in its subtree, hiding the open menu
+/// entirely (hitboxes still registered, so it clicked blindly). Above
+/// [`MODAL_PRIORITY`].
+pub const ABOVE_MODAL_PRIORITY: usize = 7;
+/// Top-right stacked Holt notices: above every dialog and menu.
+pub const NOTICE_PRIORITY: usize = 8;
+
+/// [`anchored_menu_below`] with an explicit deferred priority — Settings
+/// dropdowns ride [`ABOVE_SETTINGS_PRIORITY`] so they paint above the Settings
+/// dialog and its scrim.
+pub fn anchored_menu_below_with_priority(
+    id: impl Into<SharedString>,
+    content: AnyElement,
+    closing: Option<std::time::Instant>,
+    priority: usize,
+) -> AnyElement {
+    anchored_menu_below_gap_with_priority(id, content, closing, 6.0, priority)
+}
+
 pub fn anchored_menu_below(
     id: impl Into<SharedString>,
     content: AnyElement,
     closing: Option<std::time::Instant>,
 ) -> AnyElement {
-    anchored_menu_below_gap(id, content, closing, 6.0)
+    anchored_menu_below_gap_with_priority(id, content, closing, 6.0, MENU_PRIORITY)
 }
 
 /// [`anchored_menu_below`] right-aligned to the trigger's right edge. This is
@@ -467,7 +503,7 @@ pub fn anchored_menu_below_end(
     content: AnyElement,
     closing: Option<std::time::Instant>,
 ) -> AnyElement {
-    anchored_menu_below_end_with_priority(id, content, closing, 1)
+    anchored_menu_below_end_with_priority(id, content, closing, MENU_PRIORITY)
 }
 
 /// [`anchored_menu_below_end`] at an explicit deferred priority — the
@@ -512,6 +548,16 @@ pub fn anchored_menu_below_gap(
     closing: Option<std::time::Instant>,
     gap: f32,
 ) -> AnyElement {
+    anchored_menu_below_gap_with_priority(id, content, closing, gap, MENU_PRIORITY)
+}
+
+fn anchored_menu_below_gap_with_priority(
+    id: impl Into<SharedString>,
+    content: AnyElement,
+    closing: Option<std::time::Instant>,
+    gap: f32,
+    priority: usize,
+) -> AnyElement {
     let exit = closing.map(exit_progress);
     let content = glass_menu(content);
     div()
@@ -530,7 +576,7 @@ pub fn anchored_menu_below_gap(
                         div().occlude().pt(px(gap)).child(content),
                     )),
             )
-            .priority(1)
+            .priority(priority)
             .into_any_element(),
         )
         .into_any_element()
@@ -613,13 +659,6 @@ pub fn anchored_menu_above_end(
 ) -> AnyElement {
     anchored_menu_above_end_with_priority(id, content, closing, 1)
 }
-
-/// Priority for a menu that lives INSIDE a [`modal`]: deferred paints sort
-/// globally by priority, so the modal (2) would paint its card — scrim and
-/// all — over a default-priority menu nested in its subtree, hiding the
-/// open menu entirely (hitboxes still registered, so it clicked blindly).
-/// Above the modal (2) and the toast stack (3).
-pub const ABOVE_MODAL_PRIORITY: usize = 4;
 
 /// [`anchored_menu_above_end`] at an explicit deferred priority — the
 /// in-modal variant rides [`ABOVE_MODAL_PRIORITY`].
@@ -710,29 +749,60 @@ pub fn modal_glass(
     modal_with(id, viewport, card, 0.35)
 }
 
+type ScrimMouseDown = Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App)>;
+
 fn modal_with(
     id: impl Into<ElementId>,
     viewport: gpui::Size<Pixels>,
     card: AnyElement,
     scrim: f32,
 ) -> AnyElement {
+    modal_layer(id, viewport, card, scrim, MODAL_PRIORITY, None, None)
+}
+
+/// Full-window dim scrim + centered animated card at an explicit deferred
+/// priority. Used by [`modal`] / [`modal_glass`] and the Settings dialog so
+/// scrim rendering stays in one place.
+pub(crate) fn modal_layer(
+    id: impl Into<ElementId>,
+    viewport: gpui::Size<Pixels>,
+    card: AnyElement,
+    scrim: f32,
+    priority: usize,
+    scrim_id: Option<&'static str>,
+    on_scrim_mouse_down: Option<ScrimMouseDown>,
+) -> AnyElement {
     let card = crate::layer::glass_layer(card).into_any_element();
+    let scrim_div = div()
+        .occlude()
+        .w(viewport.width)
+        .h(viewport.height)
+        .bg(scrim_alpha(scrim))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(motion::dialog_in(id, div().child(card)));
+    let scrim_el = match (scrim_id, on_scrim_mouse_down) {
+        (Some(sid), Some(handler)) => scrim_div
+            .id(sid)
+            .debug_selector(move || sid.to_string())
+            .on_mouse_down(gpui::MouseButton::Left, handler)
+            .into_any_element(),
+        (Some(sid), None) => scrim_div
+            .id(sid)
+            .debug_selector(move || sid.to_string())
+            .into_any_element(),
+        (None, Some(handler)) => scrim_div
+            .on_mouse_down(gpui::MouseButton::Left, handler)
+            .into_any_element(),
+        (None, None) => scrim_div.into_any_element(),
+    };
     gpui::deferred(
         gpui::anchored()
             .position(gpui::point(px(0.0), px(0.0)))
-            .child(
-                div()
-                    .occlude()
-                    .w(viewport.width)
-                    .h(viewport.height)
-                    .bg(scrim_alpha(scrim))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(motion::dialog_in(id, div().child(card))),
-            ),
+            .child(scrim_el),
     )
-    .priority(2)
+    .priority(priority)
     .into_any_element()
 }
 

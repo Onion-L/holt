@@ -118,6 +118,7 @@ impl Shell {
         }
         match entry {
             NavEntry::Chat(chat_id) => {
+                self.dismiss_settings_overlay(cx);
                 self.route = Route::Chat;
                 let target = (!chat_id.is_empty()).then_some(chat_id);
                 if self.state.read(cx).selected_chat != target {
@@ -130,16 +131,20 @@ impl Shell {
                 {
                     page.update(cx, |page, cx| page.clear_revealed(cx));
                 }
-                self.route = Route::Settings(section);
+                self.settings_section = Some(section);
+                self.settings_focus_pending = true;
             }
             NavEntry::Usage => {
+                self.dismiss_settings_overlay(cx);
                 self.route = Route::Usage;
             }
             NavEntry::ChatManager => {
+                self.dismiss_settings_overlay(cx);
                 self.route = Route::ChatManager;
                 self.reveal_chat_manager(cx);
             }
             NavEntry::Scheduled => {
+                self.dismiss_settings_overlay(cx);
                 self.route = Route::Scheduled;
                 self.reveal_scheduled(cx);
             }

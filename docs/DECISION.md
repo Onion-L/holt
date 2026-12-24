@@ -37,7 +37,7 @@ in the same commit.
 | [workspace-git](subsystems/workspace-git.md) | [git2-as-the-git-backend](#git2-as-the-git-backend) · [git-hangs-off-spaces-no-repo-registry](#git-hangs-off-spaces-no-repo-registry) · [branch-is-live-working-tree-state](#branch-is-live-working-tree-state) · [ui-driven-git-writes-agent-surface-stays-read-only](#ui-driven-git-writes-agent-surface-stays-read-only) · [turn-diff-net-change-baseline](#turn-diff-net-change-baseline) · [turn-change-sets-and-review](#turn-change-sets-and-review) · [turn-restore-from-change-records](#turn-restore-from-change-records) · [session-worktrees-are-chat-owned-isolation](#session-worktrees-are-chat-owned-isolation) · [session-worktree-branches-use-readable-stable-names](#session-worktree-branches-use-readable-stable-names) · [step-checkpoints-in-a-chat-owned-object-store](#step-checkpoints-in-a-chat-owned-object-store) · [rewind-to-a-step-is-all-or-nothing](#rewind-to-a-step-is-all-or-nothing) · [rewind-to-a-message-is-all-or-nothing](#rewind-to-a-message-is-all-or-nothing) · [step-checkpoints-are-bounded-per-chat](#step-checkpoints-are-bounded-per-chat) · [addressed-path-vocabulary](#addressed-path-vocabulary) · [checkout-diff-carries-head-identity](#checkout-diff-carries-head-identity) · [checkout-diff-watch-gates-on-head-identity-too](#checkout-diff-watch-gates-on-head-identity-too) · [checkout-diff-watch-gates-on-the-summaries-too](#checkout-diff-watch-gates-on-the-summaries-too) · [checkout-diff-watch-retires-an-unreadable-checkout](#checkout-diff-watch-retires-an-unreadable-checkout) · [one-checkout-identity-for-frames-spaces-and-chats](#one-checkout-identity-for-frames-spaces-and-chats) · [checkout-diff-watch-probes-root-presence](#checkout-diff-watch-probes-root-presence) · [checkout-diff-watch-opens-on-one-read](#checkout-diff-watch-opens-on-one-read) · [checkout-diff-watch-takes-its-watch-on-one-directory](#checkout-diff-watch-takes-its-watch-on-one-directory) |
 | [workspace-files](subsystems/workspace-files.md) | [file-editing-state-belongs-to-spaces](#file-editing-state-belongs-to-spaces) · [addressed-path-vocabulary](#addressed-path-vocabulary) |
 | [shell-registry](subsystems/shell-registry.md) | [home-space-for-project-less-chats](#home-space-for-project-less-chats) · [self-update-trust-is-per-platform](#self-update-trust-is-per-platform) · [self-update-swaps-the-install-in-place-from-a-release-manifest](#self-update-swaps-the-install-in-place-from-a-release-manifest) · [chat-controls-changes-reuse-one-canonical-working-tree-tab](#chat-controls-changes-reuse-one-canonical-working-tree-tab) · [stream-receiver-drop-cancels-server-side-at-once](#stream-receiver-drop-cancels-server-side-at-once) |
-| UI, no page | [gpui-kit-owns-the-gpui-stack](#gpui-kit-owns-the-gpui-stack) · [own-send-holds-in-place-when-there-is-reply-room](#own-send-holds-in-place-when-there-is-reply-room) · [main-transcript-is-top-anchored](#main-transcript-is-top-anchored) · [nested-scroll-containers-isolate-wheel-events](#nested-scroll-containers-isolate-wheel-events) · [urls-wrap-after-slashes-never-before](#urls-wrap-after-slashes-never-before) · [ui-strings-live-in-a-compile-time-catalog](#ui-strings-live-in-a-compile-time-catalog) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [background-processes-carry-a-model-given-name-and-a-read-only-log](#background-processes-carry-a-model-given-name-and-a-read-only-log) · [background-exited-rows-leave-the-list](#background-exited-rows-leave-the-list) · [main-window-opens-asynchronously](#main-window-opens-asynchronously) · [text-selection-rides-gpui-kits-window-layer](#text-selection-rides-gpui-kits-window-layer) · [selection-participant-is-the-scrolling-surface](#selection-participant-is-the-scrolling-surface) · [official-gpui-through-gpui-kit](#official-gpui-through-gpui-kit) |
+| UI, no page | [gpui-kit-owns-the-gpui-stack](#gpui-kit-owns-the-gpui-stack) · [own-send-holds-in-place-when-there-is-reply-room](#own-send-holds-in-place-when-there-is-reply-room) · [main-transcript-is-top-anchored](#main-transcript-is-top-anchored) · [nested-scroll-containers-isolate-wheel-events](#nested-scroll-containers-isolate-wheel-events) · [urls-wrap-after-slashes-never-before](#urls-wrap-after-slashes-never-before) · [ui-strings-live-in-a-compile-time-catalog](#ui-strings-live-in-a-compile-time-catalog) · [chat-controls-consolidate-created-chat-live-state](#chat-controls-consolidate-created-chat-live-state) · [background-processes-carry-a-model-given-name-and-a-read-only-log](#background-processes-carry-a-model-given-name-and-a-read-only-log) · [background-exited-rows-leave-the-list](#background-exited-rows-leave-the-list) · [main-window-opens-asynchronously](#main-window-opens-asynchronously) · [text-selection-rides-gpui-kits-window-layer](#text-selection-rides-gpui-kits-window-layer) · [selection-participant-is-the-scrolling-surface](#selection-participant-is-the-scrolling-surface) · [official-gpui-through-gpui-kit](#official-gpui-through-gpui-kit) · [settings-opens-as-a-dialog](#settings-opens-as-a-dialog) · [settings-dialog-proportions-follow-a-narrower-card](#settings-dialog-proportions-follow-a-narrower-card) |
 
 ---
 
@@ -2264,3 +2264,32 @@ different account of the evidence. Keeping a second copy in model-facing
 metadata risks sending it back to the provider. Temporary paths could
 expire while a later Turn still relies on them. Retaining the log until
 chat deletion trades local disk space for recovery across restarts.
+
+## settings-opens-as-a-dialog
+
+Partially superseded for dialog width and margin proportions by
+[settings-dialog-proportions-follow-a-narrower-card](#settings-dialog-proportions-follow-a-narrower-card).
+
+Settings opens as a large dialog over the current window. The conversation
+and the session sidebar stay mounted behind the scrim, and the dialog
+carries its own section navigation. Closing returns to the same route and
+sidebar state that was open before Settings.
+
+A full-page settings route was rejected because it replaced both the
+sidebar and the conversation, so leaving Settings had to reconstruct that
+state. A compact centered card was rejected because Providers, Appearance
+previews, Shortcuts, and MCP need nearly the window's width. Settings
+search and a copied grouping from other apps were left out: Holt keeps
+its existing sections, labels, and content.
+
+## settings-dialog-proportions-follow-a-narrower-card
+
+The settings dialog is about 70% of the window width and keeps most of
+the window height, so the conversation stays visible on both sides. The
+section nav is about one fifth of the dialog width. On the minimum
+window the dialog grows past 70% when needed so Appearance previews and
+the nav labels stay usable.
+
+A near-full-window dialog was rejected after review: equal 56px margins
+made the card too wide and too landscape. Matching another app's search
+field and grouping stayed out of scope.

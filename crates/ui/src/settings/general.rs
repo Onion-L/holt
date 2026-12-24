@@ -533,10 +533,11 @@ impl GeneralPage {
                     .text_color(theme.text_muted),
             )
             .when_some(self.language_menu.get().cloned(), |trigger, _| {
-                trigger.child(popover::anchored_menu_below(
+                trigger.child(popover::anchored_menu_below_with_priority(
                     "interface-language-menu",
                     menu,
                     self.language_menu.closing_since(),
+                    popover::ABOVE_SETTINGS_PRIORITY,
                 ))
             })
             .into_any_element()
@@ -830,10 +831,11 @@ impl GeneralPage {
                     .text_color(theme.text_muted),
             )
             .when_some(self.menu(target).get().cloned(), |trigger, _| {
-                trigger.child(popover::anchored_menu_below(
+                trigger.child(popover::anchored_menu_below_with_priority(
                     menu_id,
                     menu,
                     self.menu(target).closing_since(),
+                    popover::ABOVE_SETTINGS_PRIORITY,
                 ))
             });
         trigger.into_any_element()

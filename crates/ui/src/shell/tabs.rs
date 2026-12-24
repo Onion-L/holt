@@ -92,6 +92,7 @@ impl Shell {
 
     /// Open a session from the sidebar: select it, the main area follows.
     pub(super) fn open_chat(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        self.dismiss_settings_overlay(cx);
         self.route = Route::Chat;
         self.state
             .update(cx, |s, cx| s.select_chat(Some(chat_id), cx));
