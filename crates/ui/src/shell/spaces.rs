@@ -211,11 +211,15 @@ fn sidebar_group_has_session_toggle(group: Option<&SidebarGroup>, row_count: usi
 struct SidebarTreeGuide {
     line_x: f32,
     start_y: f32,
-    first_tick_y: f32,
-    trunk_end_y: f32,
-    curve_end_x: f32,
-    curve_end_y: f32,
-    tick_end_x: f32,
+    row_count: usize,
+    row_height: f32,
+    branch_end_x: f32,
+}
+
+fn sidebar_tree_guide_row_center(index: usize, row_height: f32) -> f32 {
+    let body_top =
+        SIDEBAR_SECTION_GAP + SIDEBAR_DISCLOSURE_HEADER_HEIGHT + SIDEBAR_DISCLOSURE_BODY_INSET;
+    body_top + index as f32 * (row_height + SIDEBAR_LIST_GAP) + row_height / 2.0
 }
 
 fn sidebar_tree_guide(row_count: usize, row_height: f32) -> Option<SidebarTreeGuide> {
@@ -225,25 +229,18 @@ fn sidebar_tree_guide(row_count: usize, row_height: f32) -> Option<SidebarTreeGu
     let folder_bottom = SIDEBAR_SECTION_GAP
         + (SIDEBAR_DISCLOSURE_HEADER_HEIGHT - SIDEBAR_TREE_GUIDE_FOLDER_SIZE) / 2.0
         + SIDEBAR_TREE_GUIDE_FOLDER_SIZE;
-    let body_top =
-        SIDEBAR_SECTION_GAP + SIDEBAR_DISCLOSURE_HEADER_HEIGHT + SIDEBAR_DISCLOSURE_BODY_INSET;
-    let first_tick_y = body_top + row_height / 2.0;
-    let last_center_y =
-        body_top + (row_count - 1) as f32 * (row_height + SIDEBAR_LIST_GAP) + row_height / 2.0;
     Some(SidebarTreeGuide {
         line_x: SIDEBAR_TREE_GUIDE_X,
         start_y: folder_bottom + 1.0,
-        first_tick_y,
-        trunk_end_y: last_center_y + SIDEBAR_TREE_GUIDE_TAIL,
-        curve_end_x: SIDEBAR_TREE_GUIDE_X + SIDEBAR_TREE_GUIDE_CURVE,
-        curve_end_y: last_center_y + SIDEBAR_TREE_GUIDE_TAIL + SIDEBAR_TREE_GUIDE_CURVE,
-        tick_end_x: SIDEBAR_TREE_GUIDE_X + SIDEBAR_TREE_GUIDE_TICK,
+        row_count,
+        row_height,
+        branch_end_x: SIDEBAR_TREE_GUIDE_X + SIDEBAR_TREE_GUIDE_BRANCH,
     })
 }
 
-/// Quiet overlay for an expanded project: one stroke under the folder, a
-/// branch toward the first chat, and a slight curve at the foot. Paint-only
-/// — it does not take hits or change row layout.
+/// Quiet overlay for an expanded project: a trunk under the folder and a
+/// rounded branch into every nested chat, ending at the last row's centre.
+/// Paint-only — it does not take hits or change row layout.
 fn sidebar_project_tree_guide(
     theme: &Theme,
     collapse_key: &str,
@@ -264,26 +261,30 @@ fn sidebar_project_tree_guide(
                     move |bounds, _, window, _| {
                         let x = bounds.origin.x + px(guide.line_x);
                         let y = |value: f32| bounds.origin.y + px(value);
+                        let last_center =
+                            sidebar_tree_guide_row_center(guide.row_count - 1, guide.row_height);
                         let mut stroke = PathBuilder::stroke(px(SIDEBAR_TREE_GUIDE_STROKE));
                         stroke.move_to(point(x, y(guide.start_y)));
-                        stroke.line_to(point(x, y(guide.first_tick_y)));
-                        stroke.line_to(point(
-                            bounds.origin.x + px(guide.tick_end_x),
-                            y(guide.first_tick_y),
-                        ));
-                        stroke.line_to(point(x, y(guide.first_tick_y)));
-                        stroke.line_to(point(x, y(guide.trunk_end_y)));
-                        stroke.cubic_bezier_to(
-                            point(
-                                bounds.origin.x + px(guide.curve_end_x),
-                                y(guide.curve_end_y),
-                            ),
-                            point(x, y(guide.trunk_end_y + SIDEBAR_TREE_GUIDE_CURVE)),
-                            point(
-                                bounds.origin.x + px(guide.curve_end_x),
-                                y(guide.curve_end_y),
-                            ),
-                        );
+                        stroke.line_to(point(x, y(last_center - SIDEBAR_TREE_GUIDE_RADIUS)));
+                        for index in 0..guide.row_count {
+                            let center = sidebar_tree_guide_row_center(index, guide.row_height);
+                            let curve_start = center - SIDEBAR_TREE_GUIDE_RADIUS;
+                            let radius = SIDEBAR_TREE_GUIDE_RADIUS;
+                            let kappa = 0.552_284_8;
+                            stroke.move_to(point(x, y(curve_start)));
+                            stroke.cubic_bezier_to(
+                                point(bounds.origin.x + px(guide.line_x + radius), y(center)),
+                                point(x, y(curve_start + radius * kappa)),
+                                point(
+                                    bounds.origin.x + px(guide.line_x + radius * (1.0 - kappa)),
+                                    y(center),
+                                ),
+                            );
+                            stroke.line_to(point(
+                                bounds.origin.x + px(guide.branch_end_x),
+                                y(center),
+                            ));
+                        }
                         if let Ok(path) = stroke.build() {
                             window.paint_path(path, color);
                         }
@@ -542,13 +543,10 @@ const SIDEBAR_DISCLOSURE_BODY_INSET: f32 = 4.0;
 /// guide sits on that glyph's vertical midline.
 const SIDEBAR_TREE_GUIDE_X: f32 = Theme::SPACE_SM + 8.0;
 const SIDEBAR_TREE_GUIDE_STROKE: f32 = 1.0;
-/// Short tick toward the first nested chat; later chats keep the trunk only.
-const SIDEBAR_TREE_GUIDE_TICK: f32 = 8.0;
-/// How far the trunk continues past the last chat's centre before the foot
-/// curves. The annotation keeps going beside that last row.
-const SIDEBAR_TREE_GUIDE_TAIL: f32 = 8.0;
-/// Slight rightward bend at the foot — a curve, not a right-angle elbow.
-const SIDEBAR_TREE_GUIDE_CURVE: f32 = 3.0;
+/// Rounded corner from the trunk into a nested chat, ending at the row centre.
+const SIDEBAR_TREE_GUIDE_RADIUS: f32 = 6.0;
+/// How far each branch reaches toward its chat, still left of the row wash.
+const SIDEBAR_TREE_GUIDE_BRANCH: f32 = 8.0;
 const SIDEBAR_TREE_GUIDE_FOLDER_SIZE: f32 = 16.0;
 const SIDEBAR_DISCLOSURE_SECTION_HEIGHT: f32 =
     SIDEBAR_SECTION_GAP + SIDEBAR_DISCLOSURE_HEADER_HEIGHT;
@@ -4918,25 +4916,23 @@ mod tests {
         assert!(sidebar_tree_guide(0, CHAT_ROW_HEIGHT).is_none());
         let one = sidebar_tree_guide(1, CHAT_ROW_HEIGHT).expect("one chat draws a guide");
         assert_eq!(one.line_x, SIDEBAR_TREE_GUIDE_X);
+        let first_center = sidebar_tree_guide_row_center(0, CHAT_ROW_HEIGHT);
         assert_eq!(
-            one.first_tick_y,
+            first_center,
             SIDEBAR_SECTION_GAP
                 + SIDEBAR_DISCLOSURE_HEADER_HEIGHT
                 + SIDEBAR_DISCLOSURE_BODY_INSET
                 + CHAT_ROW_HEIGHT / 2.0
         );
-        assert!(one.start_y < one.first_tick_y);
-        assert!(one.trunk_end_y > one.first_tick_y);
-        assert!(one.curve_end_y > one.trunk_end_y);
-        assert!(one.curve_end_x - one.line_x < SIDEBAR_TREE_GUIDE_TICK);
+        assert!(one.start_y < first_center - SIDEBAR_TREE_GUIDE_RADIUS);
         let two = sidebar_tree_guide(2, CHAT_ROW_HEIGHT).expect("two chats draw a guide");
-        assert_eq!(two.first_tick_y, one.first_tick_y);
-        assert!(two.trunk_end_y > two.first_tick_y);
+        let second_center = sidebar_tree_guide_row_center(1, CHAT_ROW_HEIGHT);
+        assert!(second_center > first_center);
         assert_eq!(
-            two.tick_end_x,
-            SIDEBAR_TREE_GUIDE_X + SIDEBAR_TREE_GUIDE_TICK
+            two.branch_end_x,
+            SIDEBAR_TREE_GUIDE_X + SIDEBAR_TREE_GUIDE_BRANCH
         );
-        assert!(two.tick_end_x < SIDEBAR_NESTED_ROW_WASH_INSET);
+        assert!(two.branch_end_x < SIDEBAR_NESTED_ROW_WASH_INSET);
     }
 
     #[gpui::test]
