@@ -20,13 +20,21 @@ fn settings_nav_label(section: SettingsSection) -> std::borrow::Cow<'static, str
     }
 }
 
-/// Inset from the window edge so the dialog reads as a layer over the app
-/// rather than a second full-page route. Large enough that the session
-/// sidebar and conversation remain recognizable behind the scrim.
-const SETTINGS_DIALOG_MARGIN: f32 = 56.0;
-/// Dialog navigation column. Independent of the app sidebar width: the
-/// conversation sidebar stays at its own dragged size behind the scrim.
-const SETTINGS_NAV_WIDTH: f32 = 220.0;
+/// Target share of the window width. The previous near-full-window card
+/// read as a second page; this leaves the conversation visible on both
+/// sides, closer to the Antigravity overlay proportions.
+const SETTINGS_DIALOG_WIDTH_FRACTION: f32 = 0.70;
+/// Floor so Appearance previews and settings rows stay usable when 70% of
+/// a minimum window would crush the content column.
+const SETTINGS_DIALOG_MIN_WIDTH: f32 = 720.0;
+/// Vertical inset kept from the previous dialog: height stays close to
+/// the window while the width narrows.
+const SETTINGS_DIALOG_HEIGHT_MARGIN: f32 = 56.0;
+/// Section nav as a share of the dialog width — about one fifth, a little
+/// wider than the old 220px column on the near-full-window card.
+const SETTINGS_NAV_FRACTION: f32 = 0.20;
+/// "Archived sessions" plus its icon needs this much room.
+const SETTINGS_NAV_MIN: f32 = 176.0;
 /// Deferred stacking: above Chat Controls (3), below nested settings
 /// modals (5) and notices (6).
 const SETTINGS_DIALOG_PRIORITY: usize = 4;
@@ -34,14 +42,21 @@ const SETTINGS_DIALOG_PRIORITY: usize = 4;
 pub(super) fn settings_dialog_size(viewport: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
     let width = f32::from(viewport.width);
     let height = f32::from(viewport.height);
-    let margin = SETTINGS_DIALOG_MARGIN
-        .min(width * 0.07)
-        .min(height * 0.07)
-        .max(24.0);
+    let max_width = (width - 48.0).max(560.0).min(width - 16.0);
+    let dialog_width = (width * SETTINGS_DIALOG_WIDTH_FRACTION)
+        .max(SETTINGS_DIALOG_MIN_WIDTH.min(max_width))
+        .min(max_width);
+    let v_margin = SETTINGS_DIALOG_HEIGHT_MARGIN.min(height * 0.07).max(24.0);
     gpui::size(
-        px((width - margin * 2.0).max(560.0).min(width - 16.0)),
-        px((height - margin * 2.0).max(400.0).min(height - 16.0)),
+        px(dialog_width),
+        px((height - v_margin * 2.0).max(400.0).min(height - 16.0)),
     )
+}
+
+pub(super) fn settings_nav_width(dialog_width: f32) -> f32 {
+    (dialog_width * SETTINGS_NAV_FRACTION)
+        .max(SETTINGS_NAV_MIN)
+        .min(dialog_width * 0.28)
 }
 
 impl Shell {
@@ -90,7 +105,7 @@ impl Shell {
         let theme = Theme::of(cx).clone();
         let size = settings_dialog_size(viewport);
         let outlet = self.settings_outlet(section, cx);
-        let nav = self.render_settings_nav(section, &theme, cx);
+        let nav = self.render_settings_nav(section, f32::from(size.width), &theme, cx);
         let close_hover = theme.glass_hover();
         let card = div()
             .id("settings-dialog")
@@ -188,13 +203,14 @@ impl Shell {
     pub(super) fn render_settings_nav(
         &mut self,
         section: SettingsSection,
+        dialog_width: f32,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
             .id("settings-dialog-nav")
             .debug_selector(|| "settings-dialog-nav".into())
-            .w(px(SETTINGS_NAV_WIDTH))
+            .w(px(settings_nav_width(dialog_width)))
             .h_full()
             .flex_none()
             .flex()
@@ -264,20 +280,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_dialog_stays_close_to_the_window() {
+    fn settings_dialog_uses_about_seventy_percent_of_the_default_window() {
         let size = settings_dialog_size(gpui::size(px(1320.0), px(880.0)));
-        assert!(f32::from(size.width) > 1150.0);
-        assert!(f32::from(size.height) > 740.0);
-        assert!(f32::from(size.width) < 1320.0 - 80.0);
-        assert!(f32::from(size.height) < 880.0 - 80.0);
+        let width = f32::from(size.width);
+        let height = f32::from(size.height);
+        assert!((width - 1320.0 * 0.70).abs() < 1.0, "width {width}");
+        assert!(height > 740.0);
+        assert!(height < 880.0 - 80.0);
+        let nav = settings_nav_width(width);
+        assert!(
+            (nav / width - 0.20).abs() < 0.01,
+            "nav share {}",
+            nav / width
+        );
     }
 
     #[test]
-    fn settings_dialog_keeps_a_margin_on_the_minimum_window() {
+    fn settings_dialog_stays_usable_on_the_minimum_window() {
         let size = settings_dialog_size(gpui::size(px(900.0), px(600.0)));
-        assert!(f32::from(size.width) <= 900.0 - 48.0);
-        assert!(f32::from(size.height) <= 600.0 - 48.0);
-        assert!(f32::from(size.width) >= 560.0);
-        assert!(f32::from(size.height) >= 400.0);
+        let width = f32::from(size.width);
+        let height = f32::from(size.height);
+        assert!(width <= 900.0 - 48.0);
+        assert!(height <= 600.0 - 48.0);
+        assert!(width >= 720.0);
+        assert!(height >= 400.0);
+        let nav = settings_nav_width(width);
+        assert!(nav >= SETTINGS_NAV_MIN);
+        assert!(width - nav >= 500.0, "content column {}", width - nav);
     }
 }
