@@ -542,9 +542,12 @@ pub(super) const SIDEBAR_ACTIVE_HARNESS_ICON_SIZE: f32 = 13.0;
 pub(super) const SIDEBAR_ACTIVE_HARNESS_TITLE_GAP: f32 = Theme::SPACE_SM;
 
 /// Session rows indent their content one beat past their space header's
-/// folder glyph (reference layout) — the row's hover wash still spans the
-/// full column; only the content moves.
+/// folder glyph (reference layout). Nested project rows also inset the
+/// hover/selected wash so the tree guide sits outside it, to the left.
 const SIDEBAR_ROW_GROUP_INDENT: f32 = 20.0;
+/// Guide midline is the folder centre (`SPACE_SM + 8`); the first-chat tick
+/// reaches 8px further. The wash starts just past that tick.
+pub(super) const SIDEBAR_NESTED_ROW_WASH_INSET: f32 = Theme::SPACE_SM + 8.0 + 8.0 + 2.0;
 
 impl Shell {
     pub(super) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -970,12 +973,14 @@ impl Shell {
         // A Routine's folded run row: its run count (the row is the latest).
         routine_runs: Option<usize>,
         organization: SidebarOrganization,
+        nested: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let timeline = organization == SidebarOrganization::ByTimeline;
         let attention = organization == SidebarOrganization::ByAttention;
         let detailed = timeline || attention;
+        let nested = nested && !detailed;
         // The ghost is the row itself, lifted: the row's full width keeps the
         // grab point under the pointer across the sidebar.
         let ghost_width = (self.settings.sidebar_width - 2.0 * Theme::SPACE_SM).max(120.0);
@@ -1342,6 +1347,8 @@ impl Shell {
             path: space_path,
             branch,
         };
+        let wash = motion::hover_blend(&fade_key, rest_bg, hover_bg);
+        let wash_selector = id.clone();
         div()
             .id(SharedString::from(format!("chat-{id}")))
             .debug_selector(move || format!("chat-{row_selector}"))
@@ -1350,7 +1357,20 @@ impl Shell {
             .flex_row()
             .items_center()
             .h(px(self.sidebar_row_height()))
-            .rounded(px(8.0))
+            .when(!nested, |row| row.rounded(px(8.0)).bg(wash))
+            .when(nested, |row| {
+                row.child(
+                    div()
+                        .debug_selector(move || format!("chat-wash-{wash_selector}"))
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .left(px(SIDEBAR_NESTED_ROW_WASH_INSET))
+                        .rounded(px(8.0))
+                        .bg(wash),
+                )
+            })
             // Project rows indent past their group header's folder glyph;
             // detailed rows align directly with their group heading.
             .pl(px(if detailed {
@@ -1360,7 +1380,6 @@ impl Shell {
             }))
             .pr(px(Theme::SPACE_SM))
             .text_color(motion::hover_blend(&fade_key, rest_text, text))
-            .bg(motion::hover_blend(&fade_key, rest_bg, hover_bg))
             // No selection ring (user request) — the wash alone marks the
             // active row. One hover listener drives both the wash/quick-action
             // fade and the delayed identity card.

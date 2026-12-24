@@ -205,8 +205,8 @@ fn sidebar_group_has_session_toggle(group: Option<&SidebarGroup>, row_count: usi
     matches!(group, Some(SidebarGroup::Project(_))) && row_count > SIDEBAR_PROJECT_EXPAND_THRESHOLD
 }
 
-/// Paint geometry for an expanded project's tree guide, in the disclosure
-/// body's local coordinates. `None` when the group has no visible chats.
+/// Paint geometry for an expanded project's tree guide, in the group's
+/// local coordinates. `None` when the group has no visible chats.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SidebarTreeGuide {
     line_x: f32,
@@ -222,24 +222,28 @@ fn sidebar_tree_guide(row_count: usize, row_height: f32) -> Option<SidebarTreeGu
     if row_count == 0 {
         return None;
     }
-    let first_tick_y = SIDEBAR_DISCLOSURE_BODY_INSET + row_height / 2.0;
-    let last_center_y = SIDEBAR_DISCLOSURE_BODY_INSET
-        + (row_count - 1) as f32 * (row_height + SIDEBAR_LIST_GAP)
-        + row_height / 2.0;
+    let folder_bottom = SIDEBAR_SECTION_GAP
+        + (SIDEBAR_DISCLOSURE_HEADER_HEIGHT - SIDEBAR_TREE_GUIDE_FOLDER_SIZE) / 2.0
+        + SIDEBAR_TREE_GUIDE_FOLDER_SIZE;
+    let body_top =
+        SIDEBAR_SECTION_GAP + SIDEBAR_DISCLOSURE_HEADER_HEIGHT + SIDEBAR_DISCLOSURE_BODY_INSET;
+    let first_tick_y = body_top + row_height / 2.0;
+    let last_center_y =
+        body_top + (row_count - 1) as f32 * (row_height + SIDEBAR_LIST_GAP) + row_height / 2.0;
     Some(SidebarTreeGuide {
         line_x: SIDEBAR_TREE_GUIDE_X,
-        start_y: 1.0,
+        start_y: folder_bottom + 1.0,
         first_tick_y,
-        trunk_end_y: (last_center_y - SIDEBAR_TREE_GUIDE_CURVE).max(first_tick_y),
+        trunk_end_y: last_center_y + SIDEBAR_TREE_GUIDE_TAIL,
         curve_end_x: SIDEBAR_TREE_GUIDE_X + SIDEBAR_TREE_GUIDE_CURVE,
-        curve_end_y: last_center_y,
+        curve_end_y: last_center_y + SIDEBAR_TREE_GUIDE_TAIL + SIDEBAR_TREE_GUIDE_CURVE,
         tick_end_x: SIDEBAR_TREE_GUIDE_X + SIDEBAR_TREE_GUIDE_TICK,
     })
 }
 
-/// Quiet overlay for an expanded project: a trunk under the folder, a tick
-/// toward the first chat, and a slight curve at the foot. Paint-only — it
-/// does not take hits or change row layout.
+/// Quiet overlay for an expanded project: one stroke under the folder, a
+/// branch toward the first chat, and a slight curve at the foot. Paint-only
+/// — it does not take hits or change row layout.
 fn sidebar_project_tree_guide(
     theme: &Theme,
     collapse_key: &str,
@@ -260,27 +264,27 @@ fn sidebar_project_tree_guide(
                     move |bounds, _, window, _| {
                         let x = bounds.origin.x + px(guide.line_x);
                         let y = |value: f32| bounds.origin.y + px(value);
-                        let mut trunk = PathBuilder::stroke(px(SIDEBAR_TREE_GUIDE_STROKE));
-                        trunk.move_to(point(x, y(guide.start_y)));
-                        trunk.line_to(point(x, y(guide.trunk_end_y)));
-                        trunk.cubic_bezier_to(
+                        let mut stroke = PathBuilder::stroke(px(SIDEBAR_TREE_GUIDE_STROKE));
+                        stroke.move_to(point(x, y(guide.start_y)));
+                        stroke.line_to(point(x, y(guide.first_tick_y)));
+                        stroke.line_to(point(
+                            bounds.origin.x + px(guide.tick_end_x),
+                            y(guide.first_tick_y),
+                        ));
+                        stroke.line_to(point(x, y(guide.first_tick_y)));
+                        stroke.line_to(point(x, y(guide.trunk_end_y)));
+                        stroke.cubic_bezier_to(
                             point(
                                 bounds.origin.x + px(guide.curve_end_x),
                                 y(guide.curve_end_y),
                             ),
-                            point(x, y(guide.curve_end_y)),
-                            point(x, y(guide.curve_end_y)),
+                            point(x, y(guide.trunk_end_y + SIDEBAR_TREE_GUIDE_CURVE)),
+                            point(
+                                bounds.origin.x + px(guide.curve_end_x),
+                                y(guide.curve_end_y),
+                            ),
                         );
-                        if let Ok(path) = trunk.build() {
-                            window.paint_path(path, color);
-                        }
-                        let mut tick = PathBuilder::stroke(px(SIDEBAR_TREE_GUIDE_STROKE));
-                        tick.move_to(point(x, y(guide.first_tick_y)));
-                        tick.line_to(point(
-                            bounds.origin.x + px(guide.tick_end_x),
-                            y(guide.first_tick_y),
-                        ));
-                        if let Ok(path) = tick.build() {
+                        if let Ok(path) = stroke.build() {
                             window.paint_path(path, color);
                         }
                     },
@@ -540,8 +544,12 @@ const SIDEBAR_TREE_GUIDE_X: f32 = Theme::SPACE_SM + 8.0;
 const SIDEBAR_TREE_GUIDE_STROKE: f32 = 1.0;
 /// Short tick toward the first nested chat; later chats keep the trunk only.
 const SIDEBAR_TREE_GUIDE_TICK: f32 = 8.0;
-/// Slight rightward curve at the trunk's foot, matching the draft stroke.
-const SIDEBAR_TREE_GUIDE_CURVE: f32 = 5.0;
+/// How far the trunk continues past the last chat's centre before the foot
+/// curves. The annotation keeps going beside that last row.
+const SIDEBAR_TREE_GUIDE_TAIL: f32 = 8.0;
+/// Slight rightward bend at the foot — a curve, not a right-angle elbow.
+const SIDEBAR_TREE_GUIDE_CURVE: f32 = 3.0;
+const SIDEBAR_TREE_GUIDE_FOLDER_SIZE: f32 = 16.0;
 const SIDEBAR_DISCLOSURE_SECTION_HEIGHT: f32 =
     SIDEBAR_SECTION_GAP + SIDEBAR_DISCLOSURE_HEADER_HEIGHT;
 pub(super) const SIDEBAR_DISCLOSURE_TWEEN_GRACE: std::time::Duration =
@@ -1845,6 +1853,7 @@ impl Shell {
             } else {
                 resting_row_count
             };
+            let nested = matches!(&group, Some(SidebarGroup::Project(_)));
             let rows: Vec<ActiveChatRow> = {
                 let state = self.state.read(cx);
                 chats
@@ -1941,6 +1950,7 @@ impl Shell {
                         jump_label,
                         routine_runs,
                         organization,
+                        nested,
                         theme,
                         cx,
                     );
@@ -2169,26 +2179,7 @@ impl Shell {
                 this.schedule_save(cx);
                 cx.notify();
             }));
-            // A collapsed project, or a group with no visible chats, draws
-            // nothing. The disclosure body still clips during the tween.
-            let body = if project_tree_guide && rendered_row_count > 0 && !collapsed {
-                match sidebar_project_tree_guide(
-                    theme,
-                    &collapse_key,
-                    rendered_row_count,
-                    row_height,
-                ) {
-                    Some(guide) => div()
-                        .relative()
-                        .w_full()
-                        .child(body)
-                        .child(guide)
-                        .into_any_element(),
-                    None => body.into_any_element(),
-                }
-            } else {
-                body.into_any_element()
-            };
+            let body = body.into_any_element();
             let body = self.render_sidebar_disclosure_body(
                 &motion_key,
                 if collapsed { 0.0 } else { body_height },
@@ -2220,13 +2211,20 @@ impl Shell {
                 }
             }
             drag_cursor += height + SIDEBAR_LIST_GAP;
+            let guide = (project_tree_guide && rendered_row_count > 0 && !collapsed)
+                .then(|| {
+                    sidebar_project_tree_guide(theme, &collapse_key, rendered_row_count, row_height)
+                })
+                .flatten();
             let element = div()
+                .relative()
                 .w_full()
                 .flex()
                 .flex_col()
                 .pt(px(SIDEBAR_SECTION_GAP))
                 .child(header)
                 .child(body)
+                .when_some(guide, |group, guide| group.child(guide))
                 .into_any_element();
             rendered.push((format!("g:{collapse_key}"), height, element));
         }
@@ -4922,16 +4920,23 @@ mod tests {
         assert_eq!(one.line_x, SIDEBAR_TREE_GUIDE_X);
         assert_eq!(
             one.first_tick_y,
-            SIDEBAR_DISCLOSURE_BODY_INSET + CHAT_ROW_HEIGHT / 2.0
+            SIDEBAR_SECTION_GAP
+                + SIDEBAR_DISCLOSURE_HEADER_HEIGHT
+                + SIDEBAR_DISCLOSURE_BODY_INSET
+                + CHAT_ROW_HEIGHT / 2.0
         );
-        assert_eq!(one.curve_end_y, one.first_tick_y);
+        assert!(one.start_y < one.first_tick_y);
+        assert!(one.trunk_end_y > one.first_tick_y);
+        assert!(one.curve_end_y > one.trunk_end_y);
+        assert!(one.curve_end_x - one.line_x < SIDEBAR_TREE_GUIDE_TICK);
         let two = sidebar_tree_guide(2, CHAT_ROW_HEIGHT).expect("two chats draw a guide");
         assert_eq!(two.first_tick_y, one.first_tick_y);
-        assert!(two.curve_end_y > two.first_tick_y);
+        assert!(two.trunk_end_y > two.first_tick_y);
         assert_eq!(
             two.tick_end_x,
             SIDEBAR_TREE_GUIDE_X + SIDEBAR_TREE_GUIDE_TICK
         );
+        assert!(two.tick_end_x < SIDEBAR_NESTED_ROW_WASH_INSET);
     }
 
     #[gpui::test]
@@ -4961,10 +4966,24 @@ mod tests {
             cx.debug_bounds("sidebar-tree-guide-list:space-1").is_some(),
             "an expanded project with chats draws the guide"
         );
-        let row = cx
+        let row_bounds = cx
             .debug_bounds("chat-project-chat-a")
-            .expect("the nested chat row is rendered")
-            .center();
+            .expect("the nested chat row is rendered");
+        let wash = cx
+            .debug_bounds("chat-wash-project-chat-a")
+            .expect("the nested row wash is rendered");
+        let guide = cx
+            .debug_bounds("sidebar-tree-guide-list:space-1")
+            .expect("the tree guide is rendered");
+        assert!(
+            wash.left() > guide.left(),
+            "the nested wash starts to the right of the guide"
+        );
+        assert!(
+            wash.left() > row_bounds.left(),
+            "the nested wash no longer spans the full row"
+        );
+        let row = row_bounds.center();
         cx.simulate_click(row, Default::default());
         cx.run_until_parked();
         shell.read_with(cx, |shell, cx| {
