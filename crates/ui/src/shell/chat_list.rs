@@ -545,9 +545,10 @@ pub(super) const SIDEBAR_ACTIVE_HARNESS_TITLE_GAP: f32 = Theme::SPACE_SM;
 /// folder glyph (reference layout). Nested project rows also inset the
 /// hover/selected wash so the tree guide sits outside it, to the left.
 const SIDEBAR_ROW_GROUP_INDENT: f32 = 20.0;
-/// Guide midline is the folder centre (`SPACE_SM + 8`); each branch reaches
-/// 8px further. The wash starts just past that branch.
-pub(super) const SIDEBAR_NESTED_ROW_WASH_INSET: f32 = Theme::SPACE_SM + 8.0 + 8.0 + 2.0;
+/// Guide midline is the folder centre (`SPACE_SM + 8`). Each branch turns
+/// through a 10px radius and continues 8px, and the wash starts just past
+/// that tail.
+pub(super) const SIDEBAR_NESTED_ROW_WASH_INSET: f32 = Theme::SPACE_SM + 8.0 + 18.0 + 2.0;
 
 impl Shell {
     pub(super) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {

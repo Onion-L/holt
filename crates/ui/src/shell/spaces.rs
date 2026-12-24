@@ -222,6 +222,20 @@ fn sidebar_tree_guide_row_center(index: usize, row_height: f32) -> f32 {
     body_top + index as f32 * (row_height + SIDEBAR_LIST_GAP) + row_height / 2.0
 }
 
+/// Place a hairline on a device-pixel centre so a 1px stroke covers one pixel
+/// instead of straddling two and reading as a 2px rule.
+fn sidebar_tree_guide_hairline(value: f32, scale: f32) -> f32 {
+    let scale = scale.max(1.0);
+    ((value * scale).floor() + 0.5) / scale
+}
+
+/// Horizontal tails sit on the nearest pixel row, so the branch stays one
+/// pixel tall and meets the chat at its vertical centre.
+fn sidebar_tree_guide_hairline_y(value: f32, scale: f32) -> f32 {
+    let scale = scale.max(1.0);
+    ((value * scale).round() - 0.5) / scale
+}
+
 fn sidebar_tree_guide(row_count: usize, row_height: f32) -> Option<SidebarTreeGuide> {
     if row_count == 0 {
         return None;
@@ -259,31 +273,40 @@ fn sidebar_project_tree_guide(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
-                        let x = bounds.origin.x + px(guide.line_x);
-                        let y = |value: f32| bounds.origin.y + px(value);
-                        let last_center =
-                            sidebar_tree_guide_row_center(guide.row_count - 1, guide.row_height);
+                        let scale = window.scale_factor();
+                        let origin_x = f32::from(bounds.origin.x);
+                        let origin_y = f32::from(bounds.origin.y);
+                        let x = px(sidebar_tree_guide_hairline(origin_x + guide.line_x, scale));
+                        let hair_y =
+                            |value: f32| px(sidebar_tree_guide_hairline_y(origin_y + value, scale));
+                        let radius = SIDEBAR_TREE_GUIDE_RADIUS;
+                        let curve_x = px(f32::from(x) + radius);
+                        let tail_x = px(sidebar_tree_guide_hairline(
+                            origin_x + guide.branch_end_x,
+                            scale,
+                        ));
                         let mut stroke = PathBuilder::stroke(px(SIDEBAR_TREE_GUIDE_STROKE));
-                        stroke.move_to(point(x, y(guide.start_y)));
-                        stroke.line_to(point(x, y(last_center - SIDEBAR_TREE_GUIDE_RADIUS)));
+                        // Each child is one stroke: trunk down to the turn, the
+                        // quarter curve, then the horizontal tail. The next
+                        // child starts where that turn left the trunk, so the
+                        // joint is not painted twice.
+                        let mut trunk_y = guide.start_y;
                         for index in 0..guide.row_count {
                             let center = sidebar_tree_guide_row_center(index, guide.row_height);
-                            let curve_start = center - SIDEBAR_TREE_GUIDE_RADIUS;
-                            let radius = SIDEBAR_TREE_GUIDE_RADIUS;
-                            let kappa = 0.552_284_8;
-                            stroke.move_to(point(x, y(curve_start)));
-                            stroke.cubic_bezier_to(
-                                point(bounds.origin.x + px(guide.line_x + radius), y(center)),
-                                point(x, y(curve_start + radius * kappa)),
-                                point(
-                                    bounds.origin.x + px(guide.line_x + radius * (1.0 - kappa)),
-                                    y(center),
-                                ),
+                            let curve_start = center - radius;
+                            let start_y = hair_y(curve_start);
+                            let center_y = hair_y(center);
+                            stroke.move_to(point(x, hair_y(trunk_y)));
+                            stroke.line_to(point(x, start_y));
+                            stroke.arc_to(
+                                point(px(radius), px(radius)),
+                                px(0.0),
+                                false,
+                                false,
+                                point(curve_x, center_y),
                             );
-                            stroke.line_to(point(
-                                bounds.origin.x + px(guide.branch_end_x),
-                                y(center),
-                            ));
+                            stroke.line_to(point(tail_x, center_y));
+                            trunk_y = curve_start;
                         }
                         if let Ok(path) = stroke.build() {
                             window.paint_path(path, color);
@@ -544,9 +567,12 @@ const SIDEBAR_DISCLOSURE_BODY_INSET: f32 = 4.0;
 const SIDEBAR_TREE_GUIDE_X: f32 = Theme::SPACE_SM + 8.0;
 const SIDEBAR_TREE_GUIDE_STROKE: f32 = 1.0;
 /// Rounded corner from the trunk into a nested chat, ending at the row centre.
-const SIDEBAR_TREE_GUIDE_RADIUS: f32 = 6.0;
+/// 10px gives the quarter-turn enough pixels to read as a curve.
+const SIDEBAR_TREE_GUIDE_RADIUS: f32 = 10.0;
+/// Straight run after the curve, so the branch reads as a line pointing at the chat.
+const SIDEBAR_TREE_GUIDE_TAIL: f32 = 8.0;
 /// How far each branch reaches toward its chat, still left of the row wash.
-const SIDEBAR_TREE_GUIDE_BRANCH: f32 = 8.0;
+const SIDEBAR_TREE_GUIDE_BRANCH: f32 = SIDEBAR_TREE_GUIDE_RADIUS + SIDEBAR_TREE_GUIDE_TAIL;
 const SIDEBAR_TREE_GUIDE_FOLDER_SIZE: f32 = 16.0;
 const SIDEBAR_DISCLOSURE_SECTION_HEIGHT: f32 =
     SIDEBAR_SECTION_GAP + SIDEBAR_DISCLOSURE_HEADER_HEIGHT;
@@ -4932,7 +4958,15 @@ mod tests {
             two.branch_end_x,
             SIDEBAR_TREE_GUIDE_X + SIDEBAR_TREE_GUIDE_BRANCH
         );
-        assert!(two.branch_end_x < SIDEBAR_NESTED_ROW_WASH_INSET);
+        assert_eq!(
+            SIDEBAR_TREE_GUIDE_BRANCH,
+            SIDEBAR_TREE_GUIDE_RADIUS + SIDEBAR_TREE_GUIDE_TAIL
+        );
+        assert!(two.branch_end_x + 2.0 <= SIDEBAR_NESTED_ROW_WASH_INSET);
+        assert_eq!(sidebar_tree_guide_hairline(16.0, 1.0), 16.5);
+        assert_eq!(sidebar_tree_guide_hairline(16.4, 1.0), 16.5);
+        assert_eq!(sidebar_tree_guide_hairline_y(103.0, 1.0), 102.5);
+        assert_eq!(sidebar_tree_guide_hairline_y(103.6, 1.0), 103.5);
     }
 
     #[gpui::test]
