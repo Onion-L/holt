@@ -287,6 +287,10 @@ impl SessionRowHover {
         self.chat_id = None;
         true
     }
+
+    fn is_hovered(&self, chat_id: &str) -> bool {
+        self.chat_id.as_deref() == Some(chat_id)
+    }
 }
 
 /// The settings nav row's display name, projected onto this group's catalog
@@ -397,14 +401,11 @@ impl NavMenuRow {
 pub(super) const SIDEBAR_ACTIVE_HARNESS_ICON_SIZE: f32 = 13.0;
 pub(super) const SIDEBAR_ACTIVE_HARNESS_TITLE_GAP: f32 = Theme::SPACE_SM;
 
-/// Session rows indent their content one beat past their space header's
-/// folder glyph (reference layout). Nested project rows also inset the
-/// hover/selected wash so the tree guide sits outside it, to the left.
+/// Flat non-detailed rows (pinned sessions in project view) indent one beat
+/// past the group header's folder glyph while keeping their full-width wash.
+/// Nested project rows inset both their wash and content past the tree guide
+/// (`spaces::SIDEBAR_NESTED_ROW_WASH_INSET`).
 const SIDEBAR_ROW_GROUP_INDENT: f32 = 20.0;
-/// Guide midline is the folder centre (`SPACE_SM + 8`). Each branch turns
-/// through a 10px radius and continues 8px, and the wash starts just past
-/// that tail.
-pub(super) const SIDEBAR_NESTED_ROW_WASH_INSET: f32 = Theme::SPACE_SM + 8.0 + 18.0 + 2.0;
 
 impl Shell {
     pub(super) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -885,7 +886,9 @@ impl Shell {
         // past the row's left padding and read as a title column that shifts
         // row to row (user report). Clipping pins the column, so every title
         // starts on the same x whether the row wears a mark or not.
+        let leading_selector = id.clone();
         let leading: AnyElement = div()
+            .debug_selector(move || format!("chat-leading-{leading_selector}"))
             .size(px(SIDEBAR_ACTIVE_HARNESS_ICON_SIZE))
             .flex_none()
             .overflow_hidden()
@@ -961,7 +964,7 @@ impl Shell {
         // At rest the tail is the pinned pin plus the relative time; while
         // hovered the quick actions REPLACE the time in flow, so the title
         // truncates with an ellipsis right before them.
-        let hovered = self.session_row_hover.chat_id.as_deref() == Some(id.as_str());
+        let hovered = self.session_row_hover.is_hovered(&id);
         let right: AnyElement = if let Some(label) = jump_label {
             // Cut to the sidebar PR badge's exact cloth (`pull_request_badge`,
             // Sidebar surface): pinned 16px, px 4, rounded 4, borderless
@@ -1202,14 +1205,18 @@ impl Shell {
                         .top_0()
                         .bottom_0()
                         .right_0()
-                        .left(px(SIDEBAR_NESTED_ROW_WASH_INSET))
+                        .left(px(super::spaces::SIDEBAR_NESTED_ROW_WASH_INSET))
                         .rounded(px(8.0))
                         .bg(wash),
                 )
             })
-            // Project rows indent past their group header's folder glyph;
-            // detailed rows align directly with their group heading.
-            .pl(px(if detailed {
+            // Nested project rows sit inside their inset wash so the leading
+            // icon/spinner stays clear of the guide tail and wash edge;
+            // pinned flat rows keep their prior indent; detailed rows align
+            // directly with their group heading.
+            .pl(px(if nested {
+                super::spaces::SIDEBAR_NESTED_ROW_WASH_INSET + Theme::SPACE_SM
+            } else if detailed {
                 Theme::SPACE_SM
             } else {
                 Theme::SPACE_SM + SIDEBAR_ROW_GROUP_INDENT

@@ -199,8 +199,9 @@ fn sidebar_group_has_session_toggle(group: Option<&SidebarGroup>, row_count: usi
     matches!(group, Some(SidebarGroup::Project(_))) && row_count > SIDEBAR_PROJECT_EXPAND_THRESHOLD
 }
 
-/// Paint geometry for an expanded project's tree guide, in the group's
-/// local coordinates. `None` when the group has no visible chats.
+/// Paint geometry for an expanded project's tree guide, in the guide
+/// layer's local coordinates (origin at the bottom of the header's folder
+/// glyph). `None` when the group has no visible chats.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SidebarTreeGuide {
     line_x: f32,
@@ -216,30 +217,31 @@ fn sidebar_tree_guide_row_center(index: usize, row_height: f32) -> f32 {
     body_top + index as f32 * (row_height + SIDEBAR_LIST_GAP) + row_height / 2.0
 }
 
-/// Place a hairline on a device-pixel centre so a 1px stroke covers one pixel
-/// instead of straddling two and reading as a 2px rule.
-fn sidebar_tree_guide_hairline(value: f32, scale: f32) -> f32 {
-    let scale = scale.max(1.0);
-    ((value * scale).floor() + 0.5) / scale
+/// Whole device-pixel width for a 1 logical px hairline at `scale`.
+/// Floors above 1px so 1.25x/1.5x/1.75x keep a crisp 1px rule instead of
+/// thickening past 1 logical px, while 1x/2x/3x remain exactly 1 logical px.
+fn sidebar_tree_guide_stroke_device_px(scale: f32) -> f32 {
+    (SIDEBAR_TREE_GUIDE_STROKE * scale.max(1.0))
+        .floor()
+        .max(1.0)
 }
 
-/// Horizontal tails sit on the nearest pixel row, so the branch stays one
-/// pixel tall and meets the chat at its vertical centre.
-fn sidebar_tree_guide_hairline_y(value: f32, scale: f32) -> f32 {
+/// Snap a stroke centre to the device-pixel grid for its device-pixel width:
+/// odd widths sit on a pixel centre (`k + 0.5`), even widths sit on a pixel
+/// boundary (`k.0`), so lines never straddle an extra pixel with AA blur.
+fn snap_sidebar_tree_guide_stroke(value: f32, scale: f32, stroke_device_px: f32) -> f32 {
     let scale = scale.max(1.0);
-    ((value * scale).round() - 0.5) / scale
+    let half = (stroke_device_px % 2.0) * 0.5;
+    (((value * scale) - half).round() + half) / scale
 }
 
 fn sidebar_tree_guide(row_count: usize, row_height: f32) -> Option<SidebarTreeGuide> {
     if row_count == 0 {
         return None;
     }
-    let folder_bottom = SIDEBAR_SECTION_GAP
-        + (SIDEBAR_DISCLOSURE_HEADER_HEIGHT - SIDEBAR_TREE_GUIDE_FOLDER_SIZE) / 2.0
-        + SIDEBAR_TREE_GUIDE_FOLDER_SIZE;
     Some(SidebarTreeGuide {
         line_x: SIDEBAR_TREE_GUIDE_X,
-        start_y: folder_bottom + 1.0,
+        start_y: SIDEBAR_TREE_GUIDE_START_INSET,
         row_count,
         row_height,
         branch_end_x: SIDEBAR_TREE_GUIDE_X + SIDEBAR_TREE_GUIDE_BRANCH,
@@ -248,67 +250,121 @@ fn sidebar_tree_guide(row_count: usize, row_height: f32) -> Option<SidebarTreeGu
 
 /// Quiet overlay for an expanded project: a trunk under the folder and a
 /// rounded branch into every nested chat, ending at the last row's centre.
+/// Clipped and animated in lockstep with the group's disclosure body.
 /// Paint-only — it does not take hits or change row layout.
 fn sidebar_project_tree_guide(
     theme: &Theme,
     collapse_key: &str,
     row_count: usize,
     row_height: f32,
+    target_body_height: f32,
+    content_height: f32,
+    disclosure_motion: Option<SidebarDisclosureMotion>,
 ) -> Option<AnyElement> {
     let guide = sidebar_tree_guide(row_count, row_height)?;
     let color = theme.text_faint.opacity(0.55);
     let selector_key = collapse_key.to_owned();
+    let stem_height = SIDEBAR_TREE_GUIDE_STEM_HEIGHT;
+    let paint = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let scale = window.scale_factor().max(1.0);
+            let stroke_device_px = sidebar_tree_guide_stroke_device_px(scale);
+            let stroke_width = stroke_device_px / scale;
+            let origin_x = f32::from(bounds.origin.x);
+            let origin_y = f32::from(bounds.origin.y);
+            let snap_x = |value: f32| {
+                snap_sidebar_tree_guide_stroke(origin_x + value, scale, stroke_device_px)
+            };
+            let snap_y = |value: f32| {
+                snap_sidebar_tree_guide_stroke(origin_y + value, scale, stroke_device_px)
+            };
+            let x = snap_x(guide.line_x);
+            // Round the radius to whole device pixels so `center_y - start_y`
+            // and `curve_x - x` stay equal and both endpoints land cleanly on
+            // the same pixel-grid offset as the trunk and tail.
+            let radius = (SIDEBAR_TREE_GUIDE_RADIUS * scale).round().max(1.0) / scale;
+            let curve_x = px(x + radius);
+            let tail_x = px(snap_x(guide.branch_end_x).max(x + radius));
+            let x = px(x);
+            let mut stroke = PathBuilder::stroke(px(stroke_width));
+            // Each child is one stroke: trunk down to the turn, the quarter
+            // curve, then the horizontal tail. The next child starts where
+            // that turn left the trunk, so the joint is not painted twice.
+            let mut trunk_y = snap_y(guide.start_y);
+            for index in 0..guide.row_count {
+                let center_local =
+                    sidebar_tree_guide_row_center(index, guide.row_height) - SIDEBAR_TREE_GUIDE_TOP;
+                let center_y = snap_y(center_local);
+                let start_y = center_y - radius;
+                stroke.move_to(point(x, px(trunk_y)));
+                stroke.line_to(point(x, px(start_y)));
+                stroke.arc_to(
+                    point(px(radius), px(radius)),
+                    px(0.0),
+                    false,
+                    false,
+                    point(curve_x, px(center_y)),
+                );
+                stroke.line_to(point(tail_x, px(center_y)));
+                trunk_y = start_y;
+            }
+            if let Ok(path) = stroke.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size_full();
+    let frame = div()
+        .absolute()
+        .top(px(SIDEBAR_TREE_GUIDE_TOP))
+        .left_0()
+        .right_0()
+        .overflow_hidden()
+        .debug_selector(move || format!("sidebar-tree-guide-{selector_key}"));
+    let inner = div()
+        .w_full()
+        .h(px(stem_height + content_height))
+        .child(paint);
+    let Some(tween) = disclosure_motion else {
+        return Some(
+            frame
+                .h(px(stem_height + target_body_height))
+                .child(inner)
+                .into_any_element(),
+        );
+    };
+    let denominator = content_height.max(1.0);
+    // Match `render_sidebar_disclosure_body`: group disclosures fade and drift
+    // as they clip; Show more / Show less only clips.
+    let fades = tween.to <= 0.0 || tween.from <= 0.0;
+    let inner = inner.with_animation(
+        SharedString::from(format!(
+            "sidebar-tree-guide-content-{collapse_key}-{}",
+            tween.epoch
+        )),
+        motion::COLLAPSE.animation(),
+        move |el, t| {
+            let height = motion::lerp(tween.from, tween.to, t);
+            let reveal = if fades {
+                (height / denominator).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            el.opacity(reveal).relative().top(px(-4.0 * (1.0 - reveal)))
+        },
+    );
     Some(
-        div()
-            .absolute()
-            .inset_0()
-            .debug_selector(move || format!("sidebar-tree-guide-{selector_key}"))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        let scale = window.scale_factor();
-                        let origin_x = f32::from(bounds.origin.x);
-                        let origin_y = f32::from(bounds.origin.y);
-                        let x = px(sidebar_tree_guide_hairline(origin_x + guide.line_x, scale));
-                        let hair_y =
-                            |value: f32| px(sidebar_tree_guide_hairline_y(origin_y + value, scale));
-                        let radius = SIDEBAR_TREE_GUIDE_RADIUS;
-                        let curve_x = px(f32::from(x) + radius);
-                        let tail_x = px(sidebar_tree_guide_hairline(
-                            origin_x + guide.branch_end_x,
-                            scale,
-                        ));
-                        let mut stroke = PathBuilder::stroke(px(SIDEBAR_TREE_GUIDE_STROKE));
-                        // Each child is one stroke: trunk down to the turn, the
-                        // quarter curve, then the horizontal tail. The next
-                        // child starts where that turn left the trunk, so the
-                        // joint is not painted twice.
-                        let mut trunk_y = guide.start_y;
-                        for index in 0..guide.row_count {
-                            let center = sidebar_tree_guide_row_center(index, guide.row_height);
-                            let curve_start = center - radius;
-                            let start_y = hair_y(curve_start);
-                            let center_y = hair_y(center);
-                            stroke.move_to(point(x, hair_y(trunk_y)));
-                            stroke.line_to(point(x, start_y));
-                            stroke.arc_to(
-                                point(px(radius), px(radius)),
-                                px(0.0),
-                                false,
-                                false,
-                                point(curve_x, center_y),
-                            );
-                            stroke.line_to(point(tail_x, center_y));
-                            trunk_y = curve_start;
-                        }
-                        if let Ok(path) = stroke.build() {
-                            window.paint_path(path, color);
-                        }
-                    },
-                )
-                .size_full(),
+        frame
+            .with_animation(
+                SharedString::from(format!("sidebar-tree-guide-{collapse_key}-{}", tween.epoch)),
+                motion::COLLAPSE.animation(),
+                move |el, t| {
+                    let height = motion::lerp(tween.from, tween.to, t);
+                    el.h(px(stem_height + height))
+                },
             )
+            .child(inner)
             .into_any_element(),
     )
 }
@@ -567,7 +623,22 @@ const SIDEBAR_TREE_GUIDE_RADIUS: f32 = 10.0;
 const SIDEBAR_TREE_GUIDE_TAIL: f32 = 8.0;
 /// How far each branch reaches toward its chat, still left of the row wash.
 const SIDEBAR_TREE_GUIDE_BRANCH: f32 = SIDEBAR_TREE_GUIDE_RADIUS + SIDEBAR_TREE_GUIDE_TAIL;
+/// Breathing room between the end of the guide tail and the nested row wash.
+const SIDEBAR_TREE_GUIDE_WASH_GAP: f32 = 2.0;
+/// Left inset for nested project rows' hover/selected wash so the guide sits
+/// outside the wash. Shared with `chat_list` so wash and content stay aligned.
+pub(super) const SIDEBAR_NESTED_ROW_WASH_INSET: f32 =
+    SIDEBAR_TREE_GUIDE_X + SIDEBAR_TREE_GUIDE_BRANCH + SIDEBAR_TREE_GUIDE_WASH_GAP;
 const SIDEBAR_TREE_GUIDE_FOLDER_SIZE: f32 = 16.0;
+/// Clip top for the tree-guide layer: the bottom edge of the header's folder glyph.
+const SIDEBAR_TREE_GUIDE_TOP: f32 = SIDEBAR_SECTION_GAP
+    + (SIDEBAR_DISCLOSURE_HEADER_HEIGHT - SIDEBAR_TREE_GUIDE_FOLDER_SIZE) / 2.0
+    + SIDEBAR_TREE_GUIDE_FOLDER_SIZE;
+/// Vertical gap between the folder glyph and the trunk's start inside the guide layer.
+const SIDEBAR_TREE_GUIDE_START_INSET: f32 = 1.0;
+/// Height of the guide segment spanning from `SIDEBAR_TREE_GUIDE_TOP` to the body's top.
+const SIDEBAR_TREE_GUIDE_STEM_HEIGHT: f32 =
+    SIDEBAR_SECTION_GAP + SIDEBAR_DISCLOSURE_HEADER_HEIGHT - SIDEBAR_TREE_GUIDE_TOP;
 const SIDEBAR_DISCLOSURE_SECTION_HEIGHT: f32 =
     SIDEBAR_SECTION_GAP + SIDEBAR_DISCLOSURE_HEADER_HEIGHT;
 pub(super) const SIDEBAR_DISCLOSURE_TWEEN_GRACE: std::time::Duration =
@@ -1874,7 +1945,8 @@ impl Shell {
             } else {
                 resting_row_count
             };
-            let nested = matches!(&group, Some(SidebarGroup::Project(_)));
+            let is_project = matches!(&group, Some(SidebarGroup::Project(_)));
+            let nested = is_project;
             let rows: Vec<ActiveChatRow> = {
                 let state = self.state.read(cx);
                 chats
@@ -2059,7 +2131,7 @@ impl Shell {
                 .children(session_toggle);
             // Project groups keep this body under a folder header; timeline
             // and attention groups do not, and their rows are not indented.
-            let project_tree_guide = matches!(&group, SidebarGroup::Project(_));
+            let project_tree_guide = is_project;
             // Project headers lead with a folder — dashed for the Home
             // space, which is not a project — and offer a new-session button;
             // timeline and attention headers are just a label.
@@ -2183,14 +2255,14 @@ impl Shell {
                 cx.notify();
             }));
             let body = body.into_any_element();
+            let target_body_height = if collapsed { 0.0 } else { body_height };
             let body = self.render_sidebar_disclosure_body(
                 &motion_key,
-                if collapsed { 0.0 } else { body_height },
+                target_body_height,
                 content_height,
                 body,
             );
-            let height =
-                SIDEBAR_DISCLOSURE_SECTION_HEIGHT + if collapsed { 0.0 } else { body_height };
+            let height = SIDEBAR_DISCLOSURE_SECTION_HEIGHT + target_body_height;
             if !collapsed {
                 // Rows sit under the group's header, offset by its chrome.
                 // The group's span is the visible section (header through
@@ -2214,11 +2286,22 @@ impl Shell {
                 }
             }
             drag_cursor += height + SIDEBAR_LIST_GAP;
-            let guide = (project_tree_guide && rendered_row_count > 0 && !collapsed)
-                .then(|| {
-                    sidebar_project_tree_guide(theme, &collapse_key, rendered_row_count, row_height)
-                })
-                .flatten();
+            let guide_motion = disclosure_motion.filter(|_| !motion::reduced_motion(cx));
+            let guide = (project_tree_guide
+                && rendered_row_count > 0
+                && (!collapsed || guide_motion.is_some()))
+            .then(|| {
+                sidebar_project_tree_guide(
+                    theme,
+                    &collapse_key,
+                    rendered_row_count,
+                    row_height,
+                    target_body_height,
+                    content_height,
+                    guide_motion,
+                )
+            })
+            .flatten();
             let element = div()
                 .relative()
                 .w_full()
@@ -4873,18 +4956,16 @@ mod tests {
         assert!(sidebar_tree_guide(0, CHAT_ROW_HEIGHT).is_none());
         let one = sidebar_tree_guide(1, CHAT_ROW_HEIGHT).expect("one chat draws a guide");
         assert_eq!(one.line_x, SIDEBAR_TREE_GUIDE_X);
-        let first_center = sidebar_tree_guide_row_center(0, CHAT_ROW_HEIGHT);
+        let first_center_local =
+            sidebar_tree_guide_row_center(0, CHAT_ROW_HEIGHT) - SIDEBAR_TREE_GUIDE_TOP;
         assert_eq!(
-            first_center,
-            SIDEBAR_SECTION_GAP
-                + SIDEBAR_DISCLOSURE_HEADER_HEIGHT
-                + SIDEBAR_DISCLOSURE_BODY_INSET
-                + CHAT_ROW_HEIGHT / 2.0
+            first_center_local,
+            SIDEBAR_TREE_GUIDE_STEM_HEIGHT + SIDEBAR_DISCLOSURE_BODY_INSET + CHAT_ROW_HEIGHT / 2.0
         );
-        assert!(one.start_y < first_center - SIDEBAR_TREE_GUIDE_RADIUS);
+        assert!(one.start_y < first_center_local - SIDEBAR_TREE_GUIDE_RADIUS);
         let two = sidebar_tree_guide(2, CHAT_ROW_HEIGHT).expect("two chats draw a guide");
         let second_center = sidebar_tree_guide_row_center(1, CHAT_ROW_HEIGHT);
-        assert!(second_center > first_center);
+        assert!(second_center - SIDEBAR_TREE_GUIDE_TOP > first_center_local);
         assert_eq!(
             two.branch_end_x,
             SIDEBAR_TREE_GUIDE_X + SIDEBAR_TREE_GUIDE_BRANCH
@@ -4893,11 +4974,52 @@ mod tests {
             SIDEBAR_TREE_GUIDE_BRANCH,
             SIDEBAR_TREE_GUIDE_RADIUS + SIDEBAR_TREE_GUIDE_TAIL
         );
-        assert!(two.branch_end_x + 2.0 <= SIDEBAR_NESTED_ROW_WASH_INSET);
-        assert_eq!(sidebar_tree_guide_hairline(16.0, 1.0), 16.5);
-        assert_eq!(sidebar_tree_guide_hairline(16.4, 1.0), 16.5);
-        assert_eq!(sidebar_tree_guide_hairline_y(103.0, 1.0), 102.5);
-        assert_eq!(sidebar_tree_guide_hairline_y(103.6, 1.0), 103.5);
+        assert_eq!(
+            two.branch_end_x + SIDEBAR_TREE_GUIDE_WASH_GAP,
+            SIDEBAR_NESTED_ROW_WASH_INSET
+        );
+
+        // Odd device-pixel strokes snap to pixel centres (k + 0.5); even widths
+        // snap to pixel boundaries (k.0) so both edges land on whole pixels.
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            let stroke_px = sidebar_tree_guide_stroke_device_px(scale);
+            for sample in [16.0_f32, 16.4, 103.0, 103.6] {
+                let snapped = snap_sidebar_tree_guide_stroke(sample, scale, stroke_px);
+                let left_edge = snapped * scale - stroke_px * 0.5;
+                let right_edge = snapped * scale + stroke_px * 0.5;
+                assert!(
+                    (left_edge - left_edge.round()).abs() < 1e-4,
+                    "scale {scale} sample {sample}: left_edge {left_edge}"
+                );
+                assert!(
+                    (right_edge - right_edge.round()).abs() < 1e-4,
+                    "scale {scale} sample {sample}: right_edge {right_edge}"
+                );
+            }
+            // The rounded quarter-turn radius also snaps to whole device pixels,
+            // so `center_y - start_y` keeps the exact same grid parity as `center_y`.
+            let radius = (SIDEBAR_TREE_GUIDE_RADIUS * scale).round().max(1.0) / scale;
+            let center_y = snap_sidebar_tree_guide_stroke(103.6, scale, stroke_px);
+            let start_y = center_y - radius;
+            let start_edge = start_y * scale - stroke_px * 0.5;
+            assert!(
+                (start_edge - start_edge.round()).abs() < 1e-4,
+                "scale {scale}: start_edge {start_edge}"
+            );
+        }
+        assert_eq!(sidebar_tree_guide_stroke_device_px(1.0), 1.0);
+        assert_eq!(
+            snap_sidebar_tree_guide_stroke(16.0, 1.0, 1.0),
+            16.5,
+            "1x snaps 1px stroke to pixel centre"
+        );
+        assert_eq!(sidebar_tree_guide_stroke_device_px(2.0), 2.0);
+        assert_eq!(
+            snap_sidebar_tree_guide_stroke(16.0, 2.0, 2.0),
+            16.0,
+            "2x snaps 2-device-px stroke to pixel boundary"
+        );
+        assert_eq!(sidebar_tree_guide_stroke_device_px(1.5), 1.0);
     }
 
     #[gpui::test]
@@ -4907,11 +5029,29 @@ mod tests {
             let mut first = chat_at("project-chat-a", 10, 1);
             first.space_id = Some("space-1".into());
             first.title = Some("hi".into());
+            first.config = Some(holt_proto::ChatConfig {
+                provider: holt_proto::ProviderId("anthropic".into()),
+                model: "claude".into(),
+                reasoning: None,
+                model_options: Default::default(),
+                permission_mode: Default::default(),
+                scope: Default::default(),
+            });
             let mut second = chat_at("project-chat-b", 9, 2);
             second.space_id = Some("space-1".into());
-            second.title = Some("hi".into());
-            state.chats.push(first);
-            state.chats.push(second);
+            second.title = Some("working".into());
+            let mut pinned = chat_at("pinned-flat", 8, 3);
+            pinned.space_id = Some("space-1".into());
+            pinned.title = Some("pinned".into());
+            pinned.pinned = true;
+            state.sessions.push(holt_proto::Session {
+                chat_id: "project-chat-b".into(),
+                device_id: "test-device".into(),
+                status: holt_proto::SessionStatus::Working,
+                started_at: Some(Utc::now()),
+                updated_at: Utc::now(),
+            });
+            state.chats.extend([first, second, pinned]);
         });
         let (_, cx) = cx.add_window_view(|_window, cx| {
             let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
@@ -4923,28 +5063,65 @@ mod tests {
         cx.update(|_, cx| cx.set_reduce_motion(true));
         cx.run_until_parked();
 
-        assert!(
-            cx.debug_bounds("sidebar-tree-guide-list:space-1").is_some(),
-            "an expanded project with chats draws the guide"
-        );
-        let row_bounds = cx
-            .debug_bounds("chat-project-chat-a")
-            .expect("the nested chat row is rendered");
-        let wash = cx
-            .debug_bounds("chat-wash-project-chat-a")
-            .expect("the nested row wash is rendered");
         let guide = cx
             .debug_bounds("sidebar-tree-guide-list:space-1")
-            .expect("the tree guide is rendered");
+            .expect("an expanded project with chats draws the guide");
+        let branch_end_x = guide.left() + px(SIDEBAR_TREE_GUIDE_X + SIDEBAR_TREE_GUIDE_BRANCH);
+        for (id, row_sel, wash_sel, leading_sel) in [
+            (
+                "project-chat-a",
+                "chat-project-chat-a",
+                "chat-wash-project-chat-a",
+                "chat-leading-project-chat-a",
+            ),
+            (
+                "project-chat-b",
+                "chat-project-chat-b",
+                "chat-wash-project-chat-b",
+                "chat-leading-project-chat-b",
+            ),
+        ] {
+            let row_bounds = cx
+                .debug_bounds(row_sel)
+                .expect("the nested chat row is rendered");
+            let wash = cx
+                .debug_bounds(wash_sel)
+                .expect("the nested row wash is rendered");
+            let leading = cx
+                .debug_bounds(leading_sel)
+                .expect("the nested row leading slot is rendered");
+            assert!(
+                wash.left() > branch_end_x,
+                "{id}: nested wash must start past the guide tail"
+            );
+            assert!(
+                wash.left() > row_bounds.left(),
+                "{id}: nested wash must not span the full row"
+            );
+            assert!(
+                leading.left() >= wash.left() + px(Theme::SPACE_SM),
+                "{id}: leading glyph ({:?}) must sit inside the nested wash ({:?})",
+                leading.left(),
+                wash.left()
+            );
+        }
+        // Pinned flat rows keep their full-width wash and previous indent.
+        let pinned_row = cx
+            .debug_bounds("chat-pinned-flat")
+            .expect("pinned row is rendered");
+        let pinned_leading = cx
+            .debug_bounds("chat-leading-pinned-flat")
+            .expect("pinned row leading slot is rendered");
+        assert!(cx.debug_bounds("chat-wash-pinned-flat").is_none());
         assert!(
-            wash.left() > guide.left(),
-            "the nested wash starts to the right of the guide"
+            pinned_leading.left() < pinned_row.left() + px(SIDEBAR_NESTED_ROW_WASH_INSET),
+            "pinned flat rows keep their compact indent"
         );
-        assert!(
-            wash.left() > row_bounds.left(),
-            "the nested wash no longer spans the full row"
-        );
-        let row = row_bounds.center();
+
+        let row = cx
+            .debug_bounds("chat-project-chat-a")
+            .expect("the nested chat row is rendered")
+            .center();
         cx.simulate_click(row, Default::default());
         cx.run_until_parked();
         shell.read_with(cx, |shell, cx| {
@@ -4971,5 +5148,104 @@ mod tests {
             cx.debug_bounds("sidebar-tree-guide-list:space-1").is_none(),
             "a collapsed project hides the guide"
         );
+    }
+
+    #[gpui::test]
+    fn tree_guide_clips_with_disclosure_and_show_more_animations(cx: &mut gpui::TestAppContext) {
+        let (state, shell, _dir) = spaces_menu_shell(cx);
+        state.update(cx, |state, _| {
+            for index in 0..12 {
+                let mut project_chat = chat_at(&format!("project-chat-{index}"), 10 + index, 1);
+                project_chat.space_id = Some("space-1".into());
+                state.chats.push(project_chat);
+            }
+        });
+        let (_, cx) = cx.add_window_view(|_window, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            RowsHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.run_until_parked();
+
+        let preview_body = cx
+            .debug_bounds("sidebar-disclosure-body-group:list:space-1")
+            .expect("preview body");
+        let preview_guide = cx
+            .debug_bounds("sidebar-tree-guide-list:space-1")
+            .expect("preview guide");
+        assert_eq!(preview_guide.bottom(), preview_body.bottom());
+
+        // Show more: guide clips to the growing body instead of painting all 12 branches at once.
+        let toggle = cx
+            .debug_bounds("sidebar-session-toggle-list:space-1")
+            .expect("show more toggle")
+            .center();
+        cx.simulate_click(toggle, Default::default());
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(90));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+
+        let mid_expand_body = cx
+            .debug_bounds("sidebar-disclosure-body-group:list:space-1")
+            .expect("mid-expand body");
+        let mid_expand_guide = cx
+            .debug_bounds("sidebar-tree-guide-list:space-1")
+            .expect("mid-expand guide");
+        assert_eq!(mid_expand_guide.bottom(), mid_expand_body.bottom());
+        assert!(mid_expand_guide.bottom() > preview_guide.bottom());
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        let full_body = cx
+            .debug_bounds("sidebar-disclosure-body-group:list:space-1")
+            .expect("expanded body");
+        let full_guide = cx
+            .debug_bounds("sidebar-tree-guide-list:space-1")
+            .expect("expanded guide");
+        assert_eq!(full_guide.bottom(), full_body.bottom());
+        assert!(mid_expand_guide.bottom() < full_guide.bottom());
+
+        // Collapse: guide stays mounted to fade/clip with the body instead of vanishing on frame 0.
+        let header = cx
+            .debug_bounds("sidebar-group-list:space-1")
+            .expect("project header")
+            .center();
+        cx.simulate_click(header, Default::default());
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(90));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+
+        let mid_collapse_body = cx
+            .debug_bounds("sidebar-disclosure-body-group:list:space-1")
+            .expect("mid-collapse body");
+        let mid_collapse_guide = cx
+            .debug_bounds("sidebar-tree-guide-list:space-1")
+            .expect("mid-collapse guide stays mounted while animating");
+        assert_eq!(mid_collapse_guide.bottom(), mid_collapse_body.bottom());
+        assert!(mid_collapse_guide.bottom() < full_guide.bottom());
+
+        // Expand back from closed: guide clips to the opening body.
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        cx.simulate_click(header, Default::default());
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(90));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+
+        let mid_reopen_body = cx
+            .debug_bounds("sidebar-disclosure-body-group:list:space-1")
+            .expect("mid-reopen body");
+        let mid_reopen_guide = cx
+            .debug_bounds("sidebar-tree-guide-list:space-1")
+            .expect("mid-reopen guide");
+        assert_eq!(mid_reopen_guide.bottom(), mid_reopen_body.bottom());
+        assert!(mid_reopen_guide.bottom() < full_guide.bottom());
     }
 }
