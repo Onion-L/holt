@@ -732,7 +732,9 @@ fn modal_with(
                     .child(motion::dialog_in(id, div().child(card))),
             ),
     )
-    .priority(2)
+    // Above the settings dialog (4) so nested confirms, pickers, and MCP
+    // sign-in still cover it; notices sit higher still.
+    .priority(5)
     .into_any_element()
 }
 

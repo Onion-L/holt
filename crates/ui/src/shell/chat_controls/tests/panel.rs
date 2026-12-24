@@ -56,7 +56,7 @@ fn chat_controls_scope_excludes_new_chat_and_mode_drafts(cx: &mut gpui::TestAppC
     assert!(visual.debug_bounds("chat-controls-mode-section").is_none());
 
     shell.update(cx, |shell, cx| {
-        shell.route = Route::Settings(crate::shell::SettingsSection::General);
+        shell.route = Route::Usage;
         state.update(cx, |state, _| state.selected_chat = Some("existing".into()));
         assert!(
             shell

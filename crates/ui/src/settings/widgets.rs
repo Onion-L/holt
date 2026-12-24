@@ -13,9 +13,11 @@ use crate::{
 };
 
 /// Shared horizontal margin for Settings pages (matches `SkillsPage` at rest).
-pub const PAGE_SIDE_PADDING: f32 = 160.0;
+/// The settings dialog's content column is narrower than the old full-page
+/// route, so the former 160px page margins no longer fit.
+pub const PAGE_SIDE_PADDING: f32 = 32.0;
 /// Tighter left-pane margin once `SkillsPage` opens its split detail column.
-pub const PAGE_SPLIT_SIDE_PADDING: f32 = 40.0;
+pub const PAGE_SPLIT_SIDE_PADDING: f32 = 24.0;
 
 /// Shared typography for a settings component's title and description. The
 /// Shortcuts page established this compact rhythm; list-style settings reuse
@@ -23,8 +25,8 @@ pub const PAGE_SPLIT_SIDE_PADDING: f32 = 40.0;
 pub const ROW_TITLE_SIZE: f32 = 13.0;
 pub const ROW_DESCRIPTION_SIZE: f32 = 12.0;
 
-/// Full-width settings column sharing the Skills page's 160px horizontal
-/// margins across every Settings section.
+/// Full-width settings column sharing the Skills page's horizontal margins
+/// across every Settings section.
 pub fn page_column() -> gpui::Div {
     div()
         .w_full()

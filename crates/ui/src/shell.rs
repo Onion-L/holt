@@ -19,10 +19,10 @@ use std::time::Duration;
 
 use chrono::Utc;
 use gpui::{
-    Action, AnyElement, App, ClipboardItem, Context, Empty, Entity, Focusable as _, IntoElement,
-    Keystroke, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
-    Render, SharedString, Subscription, Task, Window, WindowControlArea, actions, div, img,
-    prelude::*, px,
+    Action, AnyElement, App, ClipboardItem, Context, Empty, Entity, FocusHandle, Focusable as _,
+    IntoElement, Keystroke, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseUpEvent,
+    Pixels, Point, Render, SharedString, Subscription, Task, Window, WindowControlArea, actions,
+    div, img, prelude::*, px,
 };
 
 use holt_rpc::methods;
@@ -68,6 +68,7 @@ mod new_chat_picker;
 mod notices;
 mod panes;
 mod right_pane;
+mod settings_dialog;
 mod spaces;
 mod tabs;
 mod titlebar;
@@ -292,11 +293,11 @@ impl SettingsSection {
     }
 }
 
-/// What the main outlet shows.
+/// What the main outlet shows. Settings is a dialog over this route, not a
+/// route of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     Chat,
-    Settings(SettingsSection),
     /// The usage page (aggregate token usage over time).
     Usage,
     /// The Chat manager page (glossary) — global batch session operations.
@@ -515,8 +516,14 @@ pub struct Shell {
     file_trash_confirm: Option<file_sidebar::FileTrashConfirm>,
     /// Id mint for file tabs.
     file_seq: u64,
-    /// Chat outlet vs settings pages.
+    /// Chat outlet vs the remaining full-page routes.
     route: Route,
+    /// Open settings section, `Some` while the settings dialog is up.
+    settings_section: Option<SettingsSection>,
+    /// Keyboard target for the settings dialog (Escape closes it).
+    settings_dialog_focus: FocusHandle,
+    /// Focus the dialog on its first paint after opening.
+    settings_focus_pending: bool,
     /// Route history behind the titlebar back/forward buttons.
     nav: NavHistory,
     archived_page: Option<Entity<ArchivedPage>>,
@@ -835,17 +842,35 @@ impl Shell {
         // Bind the customizable shortcuts from the persisted keymap.
         apply_keymap(cx, &settings.keymap);
         // Dev/testing knob: `HOLT_OPEN_ROUTE=settings[/<section>]` boots
-        // straight into a settings section — these pages have no deep link and
-        // synthetic input can't reach them on headless compositors.
+        // with the settings dialog open on that section — these pages have
+        // no deep link and synthetic input can't reach them on headless
+        // compositors. The conversation route stays Chat underneath.
+        let mut boot_settings = None;
         let route = match std::env::var("HOLT_OPEN_ROUTE").ok().as_deref() {
             Some("settings") | Some("settings/general") => {
-                Route::Settings(SettingsSection::General)
+                boot_settings = Some(SettingsSection::General);
+                Route::Chat
             }
-            Some("settings/providers") => Route::Settings(SettingsSection::Providers),
-            Some("settings/appearance") => Route::Settings(SettingsSection::Appearance),
-            Some("settings/shortcuts") => Route::Settings(SettingsSection::Shortcuts),
-            Some("settings/skills") => Route::Settings(SettingsSection::Skills),
-            Some("settings/archived") => Route::Settings(SettingsSection::Archived),
+            Some("settings/providers") => {
+                boot_settings = Some(SettingsSection::Providers);
+                Route::Chat
+            }
+            Some("settings/appearance") => {
+                boot_settings = Some(SettingsSection::Appearance);
+                Route::Chat
+            }
+            Some("settings/shortcuts") => {
+                boot_settings = Some(SettingsSection::Shortcuts);
+                Route::Chat
+            }
+            Some("settings/skills") => {
+                boot_settings = Some(SettingsSection::Skills);
+                Route::Chat
+            }
+            Some("settings/archived") => {
+                boot_settings = Some(SettingsSection::Archived);
+                Route::Chat
+            }
             // `usage` boots straight into the usage page.
             Some("usage") | Some("settings/usage") => Route::Usage,
             // `chats` boots straight into the Chat manager page.
@@ -872,13 +897,15 @@ impl Shell {
             Some("failed") => Some(GatePhase::Failed("Could not reach the holt engine".into())),
             _ => None,
         };
-        let nav = NavHistory::new(match route {
+        let mut nav = NavHistory::new(match route {
             Route::Chat => NavEntry::Chat(String::new()),
-            Route::Settings(section) => NavEntry::Settings(section),
             Route::Usage => NavEntry::Usage,
             Route::ChatManager => NavEntry::ChatManager,
             Route::Scheduled => NavEntry::Scheduled,
         });
+        if let Some(section) = boot_settings {
+            nav.push(NavEntry::Settings(section));
+        }
         // A window rebuilt after ⌘W starts with the session still selected.
         // Seeding the active chat keeps that from reading as a chat switch —
         // a switch would reveal the chat and re-expand its persisted-collapsed
@@ -951,6 +978,9 @@ impl Shell {
             _file_tree_events: None,
             file_seq: 0,
             route,
+            settings_section: boot_settings,
+            settings_dialog_focus: cx.focus_handle(),
+            settings_focus_pending: boot_settings.is_some(),
             nav,
             mcp_page: None,
             archived_page: None,
@@ -1339,7 +1369,11 @@ impl Shell {
         if section == SettingsSection::General {
             self.general_page = None;
         }
-        self.route = Route::Settings(section);
+        let opening = self.settings_section.is_none();
+        self.settings_section = Some(section);
+        if opening {
+            self.settings_focus_pending = true;
+        }
         self.nav.push(NavEntry::Settings(section));
         self.close_chat_menu(cx);
         self.close_nav_menu(cx);
@@ -1351,6 +1385,7 @@ impl Shell {
     /// page per visit — the aggregate is re-queried on every entry, so a
     /// refresh elsewhere in the app shows up without a restart.
     fn open_usage(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_settings_overlay(cx);
         self.usage_page = None;
         self.route = Route::Usage;
         self.nav.push(NavEntry::Usage);
@@ -1368,6 +1403,7 @@ impl Shell {
             self.navigate_back(cx);
             return;
         }
+        self.dismiss_settings_overlay(cx);
         self.route = Route::ChatManager;
         self.nav.push(NavEntry::ChatManager);
         self.reveal_chat_manager(cx);
@@ -1404,6 +1440,7 @@ impl Shell {
 
     /// Show the Scheduled page from the titlebar nav menu.
     pub(super) fn open_scheduled(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_settings_overlay(cx);
         self.route = Route::Scheduled;
         self.nav.push(NavEntry::Scheduled);
         self.reveal_scheduled(cx);
@@ -1447,11 +1484,16 @@ impl Shell {
     }
 
     fn close_settings(&mut self, cx: &mut Context<Self>) {
-        if let Some(page) = self.providers_page.as_ref() {
-            page.update(cx, |page, cx| page.clear_revealed(cx));
+        if self.settings_section.is_none() {
+            return;
         }
-        self.route = Route::Chat;
-        self.nav.push(NavEntry::Chat(self.active_chat.clone()));
+        self.dismiss_settings_overlay(cx);
+        match self.route {
+            Route::Chat => self.nav.push(NavEntry::Chat(self.active_chat.clone())),
+            Route::Usage => self.nav.push(NavEntry::Usage),
+            Route::ChatManager => self.nav.push(NavEntry::ChatManager),
+            Route::Scheduled => self.nav.push(NavEntry::Scheduled),
+        }
         cx.notify();
     }
 
@@ -1761,7 +1803,8 @@ impl Shell {
     /// sessions UNDER the open popover, stranding it over a session the user
     /// never picked.
     pub(super) fn overlay_owns_keyboard(&self, cx: &App) -> bool {
-        self.chat_menu.get().is_some()
+        self.settings_open()
+            || self.chat_menu.get().is_some()
             || self.add_space.is_some()
             || self.new_chat_picker.is_some()
             || self.file_lookup.is_some()
@@ -1968,6 +2011,10 @@ impl Shell {
             overlays.push(dialog);
         }
 
+        if let Some(dialog) = self.render_settings_dialog(viewport, window, cx) {
+            overlays.push(dialog);
+        }
+
         if let Some(chat_id) = self.delete_confirm.clone() {
             let title = transcript::single_line(
                 &self
@@ -2141,7 +2188,7 @@ impl Shell {
                     viewport,
                     top_inset,
                     right_inset,
-                    4,
+                    6,
                     stack,
                 ));
             }
@@ -2155,11 +2202,10 @@ impl Shell {
         let theme = &theme_owned;
         let (border, text) = (theme.border, theme.text);
 
-        // Settings and Chat manager routes: just the page outlet — the
-        // label lives in the unified window titlebar (render_title_bar).
-        // Pages never underlap: pad below the overlaid titlebar.
+        // Full-page routes: just the page outlet — the label lives in the
+        // unified window titlebar (render_title_bar). Pages never underlap:
+        // pad below the overlaid titlebar. Settings is a dialog over Chat.
         let page_outlet: Option<AnyElement> = match self.route {
-            Route::Settings(section) => Some(self.settings_outlet(section, cx)),
             Route::Usage => Some(self.usage_outlet(cx)),
             Route::ChatManager => Some(self.chat_manager_page(cx).into_any_element()),
             Route::Scheduled => Some(self.scheduled_page(cx).into_any_element()),
@@ -2640,29 +2686,34 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // An MCP authorization stream and its secret input belong to this visit.
-        if !matches!(self.route, Route::Settings(SettingsSection::Mcp)) {
+        if self.settings_section != Some(SettingsSection::Mcp) {
             self.mcp_page = None;
             self.mcp_sub = None;
         }
         self.viewport_width = f32::from(window.viewport_size().width);
         // The window manager reads the title (Linux titlebars, taskbars); the
         // app's own chrome hides it on macOS. Only a change crosses the FFI.
-        let title: SharedString = match self.route {
-            Route::Chat => {
-                let (title, folder, _, on_canvas) = self.session_title_bits(cx);
-                if on_canvas {
-                    format!("{} — holt", t!("shell_chrome.session.default_title")).into()
-                } else {
-                    format!("{title} — {}", folder.unwrap_or_else(|| "holt".into())).into()
+        let title: SharedString = if self.settings_open() {
+            format!("{} — holt", t!("sidebar_spaces.sidebar.settings")).into()
+        } else {
+            match self.route {
+                Route::Chat => {
+                    let (title, folder, _, on_canvas) = self.session_title_bits(cx);
+                    if on_canvas {
+                        format!("{} — holt", t!("shell_chrome.session.default_title")).into()
+                    } else {
+                        format!("{title} — {}", folder.unwrap_or_else(|| "holt".into())).into()
+                    }
                 }
-            }
-            Route::Settings(_) => {
-                format!("{} — holt", t!("sidebar_spaces.sidebar.settings")).into()
-            }
-            Route::Usage => format!("{} — holt", t!("shell_chrome.settings_section.usage")).into(),
-            Route::Scheduled => format!("{} — holt", t!("shell_chrome.nav_menu.scheduled")).into(),
-            Route::ChatManager => {
-                format!("{} — holt", t!("shell_chrome.nav_menu.chat_manager")).into()
+                Route::Usage => {
+                    format!("{} — holt", t!("shell_chrome.settings_section.usage")).into()
+                }
+                Route::Scheduled => {
+                    format!("{} — holt", t!("shell_chrome.nav_menu.scheduled")).into()
+                }
+                Route::ChatManager => {
+                    format!("{} — holt", t!("shell_chrome.nav_menu.chat_manager")).into()
+                }
             }
         };
         if self.window_title.as_deref() != Some(title.as_ref()) {
@@ -2738,20 +2789,23 @@ impl Render for Shell {
         // focused element unmounted), route it back there.
         if self.focus_sub.is_none() {
             self.focus_sub = Some(cx.on_focus_lost(window, |this: &mut Shell, window, cx| {
+                if this.settings_open() {
+                    window.focus(&this.settings_dialog_focus, cx);
+                    return;
+                }
                 match this.route {
                     Route::Chat => window.focus(&this.composer.focus_handle(cx), cx),
                     // No composer here — clear the stale handle so `focused()`
                     // reads None (the render hook below re-lands focus when the
                     // route returns to Chat; a lingering unmounted handle would
                     // otherwise dead-end keyboard dispatch for good).
-                    Route::Settings(_) | Route::Usage | Route::ChatManager | Route::Scheduled => {
-                        window.blur(cx)
-                    }
+                    Route::Usage | Route::ChatManager | Route::Scheduled => window.blur(cx),
                 }
             }));
         }
         if matches!(gate, GatePhase::Ready)
             && matches!(self.route, Route::Chat)
+            && !self.settings_open()
             && window.focused(cx).is_none()
         {
             window.focus(&self.composer.focus_handle(cx), cx);
@@ -2783,7 +2837,7 @@ impl Render for Shell {
             // the terminal panel is only mounted on session routes). The
             // sidebar toggle stays live everywhere, as in the original.
             .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
-                if matches!(this.route, Route::Chat) {
+                if matches!(this.route, Route::Chat) && !this.settings_open() {
                     this.toggle_terminal(window, cx)
                 }
             }))
@@ -2836,7 +2890,7 @@ impl Render for Shell {
                 this.open_settings(SettingsSection::General, cx)
             }))
             .on_action(cx.listener(|this, open: &OpenContextUsageSection, _, cx| {
-                if matches!(this.route, Route::Chat) {
+                if matches!(this.route, Route::Chat) && !this.settings_open() {
                     this.open_context_usage(cx);
                     if let Some(panel) = this.context_usage.as_ref() {
                         let section = open.0.clone();
@@ -2864,7 +2918,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &NextSession, _, cx| this.cycle_session(true, cx)))
             .on_action(cx.listener(|this, _: &PrevSession, _, cx| this.cycle_session(false, cx)))
             .on_action(cx.listener(|this, _: &ToggleChanges, _, cx| {
-                if matches!(this.route, Route::Chat) {
+                if matches!(this.route, Route::Chat) && !this.settings_open() {
                     this.toggle_right_pane(cx)
                 }
             }))
@@ -2984,10 +3038,9 @@ impl Render for Shell {
                     cx,
                 );
                 let main = self.render_main(cx);
-                // The Changes pane is chat-scoped chrome: the Settings route
-                // never renders it (holt __root.tsx `!isSettings && activeChat`
-                // around the diff column) — the per-session open flags stay
-                // intact for the return trip.
+                // The Changes pane is chat-scoped chrome. Settings is a
+                // dialog over the current route, so an open pane stays
+                // mounted behind the scrim with the conversation.
                 let on_chat = matches!(self.route, Route::Chat);
                 let right_open = on_chat && self.right_pane_open(cx);
                 // Takeover mode derives its width from the viewport, so a
@@ -4114,12 +4167,12 @@ mod tests {
         cx.simulate_click(settings, Default::default());
         cx.run_until_parked();
         shell.read_with(cx, |shell, _| {
-            assert!(matches!(
-                shell.route,
-                Route::Settings(SettingsSection::General)
-            ));
+            assert!(matches!(shell.route, Route::ChatManager));
+            assert_eq!(shell.settings_section, Some(SettingsSection::General));
         });
         assert!(cx.debug_bounds("nav-menu-card").is_none());
+        assert!(cx.debug_bounds("settings-dialog").is_some());
+        assert!(cx.debug_bounds("sidebar-settings").is_some());
 
         // The usage page opens from the "..." nav menu (usage is not a
         // Settings section and no longer has a sidebar icon of its own).
@@ -4237,6 +4290,72 @@ mod tests {
             Some(NavEntry::Settings(SettingsSection::Providers))
         );
         assert_eq!(nav.back(), Some(chat("a")));
+    }
+
+    #[gpui::test]
+    fn settings_opens_as_a_dialog_over_the_conversation(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let (shell, cx) = cx.add_window_view(|_, cx| {
+            let mut shell = Shell::new(
+                state,
+                EngineBootConfig {
+                    data_dir: std::env::temp_dir(),
+                },
+                cx,
+            );
+            shell.debug_gate = Some(GatePhase::Ready);
+            shell.route = Route::Chat;
+            shell
+        });
+        cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        cx.run_until_parked();
+
+        let settings = cx.debug_bounds("sidebar-settings").unwrap().center();
+        cx.simulate_click(settings, Default::default());
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert!(matches!(shell.route, Route::Chat));
+            assert_eq!(shell.settings_section, Some(SettingsSection::General));
+        });
+        assert!(cx.debug_bounds("settings-dialog").is_some());
+        assert!(cx.debug_bounds("sidebar-settings").is_some());
+        assert!(cx.debug_bounds("settings-nav-general").is_some());
+        assert!(cx.debug_bounds("settings-dialog-close").is_some());
+
+        let appearance = cx.debug_bounds("settings-nav-appearance").unwrap().center();
+        cx.simulate_click(appearance, Default::default());
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(shell.settings_section, Some(SettingsSection::Appearance));
+            assert!(matches!(shell.route, Route::Chat));
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert!(shell.settings_section.is_none());
+            assert!(matches!(shell.route, Route::Chat));
+        });
+        assert!(cx.debug_bounds("settings-dialog").is_none());
+        assert!(cx.debug_bounds("sidebar-settings").is_some());
+
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_settings(SettingsSection::Providers, cx);
+            });
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(shell.settings_section, Some(SettingsSection::Providers));
+        });
+        let close = cx.debug_bounds("settings-dialog-close").unwrap().center();
+        cx.simulate_click(close, Default::default());
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert!(shell.settings_section.is_none());
+            assert!(matches!(shell.route, Route::Chat));
+        });
     }
 
     /// The empty canvas is the composer: it sits on the conversation column's

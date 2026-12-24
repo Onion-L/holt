@@ -1,6 +1,6 @@
-//! The sidebar's session list: chat rows, resort glide, settings nav, and the
-//! chat context menu. Child module of `shell` so it renders straight off
-//! `Shell`'s private state.
+//! The sidebar's session list: chat rows, resort glide, and the chat context
+//! menu. Child module of `shell` so it renders straight off `Shell`'s private
+//! state.
 
 use super::*;
 use crate::i18n::t;
@@ -433,21 +433,6 @@ fn session_row_card_layer(card: SessionRowCard, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// The settings nav row's display name, projected onto this group's catalog
-/// keys by section identity — the enum's own `label` stays the English
-/// identity string (element ids and other surfaces read it).
-fn settings_nav_label(section: SettingsSection) -> std::borrow::Cow<'static, str> {
-    match section {
-        SettingsSection::Providers => t!("sidebar_spaces.settings_nav.providers"),
-        SettingsSection::Appearance => t!("sidebar_spaces.settings_nav.appearance"),
-        SettingsSection::Shortcuts => t!("sidebar_spaces.settings_nav.shortcuts"),
-        SettingsSection::Skills => t!("sidebar_spaces.settings_nav.skills"),
-        SettingsSection::Mcp => t!("sidebar_spaces.settings_nav.mcp"),
-        SettingsSection::General => t!("sidebar_spaces.settings_nav.general"),
-        SettingsSection::Archived => t!("sidebar_spaces.settings_nav.archived"),
-    }
-}
-
 /// Flex gap between sidebar list items.
 pub(super) const SIDEBAR_LIST_GAP: f32 = 2.0;
 
@@ -552,14 +537,10 @@ impl Shell {
         // palette here made imported families look split in half and froze
         // activity/glyph personality independently of the selected variant.
         let theme = Theme::of(cx).clone();
-        let inner: AnyElement = match self.route {
-            Route::Settings(section) => self.render_settings_nav(section, &theme, cx),
-            // The Chat manager keeps the session sidebar — it manages what
-            // that sidebar lists.
-            Route::Chat | Route::ChatManager | Route::Scheduled | Route::Usage => {
-                self.render_chat_sidebar(&theme, cx)
-            }
-        };
+        // Settings is a dialog over the current route, so the session
+        // sidebar stays mounted. The Chat manager also keeps it — it
+        // manages what that sidebar lists.
+        let inner = self.render_chat_sidebar(&theme, cx);
         let target = self.sidebar_target();
         // Transparent — the sidebar sits directly on the frost shell; the main
         // card's own border provides the separation. The content row spans the
@@ -575,103 +556,6 @@ impl Shell {
                 .child(inner)
                 .into_any_element(),
         )
-    }
-
-    /// Settings-mode sidebar (holt settings-sidebar.tsx): window-control
-    /// strip, "Settings" heading, icon section rows styled like session rows,
-    /// and a Back row pinned to the bottom.
-    pub(super) fn render_settings_nav(
-        &mut self,
-        section: SettingsSection,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let section_icon = |item: SettingsSection| match item {
-            SettingsSection::Providers => icons::KEY_MINIMALISTIC,
-            SettingsSection::Appearance => icons::TUNING,
-            SettingsSection::Shortcuts => icons::KEYBOARD,
-            SettingsSection::Skills => icons::WIDGET,
-            SettingsSection::Mcp => icons::CUBE,
-            SettingsSection::General => icons::SETTINGS_MINIMALISTIC,
-            SettingsSection::Archived => icons::ARCHIVE_MINIMALISTIC,
-        };
-        // Match the user's dragged sidebar width — the pane container clips to
-        // it, so a hardcoded default here left hover washes stopping short of
-        // the sidebar's right edge (user-reported).
-        div()
-            .w(px(self.settings.sidebar_width))
-            .h_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex_1()
-                    .px(px(Theme::SPACE_SM))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .px(px(Theme::SPACE_SM))
-                            .pt(px(12.0))
-                            .pb(px(4.0))
-                            .text_size(crate::typography::ui_rems(11.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text_muted.opacity(0.6))
-                            .child(t!("sidebar_spaces.sidebar.settings")),
-                    )
-                    .child(div().flex().flex_col().gap(px(2.0)).children(
-                        SettingsSection::ALL.into_iter().map(|item| {
-                            let selected = item == section;
-                            div()
-                                .id(SharedString::from(format!("settings-nav-{}", item.slug())))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .rounded(px(8.0))
-                                .px(px(Theme::SPACE_SM))
-                                .py(px(6.0))
-                                .text_size(crate::typography::ui_rems(13.0))
-                                .when(selected, |el| {
-                                    // Same tokens as the main sidebar's session
-                                    // rows — the two sidebars must feel alike.
-                                    el.bg(crate::theme::glass_selected_bg())
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                })
-                                .text_color(if selected {
-                                    theme.text
-                                } else {
-                                    theme.text_muted
-                                })
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.glass_hover()).text_color(theme.text))
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.open_settings(item, cx)),
-                                )
-                                .child(
-                                    icon(section_icon(item))
-                                        .size(px(16.0))
-                                        .text_color(theme.text_muted),
-                                )
-                                .child(settings_nav_label(item))
-                        }),
-                    )),
-            )
-            // Back pinned to the bottom (holt settings-sidebar.tsx) — the
-            // same shared bottom-row cloth as the chat list's Settings row.
-            .child(
-                sidebar_bottom_row(
-                    "settings-back",
-                    // AltArrowLeft chevron (holt settings-sidebar.tsx),
-                    // not the straight history arrow.
-                    icons::ALT_ARROW_LEFT,
-                    t!("sidebar_spaces.sidebar.back").into(),
-                    theme,
-                )
-                .mt(px(Theme::SPACE_SM))
-                .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx))),
-            )
-            .into_any_element()
     }
 
     fn on_session_row_hover(&mut self, chat_id: String, hovered: bool, cx: &mut Context<Self>) {

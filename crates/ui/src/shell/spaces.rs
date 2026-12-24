@@ -1006,7 +1006,6 @@ impl Shell {
     /// Windows draws its chrome as a flow strip: no such row there.
     fn sidebar_view_trigger_on_titlebar(&self) -> bool {
         !cfg!(target_os = "windows")
-            && !matches!(self.route, Route::Settings(_))
             && sidebar_view_trigger_clears_cluster(
                 self.eval_tween(self.sidebar_tween, self.sidebar_target()),
                 self.collapsed_content_start(),
