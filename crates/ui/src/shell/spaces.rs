@@ -12,7 +12,7 @@ use super::*;
 use crate::i18n::t;
 use crate::pickers::{breadcrumbs, browser_rows, completion_prefix_len, parent_path};
 use chrono::{DateTime, Datelike as _, Local, NaiveDate};
-use gpui::FocusHandle;
+use gpui::{FocusHandle, PathBuilder, canvas, point};
 use holt_proto::{ChatIndicator, DriveEntry, DriveListing, FolderListing, Space};
 
 /// Interruptible height tween for the sidebar's group/archive disclosures.
@@ -203,6 +203,92 @@ fn sidebar_group_resting_row_count(
 /// "Show more" row.
 fn sidebar_group_has_session_toggle(group: Option<&SidebarGroup>, row_count: usize) -> bool {
     matches!(group, Some(SidebarGroup::Project(_))) && row_count > SIDEBAR_PROJECT_EXPAND_THRESHOLD
+}
+
+/// Paint geometry for an expanded project's tree guide, in the disclosure
+/// body's local coordinates. `None` when the group has no visible chats.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SidebarTreeGuide {
+    line_x: f32,
+    start_y: f32,
+    first_tick_y: f32,
+    trunk_end_y: f32,
+    curve_end_x: f32,
+    curve_end_y: f32,
+    tick_end_x: f32,
+}
+
+fn sidebar_tree_guide(row_count: usize, row_height: f32) -> Option<SidebarTreeGuide> {
+    if row_count == 0 {
+        return None;
+    }
+    let first_tick_y = SIDEBAR_DISCLOSURE_BODY_INSET + row_height / 2.0;
+    let last_center_y = SIDEBAR_DISCLOSURE_BODY_INSET
+        + (row_count - 1) as f32 * (row_height + SIDEBAR_LIST_GAP)
+        + row_height / 2.0;
+    Some(SidebarTreeGuide {
+        line_x: SIDEBAR_TREE_GUIDE_X,
+        start_y: 1.0,
+        first_tick_y,
+        trunk_end_y: (last_center_y - SIDEBAR_TREE_GUIDE_CURVE).max(first_tick_y),
+        curve_end_x: SIDEBAR_TREE_GUIDE_X + SIDEBAR_TREE_GUIDE_CURVE,
+        curve_end_y: last_center_y,
+        tick_end_x: SIDEBAR_TREE_GUIDE_X + SIDEBAR_TREE_GUIDE_TICK,
+    })
+}
+
+/// Quiet overlay for an expanded project: a trunk under the folder, a tick
+/// toward the first chat, and a slight curve at the foot. Paint-only — it
+/// does not take hits or change row layout.
+fn sidebar_project_tree_guide(
+    theme: &Theme,
+    collapse_key: &str,
+    row_count: usize,
+    row_height: f32,
+) -> Option<AnyElement> {
+    let guide = sidebar_tree_guide(row_count, row_height)?;
+    let color = theme.text_faint.opacity(0.55);
+    let selector_key = collapse_key.to_owned();
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .debug_selector(move || format!("sidebar-tree-guide-{selector_key}"))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let x = bounds.origin.x + px(guide.line_x);
+                        let y = |value: f32| bounds.origin.y + px(value);
+                        let mut trunk = PathBuilder::stroke(px(SIDEBAR_TREE_GUIDE_STROKE));
+                        trunk.move_to(point(x, y(guide.start_y)));
+                        trunk.line_to(point(x, y(guide.trunk_end_y)));
+                        trunk.cubic_bezier_to(
+                            point(
+                                bounds.origin.x + px(guide.curve_end_x),
+                                y(guide.curve_end_y),
+                            ),
+                            point(x, y(guide.curve_end_y)),
+                            point(x, y(guide.curve_end_y)),
+                        );
+                        if let Ok(path) = trunk.build() {
+                            window.paint_path(path, color);
+                        }
+                        let mut tick = PathBuilder::stroke(px(SIDEBAR_TREE_GUIDE_STROKE));
+                        tick.move_to(point(x, y(guide.first_tick_y)));
+                        tick.line_to(point(
+                            bounds.origin.x + px(guide.tick_end_x),
+                            y(guide.first_tick_y),
+                        ));
+                        if let Ok(path) = tick.build() {
+                            window.paint_path(path, color);
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element(),
+    )
 }
 
 fn sidebar_group_body_height(row_count: usize, row_height: f32, toggle: bool) -> f32 {
@@ -448,6 +534,14 @@ const SPACES_MENU_LIST_MAX_HEIGHT: f32 = 336.0;
 const SIDEBAR_SECTION_GAP: f32 = 8.0;
 const SIDEBAR_DISCLOSURE_HEADER_HEIGHT: f32 = 30.0;
 const SIDEBAR_DISCLOSURE_BODY_INSET: f32 = 4.0;
+/// Folder glyph is 16px, centered in the header's 8px leading pad, so the
+/// guide sits on that glyph's vertical midline.
+const SIDEBAR_TREE_GUIDE_X: f32 = Theme::SPACE_SM + 8.0;
+const SIDEBAR_TREE_GUIDE_STROKE: f32 = 1.0;
+/// Short tick toward the first nested chat; later chats keep the trunk only.
+const SIDEBAR_TREE_GUIDE_TICK: f32 = 8.0;
+/// Slight rightward curve at the trunk's foot, matching the draft stroke.
+const SIDEBAR_TREE_GUIDE_CURVE: f32 = 5.0;
 const SIDEBAR_DISCLOSURE_SECTION_HEIGHT: f32 =
     SIDEBAR_SECTION_GAP + SIDEBAR_DISCLOSURE_HEADER_HEIGHT;
 pub(super) const SIDEBAR_DISCLOSURE_TWEEN_GRACE: std::time::Duration =
@@ -1950,6 +2044,9 @@ impl Shell {
                 .gap(px(SIDEBAR_LIST_GAP))
                 .children(rendered_rows.into_iter().map(|(_, _, row)| row))
                 .children(session_toggle);
+            // Project groups keep this body under a folder header; timeline
+            // and attention groups do not, and their rows are not indented.
+            let project_tree_guide = matches!(&group, SidebarGroup::Project(_));
             // Project headers lead with a folder — dashed for the Home
             // space, which is not a project — and offer a new-session button;
             // timeline and attention headers are just a label.
@@ -2072,11 +2169,31 @@ impl Shell {
                 this.schedule_save(cx);
                 cx.notify();
             }));
+            // A collapsed project, or a group with no visible chats, draws
+            // nothing. The disclosure body still clips during the tween.
+            let body = if project_tree_guide && rendered_row_count > 0 && !collapsed {
+                match sidebar_project_tree_guide(
+                    theme,
+                    &collapse_key,
+                    rendered_row_count,
+                    row_height,
+                ) {
+                    Some(guide) => div()
+                        .relative()
+                        .w_full()
+                        .child(body)
+                        .child(guide)
+                        .into_any_element(),
+                    None => body.into_any_element(),
+                }
+            } else {
+                body.into_any_element()
+            };
             let body = self.render_sidebar_disclosure_body(
                 &motion_key,
                 if collapsed { 0.0 } else { body_height },
                 content_height,
-                body.into_any_element(),
+                body,
             );
             let height =
                 SIDEBAR_DISCLOSURE_SECTION_HEIGHT + if collapsed { 0.0 } else { body_height };
@@ -4795,6 +4912,84 @@ mod tests {
                 .load(SPACES_FILTER_ICON)
                 .expect("asset lookup")
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn tree_guide_geometry_covers_visible_project_chats() {
+        assert!(sidebar_tree_guide(0, CHAT_ROW_HEIGHT).is_none());
+        let one = sidebar_tree_guide(1, CHAT_ROW_HEIGHT).expect("one chat draws a guide");
+        assert_eq!(one.line_x, SIDEBAR_TREE_GUIDE_X);
+        assert_eq!(
+            one.first_tick_y,
+            SIDEBAR_DISCLOSURE_BODY_INSET + CHAT_ROW_HEIGHT / 2.0
+        );
+        assert_eq!(one.curve_end_y, one.first_tick_y);
+        let two = sidebar_tree_guide(2, CHAT_ROW_HEIGHT).expect("two chats draw a guide");
+        assert_eq!(two.first_tick_y, one.first_tick_y);
+        assert!(two.curve_end_y > two.first_tick_y);
+        assert_eq!(
+            two.tick_end_x,
+            SIDEBAR_TREE_GUIDE_X + SIDEBAR_TREE_GUIDE_TICK
+        );
+    }
+
+    #[gpui::test]
+    fn expanded_project_shows_tree_guide_and_collapse_hides_it(cx: &mut gpui::TestAppContext) {
+        let (state, shell, _dir) = spaces_menu_shell(cx);
+        state.update(cx, |state, _| {
+            let mut first = chat_at("project-chat-a", 10, 1);
+            first.space_id = Some("space-1".into());
+            first.title = Some("hi".into());
+            let mut second = chat_at("project-chat-b", 9, 2);
+            second.space_id = Some("space-1".into());
+            second.title = Some("hi".into());
+            state.chats.push(first);
+            state.chats.push(second);
+        });
+        let (_, cx) = cx.add_window_view(|_window, cx| {
+            let _observe = cx.observe(&shell, |_, _, cx| cx.notify());
+            RowsHarness {
+                shell: shell.clone(),
+                _observe,
+            }
+        });
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("sidebar-tree-guide-list:space-1").is_some(),
+            "an expanded project with chats draws the guide"
+        );
+        let row = cx
+            .debug_bounds("chat-project-chat-a")
+            .expect("the nested chat row is rendered")
+            .center();
+        cx.simulate_click(row, Default::default());
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, cx| {
+            assert_eq!(
+                shell.state.read(cx).selected_chat.as_deref(),
+                Some("project-chat-a"),
+                "the guide overlay must not steal the row click"
+            );
+        });
+
+        let header = cx
+            .debug_bounds("sidebar-group-list:space-1")
+            .expect("the project group is rendered")
+            .center();
+        cx.simulate_click(header, Default::default());
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert!(
+                shell.sidebar_collapsed_groups.contains("list:space-1"),
+                "the header click collapses the project"
+            );
+        });
+        assert!(
+            cx.debug_bounds("sidebar-tree-guide-list:space-1").is_none(),
+            "a collapsed project hides the guide"
         );
     }
 }
