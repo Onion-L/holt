@@ -1081,6 +1081,9 @@ impl Shell {
         let (hover, text) = (theme.glass_hover(), theme.text);
         let selected_wash = crate::theme::glass_selected_bg();
         let subline = theme.text_muted.opacity(0.5);
+        // Timestamps stay quieter than the title, but 50% muted disappeared
+        // on the selected wash. 78% keeps them secondary and readable.
+        let timestamp = theme.text_muted.opacity(0.78);
         let (detail_label, detail_color) = attention_status
             .as_ref()
             .map(|(label, color)| (label.clone(), *color))
@@ -1312,7 +1315,7 @@ impl Shell {
                     right_row = right_row.when(pinned, |el| el.child(pin_button)).child(
                         div()
                             .text_size(crate::typography::ui_rems(11.0))
-                            .text_color(subline)
+                            .text_color(timestamp)
                             .whitespace_nowrap()
                             .child(time_ago),
                     );
@@ -1330,7 +1333,7 @@ impl Shell {
                     right_row = right_row.when(pinned, |el| el.child(pin_button)).child(
                         div()
                             .text_size(crate::typography::ui_rems(11.0))
-                            .text_color(subline)
+                            .text_color(timestamp)
                             .whitespace_nowrap()
                             .child(time_ago),
                     );
