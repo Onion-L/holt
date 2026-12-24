@@ -149,13 +149,14 @@ fn muse_ember_1_1_uses_each_gateways_own_output_limit_and_transport() {
 }
 
 #[test]
-fn openrouter_qwen_flash_next_matches_the_featherless_route() {
-    let model = get_model("openrouter", "qwen/qwen3.8-flash-next");
-    assert_eq!(model.api, "openai-completions");
-    assert_eq!(model.context_window, 262_144);
-    assert_eq!(model.max_tokens, 32_768);
-    assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
-    assert!(model.reasoning);
+fn unavailable_qwen_flash_next_leaves_both_inference_gateways() {
+    for (provider, id) in [
+        ("openrouter", "qwen/qwen3.8-flash-next"),
+        ("huggingface", "Qwen/Qwen3.8-Flash-Next"),
+    ] {
+        assert!(get_models(provider).iter().all(|model| model.id != id));
+    }
+    get_model("openrouter", "qwen/qwen3.8-flash");
 }
 
 #[test]
@@ -1221,7 +1222,7 @@ fn embedded_catalog_drops_retired_models() {
 fn embedded_catalog_prices_explicitly_free_variants_as_zero() {
     for (provider, model_id) in [
         ("opencode", "deepseek-v4.1-flash-free"),
-        ("opencode-go", "hy4-flash-free"),
+        ("opencode", "nemotron-3.5-super-vl-free"),
         ("openrouter", "baidu/ernie-5.5-flash-preview:free"),
         ("openrouter", "recursive/flint-v1.0:free"),
         ("openrouter", "particle-ai/particle-1:free"),
@@ -1810,4 +1811,197 @@ fn huggingface_1214_uses_safe_bounds_for_unpinned_tool_capable_routes() {
     assert_eq!(model.context_window, 262_144);
     assert_eq!(model.max_tokens, 32_768);
     assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+}
+
+#[test]
+fn go_catalog_drops_routes_no_longer_offered_without_touching_other_plans() {
+    for id in [
+        "deepseek-v4-flash-vision-exp",
+        "grok-4.6",
+        "hy4-flash-free",
+        "kimi-k2.6",
+        "omen-alpha",
+        "qwen3.6-plus",
+        "qwen3.7-max",
+    ] {
+        assert!(get_models("opencode-go").iter().all(|model| model.id != id));
+    }
+    get_model("opencode-go", "hy4-flash");
+    get_model("opencode", "grok-4.6");
+    get_model("qwen-token-plan", "qwen3.7-max");
+}
+
+#[test]
+fn bedrock_claude_5_6_uses_only_published_us_and_global_profiles() {
+    use ModelThinkingLevel::{High, Low, Max, Medium, Xhigh};
+    for variant in ["opus", "sonnet"] {
+        for scope in ["global", "us"] {
+            let id = format!("{scope}.anthropic.claude-{variant}-5-6");
+            let model = get_model("amazon-bedrock", &id);
+            assert_eq!(model.api, "bedrock-converse-stream");
+            assert_eq!(
+                model.base_url,
+                "https://bedrock-runtime.us-east-1.amazonaws.com"
+            );
+            assert_eq!(model.context_window, 1_000_000);
+            assert_eq!(model.max_tokens, 128_000);
+            assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+            assert_eq!(
+                get_supported_thinking_levels(&model),
+                vec![Low, Medium, High, Xhigh, Max]
+            );
+        }
+    }
+}
+
+#[test]
+fn huggingface_new_routes_use_conservative_live_tool_capable_limits() {
+    for (id, context, output) in [
+        ("PrimeIntellect/INTELLECT-4", 1_048_576, 131_072),
+        ("zai-org/GLM-5.4", 1_048_576, 131_072),
+        ("meta-models/Muse-Glimmer-1.5-30B", 262_144, 65_536),
+        ("meta-models/Muse-Glimmer-30B", 131_072, 16_384),
+        ("meta-models/Muse-Spark-Open-816B-A42B", 1_000_000, 262_144),
+        ("RadixArk/DaisyRose-27B", 262_144, 235_929),
+        ("ibm-granite/granite-4.2-8b", 131_072, 117_964),
+        ("mistralai/Mistral-Large-4-1T-A52B", 1_048_576, 262_144),
+        (
+            "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+            1_048_576,
+            262_144,
+        ),
+        (
+            "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            1_048_576,
+            262_144,
+        ),
+    ] {
+        let model = get_model("huggingface", id);
+        assert_eq!(model.api, "openai-completions", "{id}");
+        assert_eq!(model.base_url, "https://router.huggingface.co/v1", "{id}");
+        assert_eq!(model.context_window, context, "{id}");
+        assert_eq!(model.max_tokens, output, "{id}");
+    }
+    let glm = get_model("huggingface", "zai-org/GLM-5.4");
+    assert_eq!(
+        get_supported_thinking_levels(&glm),
+        vec![
+            ModelThinkingLevel::Low,
+            ModelThinkingLevel::High,
+            ModelThinkingLevel::Max
+        ]
+    );
+}
+
+#[tokio::test]
+async fn new_opencode_chat_routes_use_the_exact_endpoint_and_effort() {
+    for (provider, id, url, context, output) in [
+        (
+            "opencode",
+            "hy4",
+            "https://opencode.ai/inference/openai/v1",
+            1_048_576,
+            65_536,
+        ),
+        (
+            "opencode",
+            "qwen3.8-max",
+            "https://opencode.ai/inference/openai/v1",
+            262_144,
+            131_072,
+        ),
+        (
+            "opencode",
+            "amazon-ergo-1.0",
+            "https://opencode.ai/inference/openai/v1",
+            1_048_576,
+            131_072,
+        ),
+        (
+            "opencode-go",
+            "step-5",
+            "https://opencode.ai/inference/go/openai/v1",
+            1_000_000,
+            65_536,
+        ),
+    ] {
+        let model = get_model(provider, id);
+        assert_eq!(model.api, "openai-completions");
+        assert_eq!(model.base_url, url);
+        assert_eq!(model.context_window, context);
+        assert_eq!(model.max_tokens, output);
+        let fetch = Arc::new(RecordingFetch::new(chunk_events(&[ok_chunk()])));
+        let options = SimpleStreamOptions {
+            reasoning: Some(ThinkingLevel::Low),
+            base: StreamOptions {
+                session_id: Some("catalog-route-test".to_string()),
+                base: ProviderRequestOptions {
+                    api_key: Some("test-key".to_string()),
+                    fetch: Some(fetch.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        stream_simple(&model, &test_context(), Some(&options))
+            .result()
+            .await;
+        let request = fetch.request();
+        assert_eq!(request.url, format!("{url}/chat/completions"));
+        if provider == "opencode-go" {
+            assert!(request.headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("x-opencode-session") && value == "catalog-route-test"
+            }));
+        }
+        let HttpBody::Json(body) = request.body else {
+            panic!("expected JSON payload")
+        };
+        assert_eq!(body["model"], id);
+        // Hy4 only offers high or off; low is clamped to high.
+        assert_eq!(
+            body["reasoning_effort"],
+            if id == "hy4" { "high" } else { "low" }
+        );
+    }
+}
+
+#[test]
+fn go_haiku_5_5_has_the_published_adaptive_messages_route_and_tier() {
+    let go = get_model("opencode-go", "claude-haiku-5-5");
+    let zen = get_model("opencode", "claude-haiku-5-5");
+    assert_eq!(go.api, "anthropic-messages");
+    assert_eq!(go.base_url, "https://opencode.ai/inference/go/anthropic");
+    assert_eq!(go.context_window, 1_000_000);
+    assert_eq!(go.max_tokens, 128_000);
+    assert_eq!(go.cost, zen.cost);
+    assert_eq!(
+        get_supported_thinking_levels(&go),
+        get_supported_thinking_levels(&zen)
+    );
+    assert!(
+        go.compat
+            .as_ref()
+            .is_some_and(|compat| compat.force_adaptive_thinking == Some(true))
+    );
+}
+
+#[test]
+fn minimax_deepseek_flash_is_the_documented_third_party_alias_in_both_regions() {
+    use ModelThinkingLevel::{High, Low, Max, Medium, Off, Xhigh};
+    for (provider, url) in [
+        ("minimax", "https://api.minimax.io/anthropic"),
+        ("minimax-cn", "https://api.minimaxi.com/anthropic"),
+    ] {
+        let model = get_model(provider, "DeepSeek-Flash");
+        assert_eq!(model.api, "anthropic-messages");
+        assert_eq!(model.base_url, url);
+        assert_eq!(model.context_window, 1_000_000);
+        assert_eq!(model.max_tokens, 393_216);
+        assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+        assert_eq!(
+            get_supported_thinking_levels(&model),
+            vec![Off, Low, Medium, High, Xhigh, Max]
+        );
+    }
 }

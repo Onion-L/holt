@@ -1781,7 +1781,7 @@ async fn normalizes_opencode_go_reasoning_deltas_to_reasoning_content_for_replay
         "choices": [{"delta": {"reasoning": "think"}, "finish_reason": "stop"}],
     })])]);
 
-    let model = openai_builtin("opencode-go", "kimi-k2.6");
+    let model = openai_builtin("opencode-go", "kimi-k3.2-flash");
     let context = Context {
         messages: vec![user_message("Use reasoning.", 0)],
         ..Default::default()
@@ -1858,7 +1858,7 @@ fn opencode_replay_resolved_compat() -> ResolvedCompletionsCompat {
 
 #[test]
 fn replays_opencode_go_reasoning_thinking_blocks_as_reasoning_content() {
-    let model = openai_builtin("opencode-go", "kimi-k2.6");
+    let model = openai_builtin("opencode-go", "kimi-k3.2-flash");
     let assistant = AssistantMessage {
         content: vec![
             AssistantContent::Thinking(ThinkingContent {
@@ -1875,7 +1875,7 @@ fn replays_opencode_go_reasoning_thinking_blocks_as_reasoning_content() {
         ],
         api: "openai-completions".to_string(),
         provider: "opencode-go".to_string(),
-        model: "kimi-k2.6".to_string(),
+        model: "kimi-k3.2-flash".to_string(),
         usage: empty_usage(),
         stop_reason: StopReason::Stop,
         timestamp: 0,
@@ -1899,10 +1899,29 @@ fn replays_opencode_go_reasoning_thinking_blocks_as_reasoning_content() {
     assert!(messages[0].get("reasoning").is_none());
 }
 
+// The retired Go Kimi K2.6 used the DeepSeek-shaped toggle, rather than
+// K3.2's mandatory effort. Preserve its wire behavior as an override fixture.
+fn opencode_go_toggle_only_model() -> Model {
+    use holt_core::ai::types::ModelThinkingLevel::{High, Low, Max, Medium, Minimal, Off, Xhigh};
+    let mut model = openai_builtin("opencode-go", "kimi-k3.2-flash");
+    let compat = model.compat.get_or_insert_with(ModelCompat::default);
+    compat.thinking_format = Some(ThinkingFormat::Deepseek);
+    compat.supports_reasoning_effort = Some(false);
+    model.thinking_level_map = Some(BTreeMap::from([
+        (Off, Some("none".to_string())),
+        (Minimal, None),
+        (Low, None),
+        (Medium, None),
+        (High, Some("high".to_string())),
+        (Xhigh, None),
+        (Max, None),
+    ]));
+    model
+}
+
 #[tokio::test]
-async fn sends_thinking_disabled_for_opencode_go_kimi_k2_6_when_thinking_is_off() {
-    let model = holt_core::ai::providers::builtin::get_builtin_model("opencode-go", "kimi-k2.6")
-        .expect("opencode-go model");
+async fn sends_thinking_disabled_for_opencode_go_toggle_only_model_when_thinking_is_off() {
+    let model = opencode_go_toggle_only_model();
     let context = Context {
         messages: vec![user_message("Hi", 0)],
         ..Default::default()
@@ -1914,9 +1933,8 @@ async fn sends_thinking_disabled_for_opencode_go_kimi_k2_6_when_thinking_is_off(
 }
 
 #[tokio::test]
-async fn sends_thinking_enabled_for_opencode_go_kimi_k2_6_when_thinking_is_enabled() {
-    let model = holt_core::ai::providers::builtin::get_builtin_model("opencode-go", "kimi-k2.6")
-        .expect("opencode-go model");
+async fn sends_thinking_enabled_for_opencode_go_toggle_only_model_when_thinking_is_enabled() {
+    let model = opencode_go_toggle_only_model();
     let context = Context {
         messages: vec![user_message("Hi", 0)],
         ..Default::default()

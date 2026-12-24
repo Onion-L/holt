@@ -154,9 +154,9 @@ fn includes_low_high_max_for_deepseek_v4_1_flash_on_opencode_go() {
 }
 
 #[test]
-fn includes_only_high_plus_off_for_opencode_go_kimi_k2_6() {
+fn includes_only_high_plus_off_for_opencode_go_hy4() {
     assert_eq!(
-        levels("opencode-go", "kimi-k2.6"),
+        levels("opencode-go", "hy4"),
         vec![ModelThinkingLevel::Off, ModelThinkingLevel::High]
     );
 }

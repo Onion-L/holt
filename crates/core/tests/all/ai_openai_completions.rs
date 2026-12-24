@@ -1398,7 +1398,7 @@ async fn omits_tool_stream_when_no_tools_are_provided() {
 
 #[tokio::test]
 async fn sends_max_tokens_for_opencode_completions_models() {
-    for (provider, id) in [("opencode-go", "kimi-k2.6"), ("opencode", "kimi-k3")] {
+    for (provider, id) in [("opencode-go", "kimi-k3.2-flash"), ("opencode", "kimi-k3")] {
         let model = builtin(provider, id);
         assert_eq!(
             model
@@ -2429,11 +2429,19 @@ async fn omits_long_cache_retention_for_opencode_models() {
         ("opencode", "deepseek-v4.1-flash"),
         ("opencode", "deepseek-v4-pro"),
         ("opencode", "minimax-m2.7"),
-        ("opencode-go", "kimi-k2.6"),
+        ("opencode-go", "kimi-k3.2-flash"),
     ];
 
     for (provider, id) in cases {
-        let model = builtin(provider, id);
+        let mut model = builtin(provider, id);
+        if provider == "opencode-go" {
+            // Recreate the legacy explicit opt-out on a current Go record:
+            // Kimi K2.6 no longer appears in the Go catalog.
+            model
+                .compat
+                .get_or_insert_with(ModelCompat::default)
+                .supports_long_cache_retention = Some(false);
+        }
         assert_eq!(
             model
                 .compat
