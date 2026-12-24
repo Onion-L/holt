@@ -1366,3 +1366,21 @@ fn bedrock_catalog_lists_models_via_inference_profiles() {
             .any(|model| model.id == "anthropic.claude-opus-5")
     );
 }
+
+#[tokio::test]
+async fn claude_5_6_profiles_send_adaptive_thinking_and_native_efforts() {
+    for variant in ["opus", "sonnet"] {
+        for scope in ["global", "us"] {
+            let model = base_model(&format!("{scope}.anthropic.claude-{variant}-5-6"));
+            for (level, effort) in [(ThinkingLevel::Xhigh, "xhigh"), (ThinkingLevel::Max, "max")] {
+                let fields = additional_fields(&model, reasoning_options(level)).await;
+                assert_eq!(
+                    fields["thinking"],
+                    json!({"type":"adaptive","display":"summarized"})
+                );
+                assert_eq!(fields["output_config"], json!({"effort":effort}));
+                assert!(fields.get("anthropic_beta").is_none());
+            }
+        }
+    }
+}

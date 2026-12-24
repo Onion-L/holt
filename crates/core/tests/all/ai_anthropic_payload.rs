@@ -228,6 +228,9 @@ fn marks_builtin_anthropic_messages_models_that_use_adaptive_thinking() {
         "kimi-coding/k3.1-pro",
         "kimi-coding/k3.1-pro-highspeed",
         "opencode/claude-opus-4-8",
+        "opencode-go/claude-haiku-5-5",
+        "minimax/DeepSeek-Flash",
+        "minimax-cn/DeepSeek-Flash",
         "opencode/claude-opus-5",
         "vercel-ai-gateway/anthropic/claude-opus-4.8",
         "vercel-ai-gateway/anthropic/claude-opus-5",
@@ -258,7 +261,7 @@ fn marks_builtin_anthropic_messages_models_that_use_adaptive_thinking() {
     }
 
     let adaptive_families = regex::Regex::new(
-        r"(opus[-.](4[-.][678]|5)|sonnet[-.]4[-.]6|sonnet[-.]5|haiku[-.]5[-.]5|fable[-.]5|kimi-coding/)",
+        r"(opus[-.](4[-.][678]|5)|sonnet[-.]4[-.]6|sonnet[-.]5|haiku[-.]5[-.]5|fable[-.]5|kimi-coding/|^minimax(?:-cn)?/DeepSeek-Flash$)",
     )
     .unwrap();
     for model_id in &flagged_models {
@@ -1672,4 +1675,59 @@ async fn claude_5_6_zen_route_sends_adaptive_effort() {
         json!({ "type": "adaptive", "display": "summarized" })
     );
     assert_eq!(payload["output_config"], json!({ "effort": "xhigh" }));
+}
+
+#[tokio::test]
+async fn go_haiku_5_5_sends_the_messages_route_adaptive_effort_and_session_header() {
+    let model = builtin("opencode-go", "claude-haiku-5-5");
+    let fetch = Arc::new(CaptureFetch::new());
+    let options = SimpleStreamOptions {
+        reasoning: Some(ThinkingLevel::Xhigh),
+        base: StreamOptions {
+            session_id: Some("haiku-go-catalog-test".to_string()),
+            base: request_options(fetch.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let _ = stream_simple(&model, &hello_context(), Some(&options))
+        .result()
+        .await;
+    let request = fetch.request();
+    assert_eq!(
+        request.url,
+        "https://opencode.ai/inference/go/anthropic/v1/messages"
+    );
+    assert_eq!(
+        header(&request, "x-opencode-session"),
+        Some("haiku-go-catalog-test")
+    );
+    let payload = body_of(&request);
+    assert_eq!(
+        payload["thinking"],
+        json!({"type":"adaptive","display":"summarized"})
+    );
+    assert_eq!(payload["output_config"], json!({"effort":"xhigh"}));
+}
+
+#[tokio::test]
+async fn minimax_deepseek_flash_supports_adaptive_effort_and_disabled_thinking() {
+    for provider in ["minimax", "minimax-cn"] {
+        let model = builtin(provider, "DeepSeek-Flash");
+        let payload = capture_simple_payload(
+            &model,
+            &hello_context(),
+            reasoning_option(ThinkingLevel::Max),
+        )
+        .await;
+        assert_eq!(
+            payload["thinking"],
+            json!({"type":"adaptive","display":"summarized"})
+        );
+        assert_eq!(payload["output_config"], json!({"effort":"max"}));
+        let payload =
+            capture_simple_payload(&model, &hello_context(), SimpleStreamOptions::default()).await;
+        assert_eq!(payload["thinking"], json!({"type":"disabled"}));
+        assert!(payload.get("output_config").is_none());
+    }
 }
