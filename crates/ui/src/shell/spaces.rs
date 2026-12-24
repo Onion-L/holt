@@ -579,6 +579,9 @@ const SIDEBAR_DISCLOSURE_SECTION_HEIGHT: f32 =
 pub(super) const SIDEBAR_DISCLOSURE_TWEEN_GRACE: std::time::Duration =
     std::time::Duration::from_millis(120);
 
+/// Quieter than the project label (`text_muted`), strong enough to notice.
+const SIDEBAR_CHEVRON_OPACITY: f32 = 0.88;
+
 fn sidebar_disclosure_chevron(
     theme: &Theme,
     collapsed: bool,
@@ -596,7 +599,7 @@ fn sidebar_disclosure_chevron(
                 icons::ALT_ARROW_DOWN
             })
             .size(px(12.0))
-            .text_color(theme.text_muted.opacity(0.65)),
+            .text_color(theme.text_muted.opacity(SIDEBAR_CHEVRON_OPACITY)),
         );
     if let Some(tween) = disclosure_motion {
         chevron
@@ -1327,7 +1330,7 @@ impl Shell {
                 icon(icons::ALT_ARROW_DOWN)
                     .size(px(12.0))
                     .flex_none()
-                    .text_color(theme.text_muted.opacity(0.5)),
+                    .text_color(theme.text_muted.opacity(SIDEBAR_CHEVRON_OPACITY)),
             );
         let trigger = if self.spaces_menu.get().is_some() {
             let closing = self.spaces_menu.closing_since();
