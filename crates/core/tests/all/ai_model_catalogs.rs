@@ -100,7 +100,11 @@ fn mistral_5_preview_routes_use_their_gateways_own_reasoning_controls() {
                 "vercel-ai-gateway",
                 "mistral",
                 "openai-responses",
-                vec![ModelThinkingLevel::Low, ModelThinkingLevel::High],
+                vec![
+                    ModelThinkingLevel::Low,
+                    ModelThinkingLevel::High,
+                    ModelThinkingLevel::Max,
+                ],
             ),
         ] {
             let model = get_model(provider, &format!("{prefix}/mistral-5-{variant}"));
@@ -2003,5 +2007,177 @@ fn minimax_deepseek_flash_is_the_documented_third_party_alias_in_both_regions() 
             get_supported_thinking_levels(&model),
             vec![Off, Low, Medium, High, Xhigh, Max]
         );
+    }
+}
+
+#[test]
+fn hy4_1_flash_routes_preserve_service_specific_limits_and_reasoning() {
+    for (provider, id, api, context, output) in [
+        (
+            "openrouter",
+            "tencent/hy4.1-flash",
+            "openai-completions",
+            1_048_576,
+            65_536,
+        ),
+        (
+            "huggingface",
+            "tencent/Hy4.1-flash",
+            "openai-completions",
+            1_048_576,
+            65_536,
+        ),
+        (
+            "vercel-ai-gateway",
+            "tencent/hy4.1-flash",
+            "openai-responses",
+            1_024_000,
+            64_000,
+        ),
+        (
+            "opencode",
+            "hy4-flash-free",
+            "openai-completions",
+            1_048_576,
+            65_536,
+        ),
+        (
+            "opencode-go",
+            "hy4-flash",
+            "openai-completions",
+            1_048_576,
+            65_536,
+        ),
+    ] {
+        let model = get_model(provider, id);
+        assert_eq!(model.api, api);
+        assert_eq!(model.context_window, context);
+        assert_eq!(model.max_tokens, output);
+        assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+        assert_eq!(
+            get_supported_thinking_levels(&model),
+            vec![ModelThinkingLevel::Off, ModelThinkingLevel::High]
+        );
+        assert!(model.name.contains("Hy4.1"));
+    }
+    assert_eq!(
+        get_model("opencode", "hy4-flash-free").cost,
+        cost(0.0, 0.0, 0.0, 0.0)
+    );
+    assert_eq!(
+        get_model("vercel-ai-gateway", "tencent/hy4-flash").context_window,
+        262_144
+    );
+    // The previous version is still served by these independent gateways.
+    get_model("openrouter", "tencent/hy4-flash");
+    get_model("huggingface", "tencent/Hy4-flash");
+}
+
+#[test]
+fn zen_chat_routes_use_their_own_model_metadata() {
+    for (id, context, output, levels) in [
+        (
+            "mistral-large-4",
+            524_288,
+            262_144,
+            vec![ModelThinkingLevel::Off, ModelThinkingLevel::High],
+        ),
+        (
+            "qwen3.8-omni-flash",
+            1_000_000,
+            131_072,
+            vec![
+                ModelThinkingLevel::Off,
+                ModelThinkingLevel::Low,
+                ModelThinkingLevel::Medium,
+                ModelThinkingLevel::Xhigh,
+            ],
+        ),
+    ] {
+        let model = get_model("opencode", id);
+        assert_eq!(model.api, "openai-completions");
+        assert_eq!(model.base_url, "https://opencode.ai/inference/openai/v1");
+        assert_eq!(model.context_window, context);
+        assert_eq!(model.max_tokens, output);
+        assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+        assert_eq!(get_supported_thinking_levels(&model), levels);
+    }
+    assert_eq!(
+        get_model("opencode", "nemotron-3.5-super-vl-free").input,
+        vec![ModelInput::Text]
+    );
+}
+
+#[test]
+fn retired_inkling_small_route_does_not_remove_other_services_or_batch() {
+    assert!(
+        get_models("openrouter")
+            .iter()
+            .all(|model| model.id != "thinkingmachines/inkling-small")
+    );
+    get_model("openrouter", "thinkingmachines/inkling-small:batch");
+    get_model("vercel-ai-gateway", "thinkingmachines/inkling-small");
+    get_model("huggingface", "thinkingmachines/Inkling-Small");
+}
+
+#[test]
+fn bedrock_sonnet_5_5_japan_profile_uses_tokyo_runtime() {
+    let model = get_model("amazon-bedrock", "jp.anthropic.claude-sonnet-5-5");
+    assert_eq!(model.api, "bedrock-converse-stream");
+    assert_eq!(
+        model.base_url,
+        "https://bedrock-runtime.ap-northeast-1.amazonaws.com"
+    );
+    assert_eq!(model.context_window, 1_000_000);
+    assert_eq!(model.max_tokens, 128_000);
+    assert_eq!(
+        get_supported_thinking_levels(&model),
+        vec![
+            ModelThinkingLevel::Low,
+            ModelThinkingLevel::Medium,
+            ModelThinkingLevel::High,
+            ModelThinkingLevel::Xhigh,
+            ModelThinkingLevel::Max
+        ]
+    );
+}
+
+#[tokio::test]
+async fn vercel_new_hy_flash_and_mistral_max_emit_named_effort_via_responses() {
+    let models = builtin_models(Default::default());
+    let provider = models
+        .get_provider("vercel-ai-gateway")
+        .expect("registered Vercel provider");
+    for (id, level, effort) in [
+        ("tencent/hy4.1-flash", None, "none"),
+        ("tencent/hy4.1-flash", Some(ThinkingLevel::High), "high"),
+        ("mistral/mistral-5-flash", Some(ThinkingLevel::Max), "max"),
+        ("mistral/mistral-5-nano", Some(ThinkingLevel::Max), "max"),
+    ] {
+        let model = get_model("vercel-ai-gateway", id);
+        let fetch = Arc::new(RecordingFetch::new(String::new()));
+        let options = SimpleStreamOptions {
+            reasoning: level,
+            base: StreamOptions {
+                base: ProviderRequestOptions {
+                    api_key: Some("test-key".to_string()),
+                    fetch: Some(fetch.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        provider
+            .stream_simple(&model, &test_context(), Some(&options))
+            .result()
+            .await;
+        let request = fetch.request();
+        assert_eq!(request.url, "https://ai-gateway.vercel.sh/v1/responses");
+        let HttpBody::Json(payload) = request.body else {
+            panic!("expected JSON body");
+        };
+        assert_eq!(payload["model"], id);
+        assert_eq!(payload["reasoning"]["effort"], effort);
     }
 }
