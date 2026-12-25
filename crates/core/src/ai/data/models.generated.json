@@ -3745,6 +3745,35 @@
 				},
 				"contextWindow": 1000000,
 				"maxTokens": 128000
+			},
+			"jp.anthropic.claude-sonnet-5-5": {
+				"id": "jp.anthropic.claude-sonnet-5-5",
+				"name": "Claude Sonnet 5.5 (JP)",
+				"api": "bedrock-converse-stream",
+				"provider": "amazon-bedrock",
+				"baseUrl": "https://bedrock-runtime.ap-northeast-1.amazonaws.com",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 2.2,
+					"output": 11,
+					"cacheRead": 0.11,
+					"cacheWrite": 2.75
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 128000
 			}
 		},
 		"ant-ling": {
@@ -12687,6 +12716,38 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 262144
+			},
+			"tencent/Hy4.1-flash": {
+				"id": "tencent/Hy4.1-flash",
+				"name": "Hy4.1 flash",
+				"api": "openai-completions",
+				"provider": "huggingface",
+				"baseUrl": "https://router.huggingface.co/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": null,
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": null
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.056,
+					"output": 0.2248,
+					"cacheRead": 0.0024,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 65536
 			}
 		},
 		"kimi-coding": {
@@ -17110,8 +17171,7 @@
 					"max": null
 				},
 				"input": [
-					"text",
-					"image"
+					"text"
 				],
 				"cost": {
 					"input": 0,
@@ -18162,6 +18222,108 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 131072
+			},
+			"hy4-flash-free": {
+				"id": "hy4-flash-free",
+				"name": "Hy4.1 flash Free",
+				"api": "openai-completions",
+				"provider": "opencode",
+				"baseUrl": "https://opencode.ai/inference/openai/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": null,
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": null
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0,
+					"output": 0,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsStore": false,
+					"supportsDeveloperRole": false,
+					"maxTokensField": "max_tokens"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 65536
+			},
+			"qwen3.8-omni-flash": {
+				"id": "qwen3.8-omni-flash",
+				"name": "Qwen3.8 Omni Flash",
+				"api": "openai-completions",
+				"provider": "opencode",
+				"baseUrl": "https://opencode.ai/inference/openai/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": null,
+					"xhigh": "xhigh",
+					"max": null
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.113,
+					"output": 0.382,
+					"cacheRead": 0.014,
+					"cacheWrite": 0.113
+				},
+				"compat": {
+					"supportsStore": false,
+					"supportsDeveloperRole": false,
+					"maxTokensField": "max_tokens"
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 131072
+			},
+			"mistral-large-4": {
+				"id": "mistral-large-4",
+				"name": "Mistral Large 4",
+				"api": "openai-completions",
+				"provider": "opencode",
+				"baseUrl": "https://opencode.ai/inference/openai/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": null,
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": null
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 1.36,
+					"output": 4.18,
+					"cacheRead": 0.14,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsStore": false,
+					"supportsDeveloperRole": false,
+					"maxTokensField": "max_tokens"
+				},
+				"contextWindow": 524288,
+				"maxTokens": 262144
 			}
 		},
 		"opencode-go": {
@@ -18788,7 +18950,7 @@
 			},
 			"hy4-flash": {
 				"id": "hy4-flash",
-				"name": "Hy4 flash",
+				"name": "Hy4.1 flash",
 				"api": "openai-completions",
 				"provider": "opencode-go",
 				"baseUrl": "https://opencode.ai/zen/go/v1",
@@ -27563,39 +27725,6 @@
 					"thinkingFormat": "openrouter"
 				}
 			},
-			"thinkingmachines/inkling-small": {
-				"id": "thinkingmachines/inkling-small",
-				"name": "Inkling Small",
-				"api": "openai-completions",
-				"baseUrl": "https://openrouter.ai/api/v1",
-				"provider": "openrouter",
-				"reasoning": true,
-				"thinkingLevelMap": {
-					"off": "none",
-					"minimal": "minimal",
-					"low": "low",
-					"medium": "medium",
-					"high": "high",
-					"xhigh": null,
-					"max": "max"
-				},
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 0.45,
-					"output": 1.2,
-					"cacheRead": 0.1,
-					"cacheWrite": 0
-				},
-				"contextWindow": 524288,
-				"maxTokens": 262144,
-				"compat": {
-					"supportsDeveloperRole": false,
-					"thinkingFormat": "openrouter"
-				}
-			},
 			"thinkingmachines/inkling-small:batch": {
 				"id": "thinkingmachines/inkling-small:batch",
 				"name": "Thinking Machines: Inkling Small (batch)",
@@ -34320,6 +34449,39 @@
 				},
 				"contextWindow": 400000,
 				"maxTokens": 128000
+			},
+			"tencent/hy4.1-flash": {
+				"id": "tencent/hy4.1-flash",
+				"name": "Hy4.1 flash",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": null,
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": null
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.07,
+					"output": 0.281,
+					"cacheRead": 0.003,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 65536
 			}
 		},
 		"qwen-token-plan": {
@@ -44716,7 +44878,7 @@
 					"cacheRead": 0.003,
 					"cacheWrite": 0
 				},
-				"contextWindow": 1024000,
+				"contextWindow": 262144,
 				"maxTokens": 64000
 			},
 			"tencent/hy-mt2-pro": {
@@ -45069,7 +45231,7 @@
 					"medium": null,
 					"high": "high",
 					"xhigh": null,
-					"max": null
+					"max": "max"
 				},
 				"input": [
 					"text",
@@ -45098,7 +45260,7 @@
 					"medium": null,
 					"high": "high",
 					"xhigh": null,
-					"max": null
+					"max": "max"
 				},
 				"input": [
 					"text",
@@ -45112,6 +45274,35 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 262144
+			},
+			"tencent/hy4.1-flash": {
+				"id": "tencent/hy4.1-flash",
+				"name": "Tencent Hy4.1 Flash",
+				"api": "openai-responses",
+				"provider": "vercel-ai-gateway",
+				"baseUrl": "https://ai-gateway.vercel.sh/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": null,
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": null
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.07,
+					"output": 0.281,
+					"cacheRead": 0.003,
+					"cacheWrite": 0
+				},
+				"contextWindow": 1024000,
+				"maxTokens": 64000
 			}
 		},
 		"xai": {
