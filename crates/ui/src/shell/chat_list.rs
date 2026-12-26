@@ -388,7 +388,7 @@ pub(super) const SIDEBAR_ACTIVE_HARNESS_TITLE_GAP: f32 = Theme::SPACE_SM;
 
 /// Flat non-detailed rows (pinned sessions in project view) indent one beat
 /// past the group header's folder glyph while keeping their full-width wash.
-/// Nested project rows inset both their wash and content past the tree guide
+/// Nested project rows inset both their wash and content
 /// (`spaces::SIDEBAR_NESTED_ROW_WASH_INSET`).
 const SIDEBAR_ROW_GROUP_INDENT: f32 = 20.0;
 
@@ -1095,9 +1095,9 @@ impl Shell {
                 )
             })
             // Nested project rows sit inside their inset wash so the leading
-            // icon/spinner stays clear of the guide tail and wash edge;
-            // pinned flat rows keep their prior indent; detailed rows align
-            // directly with their group heading.
+            // icon/spinner clears the wash edge; pinned flat rows keep their
+            // prior indent; detailed rows align directly with their group
+            // heading.
             .pl(px(if nested {
                 super::spaces::SIDEBAR_NESTED_ROW_WASH_INSET + Theme::SPACE_SM
             } else if detailed {
