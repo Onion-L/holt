@@ -2109,7 +2109,7 @@ fn zen_chat_routes_use_their_own_model_metadata() {
 }
 
 #[test]
-fn retired_inkling_small_route_does_not_remove_other_services_or_batch() {
+fn retired_inkling_small_routes_do_not_remove_vercel_or_batch() {
     assert!(
         get_models("openrouter")
             .iter()
@@ -2117,7 +2117,11 @@ fn retired_inkling_small_route_does_not_remove_other_services_or_batch() {
     );
     get_model("openrouter", "thinkingmachines/inkling-small:batch");
     get_model("vercel-ai-gateway", "thinkingmachines/inkling-small");
-    get_model("huggingface", "thinkingmachines/Inkling-Small");
+    assert!(
+        get_models("huggingface")
+            .iter()
+            .all(|model| model.id != "thinkingmachines/Inkling-Small")
+    );
 }
 
 #[test]
@@ -2180,4 +2184,132 @@ async fn vercel_new_hy_flash_and_mistral_max_emit_named_effort_via_responses() {
         assert_eq!(payload["model"], id);
         assert_eq!(payload["reasoning"]["effort"], effort);
     }
+}
+
+#[test]
+fn kimi_flash_gateway_routes_use_their_published_limits_and_named_effort() {
+    use ModelThinkingLevel::{High, Low, Max, Medium, Xhigh};
+    for (provider, api, url, output) in [
+        (
+            "openrouter",
+            "openai-completions",
+            "https://openrouter.ai/api/v1",
+            943_718,
+        ),
+        (
+            "vercel-ai-gateway",
+            "openai-responses",
+            "https://ai-gateway.vercel.sh/v1",
+            1_048_576,
+        ),
+    ] {
+        let model = get_model(provider, "moonshotai/kimi-k3.2-flash");
+        assert_eq!(model.api, api);
+        assert_eq!(model.base_url, url);
+        assert_eq!(model.context_window, 1_048_576);
+        assert_eq!(model.max_tokens, output);
+        assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+        assert_eq!(
+            get_supported_thinking_levels(&model),
+            vec![Low, Medium, High, Xhigh, Max]
+        );
+    }
+}
+
+#[test]
+fn bedrock_fable_5_2_eu_profile_uses_frankfurt_runtime() {
+    use ModelThinkingLevel::{High, Low, Max, Medium, Xhigh};
+    let model = get_model("amazon-bedrock", "eu.anthropic.claude-fable-5-2");
+    assert_eq!(model.api, "bedrock-converse-stream");
+    assert_eq!(
+        model.base_url,
+        "https://bedrock-runtime.eu-central-1.amazonaws.com"
+    );
+    assert_eq!(model.context_window, 1_000_000);
+    assert_eq!(model.max_tokens, 128_000);
+    assert_eq!(
+        get_supported_thinking_levels(&model),
+        vec![Low, Medium, High, Xhigh, Max]
+    );
+    get_model("amazon-bedrock", "us.anthropic.claude-fable-5-2");
+    get_model("amazon-bedrock", "global.anthropic.claude-fable-5-2");
+}
+
+#[test]
+fn huggingface_removes_only_undeployed_routes_and_adds_verified_nemotron_variants() {
+    use ModelThinkingLevel::{High, Low, Medium, Off};
+    for id in [
+        "thinkingmachines/Inkling-Small",
+        "Qwen/Qwen3-30B-A3B-Instruct-2507",
+        "XiaomiMiMo/MiMo-V2.6-Flash-MOPD",
+    ] {
+        assert!(get_models("huggingface").iter().all(|model| model.id != id));
+    }
+    for (id, context, output, levels) in [
+        (
+            "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16",
+            202_800,
+            182_520,
+            vec![Off, Medium, High],
+        ),
+        (
+            "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8",
+            262_144,
+            16_384,
+            vec![Off, Low, Medium],
+        ),
+    ] {
+        let model = get_model("huggingface", id);
+        assert_eq!(model.api, "openai-completions");
+        assert_eq!(model.base_url, "https://router.huggingface.co/v1");
+        assert_eq!(model.context_window, context);
+        assert_eq!(model.max_tokens, output);
+        assert_eq!(get_supported_thinking_levels(&model), levels);
+    }
+    get_model("huggingface", "thinkingmachines/Inkling-2-Small");
+}
+
+#[tokio::test]
+async fn vercel_kimi_flash_sends_named_reasoning_without_disabling_it() {
+    let models = builtin_models(Default::default());
+    let provider = models
+        .get_provider("vercel-ai-gateway")
+        .expect("registered Vercel provider");
+    let model = get_model("vercel-ai-gateway", "moonshotai/kimi-k3.2-flash");
+    for (level, effort) in [(ThinkingLevel::Low, "low"), (ThinkingLevel::Max, "max")] {
+        let fetch = Arc::new(RecordingFetch::new(String::new()));
+        let options = SimpleStreamOptions {
+            reasoning: Some(level),
+            base: StreamOptions {
+                base: ProviderRequestOptions {
+                    api_key: Some("test-key".to_string()),
+                    fetch: Some(fetch.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        provider
+            .stream_simple(&model, &test_context(), Some(&options))
+            .result()
+            .await;
+        let request = fetch.request();
+        assert_eq!(request.url, "https://ai-gateway.vercel.sh/v1/responses");
+        let HttpBody::Json(payload) = request.body else {
+            panic!("expected JSON body")
+        };
+        assert_eq!(payload["model"], model.id);
+        assert_eq!(payload["reasoning"]["effort"], effort);
+    }
+}
+
+#[test]
+fn qwen_gateway_caps_follow_their_own_live_routes() {
+    let hf = get_model("huggingface", "Qwen/Qwen3.8-27B");
+    assert_eq!(hf.context_window, 262_144);
+    assert_eq!(hf.max_tokens, 131_072);
+    let or = get_model("openrouter", "qwen/qwen3.7-flash");
+    assert_eq!(or.context_window, 1_000_000);
+    assert_eq!(or.max_tokens, 131_072);
 }
