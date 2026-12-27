@@ -1293,7 +1293,6 @@ fn embedded_catalog_carries_the_source_s_tiered_prices() {
 #[test]
 fn embedded_catalog_tiers_inherit_an_omitted_cache_write_rate() {
     for (model_id, cache_write) in [
-        ("google/gemini-2.5-pro-preview", 0.375),
         ("google/gemini-3.1-pro-preview", 0.375),
         ("google/gemini-3.1-pro-preview-customtools", 0.375),
         ("~google/gemini-pro-latest", 0.375),
@@ -1322,7 +1321,11 @@ fn embedded_catalog_matches_exact_generated_allowlists() {
                 "deepseek-v4-flash-0731",
                 "deepseek-v4-pro",
                 "deepseek-v4-pro-0813",
+                "deepseek-v4.1-flash",
+                "deepseek-v4.1-flash-1017",
+                "deepseek-v4.1-flash-1214",
                 "glm-5.2",
+                "glm-5.3",
                 "glm-5.4",
                 "qwen3.6-flash",
                 "qwen3.7-max",
@@ -2312,4 +2315,129 @@ fn qwen_gateway_caps_follow_their_own_live_routes() {
     let or = get_model("openrouter", "qwen/qwen3.7-flash");
     assert_eq!(or.context_window, 1_000_000);
     assert_eq!(or.max_tokens, 131_072);
+}
+
+#[test]
+fn openrouter_new_tee_routes_use_exact_tool_endpoint_limits() {
+    for (id, context, output, reasoning) in [
+        ("qwen/qwen3-coder-next:tee", 262_144, 65_536, false),
+        ("qwen/qwen3-vl-30b-a3b-instruct:tee", 262_144, 16_384, false),
+        (
+            "qwen/qwen3-30b-a3b-instruct-2507:tee",
+            262_144,
+            65_536,
+            false,
+        ),
+        ("mistralai/mistral-nemo:tee", 131_072, 65_536, false),
+        ("tencent/hy4.1-flash:tee", 1_048_576, 65_536, true),
+    ] {
+        let model = get_model("openrouter", id);
+        assert_eq!(model.api, "openai-completions");
+        assert_eq!(model.context_window, context);
+        assert_eq!(model.max_tokens, output);
+        assert_eq!(model.reasoning, reasoning);
+    }
+    let hy4 = get_model("openrouter", "tencent/hy4.1-flash:tee");
+    assert_eq!(
+        get_supported_thinking_levels(&hy4),
+        vec![ModelThinkingLevel::Off, ModelThinkingLevel::High]
+    );
+}
+
+#[test]
+fn openrouter_omits_unserved_gemini_preview_but_keeps_the_batch_model() {
+    let models = get_models("openrouter");
+    assert!(
+        models
+            .iter()
+            .all(|m| m.id != "google/gemini-2.5-pro-preview")
+    );
+    get_model("openrouter", "google/gemini-2.5-pro:batch");
+}
+
+#[test]
+fn huggingface_cohere_routes_use_their_live_router_metadata() {
+    for (id, context, output) in [
+        ("CohereLabs/c4ai-command-r7b-12-2024", 128_000, 4_000),
+        ("CohereLabs/c4ai-command-r-08-2024", 128_000, 4_000),
+        ("CohereLabs/c4ai-command-r-plus-08-2024", 128_000, 4_000),
+        ("CohereLabs/c4ai-command-a-03-2025", 256_000, 8_192),
+    ] {
+        let model = get_model("huggingface", id);
+        assert_eq!(model.base_url, "https://router.huggingface.co/v1");
+        assert_eq!(model.api, "openai-completions");
+        assert_eq!(model.context_window, context);
+        assert_eq!(model.max_tokens, output);
+        assert!(!model.reasoning);
+    }
+}
+
+#[test]
+fn qwen_token_plan_1214_is_available_in_each_documented_edition() {
+    for provider in [
+        "qwen-token-plan",
+        "qwen-token-plan-cn",
+        "qwen-token-plan-individual",
+    ] {
+        let model = get_model(provider, "deepseek-v4.1-flash-1214");
+        assert_eq!(model.api, "openai-completions");
+        assert_eq!(model.base_url, get_model(provider, "qwen4-max").base_url);
+        assert_eq!(model.context_window, 1_000_000);
+        assert_eq!(model.max_tokens, 65_536);
+        assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+        assert_eq!(model.cost, cost(0.0, 0.0, 0.0, 0.0));
+        assert_eq!(
+            get_supported_thinking_levels(&model),
+            vec![
+                ModelThinkingLevel::Off,
+                ModelThinkingLevel::High,
+                ModelThinkingLevel::Max
+            ]
+        );
+        let older = get_model(provider, "deepseek-v4.1-flash-1017");
+        assert_eq!(
+            get_supported_thinking_levels(&older),
+            vec![
+                ModelThinkingLevel::Off,
+                ModelThinkingLevel::High,
+                ModelThinkingLevel::Max
+            ]
+        );
+        get_model(provider, "deepseek-v4.1-flash");
+        get_model(provider, "glm-5.3");
+    }
+}
+
+#[test]
+fn vercel_sol_reference_prices_preserve_the_long_context_boundary() {
+    for (id, factor) in [
+        ("openai/gpt-5.6-sol", 1.0),
+        ("openai/gpt-5.6-sol-fast", 2.0),
+    ] {
+        let model = get_model("vercel-ai-gateway", id);
+        assert_eq!(
+            model.cost.rates,
+            cost(5.0 * factor, 30.0 * factor, 0.5 * factor, 6.25 * factor).rates
+        );
+        let tiers = model.cost.tiers.as_deref().unwrap();
+        assert_eq!(tiers.len(), 1);
+        assert_eq!(tiers[0].input_tokens_above, 272_000);
+        assert_eq!(
+            tiers[0].rates,
+            cost(10.0 * factor, 45.0 * factor, factor, 12.5 * factor).rates
+        );
+    }
+}
+
+#[test]
+fn huggingface_output_limits_match_live_tool_capable_routes() {
+    for (id, output) in [
+        ("Qwen/Qwen3-VL-30B-A3B-Instruct", 16_384),
+        ("Qwen/Qwen3-14B", 16_384),
+        ("deepseek-ai/DeepSeek-V4-Flash-Vision-Exp", 262_144),
+        ("google/gemma-3-27b-it", 16_384),
+        ("google/gemma-3-12b-it", 16_384),
+    ] {
+        assert_eq!(get_model("huggingface", id).max_tokens, output, "{id}");
+    }
 }

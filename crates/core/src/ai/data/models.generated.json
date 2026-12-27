@@ -11072,7 +11072,7 @@
 					"supportsDeveloperRole": false
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 384000,
+				"maxTokens": 262144,
 				"thinkingLevelMap": {
 					"off": null,
 					"minimal": null,
@@ -11969,7 +11969,7 @@
 					"supportsDeveloperRole": false
 				},
 				"contextWindow": 262144,
-				"maxTokens": 32768
+				"maxTokens": 16384
 			},
 			"google/gemma-3-4b-it": {
 				"id": "google/gemma-3-4b-it",
@@ -12015,7 +12015,7 @@
 					"supportsDeveloperRole": false
 				},
 				"contextWindow": 131072,
-				"maxTokens": 131072
+				"maxTokens": 16384
 			},
 			"google/gemma-3-12b-it": {
 				"id": "google/gemma-3-12b-it",
@@ -12038,7 +12038,7 @@
 					"supportsDeveloperRole": false
 				},
 				"contextWindow": 131072,
-				"maxTokens": 131072
+				"maxTokens": 16384
 			},
 			"google/gemma-2-27b-it": {
 				"id": "google/gemma-2-27b-it",
@@ -12310,7 +12310,7 @@
 					"supportsDeveloperRole": false
 				},
 				"contextWindow": 40960,
-				"maxTokens": 32768
+				"maxTokens": 16384
 			},
 			"deepseek-ai/DeepSeek-V4.1-Flash-1214": {
 				"id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
@@ -12754,6 +12754,94 @@
 				"compat": {
 					"supportsDeveloperRole": false
 				}
+			},
+			"CohereLabs/c4ai-command-r7b-12-2024": {
+				"id": "CohereLabs/c4ai-command-r7b-12-2024",
+				"name": "Command R7B 12-2024",
+				"api": "openai-completions",
+				"provider": "huggingface",
+				"baseUrl": "https://router.huggingface.co/v1",
+				"reasoning": false,
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0.0375,
+					"output": 0.15,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false
+				},
+				"contextWindow": 128000,
+				"maxTokens": 4000
+			},
+			"CohereLabs/c4ai-command-r-08-2024": {
+				"id": "CohereLabs/c4ai-command-r-08-2024",
+				"name": "Command R 08-2024",
+				"api": "openai-completions",
+				"provider": "huggingface",
+				"baseUrl": "https://router.huggingface.co/v1",
+				"reasoning": false,
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0.15,
+					"output": 0.6,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false
+				},
+				"contextWindow": 128000,
+				"maxTokens": 4000
+			},
+			"CohereLabs/c4ai-command-r-plus-08-2024": {
+				"id": "CohereLabs/c4ai-command-r-plus-08-2024",
+				"name": "Command R+ 08-2024",
+				"api": "openai-completions",
+				"provider": "huggingface",
+				"baseUrl": "https://router.huggingface.co/v1",
+				"reasoning": false,
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 2.5,
+					"output": 10,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false
+				},
+				"contextWindow": 128000,
+				"maxTokens": 4000
+			},
+			"CohereLabs/c4ai-command-a-03-2025": {
+				"id": "CohereLabs/c4ai-command-a-03-2025",
+				"name": "Command A 03-2025",
+				"api": "openai-completions",
+				"provider": "huggingface",
+				"baseUrl": "https://router.huggingface.co/v1",
+				"reasoning": false,
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 2.5,
+					"output": 10,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false
+				},
+				"contextWindow": 256000,
+				"maxTokens": 8192
 			}
 		},
 		"kimi-coding": {
@@ -20966,42 +21054,6 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 65535,
-				"compat": {
-					"supportsDeveloperRole": false,
-					"thinkingFormat": "openrouter"
-				}
-			},
-			"google/gemini-2.5-pro-preview": {
-				"id": "google/gemini-2.5-pro-preview",
-				"name": "Gemini 2.5 Pro Preview 06-05",
-				"api": "openai-completions",
-				"baseUrl": "https://openrouter.ai/api/v1",
-				"provider": "openrouter",
-				"reasoning": true,
-				"thinkingLevelMap": {
-					"off": null
-				},
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 1.25,
-					"output": 10,
-					"cacheRead": 0.125,
-					"cacheWrite": 0.375,
-					"tiers": [
-						{
-							"inputTokensAbove": 200000,
-							"input": 2.5,
-							"output": 15,
-							"cacheRead": 0.25,
-							"cacheWrite": 0.375
-						}
-					]
-				},
-				"contextWindow": 1048576,
-				"maxTokens": 65536,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -34521,6 +34573,132 @@
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
 				}
+			},
+			"qwen/qwen3-coder-next:tee": {
+				"id": "qwen/qwen3-coder-next:tee",
+				"name": "Qwen3 Coder Next (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": false,
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0.11,
+					"output": 0.8,
+					"cacheRead": 0.0495,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 262144,
+				"maxTokens": 65536
+			},
+			"qwen/qwen3-vl-30b-a3b-instruct:tee": {
+				"id": "qwen/qwen3-vl-30b-a3b-instruct:tee",
+				"name": "Qwen3 VL 30B A3B Instruct (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": false,
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.17,
+					"output": 0.65,
+					"cacheRead": 0.085,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 262144,
+				"maxTokens": 16384
+			},
+			"qwen/qwen3-30b-a3b-instruct-2507:tee": {
+				"id": "qwen/qwen3-30b-a3b-instruct-2507:tee",
+				"name": "Qwen3 30B A3B Instruct 2507 (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": false,
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0.1,
+					"output": 0.32,
+					"cacheRead": 0.05,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 262144,
+				"maxTokens": 65536
+			},
+			"mistralai/mistral-nemo:tee": {
+				"id": "mistralai/mistral-nemo:tee",
+				"name": "Mistral Nemo (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": false,
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0.03,
+					"output": 0.03,
+					"cacheRead": 0.015,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 131072,
+				"maxTokens": 65536
+			},
+			"tencent/hy4.1-flash:tee": {
+				"id": "tencent/hy4.1-flash:tee",
+				"name": "Hy4.1 flash (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": null,
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": null
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.15,
+					"output": 0.6,
+					"cacheRead": 0.015,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 65536
 			}
 		},
 		"qwen-token-plan": {
@@ -35165,6 +35343,142 @@
 					"xhigh": null,
 					"max": "max"
 				}
+			},
+			"deepseek-v4.1-flash": {
+				"id": "deepseek-v4.1-flash",
+				"name": "DeepSeek V4.1 Flash",
+				"api": "openai-completions",
+				"provider": "qwen-token-plan",
+				"baseUrl": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+				"compat": {
+					"thinkingFormat": "qwen",
+					"supportsDeveloperRole": false,
+					"supportsStore": false,
+					"supportsReasoningEffort": true
+				},
+				"thinkingLevelMap": {
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"reasoning": true,
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0,
+					"output": 0,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 65536
+			},
+			"deepseek-v4.1-flash-1017": {
+				"id": "deepseek-v4.1-flash-1017",
+				"name": "DeepSeek V4.1 Flash 1017",
+				"api": "openai-completions",
+				"provider": "qwen-token-plan",
+				"baseUrl": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+				"compat": {
+					"thinkingFormat": "qwen",
+					"supportsDeveloperRole": false,
+					"supportsStore": false,
+					"supportsReasoningEffort": true
+				},
+				"thinkingLevelMap": {
+					"minimal": null,
+					"low": null,
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"reasoning": true,
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0,
+					"output": 0,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 65536
+			},
+			"deepseek-v4.1-flash-1214": {
+				"id": "deepseek-v4.1-flash-1214",
+				"name": "DeepSeek V4.1 Flash 1214",
+				"api": "openai-completions",
+				"provider": "qwen-token-plan",
+				"baseUrl": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+				"compat": {
+					"thinkingFormat": "qwen",
+					"supportsDeveloperRole": false,
+					"supportsStore": false,
+					"supportsReasoningEffort": true
+				},
+				"thinkingLevelMap": {
+					"minimal": null,
+					"low": null,
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"reasoning": true,
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0,
+					"output": 0,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 65536
+			},
+			"glm-5.3": {
+				"id": "glm-5.3",
+				"name": "GLM-5.3",
+				"api": "openai-completions",
+				"provider": "qwen-token-plan",
+				"baseUrl": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0,
+					"output": 0,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"thinkingFormat": "qwen",
+					"supportsDeveloperRole": false,
+					"supportsStore": false,
+					"supportsReasoningEffort": true
+				},
+				"contextWindow": 202752,
+				"maxTokens": 16384
 			}
 		},
 		"qwen-token-plan-cn": {
@@ -35782,7 +36096,7 @@
 				"reasoning": true,
 				"thinkingLevelMap": {
 					"minimal": null,
-					"low": "low",
+					"low": null,
 					"medium": null,
 					"high": "high",
 					"xhigh": null,
@@ -35911,6 +36225,40 @@
 					"xhigh": null,
 					"max": "max"
 				}
+			},
+			"deepseek-v4.1-flash-1214": {
+				"id": "deepseek-v4.1-flash-1214",
+				"name": "DeepSeek V4.1 Flash 1214",
+				"api": "openai-completions",
+				"provider": "qwen-token-plan-cn",
+				"baseUrl": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+				"compat": {
+					"thinkingFormat": "qwen",
+					"supportsDeveloperRole": false,
+					"supportsStore": false,
+					"supportsReasoningEffort": true
+				},
+				"thinkingLevelMap": {
+					"minimal": null,
+					"low": null,
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"reasoning": true,
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0,
+					"output": 0,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 65536
 			}
 		},
 		"qwen-token-plan-individual": {
@@ -36266,6 +36614,142 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 131072
+			},
+			"deepseek-v4.1-flash": {
+				"id": "deepseek-v4.1-flash",
+				"name": "DeepSeek V4.1 Flash",
+				"api": "openai-completions",
+				"provider": "qwen-token-plan-individual",
+				"baseUrl": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+				"compat": {
+					"thinkingFormat": "qwen",
+					"supportsDeveloperRole": false,
+					"supportsStore": false,
+					"supportsReasoningEffort": true
+				},
+				"thinkingLevelMap": {
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"reasoning": true,
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0,
+					"output": 0,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 65536
+			},
+			"deepseek-v4.1-flash-1017": {
+				"id": "deepseek-v4.1-flash-1017",
+				"name": "DeepSeek V4.1 Flash 1017",
+				"api": "openai-completions",
+				"provider": "qwen-token-plan-individual",
+				"baseUrl": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+				"compat": {
+					"thinkingFormat": "qwen",
+					"supportsDeveloperRole": false,
+					"supportsStore": false,
+					"supportsReasoningEffort": true
+				},
+				"thinkingLevelMap": {
+					"minimal": null,
+					"low": null,
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"reasoning": true,
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0,
+					"output": 0,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 65536
+			},
+			"deepseek-v4.1-flash-1214": {
+				"id": "deepseek-v4.1-flash-1214",
+				"name": "DeepSeek V4.1 Flash 1214",
+				"api": "openai-completions",
+				"provider": "qwen-token-plan-individual",
+				"baseUrl": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+				"compat": {
+					"thinkingFormat": "qwen",
+					"supportsDeveloperRole": false,
+					"supportsStore": false,
+					"supportsReasoningEffort": true
+				},
+				"thinkingLevelMap": {
+					"minimal": null,
+					"low": null,
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"reasoning": true,
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0,
+					"output": 0,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"contextWindow": 1000000,
+				"maxTokens": 65536
+			},
+			"glm-5.3": {
+				"id": "glm-5.3",
+				"name": "GLM-5.3",
+				"api": "openai-completions",
+				"provider": "qwen-token-plan-individual",
+				"baseUrl": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0,
+					"output": 0,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"thinkingFormat": "qwen",
+					"supportsDeveloperRole": false,
+					"supportsStore": false,
+					"supportsReasoningEffort": true
+				},
+				"contextWindow": 202752,
+				"maxTokens": 16384
 			}
 		},
 		"together": {
@@ -41453,17 +41937,17 @@
 					"image"
 				],
 				"cost": {
-					"input": 4,
-					"output": 20,
-					"cacheRead": 0.4,
-					"cacheWrite": 5,
+					"input": 5,
+					"output": 30,
+					"cacheRead": 0.5,
+					"cacheWrite": 6.25,
 					"tiers": [
 						{
 							"inputTokensAbove": 272000,
-							"input": 8,
-							"output": 30,
-							"cacheRead": 0.8,
-							"cacheWrite": 10
+							"input": 10,
+							"output": 45,
+							"cacheRead": 1,
+							"cacheWrite": 12.5
 						}
 					]
 				},
@@ -41491,17 +41975,17 @@
 					"image"
 				],
 				"cost": {
-					"input": 8,
-					"output": 40,
-					"cacheRead": 0.8,
-					"cacheWrite": 10,
+					"input": 10,
+					"output": 60,
+					"cacheRead": 1.0,
+					"cacheWrite": 12.5,
 					"tiers": [
 						{
 							"inputTokensAbove": 272000,
-							"input": 16,
-							"output": 60,
-							"cacheRead": 1.6,
-							"cacheWrite": 20
+							"input": 20,
+							"output": 90,
+							"cacheRead": 2,
+							"cacheWrite": 25.0
 						}
 					]
 				},
