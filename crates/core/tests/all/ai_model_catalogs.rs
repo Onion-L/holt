@@ -1815,7 +1815,7 @@ fn huggingface_1214_uses_safe_bounds_for_unpinned_tool_capable_routes() {
     let model = get_model("huggingface", "deepseek-ai/DeepSeek-V4.1-Flash-1214");
     assert_eq!(model.api, "openai-completions");
     assert_eq!(model.base_url, "https://router.huggingface.co/v1");
-    assert_eq!(model.context_window, 262_144);
+    assert_eq!(model.context_window, 1_000_000);
     assert_eq!(model.max_tokens, 32_768);
     assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
 }
@@ -2359,7 +2359,6 @@ fn openrouter_omits_unserved_gemini_preview_but_keeps_the_batch_model() {
 fn huggingface_cohere_routes_use_their_live_router_metadata() {
     for (id, context, output) in [
         ("CohereLabs/c4ai-command-r7b-12-2024", 128_000, 4_000),
-        ("CohereLabs/c4ai-command-r-08-2024", 128_000, 4_000),
         ("CohereLabs/c4ai-command-r-plus-08-2024", 128_000, 4_000),
         ("CohereLabs/c4ai-command-a-03-2025", 256_000, 8_192),
     ] {
@@ -2439,5 +2438,111 @@ fn huggingface_output_limits_match_live_tool_capable_routes() {
         ("google/gemma-3-12b-it", 16_384),
     ] {
         assert_eq!(get_model("huggingface", id).max_tokens, output, "{id}");
+    }
+}
+
+#[test]
+fn huggingface_omits_the_unhosted_command_r_route_only() {
+    let models = get_models("huggingface");
+    assert!(
+        models
+            .iter()
+            .all(|m| m.id != "CohereLabs/c4ai-command-r-08-2024")
+    );
+    get_model("huggingface", "CohereLabs/c4ai-command-r-plus-08-2024");
+    get_model("huggingface", "CohereLabs/c4ai-command-r7b-12-2024");
+    get_model("huggingface", "CohereLabs/c4ai-command-a-03-2025");
+}
+
+#[test]
+fn openrouter_new_reasoning_tee_routes_use_their_own_output_caps() {
+    use ModelThinkingLevel::{High, Low, Medium, Xhigh};
+    for (id, context, input, levels) in [
+        (
+            "meta/muse-glimmer-1.5:tee",
+            1_048_576,
+            vec![ModelInput::Text, ModelInput::Image],
+            vec![Low, Medium, High, Xhigh],
+        ),
+        (
+            "openai/gpt-oss-120b:tee",
+            131_072,
+            vec![ModelInput::Text],
+            vec![Low, Medium, High],
+        ),
+    ] {
+        let model = get_model("openrouter", id);
+        assert_eq!(model.api, "openai-completions");
+        assert_eq!(model.context_window, context);
+        assert_eq!(model.max_tokens, 65_536);
+        assert_eq!(model.input, input);
+        assert_eq!(get_supported_thinking_levels(&model), levels);
+    }
+}
+
+#[test]
+fn google_carbon_uses_the_default_synchronous_output_limit() {
+    let model = get_model("google", "gemini-4-carbon");
+    assert_eq!(model.api, "google-generative-ai");
+    assert_eq!(model.context_window, 1_048_576);
+    assert_eq!(model.max_tokens, 65_536);
+}
+
+#[test]
+fn xiaomi_token_plans_drop_only_the_retired_text_models() {
+    for provider in [
+        "xiaomi-token-plan-cn",
+        "xiaomi-token-plan-ams",
+        "xiaomi-token-plan-sgp",
+    ] {
+        let models = get_models(provider);
+        assert!(
+            models
+                .iter()
+                .all(|m| !matches!(m.id.as_str(), "mimo-v2.5" | "mimo-v2.5-pro"))
+        );
+        for id in [
+            "mimo-v2.6-flash",
+            "mimo-v2.6-pro",
+            "mimo-v2.6-pro-ultraspeed",
+        ] {
+            get_model(provider, id);
+        }
+    }
+}
+
+#[tokio::test]
+async fn ant_ling_new_multimodal_models_use_the_documented_thinking_toggle() {
+    for (id, output) in [("Ling-3.3-flash", 32_768), ("Ling-3.2-air", 256_000)] {
+        let model = get_model("ant-ling", id);
+        assert_eq!(model.api, "openai-completions");
+        assert_eq!(model.base_url, "https://api.ant-ling.com/v1");
+        assert_eq!(model.context_window, 1_000_000);
+        assert_eq!(model.max_tokens, output);
+        assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+        assert_eq!(
+            get_supported_thinking_levels(&model),
+            vec![ModelThinkingLevel::Off, ModelThinkingLevel::High]
+        );
+        for (reasoning, expected) in [(None, "disabled"), (Some(ThinkingLevel::High), "enabled")] {
+            let payload = capture_simple_payload(
+                &model,
+                SimpleStreamOptions {
+                    base: StreamOptions {
+                        base: ProviderRequestOptions {
+                            api_key: Some("test-ant-ling-key".to_string()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    reasoning,
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(payload["thinking"], json!({ "type": expected }));
+            assert!(payload.get("reasoning_effort").is_none());
+            assert!(payload.get("reasoning").is_none());
+        }
     }
 }

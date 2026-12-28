@@ -512,7 +512,7 @@ async fn xiaomi_ams_empty_signature_replay_smoke() {
         );
         return;
     };
-    let mut model = get_model_or_panic("xiaomi-token-plan-ams", "mimo-v2.5-pro");
+    let mut model = get_model_or_panic("xiaomi-token-plan-ams", "mimo-v2.6-pro");
     model
         .compat
         .get_or_insert_with(ModelCompat::default)
