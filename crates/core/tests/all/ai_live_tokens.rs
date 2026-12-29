@@ -808,7 +808,7 @@ async fn total_tokens_openrouter() {
     };
     let options = LiveOptions::with_api_key(&key);
     for model_id in [
-        "anthropic/claude-sonnet-4",
+        "anthropic/claude-sonnet-4.6",
         "deepseek/deepseek-chat",
         "mistralai/mistral-small-3.2-24b-instruct",
         "google/gemini-2.5-flash",

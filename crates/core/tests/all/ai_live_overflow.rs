@@ -556,7 +556,7 @@ async fn overflow_openrouter() {
         return;
     };
     for model_id in [
-        "anthropic/claude-sonnet-4",
+        "anthropic/claude-sonnet-4.6",
         "deepseek/deepseek-v3.2",
         "mistralai/mistral-large-2512",
         "google/gemini-2.5-flash",

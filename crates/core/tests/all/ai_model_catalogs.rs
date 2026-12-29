@@ -1228,7 +1228,6 @@ fn embedded_catalog_prices_explicitly_free_variants_as_zero() {
         ("opencode", "deepseek-v4.1-flash-free"),
         ("opencode", "nemotron-3.5-super-vl-free"),
         ("openrouter", "baidu/ernie-5.5-flash-preview:free"),
-        ("openrouter", "recursive/flint-v1.0:free"),
         ("openrouter", "particle-ai/particle-1:free"),
         ("vercel-ai-gateway", "nvidia/nemotron-3.5-lightning-free"),
     ] {
@@ -1864,9 +1863,10 @@ fn bedrock_claude_5_6_uses_only_published_us_and_global_profiles() {
 #[test]
 fn huggingface_new_routes_use_conservative_live_tool_capable_limits() {
     for (id, context, output) in [
+        ("deepseek-ai/DeepSeek-V3.2", 131_072, 32_768),
         ("PrimeIntellect/INTELLECT-4", 1_048_576, 131_072),
         ("zai-org/GLM-5.4", 1_048_576, 131_072),
-        ("meta-models/Muse-Glimmer-1.5-30B", 262_144, 65_536),
+        ("meta-models/Muse-Glimmer-1.5-30B", 262_144, 32_768),
         ("meta-models/Muse-Glimmer-30B", 131_072, 16_384),
         ("meta-models/Muse-Spark-Open-816B-A42B", 1_000_000, 262_144),
         ("RadixArk/DaisyRose-27B", 262_144, 235_929),
@@ -2544,5 +2544,99 @@ async fn ant_ling_new_multimodal_models_use_the_documented_thinking_toggle() {
             assert!(payload.get("reasoning_effort").is_none());
             assert!(payload.get("reasoning").is_none());
         }
+    }
+}
+
+#[test]
+fn openrouter_omits_confirmed_unserved_routes() {
+    let models = get_models("openrouter");
+    for id in [
+        "anthracite-org/magnum-v4-72b",
+        "anthropic/claude-3-haiku",
+        "anthropic/claude-opus-4",
+        "anthropic/claude-opus-4.1:batch",
+        "anthropic/claude-sonnet-4",
+        "arcee-ai/trinity-large-thinking",
+        "bytedance-seed/seed-1.6",
+        "bytedance-seed/seed-1.6-flash",
+        "bytedance-seed/seed-2.0-code",
+        "cohere/north-mini-code:free",
+        "dots-studio/dots-3-note-preview:free",
+        "google/gemini-3.1-flash-lite-preview",
+        "inception/mercury-2",
+        "inclusionai/ling-3.0-flash",
+        "inclusionai/ling-3.0-flash-fin",
+        "inclusionai/ling-3.0-flash-fin:free",
+        "inclusionai/ling-3.0-flash-sante:free",
+        "inclusionai/ling-3.0-tiny",
+        "kwaipilot/kat-coder-pro-v2",
+        "kwaipilot/kat-coder-pro-v2.5",
+        "liquid/lfm-2.5-2.6b:free",
+        "mancer/weaver",
+        "meituan/longcat-2.0",
+        "minimax/minimax-m1",
+        "minimax/minimax-m2",
+        "minimax/minimax-m2.1",
+        "mistralai/devstral-2512",
+        "mistralai/mistral-medium-3",
+        "mistralai/mistral-medium-3.1",
+        "mistralai/mistral-saba",
+        "mistralai/mixtral-8x22b-instruct",
+        "moondream/moondream3-preview",
+        "moondream/moondream3.1-9b-a2b",
+        "moonshotai/kimi-k2",
+        "moonshotai/kimi-k2-0905",
+        "moonshotai/kimi-k2-thinking",
+        "nousresearch/hermes-4-405b",
+        "nvidia/nemotron-3-nano-30b-a3b",
+        "nvidia/nemotron-3.5-content-safety",
+        "openai/gpt-3.5-turbo",
+        "openai/gpt-3.5-turbo-0613",
+        "openai/gpt-3.5-turbo-16k",
+        "openai/gpt-4-turbo",
+        "openai/o1",
+        "openai/o3-mini",
+        "openai/o3-mini-high",
+        "openai/o4-mini",
+        "openai/o4-mini-high",
+        "poolside/laguna-s-2.1",
+        "poolside/laguna-s-2.1:free",
+        "poolside/laguna-xs-2.1",
+        "poolside/laguna-xs-2.1:free",
+        "qwen/qwen-2.5-7b-instruct",
+        "qwen/qwen-plus-2025-07-28",
+        "qwen/qwen3-235b-a22b",
+        "qwen/qwen3-235b-a22b-thinking-2507",
+        "qwen/qwen3-30b-a3b-thinking-2507",
+        "qwen/qwen3-8b",
+        "qwen/qwen3-coder-plus",
+        "qwen/qwen3-max",
+        "qwen/qwen3-max-thinking",
+        "qwen/qwen3-next-80b-a3b-thinking",
+        "qwen/qwen3-vl-235b-a22b-thinking",
+        "qwen/qwen3-vl-30b-a3b-thinking",
+        "qwen/qwen3-vl-32b-instruct",
+        "qwen/qwen3-vl-8b-thinking",
+        "qwen/qwen3.6-max-preview",
+        "recursive/flint-v1.0:free",
+        "sao10k/l3.1-euryale-70b",
+        "stepfun/step-5-preview",
+        "undi95/remm-slerp-l2-13b",
+        "x-ai/grok-build-0.1",
+        "xiaomi/mimo-v2.5",
+        "xiaomi/mimo-v2.5-pro",
+        "z-ai/glm-5-turbo",
+    ] {
+        assert!(models.iter().all(|model| model.id != id), "{id}");
+    }
+    for id in [
+        "anthropic/claude-opus-4.1",
+        "anthropic/claude-sonnet-4.6",
+        "google/gemini-3.1-flash-lite",
+        "google/gemini-2.5-pro:batch",
+        "inclusionai/ling-3.2-flash",
+        "z-ai/glm-4.7",
+    ] {
+        assert!(models.iter().any(|model| model.id == id), "{id}");
     }
 }
