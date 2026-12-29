@@ -362,7 +362,7 @@ async fn abort_env_provider_matrix() {
         AbortSuite {
             name: "Xiaomi MiMo Token Plan (CN) Provider Abort",
             provider: "xiaomi-token-plan-cn",
-            model: "mimo-v2.5-pro",
+            model: "mimo-v2.6-pro",
             env: "XIAOMI_TOKEN_PLAN_CN_API_KEY",
             openai_completions_api: false,
             azure: false,
@@ -372,7 +372,7 @@ async fn abort_env_provider_matrix() {
         AbortSuite {
             name: "Xiaomi MiMo Token Plan (AMS) Provider Abort",
             provider: "xiaomi-token-plan-ams",
-            model: "mimo-v2.5-pro",
+            model: "mimo-v2.6-pro",
             env: "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
             openai_completions_api: false,
             azure: false,
@@ -382,7 +382,7 @@ async fn abort_env_provider_matrix() {
         AbortSuite {
             name: "Xiaomi MiMo Token Plan (SGP) Provider Abort",
             provider: "xiaomi-token-plan-sgp",
-            model: "mimo-v2.5-pro",
+            model: "mimo-v2.6-pro",
             env: "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
             openai_completions_api: false,
             azure: false,

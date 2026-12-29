@@ -244,7 +244,7 @@ const EMPTY_SUITES: &[EmptySuite] = &[
     EmptySuite {
         name: "Xiaomi MiMo Token Plan (CN) Provider Empty Messages",
         provider: "xiaomi-token-plan-cn",
-        model: "mimo-v2.5-pro",
+        model: "mimo-v2.6-pro",
         gate: Gate::Env("XIAOMI_TOKEN_PLAN_CN_API_KEY"),
         openai_completions_api: false,
         azure: false,
@@ -253,7 +253,7 @@ const EMPTY_SUITES: &[EmptySuite] = &[
     EmptySuite {
         name: "Xiaomi MiMo Token Plan (AMS) Provider Empty Messages",
         provider: "xiaomi-token-plan-ams",
-        model: "mimo-v2.5-pro",
+        model: "mimo-v2.6-pro",
         gate: Gate::Env("XIAOMI_TOKEN_PLAN_AMS_API_KEY"),
         openai_completions_api: false,
         azure: false,
@@ -262,7 +262,7 @@ const EMPTY_SUITES: &[EmptySuite] = &[
     EmptySuite {
         name: "Xiaomi MiMo Token Plan (SGP) Provider Empty Messages",
         provider: "xiaomi-token-plan-sgp",
-        model: "mimo-v2.5-pro",
+        model: "mimo-v2.6-pro",
         gate: Gate::Env("XIAOMI_TOKEN_PLAN_SGP_API_KEY"),
         openai_completions_api: false,
         azure: false,

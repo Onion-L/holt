@@ -1523,11 +1523,11 @@ async fn run_xiaomi_suite(provider: &str, suite: &str, env: &str) {
         skip(suite, env);
         return;
     }
-    let llm = get_model_or_panic(provider, "mimo-v2.5-pro");
+    let llm = get_model_or_panic(provider, "mimo-v2.6-pro");
     let thinking_options = xiaomi_thinking_options();
     run_cases(
         &llm,
-        &format!("{provider}/mimo-v2.5-pro"),
+        &format!("{provider}/mimo-v2.6-pro"),
         vec![
             case("should complete basic text generation", Scenario::Basic),
             case("should handle tool calling", Scenario::ToolCall),

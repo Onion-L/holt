@@ -577,7 +577,7 @@ async fn applies_anthropic_style_cache_markers_when_compat_enables_them() {
 
 #[tokio::test]
 async fn preserves_anthropic_style_cache_markers_for_openrouter_anthropic_models() {
-    let model = builtin("openrouter", "anthropic/claude-sonnet-4");
+    let model = builtin("openrouter", "anthropic/claude-sonnet-4.6");
     let body = capture_direct_body(
         &model,
         &cache_control_context(vec![user_message("Hello")]),
@@ -589,7 +589,7 @@ async fn preserves_anthropic_style_cache_markers_for_openrouter_anthropic_models
 
 #[tokio::test]
 async fn moves_the_conversation_cache_marker_to_a_tool_result() {
-    let model = builtin("openrouter", "anthropic/claude-sonnet-4");
+    let model = builtin("openrouter", "anthropic/claude-sonnet-4.6");
     let messages = vec![
         user_message("Read the file"),
         Message::Assistant(Box::new(AssistantMessage {

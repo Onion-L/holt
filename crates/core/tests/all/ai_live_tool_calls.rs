@@ -530,21 +530,21 @@ async fn tool_call_without_result_env_provider_matrix() {
         WithoutResultSuite {
             case: "Xiaomi MiMo Token Plan (CN) Provider",
             provider: "xiaomi-token-plan-cn",
-            model: "mimo-v2.5-pro",
+            model: "mimo-v2.6-pro",
             env: "XIAOMI_TOKEN_PLAN_CN_API_KEY",
             reasoning_effort_high: false,
         },
         WithoutResultSuite {
             case: "Xiaomi MiMo Token Plan (AMS) Provider",
             provider: "xiaomi-token-plan-ams",
-            model: "mimo-v2.5-pro",
+            model: "mimo-v2.6-pro",
             env: "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
             reasoning_effort_high: false,
         },
         WithoutResultSuite {
             case: "Xiaomi MiMo Token Plan (SGP) Provider",
             provider: "xiaomi-token-plan-sgp",
-            model: "mimo-v2.5-pro",
+            model: "mimo-v2.6-pro",
             env: "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
             reasoning_effort_high: false,
         },
@@ -857,7 +857,7 @@ async fn image_tool_result_env_provider_matrix() {
             skip(&format!("{provider} image tool result"), env);
             continue;
         }
-        let model = get_model_or_panic(provider, "mimo-v2.5-pro");
+        let model = get_model_or_panic(provider, "mimo-v2.6-pro");
         handle_tool_with_image_result(
             &model,
             &format!("{provider}: should handle tool result with only image"),

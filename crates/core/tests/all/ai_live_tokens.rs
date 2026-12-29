@@ -702,7 +702,7 @@ async fn total_tokens_env_provider_matrix() {
             expect_cache: false,
         },
         TotalTokenSuite {
-            case: "Xiaomi MiMo (API billing): mimo-v2.5-pro - should return totalTokens equal to sum of components",
+            case: "Xiaomi MiMo (API billing): mimo-v2.6-pro - should return totalTokens equal to sum of components",
             provider: "xiaomi",
             model: "mimo-v2.6-pro",
             env: "XIAOMI_API_KEY",
@@ -711,27 +711,27 @@ async fn total_tokens_env_provider_matrix() {
             expect_cache: false,
         },
         TotalTokenSuite {
-            case: "Xiaomi MiMo Token Plan (CN): mimo-v2.5-pro - should return totalTokens equal to sum of components",
+            case: "Xiaomi MiMo Token Plan (CN): mimo-v2.6-pro - should return totalTokens equal to sum of components",
             provider: "xiaomi-token-plan-cn",
-            model: "mimo-v2.5-pro",
+            model: "mimo-v2.6-pro",
             env: "XIAOMI_TOKEN_PLAN_CN_API_KEY",
             explicit_key_env: Some("XIAOMI_TOKEN_PLAN_CN_API_KEY"),
             reasoning_effort_high: false,
             expect_cache: false,
         },
         TotalTokenSuite {
-            case: "Xiaomi MiMo Token Plan (AMS): mimo-v2.5-pro - should return totalTokens equal to sum of components",
+            case: "Xiaomi MiMo Token Plan (AMS): mimo-v2.6-pro - should return totalTokens equal to sum of components",
             provider: "xiaomi-token-plan-ams",
-            model: "mimo-v2.5-pro",
+            model: "mimo-v2.6-pro",
             env: "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
             explicit_key_env: Some("XIAOMI_TOKEN_PLAN_AMS_API_KEY"),
             reasoning_effort_high: false,
             expect_cache: false,
         },
         TotalTokenSuite {
-            case: "Xiaomi MiMo Token Plan (SGP): mimo-v2.5-pro - should return totalTokens equal to sum of components",
+            case: "Xiaomi MiMo Token Plan (SGP): mimo-v2.6-pro - should return totalTokens equal to sum of components",
             provider: "xiaomi-token-plan-sgp",
-            model: "mimo-v2.5-pro",
+            model: "mimo-v2.6-pro",
             env: "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
             explicit_key_env: Some("XIAOMI_TOKEN_PLAN_SGP_API_KEY"),
             reasoning_effort_high: false,
@@ -808,7 +808,7 @@ async fn total_tokens_openrouter() {
     };
     let options = LiveOptions::with_api_key(&key);
     for model_id in [
-        "anthropic/claude-sonnet-4",
+        "anthropic/claude-sonnet-4.6",
         "deepseek/deepseek-chat",
         "mistralai/mistral-small-3.2-24b-instruct",
         "google/gemini-2.5-flash",

@@ -446,7 +446,7 @@ async fn unicode_surrogate_env_provider_matrix() {
         SurrogateSuite {
             label: "Xiaomi MiMo Token Plan (CN) Provider",
             provider: "xiaomi-token-plan-cn",
-            model: "mimo-v2.5-pro",
+            model: "mimo-v2.6-pro",
             env: "XIAOMI_TOKEN_PLAN_CN_API_KEY",
             reasoning_effort_high: false,
             openai_completions_api: false,
@@ -455,7 +455,7 @@ async fn unicode_surrogate_env_provider_matrix() {
         SurrogateSuite {
             label: "Xiaomi MiMo Token Plan (AMS) Provider",
             provider: "xiaomi-token-plan-ams",
-            model: "mimo-v2.5-pro",
+            model: "mimo-v2.6-pro",
             env: "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
             reasoning_effort_high: false,
             openai_completions_api: false,
@@ -464,7 +464,7 @@ async fn unicode_surrogate_env_provider_matrix() {
         SurrogateSuite {
             label: "Xiaomi MiMo Token Plan (SGP) Provider",
             provider: "xiaomi-token-plan-sgp",
-            model: "mimo-v2.5-pro",
+            model: "mimo-v2.6-pro",
             env: "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
             reasoning_effort_high: false,
             openai_completions_api: false,
