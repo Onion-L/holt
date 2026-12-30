@@ -278,6 +278,54 @@ fn deepseek_flash_1214_uses_each_new_routes_own_limits_and_transport() {
 }
 
 #[test]
+fn cloudflare_1017_alias_preserves_the_id_and_uses_1214_limits() {
+    let alias = get_model(
+        "cloudflare-workers-ai",
+        "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+    );
+    let current = get_model(
+        "cloudflare-workers-ai",
+        "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+    );
+    assert_eq!(alias.name, "DeepSeek V4.1 Flash 1214 (1017 alias)");
+    assert_eq!(alias.context_window, current.context_window);
+    assert_eq!(alias.max_tokens, 384_000);
+    assert_eq!(alias.max_tokens, current.max_tokens);
+    assert_eq!(alias.api, current.api);
+    assert_eq!(alias.thinking_level_map, current.thinking_level_map);
+}
+
+#[test]
+fn huggingface_omits_unhosted_deepseek_v3_but_keeps_newer_routes() {
+    assert!(
+        get_models("huggingface")
+            .iter()
+            .all(|model| model.id != "deepseek-ai/DeepSeek-V3")
+    );
+    get_model("huggingface", "deepseek-ai/DeepSeek-V3.1");
+    get_model("huggingface", "deepseek-ai/DeepSeek-V3.2");
+}
+
+#[test]
+fn openrouter_glm_53_free_matches_the_serving_route() {
+    let model = get_model("openrouter", "z-ai/glm-5.3:free");
+    assert_eq!(model.context_window, 1_048_576);
+    assert_eq!(model.max_tokens, 943_718);
+    assert_eq!(model.cost, cost(0.0, 0.0, 0.0, 0.0));
+    assert_eq!(
+        get_supported_thinking_levels(&model),
+        [
+            ModelThinkingLevel::Low,
+            ModelThinkingLevel::High,
+            ModelThinkingLevel::Max,
+        ]
+    );
+    let paid = get_model("openrouter", "z-ai/glm-5.3");
+    assert_eq!(model.api, paid.api);
+    assert_eq!(model.thinking_level_map, paid.thinking_level_map);
+}
+
+#[test]
 fn retired_ling_vision_route_leaves_openrouter_but_not_vercel() {
     let id = "inclusionai/ling-3.0-flash-vl";
     assert!(get_models("openrouter").iter().all(|model| model.id != id));
@@ -497,7 +545,7 @@ fn registers_glm_5_2_as_the_default_openai_compatible_reasoning_model() {
     );
     assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
     assert_eq!(model.context_window, 1_048_576);
-    assert_eq!(model.max_tokens, 262_144);
+    assert_eq!(model.max_tokens, 131_072);
     assert_eq!(model.cost, cost(1.4, 4.4, 0.14, 0.0));
 
     // The TS `toMatchObject` checks this compat subset.
@@ -564,6 +612,27 @@ fn models_kimi_k3_1_pro_on_baseten_rides_enable_thinking_without_reasoning_effor
     // The trailing `streamSimple` payload assertions (`chat_template_args`
     // / `reasoning_effort`) are the Baseten payload cases ported in
     // tests/ai_openai_completions.rs.
+}
+
+#[test]
+fn baseten_catalog_matches_model_api_output_limits() {
+    for (id, output) in [
+        ("deepseek-ai/DeepSeek-V4-Pro-0813", 384_000),
+        ("moonshotai/Kimi-K3", 131_072),
+        ("openai/gpt-oss-120b", 131_072),
+        ("zai-org/GLM-5.2", 131_072),
+        ("zai-org/GLM-5.3", 131_072),
+        ("zai-org/GLM-5.3-Fast", 131_072),
+        ("zai-org/GLM-5.3-Flash", 524_288),
+        ("moonshotai/Kimi-K3.1-Pro", 131_072),
+        ("zai-org/GLM-5.4", 131_072),
+    ] {
+        assert_eq!(get_model("baseten", id).max_tokens, output, "{id}");
+    }
+    assert_eq!(
+        get_model("baseten", "openai/gpt-oss-120b").context_window,
+        131_072
+    );
 }
 
 #[test]
