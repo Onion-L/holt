@@ -296,14 +296,43 @@ fn cloudflare_1017_alias_preserves_the_id_and_uses_1214_limits() {
 }
 
 #[test]
-fn huggingface_omits_unhosted_deepseek_v3_but_keeps_newer_routes() {
-    assert!(
-        get_models("huggingface")
-            .iter()
-            .all(|model| model.id != "deepseek-ai/DeepSeek-V3")
-    );
+fn huggingface_keeps_the_relisted_deepseek_v3_route() {
+    let model = get_model("huggingface", "deepseek-ai/DeepSeek-V3");
+    assert_eq!(model.context_window, 163_840);
+    assert_eq!(model.max_tokens, 8_192);
     get_model("huggingface", "deepseek-ai/DeepSeek-V3.1");
     get_model("huggingface", "deepseek-ai/DeepSeek-V3.2");
+}
+
+#[test]
+fn ant_ling_retires_the_two_expired_direct_flash_ids() {
+    let models = get_models("ant-ling");
+    for id in ["Ling-3.0-flash", "Ling-3.0-flash-VL"] {
+        assert!(models.iter().all(|model| model.id != id), "{id}");
+    }
+    for id in [
+        "Ling-3.0-tiny",
+        "Ling-3.1-flash",
+        "Ling-3.2-flash",
+        "Ling-3.2-air",
+        "Ling-3.3-flash",
+    ] {
+        get_model("ant-ling", id);
+    }
+}
+
+#[test]
+fn openrouter_batch_output_limits_follow_exact_serving_routes() {
+    for (id, context, output) in [
+        ("deepseek/deepseek-v4-flash-0731:batch", 1_048_576, 384_000),
+        ("meta/muse-glimmer-30b:batch", 131_072, 16_384),
+        ("moonshotai/kimi-k3:batch", 1_048_576, 16_384),
+        ("thinkingmachines/inkling-small:batch", 524_288, 262_144),
+    ] {
+        let model = get_model("openrouter", id);
+        assert_eq!(model.context_window, context, "{id}");
+        assert_eq!(model.max_tokens, output, "{id}");
+    }
 }
 
 #[test]

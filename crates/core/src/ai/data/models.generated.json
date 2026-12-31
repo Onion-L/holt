@@ -3834,61 +3834,6 @@
 				"contextWindow": 1000000,
 				"maxTokens": 32768
 			},
-			"Ling-3.0-flash-VL": {
-				"id": "Ling-3.0-flash-VL",
-				"name": "Ling 3.0 Flash VL",
-				"api": "openai-completions",
-				"provider": "ant-ling",
-				"baseUrl": "https://api.ant-ling.com/v1",
-				"reasoning": true,
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 0.075,
-					"output": 0.224,
-					"cacheRead": 0.015,
-					"cacheWrite": 0
-				},
-				"compat": {
-					"supportsStore": false,
-					"supportsDeveloperRole": false,
-					"supportsReasoningEffort": false,
-					"maxTokensField": "max_tokens",
-					"thinkingFormat": "ant-ling",
-					"supportsLongCacheRetention": false
-				},
-				"contextWindow": 262144,
-				"maxTokens": 32768
-			},
-			"Ling-3.0-flash": {
-				"id": "Ling-3.0-flash",
-				"name": "Ling 3.0 Flash",
-				"api": "openai-completions",
-				"provider": "ant-ling",
-				"baseUrl": "https://api.ant-ling.com/v1",
-				"reasoning": true,
-				"input": [
-					"text"
-				],
-				"cost": {
-					"input": 0.075,
-					"output": 0.224,
-					"cacheRead": 0.015,
-					"cacheWrite": 0
-				},
-				"compat": {
-					"supportsStore": false,
-					"supportsDeveloperRole": false,
-					"supportsReasoningEffort": false,
-					"maxTokensField": "max_tokens",
-					"thinkingFormat": "ant-ling",
-					"supportsLongCacheRetention": false
-				},
-				"contextWindow": 262144,
-				"maxTokens": 32768
-			},
 			"Ling-3.0-tiny": {
 				"id": "Ling-3.0-tiny",
 				"name": "Ling 3.0 Tiny",
@@ -10996,6 +10941,28 @@
 				},
 				"contextWindow": 163840,
 				"maxTokens": 32768
+			},
+			"deepseek-ai/DeepSeek-V3": {
+				"id": "deepseek-ai/DeepSeek-V3",
+				"name": "DeepSeek-V3",
+				"api": "openai-completions",
+				"provider": "huggingface",
+				"baseUrl": "https://router.huggingface.co/v1",
+				"reasoning": false,
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0.32,
+					"output": 0.89,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false
+				},
+				"contextWindow": 163840,
+				"maxTokens": 8192
 			},
 			"deepseek-ai/DeepSeek-V3.1": {
 				"id": "deepseek-ai/DeepSeek-V3.1",
@@ -20663,7 +20630,7 @@
 					"cacheWrite": 0
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 943718,
+				"maxTokens": 384000,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter",
@@ -21920,7 +21887,7 @@
 					"cacheWrite": 0
 				},
 				"contextWindow": 131072,
-				"maxTokens": 117964,
+				"maxTokens": 16384,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -22678,7 +22645,7 @@
 					"cacheWrite": 0
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 943718,
+				"maxTokens": 16384,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -26361,7 +26328,7 @@
 					"cacheWrite": 0
 				},
 				"contextWindow": 524288,
-				"maxTokens": 471859,
+				"maxTokens": 262144,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -46048,7 +46015,7 @@
 			}
 		}
 	},
-	"generatedAt": "2026-12-30T00:44:00.000Z",
+	"generatedAt": "2026-12-31T00:43:00.000Z",
 	"modelVendors": {
 		"ant-ling": [],
 		"anthropic": [],
