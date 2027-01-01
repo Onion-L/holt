@@ -3834,61 +3834,6 @@
 				"contextWindow": 1000000,
 				"maxTokens": 32768
 			},
-			"Ling-3.0-flash-VL": {
-				"id": "Ling-3.0-flash-VL",
-				"name": "Ling 3.0 Flash VL",
-				"api": "openai-completions",
-				"provider": "ant-ling",
-				"baseUrl": "https://api.ant-ling.com/v1",
-				"reasoning": true,
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 0.075,
-					"output": 0.224,
-					"cacheRead": 0.015,
-					"cacheWrite": 0
-				},
-				"compat": {
-					"supportsStore": false,
-					"supportsDeveloperRole": false,
-					"supportsReasoningEffort": false,
-					"maxTokensField": "max_tokens",
-					"thinkingFormat": "ant-ling",
-					"supportsLongCacheRetention": false
-				},
-				"contextWindow": 262144,
-				"maxTokens": 32768
-			},
-			"Ling-3.0-flash": {
-				"id": "Ling-3.0-flash",
-				"name": "Ling 3.0 Flash",
-				"api": "openai-completions",
-				"provider": "ant-ling",
-				"baseUrl": "https://api.ant-ling.com/v1",
-				"reasoning": true,
-				"input": [
-					"text"
-				],
-				"cost": {
-					"input": 0.075,
-					"output": 0.224,
-					"cacheRead": 0.015,
-					"cacheWrite": 0
-				},
-				"compat": {
-					"supportsStore": false,
-					"supportsDeveloperRole": false,
-					"supportsReasoningEffort": false,
-					"maxTokensField": "max_tokens",
-					"thinkingFormat": "ant-ling",
-					"supportsLongCacheRetention": false
-				},
-				"contextWindow": 262144,
-				"maxTokens": 32768
-			},
 			"Ling-3.0-tiny": {
 				"id": "Ling-3.0-tiny",
 				"name": "Ling 3.0 Tiny",
@@ -5600,7 +5545,7 @@
 					"thinkingFormat": "openai"
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 262144
+				"maxTokens": 384000
 			},
 			"moonshotai/Kimi-K3": {
 				"id": "moonshotai/Kimi-K3",
@@ -5639,7 +5584,7 @@
 					"thinkingFormat": "openai"
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 262144
+				"maxTokens": 131072
 			},
 			"openai/gpt-oss-120b": {
 				"id": "openai/gpt-oss-120b",
@@ -5676,8 +5621,8 @@
 					"supportsLongCacheRetention": false,
 					"thinkingFormat": "openai"
 				},
-				"contextWindow": 128072,
-				"maxTokens": 128072
+				"contextWindow": 131072,
+				"maxTokens": 131072
 			},
 			"zai-org/GLM-5.2": {
 				"id": "zai-org/GLM-5.2",
@@ -5721,7 +5666,7 @@
 					}
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 262144
+				"maxTokens": 131072
 			},
 			"zai-org/GLM-5.3": {
 				"id": "zai-org/GLM-5.3",
@@ -5760,7 +5705,7 @@
 					"thinkingFormat": "openai"
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 262144
+				"maxTokens": 131072
 			},
 			"zai-org/GLM-5.3-Fast": {
 				"id": "zai-org/GLM-5.3-Fast",
@@ -5799,7 +5744,7 @@
 					"thinkingFormat": "openai"
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 262144
+				"maxTokens": 131072
 			},
 			"zai-org/GLM-5.3-Flash": {
 				"id": "zai-org/GLM-5.3-Flash",
@@ -5838,7 +5783,7 @@
 					"thinkingFormat": "openai"
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 131072
+				"maxTokens": 524288
 			},
 			"moonshotai/Kimi-K3.1-Pro": {
 				"id": "moonshotai/Kimi-K3.1-Pro",
@@ -5882,7 +5827,7 @@
 					}
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 1048576
+				"maxTokens": 131072
 			},
 			"deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast": {
 				"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast",
@@ -6034,7 +5979,7 @@
 					"thinkingFormat": "openai"
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 262144
+				"maxTokens": 131072
 			},
 			"deepseek-ai/DeepSeek-V4.1-Flash-1214": {
 				"id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
@@ -8095,7 +8040,7 @@
 			},
 			"@cf/deepseek-ai/deepseek-v4.1-flash-1017": {
 				"id": "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
-				"name": "DeepSeek V4.1 Flash 1017",
+				"name": "DeepSeek V4.1 Flash 1214 (1017 alias)",
 				"api": "openai-completions",
 				"provider": "cloudflare-workers-ai",
 				"baseUrl": "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1",
@@ -8126,7 +8071,7 @@
 					"sendSessionAffinityHeaders": true
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 1048576
+				"maxTokens": 384000
 			},
 			"@cf/thinkingmachines/inkling-2-small": {
 				"id": "@cf/thinkingmachines/inkling-2-small",
@@ -20685,7 +20630,7 @@
 					"cacheWrite": 0
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 943718,
+				"maxTokens": 384000,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter",
@@ -21942,7 +21887,7 @@
 					"cacheWrite": 0
 				},
 				"contextWindow": 131072,
-				"maxTokens": 117964,
+				"maxTokens": 16384,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -22258,29 +22203,6 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 943718,
-				"compat": {
-					"supportsDeveloperRole": false,
-					"thinkingFormat": "openrouter"
-				}
-			},
-			"mistralai/codestral-2508": {
-				"id": "mistralai/codestral-2508",
-				"name": "Codestral 25.08",
-				"api": "openai-completions",
-				"baseUrl": "https://openrouter.ai/api/v1",
-				"provider": "openrouter",
-				"reasoning": false,
-				"input": [
-					"text"
-				],
-				"cost": {
-					"input": 0.3,
-					"output": 0.9,
-					"cacheRead": 0.03,
-					"cacheWrite": 0
-				},
-				"contextWindow": 256000,
-				"maxTokens": 204800,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -22700,7 +22622,7 @@
 					"cacheWrite": 0
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 943718,
+				"maxTokens": 16384,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -26383,7 +26305,7 @@
 					"cacheWrite": 0
 				},
 				"contextWindow": 524288,
-				"maxTokens": 471859,
+				"maxTokens": 262144,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -26985,6 +26907,38 @@
 					"output": 5.75,
 					"cacheRead": 0.45,
 					"cacheWrite": 0.0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 943718
+			},
+			"z-ai/glm-5.3:free": {
+				"id": "z-ai/glm-5.3:free",
+				"name": "GLM 5.3 (free)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0,
+					"output": 0,
+					"cacheRead": 0,
+					"cacheWrite": 0
 				},
 				"compat": {
 					"supportsDeveloperRole": false,
@@ -32997,6 +32951,39 @@
 				},
 				"contextWindow": 131072,
 				"maxTokens": 65536
+			},
+			"z-ai/glm-5.4:tee": {
+				"id": "z-ai/glm-5.4:tee",
+				"name": "GLM 5.4 (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 1.4,
+					"output": 4.4,
+					"cacheRead": 0.25998,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 262144,
+				"maxTokens": 131072
 			}
 		},
 		"qwen-token-plan": {
@@ -38499,25 +38486,6 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 1048576
-			},
-			"mistral/codestral": {
-				"id": "mistral/codestral",
-				"name": "Codestral (latest)",
-				"api": "anthropic-messages",
-				"baseUrl": "https://ai-gateway.vercel.sh",
-				"provider": "vercel-ai-gateway",
-				"reasoning": false,
-				"input": [
-					"text"
-				],
-				"cost": {
-					"input": 0.3,
-					"output": 0.9,
-					"cacheRead": 0.03,
-					"cacheWrite": 0
-				},
-				"contextWindow": 128000,
-				"maxTokens": 4000
 			},
 			"mistral/devstral-2": {
 				"id": "mistral/devstral-2",
@@ -46038,7 +46006,7 @@
 			}
 		}
 	},
-	"generatedAt": "2026-12-29T00:42:00.000Z",
+	"generatedAt": "2027-01-01T00:43:00.000Z",
 	"modelVendors": {
 		"ant-ling": [],
 		"anthropic": [],
