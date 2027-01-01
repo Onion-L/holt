@@ -22208,29 +22208,6 @@
 					"thinkingFormat": "openrouter"
 				}
 			},
-			"mistralai/codestral-2508": {
-				"id": "mistralai/codestral-2508",
-				"name": "Codestral 25.08",
-				"api": "openai-completions",
-				"baseUrl": "https://openrouter.ai/api/v1",
-				"provider": "openrouter",
-				"reasoning": false,
-				"input": [
-					"text"
-				],
-				"cost": {
-					"input": 0.3,
-					"output": 0.9,
-					"cacheRead": 0.03,
-					"cacheWrite": 0
-				},
-				"contextWindow": 256000,
-				"maxTokens": 204800,
-				"compat": {
-					"supportsDeveloperRole": false,
-					"thinkingFormat": "openrouter"
-				}
-			},
 			"mistralai/ministral-14b-2512": {
 				"id": "mistralai/ministral-14b-2512",
 				"name": "Ministral 3 14B 2512",
@@ -32974,6 +32951,39 @@
 				},
 				"contextWindow": 131072,
 				"maxTokens": 65536
+			},
+			"z-ai/glm-5.4:tee": {
+				"id": "z-ai/glm-5.4:tee",
+				"name": "GLM 5.4 (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 1.4,
+					"output": 4.4,
+					"cacheRead": 0.25998,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 262144,
+				"maxTokens": 131072
 			}
 		},
 		"qwen-token-plan": {
@@ -38476,25 +38486,6 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 1048576
-			},
-			"mistral/codestral": {
-				"id": "mistral/codestral",
-				"name": "Codestral (latest)",
-				"api": "anthropic-messages",
-				"baseUrl": "https://ai-gateway.vercel.sh",
-				"provider": "vercel-ai-gateway",
-				"reasoning": false,
-				"input": [
-					"text"
-				],
-				"cost": {
-					"input": 0.3,
-					"output": 0.9,
-					"cacheRead": 0.03,
-					"cacheWrite": 0
-				},
-				"contextWindow": 128000,
-				"maxTokens": 4000
 			},
 			"mistral/devstral-2": {
 				"id": "mistral/devstral-2",
@@ -46015,7 +46006,7 @@
 			}
 		}
 	},
-	"generatedAt": "2026-12-31T00:43:00.000Z",
+	"generatedAt": "2027-01-01T00:43:00.000Z",
 	"modelVendors": {
 		"ant-ling": [],
 		"anthropic": [],

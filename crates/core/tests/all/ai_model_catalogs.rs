@@ -355,6 +355,39 @@ fn openrouter_glm_53_free_matches_the_serving_route() {
 }
 
 #[test]
+fn openrouter_glm_54_tee_uses_its_own_serving_route() {
+    let model = get_model("openrouter", "z-ai/glm-5.4:tee");
+    let ordinary = get_model("openrouter", "z-ai/glm-5.4");
+    assert_eq!(model.api, ordinary.api);
+    assert_eq!(model.base_url, ordinary.base_url);
+    assert_eq!(model.context_window, 262_144);
+    assert_eq!(ordinary.context_window, 1_048_576);
+    assert_eq!(model.max_tokens, 131_072);
+    assert_eq!(model.input, vec![ModelInput::Text, ModelInput::Image]);
+    assert_eq!(model.cost, cost(1.4, 4.4, 0.25998, 0.0));
+    assert_eq!(
+        get_supported_thinking_levels(&model),
+        [
+            ModelThinkingLevel::Low,
+            ModelThinkingLevel::High,
+            ModelThinkingLevel::Max,
+        ]
+    );
+}
+
+#[test]
+fn expired_codestral_routes_leave_both_gateways() {
+    for (provider, id) in [
+        ("openrouter", "mistralai/codestral-2508"),
+        ("vercel-ai-gateway", "mistral/codestral"),
+    ] {
+        assert!(get_models(provider).iter().all(|model| model.id != id));
+    }
+    get_model("openrouter", "mistralai/mistral-5-flash");
+    get_model("vercel-ai-gateway", "mistral/mistral-5-flash");
+}
+
+#[test]
 fn retired_ling_vision_route_leaves_openrouter_but_not_vercel() {
     let id = "inclusionai/ling-3.0-flash-vl";
     assert!(get_models("openrouter").iter().all(|model| model.id != id));
