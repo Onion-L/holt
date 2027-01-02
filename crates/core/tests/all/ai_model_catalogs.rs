@@ -2573,13 +2573,14 @@ fn huggingface_output_limits_match_live_tool_capable_routes() {
 }
 
 #[test]
-fn huggingface_omits_the_unhosted_command_r_route_only() {
-    let models = get_models("huggingface");
-    assert!(
-        models
-            .iter()
-            .all(|m| m.id != "CohereLabs/c4ai-command-r-08-2024")
-    );
+fn huggingface_restores_the_relisted_command_r_route() {
+    let model = get_model("huggingface", "CohereLabs/c4ai-command-r-08-2024");
+    assert_eq!(model.api, "openai-completions");
+    assert_eq!(model.context_window, 128_000);
+    assert_eq!(model.max_tokens, 4_000);
+    assert!(!model.reasoning);
+    assert_eq!(model.input, vec![ModelInput::Text]);
+    assert_eq!(model.cost, cost(0.15, 0.6, 0.0, 0.0));
     get_model("huggingface", "CohereLabs/c4ai-command-r-plus-08-2024");
     get_model("huggingface", "CohereLabs/c4ai-command-r7b-12-2024");
     get_model("huggingface", "CohereLabs/c4ai-command-a-03-2025");
@@ -2770,4 +2771,111 @@ fn openrouter_omits_confirmed_unserved_routes() {
     ] {
         assert!(models.iter().any(|model| model.id == id), "{id}");
     }
+}
+
+#[test]
+fn openrouter_latest_aliases_use_their_advertised_targets_and_limits() {
+    use ModelThinkingLevel::{High, Low, Max, Medium, Minimal, Off, Xhigh};
+    for (id, context, output, input, levels) in [
+        (
+            "~google/gemini-helium-latest",
+            1_048_576,
+            65_536,
+            vec![ModelInput::Text, ModelInput::Image],
+            vec![Minimal, Low, Medium, High, Xhigh],
+        ),
+        (
+            "~google/gemini-flash-latest",
+            1_048_576,
+            65_536,
+            vec![ModelInput::Text, ModelInput::Image],
+            vec![Minimal, Low, Medium, High, Xhigh],
+        ),
+        (
+            "~moonshotai/kimi-pro-latest:tee",
+            1_048_576,
+            65_535,
+            vec![ModelInput::Text, ModelInput::Image],
+            vec![Off, Low, High, Max],
+        ),
+        (
+            "~z-ai/glm-latest:tee",
+            262_144,
+            131_072,
+            vec![ModelInput::Text, ModelInput::Image],
+            vec![Low, High, Max],
+        ),
+        (
+            "~z-ai/glm-latest:free",
+            1_048_576,
+            943_718,
+            vec![ModelInput::Text],
+            vec![Low, High, Max],
+        ),
+    ] {
+        let model = get_model("openrouter", id);
+        assert_eq!(model.api, "openai-completions", "{id}");
+        assert_eq!(model.base_url, "https://openrouter.ai/api/v1", "{id}");
+        assert_eq!(model.context_window, context, "{id}");
+        assert_eq!(model.max_tokens, output, "{id}");
+        assert_eq!(model.input, input, "{id}");
+        assert_eq!(get_supported_thinking_levels(&model), levels, "{id}");
+    }
+    assert_eq!(
+        get_model("openrouter", "~z-ai/glm-latest:free").cost,
+        cost(0.0, 0.0, 0.0, 0.0)
+    );
+    assert_eq!(
+        get_model("openrouter", "~moonshotai/kimi-pro-latest:tee").cost,
+        cost(2.7, 13.5, 0.27, 0.0)
+    );
+    assert_eq!(
+        get_model("openrouter", "~z-ai/glm-latest:tee").cost,
+        cost(1.4, 4.4, 0.25998, 0.0)
+    );
+}
+
+#[test]
+fn vercel_new_1214_ultrafast_and_helium_keep_conservative_output_limits() {
+    use ModelThinkingLevel::{High, Low, Max, Medium, Minimal, Off, Xhigh};
+    for (id, output, levels, reference_price) in [
+        (
+            "deepseek/deepseek-v4.1-flash-1214-ultrafast",
+            384_000,
+            vec![Off, Low, Medium, High, Max],
+            cost(0.375, 1.5, 0.0075, 0.0),
+        ),
+        (
+            "google/gemini-helium",
+            65_536,
+            vec![Minimal, Low, Medium, High, Xhigh],
+            cost(1.5, 7.5, 0.075, 0.0),
+        ),
+    ] {
+        let model = get_model("vercel-ai-gateway", id);
+        assert_eq!(model.api, "anthropic-messages", "{id}");
+        assert_eq!(model.base_url, "https://ai-gateway.vercel.sh", "{id}");
+        assert_eq!(model.context_window, 1_048_576, "{id}");
+        assert_eq!(model.max_tokens, output, "{id}");
+        assert_eq!(
+            model.input,
+            vec![ModelInput::Text, ModelInput::Image],
+            "{id}"
+        );
+        assert_eq!(get_supported_thinking_levels(&model), levels, "{id}");
+        assert_eq!(model.cost, reference_price, "{id}");
+    }
+}
+
+#[test]
+fn openrouter_drops_unlisted_muse_spark_contributor_routes_only() {
+    let models = get_models("openrouter");
+    for id in [
+        "meta/muse-spark-1.2-contributor",
+        "meta/muse-spark-1.3-contributor",
+    ] {
+        assert!(models.iter().all(|model| model.id != id), "{id}");
+    }
+    get_model("openrouter", "meta/muse-spark-1.2");
+    get_model("openrouter", "meta/muse-spark-1.3");
 }
