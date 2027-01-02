@@ -12839,6 +12839,28 @@
 				},
 				"contextWindow": 256000,
 				"maxTokens": 8192
+			},
+			"CohereLabs/c4ai-command-r-08-2024": {
+				"id": "CohereLabs/c4ai-command-r-08-2024",
+				"name": "Command R 08-2024",
+				"api": "openai-completions",
+				"provider": "huggingface",
+				"baseUrl": "https://router.huggingface.co/v1",
+				"reasoning": false,
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0.15,
+					"output": 0.6,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false
+				},
+				"contextWindow": 128000,
+				"maxTokens": 4000
 			}
 		},
 		"kimi-coding": {
@@ -21959,39 +21981,6 @@
 					"thinkingFormat": "openrouter"
 				}
 			},
-			"meta/muse-spark-1.2-contributor": {
-				"id": "meta/muse-spark-1.2-contributor",
-				"name": "Muse Spark 1.2 Contributor",
-				"api": "openai-completions",
-				"baseUrl": "https://openrouter.ai/api/v1",
-				"provider": "openrouter",
-				"reasoning": true,
-				"thinkingLevelMap": {
-					"off": null,
-					"minimal": "minimal",
-					"low": "low",
-					"medium": "medium",
-					"high": "high",
-					"xhigh": "xhigh",
-					"max": null
-				},
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 0.1,
-					"output": 0.2,
-					"cacheRead": 0.002,
-					"cacheWrite": 0
-				},
-				"contextWindow": 1048576,
-				"maxTokens": 943718,
-				"compat": {
-					"supportsDeveloperRole": false,
-					"thinkingFormat": "openrouter"
-				}
-			},
 			"meta/muse-spark-1.3": {
 				"id": "meta/muse-spark-1.3",
 				"name": "Muse Spark 1.3",
@@ -22020,39 +22009,6 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 131072,
-				"compat": {
-					"supportsDeveloperRole": false,
-					"thinkingFormat": "openrouter"
-				}
-			},
-			"meta/muse-spark-1.3-contributor": {
-				"id": "meta/muse-spark-1.3-contributor",
-				"name": "Muse Spark 1.3 Contributor",
-				"api": "openai-completions",
-				"baseUrl": "https://openrouter.ai/api/v1",
-				"provider": "openrouter",
-				"reasoning": true,
-				"thinkingLevelMap": {
-					"off": null,
-					"minimal": "minimal",
-					"low": "low",
-					"medium": "medium",
-					"high": "high",
-					"xhigh": "xhigh",
-					"max": "max"
-				},
-				"input": [
-					"text",
-					"image"
-				],
-				"cost": {
-					"input": 0.1,
-					"output": 0.2,
-					"cacheRead": 0.002,
-					"cacheWrite": 0
-				},
-				"contextWindow": 1048576,
-				"maxTokens": 943718,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -27256,7 +27212,7 @@
 				"reasoning": true,
 				"thinkingLevelMap": {
 					"off": null,
-					"minimal": null,
+					"minimal": "minimal",
 					"low": "low",
 					"medium": "medium",
 					"high": "high",
@@ -27274,7 +27230,7 @@
 					"cacheWrite": 0.083333
 				},
 				"contextWindow": 1048576,
-				"maxTokens": 943718,
+				"maxTokens": 65536,
 				"compat": {
 					"supportsDeveloperRole": false,
 					"thinkingFormat": "openrouter"
@@ -32984,6 +32940,137 @@
 				},
 				"contextWindow": 262144,
 				"maxTokens": 131072
+			},
+			"~google/gemini-helium-latest": {
+				"id": "~google/gemini-helium-latest",
+				"name": "Gemini Helium Latest",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": "minimal",
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": null
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 1.5,
+					"output": 7.5,
+					"cacheRead": 0.075,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 65536
+			},
+			"~moonshotai/kimi-pro-latest:tee": {
+				"id": "~moonshotai/kimi-pro-latest:tee",
+				"name": "Kimi Pro Latest (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 2.7,
+					"output": 13.5,
+					"cacheRead": 0.27,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 65535
+			},
+			"~z-ai/glm-latest:tee": {
+				"id": "~z-ai/glm-latest:tee",
+				"name": "GLM Latest (TEE)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 1.4,
+					"output": 4.4,
+					"cacheRead": 0.25998,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 262144,
+				"maxTokens": 131072
+			},
+			"~z-ai/glm-latest:free": {
+				"id": "~z-ai/glm-latest:free",
+				"name": "GLM Latest (free)",
+				"api": "openai-completions",
+				"provider": "openrouter",
+				"baseUrl": "https://openrouter.ai/api/v1",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": null,
+					"low": "low",
+					"medium": null,
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text"
+				],
+				"cost": {
+					"input": 0,
+					"output": 0,
+					"cacheRead": 0,
+					"cacheWrite": 0
+				},
+				"compat": {
+					"supportsDeveloperRole": false,
+					"thinkingFormat": "openrouter"
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 943718
 			}
 		},
 		"qwen-token-plan": {
@@ -44121,6 +44208,64 @@
 				},
 				"contextWindow": 1048576,
 				"maxTokens": 1048576
+			},
+			"deepseek/deepseek-v4.1-flash-1214-ultrafast": {
+				"id": "deepseek/deepseek-v4.1-flash-1214-ultrafast",
+				"name": "DeepSeek V4.1 Flash 1214 Ultrafast",
+				"api": "anthropic-messages",
+				"provider": "vercel-ai-gateway",
+				"baseUrl": "https://ai-gateway.vercel.sh",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": "none",
+					"minimal": null,
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": null,
+					"max": "max"
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 0.375,
+					"output": 1.5,
+					"cacheRead": 0.0075,
+					"cacheWrite": 0
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 384000
+			},
+			"google/gemini-helium": {
+				"id": "google/gemini-helium",
+				"name": "Gemini Helium",
+				"api": "anthropic-messages",
+				"provider": "vercel-ai-gateway",
+				"baseUrl": "https://ai-gateway.vercel.sh",
+				"reasoning": true,
+				"thinkingLevelMap": {
+					"off": null,
+					"minimal": "minimal",
+					"low": "low",
+					"medium": "medium",
+					"high": "high",
+					"xhigh": "xhigh",
+					"max": null
+				},
+				"input": [
+					"text",
+					"image"
+				],
+				"cost": {
+					"input": 1.5,
+					"output": 7.5,
+					"cacheRead": 0.075,
+					"cacheWrite": 0
+				},
+				"contextWindow": 1048576,
+				"maxTokens": 65536
 			}
 		},
 		"xai": {
@@ -46006,7 +46151,7 @@
 			}
 		}
 	},
-	"generatedAt": "2027-01-01T00:43:00.000Z",
+	"generatedAt": "2027-01-02T00:40:00.000Z",
 	"modelVendors": {
 		"ant-ling": [],
 		"anthropic": [],
